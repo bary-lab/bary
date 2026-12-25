@@ -1,16 +1,20 @@
 //! Headless 3D scene graph, assets, lighting, camera, and spatial reasoning.
 
+pub mod animation;
 pub mod camera;
 pub mod ids;
 pub mod light;
 pub mod material;
+pub mod rig;
 pub mod scene;
 pub mod shader_nodes;
 
+pub use animation::{AnimationState, AnimationTrack, InterpolationMode, Keyframe, TrackTarget};
 pub use camera::Camera;
 pub use ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
 pub use light::{EnvironmentSettings, Light, LightKind};
 pub use material::{PbrMaterial, TextureData};
+pub use rig::{Bone, SkeletonRig, SkinWeights};
 pub use scene::{Entity, MeshAsset, OverlapReport, Scene, SceneError, SceneRaycastHit, SpatialRelation};
 pub use shader_nodes::{BakedPbrMaps, ShaderNodeGraph, ShaderPattern};
 
@@ -66,5 +70,66 @@ mod tests {
         assert!(scene.would_create_cycle(a, b));
         assert!(scene.would_create_cycle(a, a));
         assert!(!scene.would_create_cycle(b, a));
+    }
+
+    #[test]
+    fn keyframe_animation_and_skeletal_skinning_evaluate_smoothly() {
+        let mut scene = Scene::new_studio_default();
+        let cyl = scene.create_primitive_entity(
+            "RiggedArm",
+            PrimitiveSpec::Cylinder {
+                radius: 0.25,
+                height: 2.0,
+                segments: 16,
+            },
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            None,
+            vec!["rigged".into()],
+        );
+        let mesh = scene
+            .meshes
+            .get(&scene.entities[&cyl].mesh_id.unwrap())
+            .unwrap()
+            .mesh
+            .clone();
+        let rig = SkeletonRig::auto_bind_chain(
+            &mesh,
+            &[
+                ("Root".into(), Vec3::new(0.0, -1.0, 0.0)),
+                ("Mid".into(), Vec3::new(0.0, 0.0, 0.0)),
+                ("Tip".into(), Vec3::new(0.0, 1.0, 0.0)),
+            ],
+        );
+        scene.entities.get_mut(&cyl).unwrap().rig = Some(rig);
+
+        // Animate mid bone bending 0° -> 60° over 2 seconds
+        scene.animation.add_keyframe(
+            TrackTarget::BoneRotationEuler {
+                entity_id: cyl,
+                bone_index: 1,
+            },
+            Keyframe {
+                time: 0.0,
+                value: [0.0, 0.0, 0.0, 0.0],
+                interpolation: InterpolationMode::CubicBezier,
+            },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::BoneRotationEuler {
+                entity_id: cyl,
+                bone_index: 1,
+            },
+            Keyframe {
+                time: 2.0,
+                value: [0.0, 0.0, 60.0, 0.0],
+                interpolation: InterpolationMode::CubicBezier,
+            },
+        );
+
+        let rest_box = scene.world_aabb(cyl).unwrap();
+        scene.evaluate_animation(2.0);
+        let bent_box = scene.world_aabb(cyl).unwrap();
+        // Bending around +Z shifts the top of the arm strongly along -X
+        assert!(bent_box.min.x < rest_box.min.x - 0.35, "rest={rest_box:?}, bent={bent_box:?}");
     }
 }

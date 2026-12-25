@@ -1,8 +1,13 @@
+use crate::animation::{AnimationState, TrackTarget};
 use crate::camera::Camera;
 use crate::ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
 use crate::light::{EnvironmentSettings, Light};
 use crate::material::{PbrMaterial, TextureData};
-use prism_geo::{GeoNodeGraph, MeshBvh, PrimitiveSpec, TriMesh};
+use crate::rig::SkeletonRig;
+use prism_geo::{
+    BodyMotion, ClothState, ColliderShape, GeoNodeGraph, MeshBvh, PrimitiveSpec, RigidBodyState,
+    SolverBody, TriMesh, step_rigid_bodies,
+};
 use prism_math::{Aabb, Mat4, Ray, Transform, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +43,12 @@ pub struct Entity {
     pub primitive: Option<PrimitiveSpec>,
     #[serde(default)]
     pub geo_node_graph: Option<GeoNodeGraph>,
+    #[serde(default)]
+    pub rig: Option<SkeletonRig>,
+    #[serde(default)]
+    pub rigid_body: Option<RigidBodyState>,
+    #[serde(default)]
+    pub cloth: Option<ClothState>,
     pub visible: bool,
     pub locked: bool,
     pub tags: Vec<String>,
@@ -100,6 +111,10 @@ pub struct Scene {
     pub cameras: BTreeMap<CameraId, Camera>,
     pub active_camera: CameraId,
     pub environment: EnvironmentSettings,
+    #[serde(default)]
+    pub animation: AnimationState,
+    #[serde(default = "default_gravity")]
+    pub gravity: [f32; 3],
     next_id: u64,
     #[serde(default)]
     pub version: u64,
@@ -134,6 +149,8 @@ impl Scene {
             cameras,
             active_camera: cam_id,
             environment: EnvironmentSettings::default(),
+            animation: AnimationState::default(),
+            gravity: [0.0, -9.81, 0.0],
             next_id: 10,
             version: 1,
             bvh_cache: HashMap::new(),
@@ -396,6 +413,9 @@ impl Scene {
                 material_id: mat_id,
                 primitive: Some(spec),
                 geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
                 visible: true,
                 locked: false,
                 tags,
@@ -714,4 +734,180 @@ impl Scene {
             .map(|m| m.mesh.vertex_count())
             .sum()
     }
+
+    /// Evaluate all keyframe animation tracks at `time` seconds and update any skinned rigs.
+    pub fn evaluate_animation(&mut self, time: f32) {
+        self.animation.current_time = time;
+        let tracks = self.animation.tracks.clone();
+        let mut dirty_rigs: HashSet<EntityId> = HashSet::new();
+
+        for track in &tracks {
+            let Some(val) = track.sample(time) else {
+                continue;
+            };
+            match track.target {
+                TrackTarget::EntityTranslation { entity_id } => {
+                    if let Some(e) = self.entities.get_mut(&entity_id) {
+                        e.transform.translation = Vec3::new(val[0], val[1], val[2]);
+                    }
+                }
+                TrackTarget::EntityRotationEuler { entity_id } => {
+                    if let Some(e) = self.entities.get_mut(&entity_id) {
+                        e.transform.set_euler_deg(Vec3::new(val[0], val[1], val[2]));
+                    }
+                }
+                TrackTarget::EntityScale { entity_id } => {
+                    if let Some(e) = self.entities.get_mut(&entity_id) {
+                        e.transform.scale = Vec3::new(val[0].max(0.001), val[1].max(0.001), val[2].max(0.001));
+                    }
+                }
+                TrackTarget::MaterialBaseColor { material_id } => {
+                    if let Some(m) = self.materials.get_mut(&material_id) {
+                        m.base_color = val;
+                    }
+                }
+                TrackTarget::MaterialEmissiveStrength { material_id } => {
+                    if let Some(m) = self.materials.get_mut(&material_id) {
+                        m.emissive_strength = val[0].max(0.0);
+                    }
+                }
+                TrackTarget::LightIntensity { light_id } => {
+                    if let Some(l) = self.lights.get_mut(&light_id) {
+                        l.intensity = val[0].max(0.0);
+                    }
+                }
+                TrackTarget::CameraPosition { camera_id } => {
+                    if let Some(c) = self.cameras.get_mut(&camera_id) {
+                        c.position = Vec3::new(val[0], val[1], val[2]);
+                    }
+                }
+                TrackTarget::CameraTarget { camera_id } => {
+                    if let Some(c) = self.cameras.get_mut(&camera_id) {
+                        c.target = Vec3::new(val[0], val[1], val[2]);
+                    }
+                }
+                TrackTarget::BoneRotationEuler {
+                    entity_id,
+                    bone_index,
+                } => {
+                    if let Some(e) = self.entities.get_mut(&entity_id) {
+                        if let Some(ref mut rig) = e.rig {
+                            if let Some(b) = rig.bones.get_mut(bone_index) {
+                                b.pose_rotation_deg = Vec3::new(val[0], val[1], val[2]);
+                                dirty_rigs.insert(entity_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for eid in dirty_rigs {
+            self.update_skinned_mesh(eid);
+        }
+        self.bump_version();
+    }
+
+    /// Re-evaluate Linear Blend Skinning for a rigged entity and upload to its `MeshAsset`.
+    pub fn update_skinned_mesh(&mut self, entity_id: EntityId) {
+        let deformed = self
+            .entities
+            .get(&entity_id)
+            .and_then(|e| e.rig.as_ref().map(|r| (e.mesh_id, r.evaluate_skinned_mesh())));
+        if let Some((Some(mid), mesh)) = deformed {
+            if let Some(asset) = self.meshes.get_mut(&mid) {
+                asset.mesh = mesh;
+            }
+        }
+        self.bump_version();
+    }
+
+    /// Step all Rigid Bodies and XPBD Cloth simulations forward by `dt` seconds.
+    pub fn step_physics(&mut self, dt: f32) {
+        let gravity = Vec3::from_array(self.gravity);
+
+        // 1. Step Rigid Bodies
+        let mut solver_bodies = Vec::new();
+        for (&eid, ent) in &self.entities {
+            if let Some(ref rb) = ent.rigid_body {
+                solver_bodies.push(SolverBody {
+                    id: eid.0,
+                    pos: ent.transform.translation,
+                    vel: Vec3::from_array(rb.velocity),
+                    inv_mass: if rb.motion == BodyMotion::Dynamic && rb.mass > 0.0 {
+                        1.0 / rb.mass
+                    } else {
+                        0.0
+                    },
+                    restitution: rb.restitution,
+                    friction: rb.friction,
+                    collider: rb.collider,
+                });
+            }
+        }
+        if !solver_bodies.is_empty() {
+            step_rigid_bodies(&mut solver_bodies, gravity, 0.0, dt);
+            for sb in &solver_bodies {
+                if let Some(ent) = self.entities.get_mut(&EntityId(sb.id)) {
+                    ent.transform.translation = sb.pos;
+                    if let Some(ref mut rb) = ent.rigid_body {
+                        rb.velocity = sb.vel.to_array();
+                    }
+                }
+            }
+        }
+
+        // Collect spherical obstacles for cloth collision (any sphere-collider rigid body or non-cloth sphere mesh!)
+        let mut sphere_obstacles: Vec<(Vec3, f32)> = Vec::new();
+        for (&eid, ent) in &self.entities {
+            if !ent.visible || ent.cloth.is_some() || ent.tags.iter().any(|t| t == "floor" || t == "environment") {
+                continue;
+            }
+            if let Some(ref rb) = ent.rigid_body {
+                if let ColliderShape::Sphere { radius } = rb.collider {
+                    sphere_obstacles.push((ent.transform.translation, radius));
+                    continue;
+                }
+            }
+            if let Some(b) = self.world_aabb(eid) {
+                let he = b.half_extents();
+                let r = (he.x.min(he.y).min(he.z)).max(0.2);
+                sphere_obstacles.push((b.center(), r));
+            }
+        }
+
+        // 2. Step XPBD Cloth meshes
+        let cloth_ids: Vec<EntityId> = self
+            .entities
+            .values()
+            .filter(|e| e.cloth.is_some() && e.mesh_id.is_some())
+            .map(|e| e.id)
+            .collect();
+        for cid in cloth_ids {
+            let world_mat = self.world_matrix(cid);
+            let inv_world = if world_mat.determinant().abs() > 1e-8 {
+                world_mat.inverse()
+            } else {
+                Mat4::IDENTITY
+            };
+            let local_obstacles: Vec<(Vec3, f32)> = sphere_obstacles
+                .iter()
+                .map(|&(c, r)| (inv_world.transform_point3(c), r))
+                .collect();
+            let local_floor_y = inv_world.transform_point3(Vec3::ZERO).y;
+
+            let mesh_id = self.entities[&cid].mesh_id.unwrap();
+            let mut cloth = self.entities.get_mut(&cid).unwrap().cloth.take().unwrap();
+            if let Some(asset) = self.meshes.get_mut(&mesh_id) {
+                cloth.step(&mut asset.mesh, gravity, local_floor_y, &local_obstacles, dt);
+            }
+            self.entities.get_mut(&cid).unwrap().cloth = Some(cloth);
+        }
+
+        self.bump_version();
+    }
+}
+
+fn default_gravity() -> [f32; 3] {
+    [0.0, -9.81, 0.0]
 }

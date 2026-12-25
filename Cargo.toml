@@ -38,7 +38,7 @@ gltf = { version = "1.4", features = ["import", "utils", "names", "extras"] }
 base64 = "0.22"
 wgpu = "30"
 winit = "0.30"
-egui = "0.38.1"
+egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = "0.38.1"
 egui-winit = "0.38.1"
 egui_dock = "0.23.0"

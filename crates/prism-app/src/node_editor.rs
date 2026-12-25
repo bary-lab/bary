@@ -26,9 +26,9 @@ pub fn draw_geometry_nodes_panel(
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Procedural Presets:").strong());
         for (label, preset) in [
-            ("🏔 Alpine Terrain", GeoNodeGraph::preset_procedural_terrain()),
-            ("🏛 Radial Temple", GeoNodeGraph::preset_radial_temple()),
-            ("💎 Crystal Island", GeoNodeGraph::preset_scattered_crystals()),
+            ("+ Alpine Terrain", GeoNodeGraph::preset_procedural_terrain()),
+            ("+ Radial Temple", GeoNodeGraph::preset_radial_temple()),
+            ("+ Crystal Island", GeoNodeGraph::preset_scattered_crystals()),
         ] {
             if ui.small_button(label).clicked() {
                 if let Ok(mut eng) = engine_arc.lock() {

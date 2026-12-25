@@ -1,12 +1,14 @@
+use crate::audit::run_scene_audit;
 use crate::protocol::{ToolCallOutput, ToolDefinition};
 use crate::state::SharedEngine;
 use base64::Engine as _;
 use prism_command::{Command, CommandSource};
-use prism_geo::{BooleanOp, GeoNodeGraph, PrimitiveSpec, SculptStroke};
+use prism_geo::{BooleanOp, GeoNodeGraph, PrimitiveSpec, RigidBodyState, SculptStroke};
 use prism_math::{Ray, Vec3};
 use prism_render::{OffscreenRenderRequest, PathTraceConfig, ShadingMode};
 use prism_scene::{
-    Camera, CameraId, EntityId, LightId, LightKind, MaterialId, ShaderNodeGraph, SpatialRelation,
+    Camera, CameraId, EntityId, InterpolationMode, LightId, LightKind, MaterialId, ShaderNodeGraph,
+    SpatialRelation, TrackTarget,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -650,6 +652,172 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "material_id": { "type": "integer" },
                     "graph": { "type": "object" }
+                }
+            }),
+        },
+        // ---------- Phase 4: Animation, Skeletal Rigging, Physics & AI Scene Audit ----------
+        ToolDefinition {
+            name: "anim_add_keyframe",
+            description: "Insert a keyframe (step, linear, or cubic_bezier) onto an animation track for entity transform, material, light, camera, or skeletal bone pose.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["target", "time", "value"],
+                "properties": {
+                    "target": {
+                        "type": "object",
+                        "description": "e.g. {\"kind\":\"entity_translation\",\"entity_id\":12} or {\"kind\":\"bone_rotation_euler\",\"entity_id\":12,\"bone_index\":1}"
+                    },
+                    "time": { "type": "number" },
+                    "value": { "type": "array", "items": { "type": "number" } },
+                    "interpolation": { "type": "string", "enum": ["step", "linear", "cubic_bezier"], "default": "cubic_bezier" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "anim_set_time",
+            description: "Evaluate all animation tracks & skeletal rigs at a given timestamp in seconds.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["time"],
+                "properties": { "time": { "type": "number" } }
+            }),
+        },
+        ToolDefinition {
+            name: "anim_configure",
+            description: "Configure timeline FPS, duration (seconds), and looping.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "fps": { "type": "number" },
+                    "duration": { "type": "number" },
+                    "looping": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "anim_render_sequence",
+            description: "Render a full animation frame sequence (frame_0000.png .. frame_NNNN.png) on the GPU (PBR or PathTrace) into output_dir for video creation.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["output_dir", "frames"],
+                "properties": {
+                    "output_dir": { "type": "string" },
+                    "frames": { "type": "integer", "default": 60 },
+                    "width": { "type": "integer", "default": 960 },
+                    "height": { "type": "integer", "default": 540 },
+                    "pathtrace": { "type": "boolean", "default": false },
+                    "samples": { "type": "integer", "default": 16 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "rig_attach_chain",
+            description: "Attach an auto-weighted hierarchical bone chain to a mesh entity for Linear Blend Skinning deformation.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "bones"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "bones": {
+                        "type": "array",
+                        "description": "Array of {\"name\":\"Root\",\"position\":[0,-1,0]} objects in local mesh space",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "position"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "position": { "type": "array", "items": { "type": "number" } }
+                            }
+                        }
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "rig_pose_bone",
+            description: "Pose a specific bone in an entity's skeletal rig and immediately deform its skinned mesh.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "bone_index"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "bone_index": { "type": "integer" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "translation": { "type": "array", "items": { "type": "number" } }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "physics_set_rigid_body",
+            description: "Attach or remove a Rigid Body collider (sphere/box, static/dynamic, mass, restitution, friction, initial velocity) on an entity.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "body": { "type": ["object", "null"] }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "physics_attach_cloth",
+            description: "Convert a mesh entity (e.g. subdivided Plane) into a real-time XPBD Cloth simulation with wind, stiffness, and optional pinned vertices.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "pinned_vertices": { "type": "array", "items": { "type": "integer" } },
+                    "stiffness": { "type": "number", "default": 0.92 },
+                    "wind": { "type": "array", "items": { "type": "number" } }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "physics_step",
+            description: "Advance all Rigid Bodies and XPBD Cloth simulations by N steps.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "steps": { "type": "integer", "default": 30 },
+                    "dt": { "type": "number", "default": 0.0166667 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "physics_bake_to_keyframes",
+            description: "Simulate physics for N frames and bake rigid body motion directly into animation keyframes.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "frames": { "type": "integer", "default": 90 },
+                    "fps": { "type": "number", "default": 30.0 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "ai_audit_scene",
+            description: "Run an autonomous QA audit of the 3D scene: checks interpenetrating overlaps, unintentionally floating objects, non-manifold topology, lighting, and real GPU exposure luminance, returning a 0-100 quality score and concrete fix suggestions.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "check_render_exposure": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "viewport_render_turntable",
+            description: "Render a 360-degree camera turntable image sequence into output_dir (supports PBR or GPU PathTrace) ready for MP4 showcase encoding.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["output_dir"],
+                "properties": {
+                    "output_dir": { "type": "string" },
+                    "frames": { "type": "integer", "default": 60 },
+                    "width": { "type": "integer", "default": 960 },
+                    "height": { "type": "integer", "default": 540 },
+                    "pathtrace": { "type": "boolean", "default": false },
+                    "samples": { "type": "integer", "default": 24 }
                 }
             }),
         },
@@ -1569,6 +1737,272 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     graph,
                 },
             )?))
+        }
+        "anim_add_keyframe" => {
+            let target: TrackTarget = serde_json::from_value(
+                args.get("target")
+                    .cloned()
+                    .ok_or_else(|| "missing 'target'".to_string())?,
+            )
+            .map_err(|e| format!("invalid track target: {e}"))?;
+            let time = opt_f32(&args, "time").ok_or_else(|| "missing 'time'".to_string())?;
+            let raw_arr = args
+                .get("value")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing 'value' array".to_string())?;
+            let mut val = [0.0f32; 4];
+            for (i, item) in raw_arr.iter().take(4).enumerate() {
+                val[i] = item.as_f64().unwrap_or(0.0) as f32;
+            }
+            let interpolation: InterpolationMode = args
+                .get("interpolation")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid interpolation: {e}"))?
+                .unwrap_or(InterpolationMode::CubicBezier);
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::AnimAddKeyframe {
+                    target,
+                    time,
+                    value: val,
+                    interpolation,
+                },
+            )?))
+        }
+        "anim_set_time" => {
+            let time = opt_f32(&args, "time").ok_or_else(|| "missing 'time'".to_string())?;
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::AnimSetTime { time },
+            )?))
+        }
+        "anim_configure" => {
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::AnimConfigure {
+                    fps: opt_f32(&args, "fps"),
+                    duration: opt_f32(&args, "duration"),
+                    looping: args.get("looping").and_then(|v| v.as_bool()),
+                },
+            )?))
+        }
+        "anim_render_sequence" => {
+            let out_dir = PathBuf::from(req_str(&args, "output_dir")?);
+            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let frames = args
+                .get("frames")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 600) as u32;
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(540) as u32;
+            let use_pt = args.get("pathtrace").and_then(|v| v.as_bool()).unwrap_or(false);
+            let samples = args.get("samples").and_then(|v| v.as_u64()).unwrap_or(16) as u32;
+
+            let mut scene_copy = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.scene().clone()
+            };
+            let dur = scene_copy.animation.duration.max(0.1);
+            let mut total_ms = 0.0;
+            for f in 0..frames {
+                let t = if frames > 1 {
+                    (f as f32 / (frames - 1) as f32) * dur
+                } else {
+                    0.0
+                };
+                scene_copy.evaluate_animation(t);
+                let frame = if use_pt {
+                    shared.viewport.render_pathtrace(
+                        &scene_copy,
+                        &PathTraceConfig {
+                            width,
+                            height,
+                            samples,
+                            max_bounces: 4,
+                            denoise: true,
+                            ..Default::default()
+                        },
+                    )?
+                } else {
+                    shared.viewport.render_offscreen(
+                        &scene_copy,
+                        &OffscreenRenderRequest {
+                            width,
+                            height,
+                            shading: ShadingMode::Pbr,
+                            ..Default::default()
+                        },
+                    )?
+                };
+                total_ms += frame.render_ms;
+                frame.save_png(out_dir.join(format!("frame_{f:04}.png")))?;
+            }
+            Ok(ToolCallOutput::text(json!({
+                "output_dir": out_dir.display().to_string(),
+                "frames_rendered": frames,
+                "width": width,
+                "height": height,
+                "pathtrace": use_pt,
+                "total_ms": total_ms,
+                "avg_ms_per_frame": total_ms / frames as f64,
+            })))
+        }
+        "rig_attach_chain" => {
+            let eid = EntityId(req_u64(&args, "entity_id")?);
+            let arr = args
+                .get("bones")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing 'bones' array".to_string())?;
+            let mut bones = Vec::with_capacity(arr.len());
+            for item in arr {
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Bone")
+                    .to_string();
+                let pos = opt_vec3(item, "position")
+                    .ok_or_else(|| "bone missing 'position'".to_string())?;
+                bones.push((name, pos));
+            }
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::RigAttachChain {
+                    entity_id: eid,
+                    bones,
+                },
+            )?))
+        }
+        "rig_pose_bone" => {
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::RigPoseBone {
+                    entity_id: EntityId(req_u64(&args, "entity_id")?),
+                    bone_index: req_u64(&args, "bone_index")? as usize,
+                    rotation_deg: opt_vec3(&args, "rotation_deg"),
+                    translation: opt_vec3(&args, "translation"),
+                },
+            )?))
+        }
+        "physics_set_rigid_body" => {
+            let body: Option<RigidBodyState> = match args.get("body") {
+                Some(Value::Null) | None => None,
+                Some(v) => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| format!("invalid rigid body: {e}"))?,
+                ),
+            };
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::PhysicsSetRigidBody {
+                    entity_id: EntityId(req_u64(&args, "entity_id")?),
+                    body,
+                },
+            )?))
+        }
+        "physics_attach_cloth" => {
+            let pins = args
+                .get("pinned_vertices")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
+                .unwrap_or_default();
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::PhysicsAttachCloth {
+                    entity_id: EntityId(req_u64(&args, "entity_id")?),
+                    pinned_vertices: pins,
+                    stiffness: opt_f32(&args, "stiffness").unwrap_or(0.92),
+                    wind: opt_vec3(&args, "wind").unwrap_or([0.6, 0.0, 0.2]),
+                },
+            )?))
+        }
+        "physics_step" => {
+            let steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(30) as u32;
+            let dt = opt_f32(&args, "dt").unwrap_or(1.0 / 60.0);
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::PhysicsStep { steps, dt },
+            )?))
+        }
+        "physics_bake_to_keyframes" => {
+            let frames = args.get("frames").and_then(|v| v.as_u64()).unwrap_or(90) as u32;
+            let fps = opt_f32(&args, "fps").unwrap_or(30.0);
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::PhysicsBakeToKeyframes { frames, fps },
+            )?))
+        }
+        "ai_audit_scene" => {
+            let check_exp = args
+                .get("check_render_exposure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let report = run_scene_audit(shared, check_exp)?;
+            Ok(ToolCallOutput::text(report))
+        }
+        "viewport_render_turntable" => {
+            let out_dir = PathBuf::from(req_str(&args, "output_dir")?);
+            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let frames = args
+                .get("frames")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 360) as u32;
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(540) as u32;
+            let use_pt = args.get("pathtrace").and_then(|v| v.as_bool()).unwrap_or(false);
+            let samples = args.get("samples").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+
+            let scene_copy = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.scene().clone()
+            };
+            let base_cam = scene_copy.active_camera().clone();
+            let mut total_ms = 0.0;
+
+            for f in 0..frames {
+                let mut cam = base_cam.clone();
+                let yaw = (f as f32 / frames as f32) * std::f32::consts::TAU;
+                cam.orbit(yaw, 0.0);
+                let frame = if use_pt {
+                    shared.viewport.render_pathtrace(
+                        &scene_copy,
+                        &PathTraceConfig {
+                            width,
+                            height,
+                            samples,
+                            max_bounces: 4,
+                            denoise: true,
+                            camera_override: Some(cam),
+                            ..Default::default()
+                        },
+                    )?
+                } else {
+                    shared.viewport.render_offscreen(
+                        &scene_copy,
+                        &OffscreenRenderRequest {
+                            width,
+                            height,
+                            shading: ShadingMode::Pbr,
+                            camera_override: Some(cam),
+                            ..Default::default()
+                        },
+                    )?
+                };
+                total_ms += frame.render_ms;
+                frame.save_png(out_dir.join(format!("frame_{f:04}.png")))?;
+            }
+            Ok(ToolCallOutput::text(json!({
+                "output_dir": out_dir.display().to_string(),
+                "frames_rendered": frames,
+                "width": width,
+                "height": height,
+                "pathtrace": use_pt,
+                "total_ms": total_ms,
+                "avg_ms_per_frame": total_ms / frames as f64,
+            })))
         }
         other => Err(format!("unknown tool '{other}'")),
     }

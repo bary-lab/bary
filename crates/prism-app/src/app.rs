@@ -1,13 +1,16 @@
 use crate::theme::apply_prism_theme;
-use crate::workbench::WorkbenchState;
+use crate::workbench::{DockTab, InteractionMode, WorkbenchState};
 use prism_command::CommandEngine;
-use prism_mcp::{GpuViewportBackend, McpDispatcher, SharedEngine, serve_http};
+use prism_mcp::{GpuViewportBackend, McpDispatcher, SharedEngine};
 use prism_render::{
     GpuContext, GpuPathTracer, PrismRenderer, ShadingMode, ViewportDrawOptions, ViewportTarget,
 };
+use prism_scene::EntityId;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -17,6 +20,23 @@ use winit::window::{Window, WindowAttributes, WindowId};
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     SceneUpdated,
+    UiCommand(LiveUiCommand),
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LiveUiCommand {
+    #[serde(default)]
+    pub shading: Option<ShadingMode>,
+    #[serde(default)]
+    pub selected_entity: Option<u64>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub focus_tab: Option<String>,
+    #[serde(default)]
+    pub simulating_physics: Option<bool>,
+    #[serde(default)]
+    pub playing_animation: Option<bool>,
 }
 
 pub struct DesktopLaunchConfig {
@@ -26,6 +46,21 @@ pub struct DesktopLaunchConfig {
     pub mcp_addr: SocketAddr,
     pub project_path: Option<String>,
     pub auto_orbit: bool,
+    pub record_dir: Option<String>,
+    pub record_fps: u32,
+}
+
+struct FrameRecorder {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+    interval: Duration,
+    last_capture: Instant,
+    frame_index: u32,
+    tx: SyncSender<(PathBuf, u32, u32, Vec<u8>)>,
+    out_dir: PathBuf,
 }
 
 struct GpuWindowState {
@@ -40,6 +75,7 @@ struct GpuWindowState {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    recorder: Option<FrameRecorder>,
 }
 
 pub struct PrismDesktopApp {
@@ -86,6 +122,7 @@ impl PrismDesktopApp {
         let engine = self.engine.clone();
         let addr = self.config.mcp_addr;
         let proxy = self.proxy.clone();
+        let ui_proxy = self.proxy.clone();
 
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -99,8 +136,83 @@ impl PrismDesktopApp {
             let shared = SharedEngine::new(engine, backend, Some(on_change));
             let dispatcher = McpDispatcher::new(shared);
             rt.block_on(async move {
-                if let Err(e) = serve_http(dispatcher, addr).await {
-                    tracing::error!("Embedded Live MCP HTTP server error: {e}");
+                use axum::extract::State;
+                use axum::http::StatusCode;
+                use axum::routing::{get, post};
+                use axum::{Json, Router};
+
+                #[derive(Clone)]
+                struct LiveServerState {
+                    dispatcher: McpDispatcher,
+                    ui_proxy: EventLoopProxy<AppEvent>,
+                }
+
+                let state = LiveServerState {
+                    dispatcher,
+                    ui_proxy,
+                };
+                let app = Router::new()
+                    .route(
+                        "/health",
+                        get(|State(st): State<LiveServerState>| async move {
+                            let (entities, tris, version) = st
+                                .dispatcher
+                                .shared()
+                                .engine
+                                .lock()
+                                .map(|e| {
+                                    (
+                                        e.scene().entities.len(),
+                                        e.scene().total_triangles(),
+                                        e.scene().version,
+                                    )
+                                })
+                                .unwrap_or((0, 0, 0));
+                            Json(serde_json::json!({
+                                "status": "ok",
+                                "server": "prism3d-mcp",
+                                "protocol_version": prism_mcp::protocol::MCP_PROTOCOL_VERSION,
+                                "entities": entities,
+                                "triangles": tris,
+                                "scene_version": version,
+                            }))
+                        }),
+                    )
+                    .route(
+                        "/mcp",
+                        post(|State(st): State<LiveServerState>, body: String| async move {
+                            let headers = [(
+                                axum::http::header::CONTENT_TYPE,
+                                "application/json; charset=utf-8",
+                            )];
+                            match st.dispatcher.handle_raw_json(&body) {
+                                Some(reply) => (StatusCode::OK, headers, reply),
+                                None => (StatusCode::ACCEPTED, headers, "{}".to_string()),
+                            }
+                        }),
+                    )
+                    .route(
+                        "/ui",
+                        post(
+                            |State(st): State<LiveServerState>,
+                             Json(cmd): Json<LiveUiCommand>| async move {
+                                let _ = st.ui_proxy.send_event(AppEvent::UiCommand(cmd));
+                                (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+                            },
+                        ),
+                    )
+                    .with_state(state);
+
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        tracing::info!(
+                            "Prism3D Live MCP & Workbench Control server listening on http://{addr}/mcp"
+                        );
+                        if let Err(e) = axum::serve(listener, app).await {
+                            tracing::error!("Live MCP server error: {e}");
+                        }
+                    }
+                    Err(e) => tracing::error!("Failed to bind {addr}: {e}"),
                 }
             });
         });
@@ -120,6 +232,28 @@ impl PrismDesktopApp {
         if self.workbench.auto_orbit {
             if let Ok(mut eng) = self.engine.lock() {
                 eng.scene_mut().active_camera_mut().orbit(dt * 0.45, 0.0);
+            }
+        }
+
+        // Phase 4: Step live Animation Playback OR live Rigid Body / XPBD Cloth Physics!
+        if self.workbench.timeline.playing_animation {
+            if let Ok(mut eng) = self.engine.lock() {
+                let dur = eng.scene().animation.duration.max(0.1);
+                let looping = eng.scene().animation.looping;
+                let mut next_t = eng.scene().animation.current_time + dt;
+                if next_t > dur {
+                    if looping {
+                        next_t %= dur;
+                    } else {
+                        next_t = dur;
+                        self.workbench.timeline.playing_animation = false;
+                    }
+                }
+                eng.scene_mut().evaluate_animation(next_t);
+            }
+        } else if self.workbench.timeline.simulating_physics {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.scene_mut().step_physics(dt.min(1.0 / 45.0));
             }
         }
 
@@ -221,17 +355,34 @@ impl PrismDesktopApp {
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
 
+        // CRITICAL: Always apply egui texture allocations/updates BEFORE checking swapchain status,
+        // so an early return on Outdated/Occluded never drops initial font atlas allocation!
+        for (id, deltas) in &full_output.textures_delta.set {
+            for delta in deltas {
+                gpu.egui_renderer
+                    .update_texture(&gpu.gpu_ctx.device, &gpu.gpu_ctx.queue, *id, delta);
+            }
+        }
+
         // 3. Acquire swapchain surface & composite egui (with embedded 3D viewport texture)
         let frame = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 gpu.surface.configure(&gpu.gpu_ctx.device, &gpu.surface_config);
+                for id in &full_output.textures_delta.free {
+                    gpu.egui_renderer.free_texture(id);
+                }
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return,
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                for id in &full_output.textures_delta.free {
+                    gpu.egui_renderer.free_texture(id);
+                }
+                return;
+            }
         };
 
         let surface_view = frame
@@ -242,13 +393,6 @@ impl PrismDesktopApp {
             size_in_pixels: [gpu.surface_config.width, gpu.surface_config.height],
             pixels_per_point: full_output.pixels_per_point,
         };
-
-        for (id, deltas) in &full_output.textures_delta.set {
-            for delta in deltas {
-                gpu.egui_renderer
-                    .update_texture(&gpu.gpu_ctx.device, &gpu.gpu_ctx.queue, *id, delta);
-            }
-        }
 
         let mut encoder =
             gpu.gpu_ctx
@@ -296,6 +440,125 @@ impl PrismDesktopApp {
         submits.push(encoder.finish());
         gpu.gpu_ctx.queue.submit(submits);
         gpu.gpu_ctx.queue.present(frame);
+
+        // Optional built-in lossless full-workbench Metal framebuffer recording (`--record-dir`)
+        if let Some(rec) = gpu.recorder.as_mut() {
+            if rec.last_capture.elapsed() >= rec.interval {
+                rec.last_capture = Instant::now();
+                let w = gpu.surface_config.width.max(1);
+                let h = gpu.surface_config.height.max(1);
+                if rec.width != w || rec.height != h {
+                    let tex = gpu.gpu_ctx.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Prism3D Workbench Record Tex"),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: gpu.surface_config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    rec.view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    rec.tex = tex;
+                    rec.width = w;
+                    rec.height = h;
+                }
+
+                let unpadded_bpr = w * 4;
+                let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+                let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+                let staging = gpu.gpu_ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("RecordStaging"),
+                    size: (padded_bpr * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut rec_enc =
+                    gpu.gpu_ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Prism3D Record Encoder"),
+                        });
+                {
+                    let rpass = rec_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Prism3D Record Pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &rec.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.08,
+                                    g: 0.09,
+                                    b: 0.11,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    let mut rpass_static = rpass.forget_lifetime();
+                    gpu.egui_renderer
+                        .render(&mut rpass_static, &clipped_primitives, &screen_desc);
+                }
+                rec_enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &rec.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                gpu.gpu_ctx.queue.submit(Some(rec_enc.finish()));
+                let slice = staging.slice(..);
+                let (m_tx, m_rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = m_tx.send(r);
+                });
+                let _ = gpu.gpu_ctx.device.poll(wgpu::PollType::wait_indefinitely());
+                if m_rx.recv().ok().and_then(|r| r.ok()).is_some() {
+                    if let Ok(mapped) = slice.get_mapped_range() {
+                        let mut rgba = Vec::with_capacity((unpadded_bpr * h) as usize);
+                        for row in 0..h as usize {
+                            let off = row * padded_bpr as usize;
+                            rgba.extend_from_slice(&mapped[off..off + unpadded_bpr as usize]);
+                        }
+                        if rec.is_bgra {
+                            for px in rgba.chunks_exact_mut(4) {
+                                px.swap(0, 2);
+                                px[3] = 255;
+                            }
+                        }
+                        let path = rec.out_dir.join(format!("frame_{:05}.png", rec.frame_index));
+                        rec.frame_index += 1;
+                        let _ = rec.tx.try_send((path, w, h, rgba));
+                    }
+                    staging.unmap();
+                }
+            }
+        }
 
         for id in &full_output.textures_delta.free {
             gpu.egui_renderer.free_texture(id);
@@ -393,6 +656,53 @@ impl ApplicationHandler<AppEvent> for PrismDesktopApp {
             egui_wgpu::RendererOptions::default(),
         );
 
+        let recorder = self.config.record_dir.as_ref().map(|dir| {
+            let out_dir = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            let w = surface_config.width.max(1);
+            let h = surface_config.height.max(1);
+            let tex = gpu_ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Prism3D Workbench Record Tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: surface_config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, u32, u32, Vec<u8>)>(64);
+            std::thread::spawn(move || {
+                while let Ok((path, fw, fh, pixels)) = rx.recv() {
+                    if let Some(img) = image::RgbaImage::from_raw(fw, fh, pixels) {
+                        let _ = img.save(path);
+                    }
+                }
+            });
+            let is_bgra = matches!(
+                surface_config.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            );
+            let fps = self.config.record_fps.clamp(1, 60);
+            FrameRecorder {
+                tex,
+                view,
+                width: w,
+                height: h,
+                is_bgra,
+                interval: Duration::from_secs_f64(1.0 / fps as f64),
+                last_capture: Instant::now() - Duration::from_secs(1),
+                frame_index: 0,
+                tx,
+                out_dir,
+            }
+        });
+
         self.start_embedded_mcp(gpu_ctx.clone());
 
         self.gpu = Some(GpuWindowState {
@@ -407,12 +717,50 @@ impl ApplicationHandler<AppEvent> for PrismDesktopApp {
             egui_ctx,
             egui_state,
             egui_renderer,
+            recorder,
         });
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::SceneUpdated => {
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+            AppEvent::UiCommand(cmd) => {
+                if let Some(sh) = cmd.shading {
+                    self.workbench.shading = sh;
+                }
+                if let Some(eid) = cmd.selected_entity {
+                    self.workbench.selected_entity = if eid == 0 { None } else { Some(EntityId(eid)) };
+                }
+                if let Some(m) = cmd.mode.as_deref() {
+                    self.workbench.interaction_mode = match m {
+                        "edit" => InteractionMode::Edit,
+                        "sculpt" => InteractionMode::Sculpt,
+                        _ => InteractionMode::Object,
+                    };
+                }
+                if let Some(tab_name) = cmd.focus_tab.as_deref() {
+                    let target = match tab_name {
+                        "geo_nodes" => Some(DockTab::GeometryNodes),
+                        "timeline" => Some(DockTab::TimelinePhysics),
+                        "ai" => Some(DockTab::AiActivity),
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        if let Some(loc) = self.workbench.dock_state.find_tab(&t) {
+                            let _ = self.workbench.dock_state.set_active_tab(loc);
+                        }
+                    }
+                }
+                if let Some(p) = cmd.simulating_physics {
+                    self.workbench.timeline.simulating_physics = p;
+                }
+                if let Some(a) = cmd.playing_animation {
+                    self.workbench.timeline.playing_animation = a;
+                }
                 if let Some(gpu) = &self.gpu {
                     gpu.window.request_redraw();
                 }

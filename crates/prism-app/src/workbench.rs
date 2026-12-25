@@ -1,4 +1,5 @@
 use crate::node_editor::draw_geometry_nodes_panel;
+use crate::timeline_panel::{TimelineUiState, draw_timeline_physics_panel};
 use egui::{Color32, Id, RichText, Sense, Ui, Vec2 as EguiVec2, WidgetText};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
 use prism_command::{Command, CommandEngine, CommandSource};
@@ -18,6 +19,7 @@ pub enum DockTab {
     Materials,
     AiActivity,
     GeometryNodes,
+    TimelinePhysics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,7 @@ pub struct WorkbenchState {
     pub viewport_size_px: [u32; 2],
     pub stats: RenderStats,
     pub gizmo_drag: Option<GizmoDrag>,
+    pub timeline: TimelineUiState,
     pub auto_orbit: bool,
 }
 
@@ -72,15 +75,19 @@ impl WorkbenchState {
         let tree = dock_state.main_surface_mut();
         let [left_and_center, right] =
             tree.split_right(NodeIndex::root(), 0.77, vec![DockTab::Inspector]);
-        let [_left, center] =
-            tree.split_left(left_and_center, 0.21, vec![DockTab::Outliner]);
+        let [center, _left] =
+            tree.split_left(left_and_center, 0.20, vec![DockTab::Outliner]);
         let [_viewport, _bottom] = tree.split_below(
             center,
-            0.74,
-            vec![DockTab::AiActivity, DockTab::GeometryNodes],
+            0.72,
+            vec![
+                DockTab::AiActivity,
+                DockTab::GeometryNodes,
+                DockTab::TimelinePhysics,
+            ],
         );
         let [_inspector, _materials] =
-            tree.split_below(right, 0.52, vec![DockTab::Materials]);
+            tree.split_below(right, 0.50, vec![DockTab::Materials]);
 
         Self {
             dock_state,
@@ -108,6 +115,7 @@ impl WorkbenchState {
             viewport_size_px: [1280, 720],
             stats: RenderStats::default(),
             gizmo_drag: None,
+            timeline: TimelineUiState::default(),
             auto_orbit,
         }
     }
@@ -183,7 +191,14 @@ impl WorkbenchState {
                 }
                 return;
             }
-            if i.key_pressed(egui::Key::Tab) {
+            if i.key_pressed(egui::Key::Space) {
+                self.timeline.playing_animation = !self.timeline.playing_animation;
+                self.status_message = if self.timeline.playing_animation {
+                    "Playing Animation (Space)".into()
+                } else {
+                    "Paused Animation (Space)".into()
+                };
+            } else if i.key_pressed(egui::Key::Tab) {
                 self.interaction_mode = match self.interaction_mode {
                     InteractionMode::Object => InteractionMode::Edit,
                     InteractionMode::Edit => InteractionMode::Sculpt,
@@ -261,7 +276,7 @@ impl WorkbenchState {
     fn draw_top_bar(&mut self, ui: &mut Ui, engine_arc: &Arc<Mutex<CommandEngine>>) {
         ui.horizontal_centered(|ui| {
             ui.label(
-                RichText::new("◆ PRISM3D")
+                RichText::new("PRISM3D")
                     .strong()
                     .size(14.0)
                     .color(Color32::from_rgb(242, 153, 50)),
@@ -286,10 +301,9 @@ impl WorkbenchState {
 
             // Gizmo switcher
             for (mode, label) in [
-                (GizmoMode::Translate, "Move (G)"),
-                (GizmoMode::Rotate, "Rotate (R)"),
-                (GizmoMode::Scale, "Scale (S)"),
-                (GizmoMode::None, "Select"),
+                (GizmoMode::Translate, "Move"),
+                (GizmoMode::Rotate, "Rot"),
+                (GizmoMode::Scale, "Scale"),
             ] {
                 if ui.selectable_label(self.gizmo_mode == mode, label).clicked() {
                     self.gizmo_mode = mode;
@@ -298,20 +312,14 @@ impl WorkbenchState {
             ui.separator();
 
             // Shading mode switcher (including Phase 3 live GPU Compute PathTrace!)
-            ui.label(RichText::new("Shading:").weak());
-            for mode in [
-                ShadingMode::Pbr,
-                ShadingMode::PathTrace,
-                ShadingMode::Wireframe,
-                ShadingMode::Normals,
-                ShadingMode::Depth,
-                ShadingMode::EntityId,
+            for (mode, lbl) in [
+                (ShadingMode::Pbr, "PBR"),
+                (ShadingMode::PathTrace, "PathTrace"),
+                (ShadingMode::Wireframe, "Wire"),
+                (ShadingMode::Normals, "Norm"),
+                (ShadingMode::Depth, "Depth"),
+                (ShadingMode::EntityId, "ID"),
             ] {
-                let lbl = if mode == ShadingMode::PathTrace {
-                    "★ PathTrace"
-                } else {
-                    mode.label()
-                };
                 if ui.selectable_label(self.shading == mode, lbl).clicked() {
                     self.shading = mode;
                     self.status_message = format!("Shading Mode: {}", mode.label());
@@ -320,25 +328,25 @@ impl WorkbenchState {
 
             ui.separator();
             ui.checkbox(&mut self.show_grid, "Grid");
-            ui.checkbox(&mut self.show_wireframe_overlay, "Wire");
-            ui.checkbox(&mut self.auto_orbit, "Turntable");
+            ui.checkbox(&mut self.show_wireframe_overlay, "Edge");
+            ui.checkbox(&mut self.auto_orbit, "Orbit");
 
             ui.separator();
-            if ui.button("↶ Undo").clicked() {
+            if ui.small_button("Undo").clicked() {
                 if let Ok(mut eng) = engine_arc.lock() {
                     if let Ok(lbl) = eng.undo(CommandSource::Ui) {
                         self.status_message = format!("Undo: {lbl}");
                     }
                 }
             }
-            if ui.button("↷ Redo").clicked() {
+            if ui.small_button("Redo").clicked() {
                 if let Ok(mut eng) = engine_arc.lock() {
                     if let Ok(lbl) = eng.redo(CommandSource::Ui) {
                         self.status_message = format!("Redo: {lbl}");
                     }
                 }
             }
-            if ui.button("Reset Studio").clicked() {
+            if ui.small_button("Reset").clicked() {
                 if let Ok(mut eng) = engine_arc.lock() {
                     let _ = eng.execute(
                         Command::ClearScene { reset_studio: true },
@@ -352,9 +360,10 @@ impl WorkbenchState {
             // Right-aligned Live MCP pill
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("● MCP LIVE  http://{}/mcp", self.mcp_addr))
+                    RichText::new(format!("[MCP LIVE :{}]", self.mcp_addr.split(':').next_back().unwrap_or("3721")))
                         .small()
                         .strong()
+                        .monospace()
                         .color(Color32::from_rgb(76, 217, 123)),
                 );
             });
@@ -417,6 +426,7 @@ impl<'a> TabViewer for PrismTabViewer<'a> {
             DockTab::Materials => "Materials & World".into(),
             DockTab::AiActivity => "AI MCP & Command Log".into(),
             DockTab::GeometryNodes => "Geometry Nodes".into(),
+            DockTab::TimelinePhysics => "Timeline & Physics".into(),
         }
     }
 
@@ -429,6 +439,13 @@ impl<'a> TabViewer for PrismTabViewer<'a> {
             DockTab::AiActivity => self.draw_ai_activity(ui),
             DockTab::GeometryNodes => draw_geometry_nodes_panel(
                 ui,
+                self.state.selected_entity,
+                self.engine_arc,
+                &mut self.state.status_message,
+            ),
+            DockTab::TimelinePhysics => draw_timeline_physics_panel(
+                ui,
+                &mut self.state.timeline,
                 self.state.selected_entity,
                 self.engine_arc,
                 &mut self.state.status_message,
@@ -885,7 +902,7 @@ impl<'a> PrismTabViewer<'a> {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (eid, name, visible, tris) in rows {
                 ui.horizontal(|ui| {
-                    let eye = if visible { "👁" } else { "○" };
+                    let eye = if visible { "V" } else { "-" };
                     if ui.small_button(eye).clicked() {
                         if let Ok(mut eng) = self.engine_arc.lock() {
                             let _ = eng.execute(
@@ -899,13 +916,13 @@ impl<'a> PrismTabViewer<'a> {
                     }
                     let selected = self.state.selected_entity == Some(eid);
                     if ui
-                        .selectable_label(selected, format!("{name}  #{eid}"))
+                        .selectable_label(selected, format!("{name} #{eid}"))
                         .clicked()
                     {
                         self.state.selected_entity = Some(eid);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{tris}△")).small().weak());
+                        ui.label(RichText::new(format!("{tris}t")).small().monospace().weak());
                     });
                 });
             }

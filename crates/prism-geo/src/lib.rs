@@ -6,6 +6,7 @@ pub mod bvh;
 pub mod half_edge;
 pub mod mesh;
 pub mod nodes;
+pub mod physics;
 pub mod primitives;
 pub mod sculpt;
 
@@ -14,6 +15,10 @@ pub use bvh::{BvhHit, BvhNode, MeshBvh};
 pub use half_edge::{HalfEdgeMesh, HalfEdgeTopologySummary};
 pub use mesh::{MeshTopologyStats, TriMesh, Vertex};
 pub use nodes::{GeoLink, GeoNode, GeoNodeError, GeoNodeGraph, GeoNodeKind};
+pub use physics::{
+    BodyMotion, ClothConstraint, ClothState, ColliderShape, RigidBodyState, SolverBody,
+    step_rigid_bodies,
+};
 pub use primitives::PrimitiveSpec;
 pub use sculpt::{BrushFalloff, SculptBrushKind, SculptResult, SculptStroke, apply_sculpt_stroke};
 
@@ -204,5 +209,53 @@ mod tests {
             GeoLink { from_node: 10, to_node: 3, to_port: "geometry".into() },
         ];
         assert!(matches!(cyclic.evaluate(), Err(GeoNodeError::CycleDetected(_))));
+    }
+
+    #[test]
+    fn rigid_body_and_xpbd_cloth_simulation_behave_physically() {
+        // 1. Falling rigid sphere bounces cleanly on y=0 ground and never penetrates floor
+        let mut bodies = vec![
+            SolverBody {
+                id: 1,
+                pos: Vec3::new(0.0, 3.0, 0.0),
+                vel: Vec3::ZERO,
+                inv_mass: 1.0,
+                restitution: 0.6,
+                friction: 0.4,
+                collider: ColliderShape::Sphere { radius: 0.5 },
+            },
+            SolverBody {
+                id: 2,
+                pos: Vec3::new(0.1, 5.0, 0.0),
+                vel: Vec3::ZERO,
+                inv_mass: 1.0,
+                restitution: 0.5,
+                friction: 0.4,
+                collider: ColliderShape::Sphere { radius: 0.5 },
+            },
+        ];
+        for _ in 0..120 {
+            step_rigid_bodies(&mut bodies, Vec3::new(0.0, -9.81, 0.0), 0.0, 1.0 / 60.0);
+        }
+        assert!(bodies[0].pos.y >= 0.49 && bodies[0].pos.y < 1.8, "y={}", bodies[0].pos.y);
+        assert!(bodies[1].pos.y >= 0.49);
+
+        // 2. XPBD cloth drapes over a sphere obstacle cleanly without penetrating it
+        let mut cloth_mesh = PrimitiveSpec::Plane {
+            width: 2.0,
+            depth: 2.0,
+            subdivisions_x: 12,
+            subdivisions_z: 12,
+        }
+        .build()
+        .transformed(Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)));
+        let mut cloth = ClothState::from_mesh(&cloth_mesh, &[], 0.92);
+        let sphere_obs = [(Vec3::new(0.0, 1.0, 0.0), 0.6)];
+        for _ in 0..60 {
+            cloth.step(&mut cloth_mesh, Vec3::new(0.0, -9.81, 0.0), 0.0, &sphere_obs, 1.0 / 60.0);
+        }
+        let aabb = cloth_mesh.compute_aabb();
+        // Cloth dropped from y=2.0 and draped smoothly around sphere top (~1.63) & sides (<1.4)
+        assert!(aabb.max.y > 1.55 && aabb.min.y < 1.45, "cloth aabb={aabb:?}");
     }
 }

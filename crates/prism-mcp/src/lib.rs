@@ -7,11 +7,13 @@
 //! - Direct GPU multi-view / multi-channel `viewport_render` returning native MCP PNG images
 //! - Dual-mode transport: Headless `stdio` & Live Desktop Workbench Streamable HTTP
 
+pub mod audit;
 pub mod protocol;
 pub mod server;
 pub mod state;
 pub mod tools;
 
+pub use audit::{AuditIssue, run_scene_audit};
 pub use protocol::{JsonRpcRequest, JsonRpcResponse, ToolCallOutput, ToolContent, ToolDefinition};
 pub use server::{McpDispatcher, serve_http, serve_stdio};
 pub use state::{GpuViewportBackend, NullViewportBackend, SharedEngine, ViewportBackend};

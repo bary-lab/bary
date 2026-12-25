@@ -5,13 +5,14 @@
 //! exclusively through `CommandEngine`.
 
 use prism_geo::{
-    BooleanOp, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec, SculptStroke, TriMesh,
-    apply_sculpt_stroke, csg_boolean,
+    BooleanOp, ClothState, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec, RigidBodyState,
+    SculptStroke, TriMesh, apply_sculpt_stroke, csg_boolean,
 };
 use prism_math::{Aabb, Transform, Vec3};
 use prism_scene::{
-    Camera, CameraId, Entity, EntityId, Light, LightId, LightKind, MaterialId, PbrMaterial, Scene,
-    SceneError, ShaderNodeGraph, SpatialRelation,
+    Camera, CameraId, Entity, EntityId, InterpolationMode, Keyframe, Light, LightId, LightKind,
+    MaterialId, PbrMaterial, Scene, SceneError, ShaderNodeGraph, SkeletonRig, SpatialRelation,
+    TrackTarget,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -322,6 +323,73 @@ pub enum Command {
         material_id: MaterialId,
         graph: ShaderNodeGraph,
     },
+    // ---------- Phase 4: Keyframe Animation, Skeletal Rigging & Physics Simulation ----------
+    AnimAddKeyframe {
+        target: TrackTarget,
+        time: f32,
+        value: [f32; 4],
+        #[serde(default)]
+        interpolation: InterpolationMode,
+    },
+    AnimSetTime {
+        time: f32,
+    },
+    AnimConfigure {
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default)]
+        duration: Option<f32>,
+        #[serde(default)]
+        looping: Option<bool>,
+    },
+    RigAttachChain {
+        entity_id: EntityId,
+        bones: Vec<(String, [f32; 3])>,
+    },
+    RigPoseBone {
+        entity_id: EntityId,
+        bone_index: usize,
+        #[serde(default)]
+        rotation_deg: Option<[f32; 3]>,
+        #[serde(default)]
+        translation: Option<[f32; 3]>,
+    },
+    PhysicsSetRigidBody {
+        entity_id: EntityId,
+        body: Option<RigidBodyState>,
+    },
+    PhysicsAttachCloth {
+        entity_id: EntityId,
+        #[serde(default)]
+        pinned_vertices: Vec<u32>,
+        #[serde(default = "default_cloth_stiffness")]
+        stiffness: f32,
+        #[serde(default = "default_cloth_wind")]
+        wind: [f32; 3],
+    },
+    PhysicsStep {
+        steps: u32,
+        #[serde(default = "default_dt")]
+        dt: f32,
+    },
+    PhysicsBakeToKeyframes {
+        frames: u32,
+        #[serde(default = "default_fps")]
+        fps: f32,
+    },
+}
+
+fn default_cloth_stiffness() -> f32 {
+    0.92
+}
+fn default_cloth_wind() -> [f32; 3] {
+    [0.6, 0.0, 0.2]
+}
+fn default_dt() -> f32 {
+    1.0 / 60.0
+}
+fn default_fps() -> f32 {
+    30.0
 }
 
 fn default_min_dot() -> f32 {
@@ -696,6 +764,17 @@ fn command_label(cmd: &Command) -> String {
         Command::SetShaderNodeGraph { material_id, graph } => {
             format!("ShaderNodes '{}' -> Mat #{material_id}", graph.name)
         }
+        Command::AnimAddKeyframe { time, .. } => format!("AddKeyframe @{time:.2}s"),
+        Command::AnimSetTime { time } => format!("Scrub @{time:.2}s"),
+        Command::AnimConfigure { .. } => "ConfigureAnimation".into(),
+        Command::RigAttachChain { entity_id, .. } => format!("AttachRig #{entity_id}"),
+        Command::RigPoseBone { entity_id, bone_index, .. } => {
+            format!("PoseBone #{entity_id}[{bone_index}]")
+        }
+        Command::PhysicsSetRigidBody { entity_id, .. } => format!("RigidBody #{entity_id}"),
+        Command::PhysicsAttachCloth { entity_id, .. } => format!("AttachCloth #{entity_id}"),
+        Command::PhysicsStep { steps, .. } => format!("PhysicsStep x{steps}"),
+        Command::PhysicsBakeToKeyframes { frames, .. } => format!("BakePhysics {frames}f"),
     }
 }
 
@@ -818,6 +897,9 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     material_id: src.material_id,
                     primitive: src.primitive,
                     geo_node_graph: src.geo_node_graph,
+                    rig: src.rig,
+                    rigid_body: src.rigid_body,
+                    cloth: src.cloth,
                     visible: src.visible,
                     locked: src.locked,
                     tags: src.tags,
@@ -1491,6 +1573,179 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             Ok(CommandResult {
                 material_id: Some(material_id),
                 summary: format!("Baked procedural Shader Graph '{gname}' ({res}x{res} Albedo+Normal+MR) onto material #{material_id}"),
+                ..Default::default()
+            })
+        }
+        Command::AnimAddKeyframe {
+            target,
+            time,
+            value,
+            interpolation,
+        } => {
+            scene.animation.add_keyframe(
+                target,
+                Keyframe {
+                    time: time.max(0.0),
+                    value,
+                    interpolation,
+                },
+            );
+            Ok(CommandResult {
+                summary: format!("Inserted keyframe at t={time:.2}s ({:?})", interpolation),
+                ..Default::default()
+            })
+        }
+        Command::AnimSetTime { time } => {
+            scene.evaluate_animation(time.max(0.0));
+            Ok(CommandResult {
+                summary: format!("Evaluated animation at t={time:.2}s"),
+                ..Default::default()
+            })
+        }
+        Command::AnimConfigure {
+            fps,
+            duration,
+            looping,
+        } => {
+            if let Some(f) = fps {
+                scene.animation.fps = f.clamp(1.0, 240.0);
+            }
+            if let Some(d) = duration {
+                scene.animation.duration = d.max(0.1);
+            }
+            if let Some(l) = looping {
+                scene.animation.looping = l;
+            }
+            Ok(CommandResult {
+                summary: format!(
+                    "Animation configured: {:.0} FPS, {:.2}s, loop={}",
+                    scene.animation.fps, scene.animation.duration, scene.animation.looping
+                ),
+                ..Default::default()
+            })
+        }
+        Command::RigAttachChain { entity_id, bones } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let bone_pts: Vec<(String, Vec3)> = bones
+                .into_iter()
+                .map(|(n, p)| (n, Vec3::from_array(p)))
+                .collect();
+            let count = bone_pts.len();
+            let rig = SkeletonRig::auto_bind_chain(&mesh, &bone_pts);
+            scene.entities.get_mut(&entity_id).unwrap().rig = Some(rig);
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Attached {count}-bone auto-weighted rig to entity #{entity_id}"),
+                ..Default::default()
+            })
+        }
+        Command::RigPoseBone {
+            entity_id,
+            bone_index,
+            rotation_deg,
+            translation,
+        } => {
+            let ent = scene
+                .entities
+                .get_mut(&entity_id)
+                .ok_or(SceneError::EntityNotFound(entity_id))?;
+            let rig = ent.rig.as_mut().ok_or_else(|| {
+                SceneError::InvalidArgument(format!("entity {entity_id} has no rig"))
+            })?;
+            let bone = rig.bones.get_mut(bone_index).ok_or_else(|| {
+                SceneError::InvalidArgument(format!("bone index {bone_index} out of bounds"))
+            })?;
+            if let Some(r) = rotation_deg {
+                bone.pose_rotation_deg = Vec3::from_array(r);
+            }
+            if let Some(t) = translation {
+                bone.pose_translation = Vec3::from_array(t);
+            }
+            scene.update_skinned_mesh(entity_id);
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Posed bone [{bone_index}] on entity #{entity_id}"),
+                ..Default::default()
+            })
+        }
+        Command::PhysicsSetRigidBody { entity_id, body } => {
+            let ent = scene
+                .entities
+                .get_mut(&entity_id)
+                .ok_or(SceneError::EntityNotFound(entity_id))?;
+            ent.rigid_body = body;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Updated RigidBody physics on entity #{entity_id}"),
+                ..Default::default()
+            })
+        }
+        Command::PhysicsAttachCloth {
+            entity_id,
+            pinned_vertices,
+            stiffness,
+            wind,
+        } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let mut cloth = ClothState::from_mesh(&mesh, &pinned_vertices, stiffness);
+            cloth.wind = wind;
+            let n_constraints = cloth.constraints.len();
+            scene.entities.get_mut(&entity_id).unwrap().cloth = Some(cloth);
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!(
+                    "Attached XPBD Cloth ({n_constraints} constraints) to entity #{entity_id}"
+                ),
+                ..Default::default()
+            })
+        }
+        Command::PhysicsStep { steps, dt } => {
+            let n = steps.clamp(1, 600);
+            for _ in 0..n {
+                scene.step_physics(dt);
+            }
+            Ok(CommandResult {
+                summary: format!("Stepped physics simulation {n} steps (dt={dt:.4}s)"),
+                ..Default::default()
+            })
+        }
+        Command::PhysicsBakeToKeyframes { frames, fps } => {
+            let n = frames.clamp(1, 600);
+            let dt = 1.0 / fps.clamp(1.0, 120.0);
+            scene.animation.fps = fps;
+            scene.animation.duration = (n as f32) * dt;
+            let dyn_ids: Vec<EntityId> = scene
+                .entities
+                .values()
+                .filter(|e| e.rigid_body.is_some())
+                .map(|e| e.id)
+                .collect();
+            for f in 0..=n {
+                let t = f as f32 * dt;
+                for &eid in &dyn_ids {
+                    if let Some(ent) = scene.entities.get(&eid) {
+                        let p = ent.transform.translation;
+                        scene.animation.add_keyframe(
+                            TrackTarget::EntityTranslation { entity_id: eid },
+                            Keyframe {
+                                time: t,
+                                value: [p.x, p.y, p.z, 0.0],
+                                interpolation: InterpolationMode::Linear,
+                            },
+                        );
+                    }
+                }
+                if f < n {
+                    scene.step_physics(dt);
+                }
+            }
+            Ok(CommandResult {
+                summary: format!(
+                    "Baked {} frames @ {:.0} FPS for {} rigid bodies into animation tracks",
+                    n,
+                    fps,
+                    dyn_ids.len()
+                ),
                 ..Default::default()
             })
         }

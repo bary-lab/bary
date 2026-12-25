@@ -1,6 +1,7 @@
 mod app;
 mod node_editor;
 mod theme;
+mod timeline_panel;
 mod workbench;
 
 use app::{DesktopLaunchConfig, PrismDesktopApp};
@@ -43,6 +44,14 @@ struct Cli {
     /// Start with gentle turntable orbit enabled
     #[arg(long, default_value_t = false)]
     auto_orbit: bool,
+
+    /// Optional directory to record lossless full-workbench frames (Metal UI + 3D Viewport composite)
+    #[arg(long)]
+    record_dir: Option<String>,
+
+    /// Target capture FPS when --record-dir is set
+    #[arg(long, default_value_t = 24)]
+    record_fps: u32,
 }
 
 #[derive(Subcommand, Debug)]
@@ -130,6 +139,8 @@ fn main() -> anyhow::Result<()> {
                 mcp_addr,
                 project_path: cli.project,
                 auto_orbit: cli.auto_orbit,
+                record_dir: cli.record_dir,
+                record_fps: cli.record_fps,
             })?;
         }
         Some(Commands::Mcp {
