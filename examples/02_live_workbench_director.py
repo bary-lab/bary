@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Example 02: Live AI Director driving a running native Prism3D Desktop Workbench!
+Example 02: Live AI Director driving a running native Bary Studio Desktop Workbench!
 
 Usage:
-  1. Launch native Prism3D desktop app:
-       `./target/release/prism3d --mcp-port 3721`
+  1. Launch native Bary Studio desktop app:
+       `./target/release/bary-studio --mcp-port 3721`
      (Optionally add `--record-dir recordings/raw_live --record-fps 24` to capture lossless video!)
   2. Run this script:
        `python3 examples/02_live_workbench_director.py`
@@ -24,7 +24,7 @@ import math
 import sys
 import time
 import urllib.request
-from mcp_client import PrismLiveClient
+from mcp_client import BaryLiveClient
 
 
 def ui_cmd(base_url: str, **payload) -> None:
@@ -43,7 +43,7 @@ def ui_cmd(base_url: str, **payload) -> None:
 
 def main() -> None:
     base_url = sys.argv[1].rstrip("/") if len(sys.argv) > 1 else "http://127.0.0.1:3721"
-    client = PrismLiveClient(f"{base_url}/mcp")
+    client = BaryLiveClient(f"{base_url}/mcp")
     print(f"Connected LIVE to {client.server_info['name']} @ {base_url}/mcp")
 
     # Scene 1: Show initial Studio default & AI MCP Command Log

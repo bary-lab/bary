@@ -259,6 +259,129 @@ dependencies = [
 ]
 
 [[package]]
+name = "bary-app"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bary-command",
+ "bary-geo",
+ "bary-io",
+ "bary-math",
+ "bary-mcp",
+ "bary-render",
+ "bary-scene",
+ "clap",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "egui_dock",
+ "image",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "bary-command"
+version = "0.2.0"
+dependencies = [
+ "bary-geo",
+ "bary-math",
+ "bary-scene",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "bary-geo"
+version = "0.2.0"
+dependencies = [
+ "bary-math",
+ "bytemuck",
+ "noise",
+ "rayon",
+ "serde",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "bary-io"
+version = "0.2.0"
+dependencies = [
+ "bary-geo",
+ "bary-math",
+ "bary-scene",
+ "bytemuck",
+ "gltf",
+ "image",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "bary-math"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "serde",
+]
+
+[[package]]
+name = "bary-mcp"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "bary-command",
+ "bary-geo",
+ "bary-io",
+ "bary-math",
+ "bary-render",
+ "bary-scene",
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "bary-render"
+version = "0.2.0"
+dependencies = [
+ "bary-geo",
+ "bary-math",
+ "bary-scene",
+ "base64 0.22.1",
+ "bytemuck",
+ "image",
+ "pollster",
+ "serde",
+ "thiserror 2.0.24",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "bary-scene"
+version = "0.2.0"
+dependencies = [
+ "bary-geo",
+ "bary-math",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "base64"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2345,129 +2468,6 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
-
-[[package]]
-name = "prism-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "egui_dock",
- "image",
- "pollster",
- "prism-command",
- "prism-geo",
- "prism-io",
- "prism-math",
- "prism-mcp",
- "prism-render",
- "prism-scene",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "prism-command"
-version = "0.1.0"
-dependencies = [
- "prism-geo",
- "prism-math",
- "prism-scene",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "prism-geo"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "noise",
- "prism-math",
- "rayon",
- "serde",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "prism-io"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "gltf",
- "image",
- "prism-geo",
- "prism-math",
- "prism-scene",
- "serde_json",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "prism-math"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "serde",
-]
-
-[[package]]
-name = "prism-mcp"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "prism-command",
- "prism-geo",
- "prism-io",
- "prism-math",
- "prism-render",
- "prism-scene",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "prism-render"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytemuck",
- "image",
- "pollster",
- "prism-geo",
- "prism-math",
- "prism-scene",
- "serde",
- "thiserror 2.0.24",
- "tracing",
- "wgpu",
-]
-
-[[package]]
-name = "prism-scene"
-version = "0.1.0"
-dependencies = [
- "prism-geo",
- "prism-math",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
-]
 
 [[package]]
 name = "proc-macro-crate"

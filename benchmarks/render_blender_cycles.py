@@ -1,7 +1,7 @@
 """
 Official Blender 5.3.1 Cycles (Apple Silicon Metal GPU) A/B Benchmark Renderer.
 Loads the EXACT SAME .glb geometry + physical camera/lights/materials JSON manifest
-exported by Prism3D v2.0 Cinema Engine, renders on the exact same Apple M1 GPU with
+exported by Bary Studio v2.0 Cinema Engine, renders on the exact same Apple M1 GPU with
 Cycles Metal + OpenImageDenoise + AgX Punchy, and logs fair wall-clock timings!
 
 Usage:
@@ -18,12 +18,12 @@ from mathutils import Vector, Matrix
 
 
 def p2b_point(p):
-    """Convert Prism3D / glTF Y-up point (x, y, z) -> Blender Z-up point (x, -z, y)."""
+    """Convert Bary Studio / glTF Y-up point (x, y, z) -> Blender Z-up point (x, -z, y)."""
     return Vector((float(p[0]), -float(p[2]), float(p[1])))
 
 
 def p2b_dir(d):
-    """Convert Prism3D / glTF Y-up direction -> Blender Z-up direction."""
+    """Convert Bary Studio / glTF Y-up direction -> Blender Z-up direction."""
     return Vector((float(d[0]), -float(d[2]), float(d[1]))).normalized()
 
 
@@ -61,7 +61,7 @@ def configure_cycles_metal(scene, width, height, samples, max_bounces, exposure)
     scene.render.image_settings.file_format = 'PNG'
     scene.render.image_settings.color_mode = 'RGBA'
 
-    # Blender AgX Punchy color management (matching Prism3D v2.0 AgX Punchy!)
+    # Blender AgX Punchy color management (matching Bary Studio v2.0 AgX Punchy!)
     scene.view_settings.view_transform = 'AgX'
     try:
         scene.view_settings.look = 'AgX - Punchy'
@@ -389,7 +389,7 @@ def run_case(out_dir, case_name, render_video_frames=0):
     if render_video_frames > 0 and m.get("video_cameras"):
         vid_dir = os.path.join(out_dir, f"{case_name}_blender_frames")
         os.makedirs(vid_dir, exist_ok=True)
-        # Match Prism3D's 24 SPP video sample budget cleanly for apples-to-apples speed & noise comparison!
+        # Match Bary Studio's 24 SPP video sample budget cleanly for apples-to-apples speed & noise comparison!
         scene.cycles.samples = 24
         cams = m["video_cameras"][:render_video_frames]
         vt0 = time.perf_counter()

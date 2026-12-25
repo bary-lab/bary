@@ -1,14 +1,14 @@
 {
   "mcpServers": {
-    "prism3d-headless": {
-      "command": "/Users/opay-20260168/Documents/trae_projects/my/prism3d/target/release/prism3d",
+    "bary-studio-headless": {
+      "command": "/Users/opay-20260168/Documents/trae_projects/my/bary-studio/target/release/bary-studio",
       "args": ["mcp", "--stdio"],
-      "description": "Headless native Metal GPU Prism3D MCP server (61 tools, zero window required)."
+      "description": "Headless native Metal GPU Bary Studio MCP server (61 tools, zero window required)."
     },
-    "prism3d-live-workbench": {
-      "command": "/Users/opay-20260168/Documents/trae_projects/my/prism3d/target/release/prism3d",
+    "bary-studio-live-workbench": {
+      "command": "/Users/opay-20260168/Documents/trae_projects/my/bary-studio/target/release/bary-studio",
       "args": ["mcp", "--stdio", "--connect", "http://127.0.0.1:3721/mcp"],
-      "description": "Connects Antigravity / Claude Desktop / Cursor straight into a live running Prism3D Desktop Workbench window."
+      "description": "Connects Antigravity / Claude Desktop / Cursor straight into a live running Bary Studio Desktop Workbench window."
     }
   }
 }

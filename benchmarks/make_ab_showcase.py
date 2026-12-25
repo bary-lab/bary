@@ -1,7 +1,7 @@
 """
 Build crisp Apple CoreGraphics Retina Side-by-Side A/B Comparison Plates,
 Multi-AOV AI Director Sheet, and H.264 MP4 Showcase Reels comparing official
-Blender 5.3.1 Cycles (Metal GPU) vs Prism3D v2.0 Cinema Engine (Metal Compute)
+Blender 5.3.1 Cycles (Metal GPU) vs Bary Studio v2.0 Cinema Engine (Metal Compute)
 on the exact same Apple M1!
 """
 import json
@@ -69,7 +69,7 @@ if mode == "ab" {
     NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0).setFill()
     NSRect(x: 0, y: 0, width: W, height: H).fill()
 
-    // Draw Left (Blender Cycles) & Right (Prism3D v2.0) at 960x540 (y = 46..586)
+    // Draw Left (Blender Cycles) & Right (Bary Studio v2.0) at 960x540 (y = 46..586)
     leftImg.draw(in: NSRect(x: 0, y: 46, width: 960, height: 540))
     rightImg.draw(in: NSRect(x: 960, y: 46, width: 960, height: 540))
 
@@ -94,7 +94,7 @@ if mode == "ab" {
     NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1.0).setFill()
     NSRect(x: 0, y: 0, width: W, height: H).fill()
 
-    drawText("Prism3D v2.0 Cinema Engine — 原生多通道 AOV 输出（赋能 AI 视觉自检与混合视频生成管线）", x: 0, y: 736, size: 24, bold: true, color: .white, centerWidth: CGFloat(W))
+    drawText("Bary Studio v2.0 Cinema Engine — 原生多通道 AOV 输出（赋能 AI 视觉自检与混合视频生成管线）", x: 0, y: 736, size: 24, bold: true, color: .white, centerWidth: CGFloat(W))
 
     for i in 0..<6 {
         let img = loadImage(args[3 + i * 2])
@@ -137,7 +137,7 @@ def main():
     rec = os.path.abspath("recordings")
     os.makedirs(rec, exist_ok=True)
 
-    with open(os.path.join(out, "prism3d_metrics.json")) as f:
+    with open(os.path.join(out, "bary_studio_metrics.json")) as f:
         pm = json.load(f)
     with open(os.path.join(out, "blender_cycles_metrics.json")) as f:
         bm = json.load(f)
@@ -158,7 +158,7 @@ def main():
     ab_plates = []
     for short, pm_key, title in cases:
         b_img = os.path.join(out, f"{short}_blender_cycles.png")
-        p_img = os.path.join(out, f"{short}_prism3d.png")
+        p_img = os.path.join(out, f"{short}_bary_studio.png")
         b_s = bm[short]["render_ms"] / 1000.0
         p_s = pm[pm_key]["render_ms"] / 1000.0
         speedup = b_s / max(p_s, 0.001)
@@ -167,7 +167,7 @@ def main():
         run([
             swift_bin, "ab", b_img, p_img, plate,
             f"Blender 5.3.1 Cycles (Apple M1 Metal GPU)  ·  {b_s:.2f}s",
-            f"Prism3D v2.0 Cinema (Apple M1 Metal)  ·  {p_s:.2f}s  ({speedup:.2f}× 更快)",
+            f"Bary Studio v2.0 Cinema (Apple M1 Metal)  ·  {p_s:.2f}s  ({speedup:.2f}× 更快)",
             title,
         ])
 
@@ -185,8 +185,8 @@ def main():
     ])
 
     # 3. Encode 60-Frame 30fps Full-HD Path-Traced Case C Cyberpunk Tracking Video MP4!
-    vid_frames = os.path.join(out, "case_c_prism3d_frames", "frame_%04d.png")
-    cyber_mp4 = os.path.join(rec, "04_prism3d_v2_cyberpunk_60f_pathtrace.mp4")
+    vid_frames = os.path.join(out, "case_c_bary_studio_frames", "frame_%04d.png")
+    cyber_mp4 = os.path.join(rec, "04_bary_studio_v2_cyberpunk_60f_pathtrace.mp4")
     run([
         "ffmpeg", "-y", "-framerate", "30", "-i", vid_frames,
         "-vf", "split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0,format=yuv420p",
@@ -201,10 +201,10 @@ def main():
     banner_png = os.path.join(out, "_cyber_banner.png")
     run([
         swift_bin, "banner", banner_png,
-        f"Prism3D v2.0 30fps 全程光追视频（32 盏霓虹面光源 + SVGF 时空降噪）：{vid_p_ms/1000.0:.2f}s/帧 vs Cycles {vid_b_ms/1000.0:.2f}s/帧（{vid_spd:.2f}× 更快）",
+        f"Bary Studio v2.0 30fps 全程光追视频（32 盏霓虹面光源 + SVGF 时空降噪）：{vid_p_ms/1000.0:.2f}s/帧 vs Cycles {vid_b_ms/1000.0:.2f}s/帧（{vid_spd:.2f}× 更快）",
     ])
 
-    ab_mp4 = os.path.join(rec, "03_prism3d_v2_cinema_vs_blender_cycles_ab.mp4")
+    ab_mp4 = os.path.join(rec, "03_bary_studio_v2_cinema_vs_blender_cycles_ab.mp4")
     flt_reel = (
         "[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0x0B0D12,fps=30[s0];"
         "[1:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0x0B0D12,fps=30[s1];"

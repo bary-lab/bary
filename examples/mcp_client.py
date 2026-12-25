@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Prism3D Zero-Dependency Python MCP Client
+Bary Studio Zero-Dependency Python MCP Client
 Supports both:
-  1. PrismStdioClient: headless Metal GPU MCP over stdin/stdout (`prism3d mcp --stdio`)
-  2. PrismLiveClient:  drives a live running Prism3D Desktop Workbench (`http://127.0.0.1:3721/mcp`)
+  1. BaryStdioClient: headless Metal GPU MCP over stdin/stdout (`bary-studio mcp --stdio`)
+  2. BaryLiveClient:  drives a live running Bary Studio Desktop Workbench (`http://127.0.0.1:3721/mcp`)
 """
 
 import base64
@@ -15,18 +15,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-class PrismMcpError(RuntimeError):
+class BaryMcpError(RuntimeError):
     pass
 
 
-class PrismStdioClient:
-    """Connect to a headless Prism3D GPU MCP server over JSON-RPC 2.0 stdio."""
+class BaryStdioClient:
+    """Connect to a headless Bary Studio GPU MCP server over JSON-RPC 2.0 stdio."""
 
     def __init__(self, binary_path: Optional[str] = None, project: Optional[str] = None):
         if binary_path is None:
             root = Path(__file__).resolve().parent.parent
-            rel = root / "target" / "release" / "prism3d"
-            dbg = root / "target" / "debug" / "prism3d"
+            rel = root / "target" / "release" / "bary-studio"
+            dbg = root / "target" / "debug" / "bary-studio"
             binary_path = str(rel if rel.exists() else dbg)
 
         cmd = [binary_path, "mcp", "--stdio"]
@@ -55,10 +55,10 @@ class PrismStdioClient:
         line = self._proc.stdout.readline()
         if not line:
             err = self._proc.stderr.read() if self._proc.stderr else ""
-            raise PrismMcpError(f"Prism3D MCP server closed unexpectedly: {err}")
+            raise BaryMcpError(f"Bary Studio MCP server closed unexpectedly: {err}")
         resp = json.loads(line)
         if "error" in resp and resp["error"] is not None:
-            raise PrismMcpError(f"JSON-RPC error: {resp['error']}")
+            raise BaryMcpError(f"JSON-RPC error: {resp['error']}")
         return resp["result"]
 
     def list_tools(self) -> List[Dict[str, Any]]:
@@ -67,7 +67,7 @@ class PrismStdioClient:
     def call(self, tool_name: str, **arguments: Any) -> Tuple[Dict[str, Any], Optional[bytes]]:
         res = self._rpc("tools/call", {"name": tool_name, "arguments": arguments})
         if res.get("isError"):
-            raise PrismMcpError(f"Tool '{tool_name}' failed: {res['content'][0]['text']}")
+            raise BaryMcpError(f"Tool '{tool_name}' failed: {res['content'][0]['text']}")
         payload = json.loads(res["content"][0]["text"])
         image_bytes = None
         if len(res["content"]) > 1 and res["content"][1].get("type") == "image":
@@ -79,15 +79,15 @@ class PrismStdioClient:
             self._proc.stdin.close()
         self._proc.wait(timeout=10)
 
-    def __enter__(self) -> "PrismStdioClient":
+    def __enter__(self) -> "BaryStdioClient":
         return self
 
     def __exit__(self, *_: Any) -> None:
         self.close()
 
 
-class PrismLiveClient:
-    """Drive a live running Prism3D Desktop Workbench over Streamable HTTP JSON-RPC."""
+class BaryLiveClient:
+    """Drive a live running Bary Studio Desktop Workbench over Streamable HTTP JSON-RPC."""
 
     def __init__(self, endpoint: str = "http://127.0.0.1:3721/mcp"):
         self.endpoint = endpoint
@@ -109,7 +109,7 @@ class PrismLiveClient:
         with urllib.request.urlopen(http_req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if "error" in data and data["error"] is not None:
-            raise PrismMcpError(f"JSON-RPC error: {data['error']}")
+            raise BaryMcpError(f"JSON-RPC error: {data['error']}")
         return data["result"]
 
     def list_tools(self) -> List[Dict[str, Any]]:
@@ -118,7 +118,7 @@ class PrismLiveClient:
     def call(self, tool_name: str, **arguments: Any) -> Tuple[Dict[str, Any], Optional[bytes]]:
         res = self._rpc("tools/call", {"name": tool_name, "arguments": arguments})
         if res.get("isError"):
-            raise PrismMcpError(f"Tool '{tool_name}' failed: {res['content'][0]['text']}")
+            raise BaryMcpError(f"Tool '{tool_name}' failed: {res['content'][0]['text']}")
         payload = json.loads(res["content"][0]["text"])
         image_bytes = None
         if len(res["content"]) > 1 and res["content"][1].get("type") == "image":

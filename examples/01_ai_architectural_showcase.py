@@ -2,24 +2,24 @@
 """
 Example 01: Full AI-Driven 3D Production Pipeline over Headless Metal GPU MCP.
 
-Demonstrates how an AI Agent uses Prism3D's native MCP tools across all 4 phases:
+Demonstrates how an AI Agent uses Bary Studio's native MCP tools across all 4 phases:
   1. Atomic `scene_batch` material & geometry setup
   2. Procedural Geometry Nodes (`radial_temple`) + Half-Edge Bevel + CSG Boolean + High-Poly Sculpt
   3. Procedural PBR Shader Nodes (Marble / CyberGrid) + Crystal Glass & Mirror Chrome
   4. Zero-clipping semantic placement (`spatial_place_relative`) & autonomous QA (`ai_audit_scene`)
   5. Cycles-class 64 SPP GPU Compute Path Tracing + À-Trous Denoising
-  6. Multi-format industrial export (`.glb`, `.usda` OpenUSD, `.prism`)
+  6. Multi-format industrial export (`.glb`, `.usda` OpenUSD, `.barys`)
 """
 
 from pathlib import Path
-from mcp_client import PrismStdioClient
+from mcp_client import BaryStdioClient
 
 
 def main() -> None:
     out_dir = Path(__file__).resolve().parent.parent / "recordings" / "examples_out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with PrismStdioClient() as client:
+    with BaryStdioClient() as client:
         tools = client.list_tools()
         print(f"Connected to {client.server_info['name']} v{client.server_info['version']} ({len(tools)} MCP tools)")
 
@@ -161,8 +161,8 @@ def main() -> None:
         )
         print(f"GPU Compute PathTrace (64 SPP + Denoise): {pt_meta['render_ms']:.1f} ms")
 
-        # 8. Export to .prism, glTF 2.0 (.glb), and Pixar OpenUSD (.usda)
-        client.call("scene_save", path=str(out_dir / "01_pavilion.prism"))
+        # 8. Export to .barys, glTF 2.0 (.glb), and Pixar OpenUSD (.usda)
+        client.call("scene_save", path=str(out_dir / "01_pavilion.barys"))
         client.call("io_export", path=str(out_dir / "01_pavilion.glb"))
         client.call("io_export", path=str(out_dir / "01_pavilion.usda"))
         print(f"Saved project, GLB, OpenUSD, and renders into {out_dir}")

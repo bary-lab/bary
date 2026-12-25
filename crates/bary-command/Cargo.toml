@@ -1,0 +1,12 @@
+[package]
+name = "bary-command"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bary-math.workspace = true
+bary-geo.workspace = true
+bary-scene.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

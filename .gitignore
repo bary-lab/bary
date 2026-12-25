@@ -1,5 +1,7 @@
 /target/
-/recordings/*.tmp
+/recordings/
+/benchmarks/out/
+*.tmp
 *.DS_Store
 .idea/
 .vscode/

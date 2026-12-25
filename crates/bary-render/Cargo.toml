@@ -1,0 +1,17 @@
+[package]
+name = "bary-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bary-math.workspace = true
+bary-geo.workspace = true
+bary-scene.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+image.workspace = true
+base64.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

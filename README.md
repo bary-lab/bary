@@ -1,80 +1,119 @@
-# Prism3D — 高性能 AI 原生 3D 创作引擎与工作台
+# Bary Studio `v2.0 Cinema Engine`
 
-**Prism3D** 是一款从零用纯 **Rust + `wgpu`（Apple Silicon Metal / Vulkan / DX12）+ `egui_dock`** 打造的现代 3D 创作引擎与原生桌面工作台，聚焦两大核心目标：
-1. **原生 GPU 级创作性能**：覆盖实时 4× MSAA PBR 视口、半边网格（Half-Edge）拓扑建模、CSG 布尔运算、Rayon 多核高面数雕刻、可视化程序几何节点、原生 **WGSL Compute GPU 路径追踪渲染器（对标 Cycles）+ À-Trous 边缘保持降噪**、关键帧动画、自动权重骨骼蒙皮与刚体/XPBD 布料物理仿真。
-2. **全方位超越 Blender 插件式的原生 AI / MCP 控制体验**：内置 **61 个确定性 MCP 工具**（零 `bpy.context` 隐式状态污染、显式稳定 ID、原子批处理事务 + `dry_run` 回滚、单步 Undo 聚合、3D 空间推理防穿模/防悬空、2×2 四视图与多通道 GPU 视觉反馈、AI 自主质量审计 `ai_audit_scene`），同时支持 **Headless 无头 GPU 模式** 与 **Live 桌面视口实时联动**。
+**AI-native, pure-Rust 3D creation engine & desktop workbench built on `wgpu` (Apple Metal / Vulkan / DX12) and `egui_dock` — featuring a Cinema GPU Compute Path Tracer (`2.6×–3.7×` faster than Blender 5.3.1 Cycles on Apple M1 Metal), 68 deterministic MCP tools, multi-channel AOVs, and 1:1 WebGPU export to [Bary](https://github.com/bary-lab/bary).**
+
+> **Part of the [Bary Lab](https://github.com/bary-lab) Ecosystem** — Create with AI in **Bary Studio**, ship to the Web in 67 KB with [**Bary**](https://github.com/bary-lab/bary).
 
 ---
 
-## 架构概览（8-Crate 单向无环 Workspace）
+## Same-Machine A/B Benchmarks vs Official Blender 5.3.1 Cycles (Apple M1 Metal GPU)
+
+All benchmarks execute on the **exact same Apple M1 (8-core Metal GPU)** using identical `.glb` geometry, identical camera pose/FOV/DOF, physically equivalent area lights & materials, identical `1280×720` resolution and SPP, both with **AgX Punchy** color management and native GPU denoising (Blender Cycles warm steady-state timings exclude cold Metal shader compilation). See full report in [`benchmarks/BENCHMARK_REPORT.md`](./benchmarks/BENCHMARK_REPORT.md).
+
+| Benchmark Scene (`1280×720` · Identical `.glb`) | SPP & Lights | **Blender 5.3.1 Cycles (M1 Metal)** | **Bary Studio v2.0 Cinema (M1 Metal)** | **Measured Speedup** |
+| :--- | :--- | ---: | ---: | ---: |
+| **Case A · Luxury Perfume Studio** | 96 SPP · 4 Area Softboxes | `41.82s` *(cold 188.34s)* | **`16.16s`** | **2.59× Faster** |
+| **Case B · Sunlit Minimalist ArchViz** | 96 SPP · Nishita Sky + Volumetrics + SSS | `92.43s` | **`27.69s`** | **3.34× Faster** |
+| **Case C · 32-Neon Rainy Cyberpunk Alley** | 64 SPP · **32 Area Lights** + Volumetrics | `46.45s` | **`13.04s`** | **3.56× Faster** |
+| **Case C · 60-Frame 30fps Path-Traced Video** | 24 SPP/frame · **32 Area Lights** | `18.56s / frame` *(18.6 min)* | **`4.97s / frame`** *(4.99 min)* | **3.73× Faster** |
+
+### Visual Side-by-Side Comparison
+
+![Case A: Blender 5.3.1 Cycles vs Bary Studio v2.0 Cinema — Luxury Perfume Studio](./docs/assets/ab_case_a_perfume.png)
+
+![Case B: Blender 5.3.1 Cycles vs Bary Studio v2.0 Cinema — Sunlit Minimalist ArchViz](./docs/assets/ab_case_b_archviz.png)
+
+![Case C: Blender 5.3.1 Cycles vs Bary Studio v2.0 Cinema — 32-Neon Rainy Cyberpunk Alley](./docs/assets/ab_case_c_cyberpunk.png)
+
+### Native 6-Channel AOV Output & AI Director Control
+
+![Bary Studio v2.0 Cinema Engine — 6-Channel Pixel-Aligned AOV Contact Sheet](./docs/assets/aov_ai_director_sheet.png)
+
+| Real-Time Metal Path-Traced Workbench | Visual Geometry Nodes Editor | Rigid-Body & XPBD Cloth + LBS Rigging |
+| :---: | :---: | :---: |
+| ![Bary Studio Workbench PathTrace](./docs/assets/preview_workbench_pathtrace.png) | ![Bary Studio Geometry Nodes](./docs/assets/preview_workbench_geonodes.png) | ![Bary Studio Physics and Rigging](./docs/assets/preview_physics_rig_cloth.png) |
+
+---
+
+## Core Capabilities
+
+1. **Cinema GPU Compute Path Tracer (`wgpu` WGSL Compute)**:
+   - Principled BSDF v2 (GGX specular, dielectric glass refraction & RGB spectral dispersion, Beer-Lambert absorption, clearcoat, sheen, subsurface scattering, procedural 3D micro-bump).
+   - Power-weighted Light CDF + RIS multi-light resampling + NEE/MIS, physical Area Lights, Nishita physical sky + HDRI IBL, heterogeneous volumetric fog/god rays, physical DOF lens optics.
+   - Albedo-demodulated **SVGF temporal + variance-guided À-Trous denoiser**, physical HDR Bloom, and **AgX Punchy** filmic tonemapping.
+2. **Full 3D Creation & Simulation Stack**:
+   - Real-time 4× MSAA PBR viewport, Half-Edge topological modeling, exact CSG Booleans, Rayon multi-core million-vertex sculpting, visual DAG Geometry Nodes & procedural PBR Shader Nodes, keyframe animation timeline, LBS skeletal rigging, rigid-body & XPBD cloth physics.
+   - Native industrial I/O: **glTF 2.0 (`.glb`/`.gltf`)**, **Pixar OpenUSD (`.usda`)**, **Wavefront (`.obj`)**, and deterministic **`.barys`** project snapshots.
+3. **AI-Native Architecture (68 Deterministic MCP Tools)**:
+   - **Headless-First** + **Single Command Bus**: zero fragile `bpy.context` scripts; explicit stable `EntityId` / `MaterialId` / `LightId` / `CameraId`; atomic `scene_batch` transactions with `dry_run` pre-flight validation, automatic rollback, and single-step Undo.
+   - Built-in 3D spatial reasoning (bounding boxes, overlap/floating prevention, relative placement), 2×2 quad-view & 6-channel AOV visual feedback, and autonomous `ai_audit_scene` quality checks.
+   - Dual-mode MCP: headless GPU (`bary-studio mcp --stdio`) or live desktop bridge (`bary-studio mcp --stdio --connect http://127.0.0.1:3721/mcp`) driving the native viewport in real time.
+
+---
+
+## Architecture (8-Crate Acyclic Rust Workspace)
 
 ```text
-prism-math     -> SIMD 向量/矩阵/四元数、TRS、AABB、Ray、wgpu [0,1] 投影
-prism-geo      -> 参数化原语、SAH BVH2、HalfEdgeMesh、CSG 布尔、多核雕刻、GeoNodeGraph、刚体/XPBD 布料
-prism-scene    -> 稳定 ID 场景图、PBR 材质与 ShaderNodeGraph 烘焙、光照/相机、AnimationState、SkeletonRig (LBS)
-prism-command  -> 唯一确定性命令总线、原子批处理 + dry_run、Undo/Redo 栈、命名快照、.prism 项目持久化
-prism-io       -> glTF 2.0 (.glb/.gltf)、Wavefront (.obj)、Pixar OpenUSD (.usda) 双向读写
-prism-render   -> wgpu 4x MSAA PBR 实时引擎、阴影、天空/IBL、无限网格、Gizmo、四视图、WGSL Compute 路径追踪与降噪
-prism-mcp      -> 原生 JSON-RPC 2.0 MCP Server (stdio + Streamable HTTP)、61 个结构化工具、AI 场景审计
-prism-app      -> winit + egui_dock 原生桌面工作台、实时内嵌 MCP HTTP 服务、stdio-to-HTTP 桥接与离线渲染 CLI
+bary-math     -> SIMD vectors/matrices/quaternions, TRS, AABB, Ray, wgpu [0,1] projections
+bary-geo      -> Primitives, SAH BVH2, HalfEdgeMesh, CSG Boolean, Rayon sculpting, GeoNodeGraph, Rigid/XPBD physics, procedural cinema assets
+bary-scene    -> Stable-ID Scene graph, Principled BSDF v2 & ShaderNodeGraph baking, Lights/Camera, Animation & SkeletonRig (LBS)
+bary-command  -> Deterministic Single Command Bus, atomic batch + dry_run, Undo/Redo, checkpoints, .barys persistence
+bary-io       -> Bidirectional glTF 2.0 (.glb/.gltf), Wavefront (.obj), Pixar OpenUSD (.usda)
+bary-render   -> wgpu 4x MSAA PBR viewport, shadows, gizmos, quad-view, WGSL Compute Cinema Path Tracer, SVGF + A-Trous denoiser, AgX Bloom
+bary-mcp      -> Native JSON-RPC 2.0 MCP Server (stdio + Streamable HTTP/SSE), 68 structured tools, AI scene auditing
+bary-app      -> winit + egui_dock desktop workbench (bary-studio binary), live embedded MCP HTTP server & headless render CLI
 ```
 
 ---
 
-## 快速上手
+## Quick Start
 
-### 1. 构建 Release 版
+### 1. Build Release Binary
 ```bash
-cargo build --release --bin prism3d
+cargo build --release --bin bary-studio
 ```
 
-### 2. 启动原生桌面工作台（同时内置 Live MCP 服务）
+### 2. Launch Native Desktop Workbench (with Live MCP Server)
 ```bash
-./target/release/prism3d --mcp-port 3721
+./target/release/bary-studio --mcp-port 3721
 ```
-- **视口操控**：右键/中键/Alt+左键轨道旋转，Shift+中键/右键平移，滚轮缩放，左键 BVH 精准拾取与 3D Gizmo 拖拽。
-- **Blender 兼容快捷键**：`G` 移动 / `R` 旋转 / `S` 缩放 / `Tab` 切换 Object↔Edit↔Sculpt 模式 / `W` 线框叠加 / `F` 聚焦选中 / `1/3/7` 前/右/顶视图 / `Space` 播放动画 / `Cmd+Z` / `Cmd+Shift+Z` 撤销重做。
-- **实时 GPU 路径追踪**：点击顶部工具栏 **`★ PathTrace`** 即可在视口内体验渐进式 Metal Compute 路径追踪与实时降噪。
+- **Viewport Controls**: Right/Middle/Alt+Left orbit, Shift+Middle/Right pan, scroll zoom, Left click BVH pick & 3D Gizmo drag.
+- **Blender-Compatible Hotkeys**: `G` Grab · `R` Rotate · `S` Scale · `Tab` Object/Edit/Sculpt · `W` Wireframe · `F` Focus · `1/3/7` Front/Right/Top · `Space` Play/Pause · `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo.
+- **Live GPU Path Tracing**: Toggle **`★ PathTrace`** in the top toolbar for progressive Metal/Vulkan/DX12 Compute path tracing directly inside the viewport.
 
-### 3. 命令行离线渲染 & GPU 路径追踪
+### 3. Headless CLI Rendering & GPU Path Tracing
 ```bash
-# 实时 PBR 2x2 四视图渲染
-./target/release/prism3d render --output studio_quad.png --width 1280 --height 720 --quad-view
+# Real-time PBR 2x2 quad-view render
+./target/release/bary-studio render --output studio_quad.png --width 1280 --height 720 --quad-view
 
-# 原生 Metal Compute GPU 路径追踪（64 SPP + À-Trous 降噪）
-./target/release/prism3d pathtrace --output studio_pt.png --width 1280 --height 720 --samples 64
+# Native GPU Compute Cinema Path Tracing (64 SPP + SVGF/A-Trous denoising)
+./target/release/bary-studio pathtrace --output studio_pt.png --width 1280 --height 720 --samples 64
 ```
 
-### 4. 接入 AI Agent（Antigravity / Claude Desktop / Cursor）
-配置文件见 [`examples/mcp_configs/antigravity_claude_cursor.json`](examples/mcp_configs/antigravity_claude_cursor.json)：
-- **无头 GPU 模式**：`prism3d mcp --stdio`（后台独立运行，无需打开窗口即可调用 Metal GPU 渲染与建模）。
-- **Live 桌面联动模式**：先启动桌面工作台 `prism3d --mcp-port 3721`，再用 `prism3d mcp --stdio --connect http://127.0.0.1:3721/mcp` 连接，AI 的每一步建模、雕刻、材质与物理操作都会**毫秒级实时显示在你的桌面 3D 视口中**！
+### 4. Connect AI Agents (Antigravity / Claude Desktop / Cursor)
+See [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json):
+- **Headless GPU Mode**: `bary-studio mcp --stdio`
+- **Live Desktop Bridge Mode**: start `bary-studio --mcp-port 3721`, then connect with `bary-studio mcp --stdio --connect http://127.0.0.1:3721/mcp`.
 
 ---
 
-## 示例代码
+## Examples & Reproducing Benchmarks
 
-1. **AI 完整全流程创作示例（Headless MCP）**：
-   ```bash
-   python3 examples/01_ai_architectural_showcase.py
-   ```
-   自动演示原子批处理、几何节点神庙、半边倒角底座、CSG 布尔雕刻、程序大理石贴图、零穿模空间对齐、`ai_audit_scene` 质量体检、64 SPP GPU 路径追踪出图与 `.glb` / `.usda` 导出。
-
-2. **AI 实时导演脚本（驱动正在运行的原生桌面工作台）**：
-   ```bash
-   ./target/release/prism3d --mcp-port 3721 &
-   python3 examples/02_live_workbench_director.py
-   ```
-
-3. **Rust 原生 SDK 与性能基准示例**：
-   ```bash
-   cargo run --release --example rust_sdk_pathtrace
-   ```
-
----
-
-## 测试验证
 ```bash
+# Run full Rust workspace test suite
 cargo test --workspace
+
+# Run AI Cinema Director MCP example (68-tool headless GPU workflow + 6-channel AOVs)
+python3 examples/03_ai_cinema_director_mcp.py
+
+# Run all 3 Cinema Engine benchmarks (Case A/B/C + 60-frame 30fps video)
+cargo run --release -p bary-app --example cinema_benchmarks -- all
+
+# Compare against local Blender Cycles on identical exported .glb scenes
+blender --background --python benchmarks/render_blender_cycles.py -- all 6
+python3 benchmarks/make_ab_showcase.py
 ```
-全部单元测试覆盖数学/变换、SAH BVH 射线检测、事务回滚/Undo-Redo、glTF/OBJ/OpenUSD 双向读写、Half-Edge 欧拉公式不变量、CSG 布尔体、高面数并行雕刻、几何节点环检测、Metal PBR 与 Compute 路径追踪出图、关键帧插值、LBS 骨骼蒙皮以及刚体与 XPBD 布料物理仿真。
+
+## License
+
+Dual-licensed under [MIT](./LICENSE) OR Apache-2.0.

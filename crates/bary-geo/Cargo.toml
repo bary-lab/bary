@@ -1,0 +1,12 @@
+[package]
+name = "bary-geo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bary-math.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+rayon.workspace = true
+noise.workspace = true
+thiserror.workspace = true

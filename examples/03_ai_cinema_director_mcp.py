@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Prism3D v2.0 Cinema Engine — AI Cinema Director MCP Example
-Demonstrates why Prism3D's 68-tool native Cinema MCP beats Blender bpy scripts:
+Bary Studio v2.0 Cinema Engine — AI Cinema Director MCP Example
+Demonstrates why Bary Studio's 68-tool native Cinema MCP beats Blender bpy scripts:
   1. Zero fragile Python scripting — pure deterministic JSON-RPC tool calls
   2. One-click Principled BSDF v2 presets (crystal_glass + dispersion, amber_perfume + Beer-Lambert,
      nero_marble, brushed_gold) & micro-beveled procedural cinema assets
@@ -10,16 +10,16 @@ Demonstrates why Prism3D's 68-tool native Cinema MCP beats Blender bpy scripts:
      (Albedo / Normal / Depth / MotionFlow / EntityID) + automatic exposure self-critique!
 """
 import os
-from mcp_client import PrismStdioClient
+from mcp_client import BaryStdioClient
 
 
 def main():
     out_dir = os.path.abspath("recordings/examples_out/03_ai_cinema_aov")
     os.makedirs(out_dir, exist_ok=True)
 
-    with PrismStdioClient() as mcp:
+    with BaryStdioClient() as mcp:
         tools = mcp.list_tools()
-        print(f"Connected to Prism3D v2.0 Cinema MCP ({len(tools)} native tools)")
+        print(f"Connected to Bary Studio v2.0 Cinema MCP ({len(tools)} native tools)")
 
         mcp.call("scene_clear", reset_studio=False)
 

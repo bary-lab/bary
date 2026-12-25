@@ -1,0 +1,14 @@
+[package]
+name = "bary-io"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bary-math.workspace = true
+bary-geo.workspace = true
+bary-scene.workspace = true
+gltf.workspace = true
+image.workspace = true
+serde_json.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true

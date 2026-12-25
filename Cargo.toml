@@ -1,30 +1,32 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/prism-math",
-    "crates/prism-geo",
-    "crates/prism-scene",
-    "crates/prism-command",
-    "crates/prism-io",
-    "crates/prism-render",
-    "crates/prism-mcp",
-    "crates/prism-app",
+    "crates/bary-math",
+    "crates/bary-geo",
+    "crates/bary-scene",
+    "crates/bary-command",
+    "crates/bary-io",
+    "crates/bary-render",
+    "crates/bary-mcp",
+    "crates/bary-app",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-authors = ["Prism3D Contributors"]
+authors = ["Bary Studio Contributors"]
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/bary-lab/bary-studio"
+homepage = "https://github.com/bary-lab/bary-studio"
 
 [workspace.dependencies]
-prism-math = { path = "crates/prism-math" }
-prism-geo = { path = "crates/prism-geo" }
-prism-scene = { path = "crates/prism-scene" }
-prism-command = { path = "crates/prism-command" }
-prism-io = { path = "crates/prism-io" }
-prism-render = { path = "crates/prism-render" }
-prism-mcp = { path = "crates/prism-mcp" }
+bary-math = { path = "crates/bary-math" }
+bary-geo = { path = "crates/bary-geo" }
+bary-scene = { path = "crates/bary-scene" }
+bary-command = { path = "crates/bary-command" }
+bary-io = { path = "crates/bary-io" }
+bary-render = { path = "crates/bary-render" }
+bary-mcp = { path = "crates/bary-mcp" }
 
 glam = { version = "0.34", features = ["serde", "bytemuck"] }
 bytemuck = { version = "1.25", features = ["derive"] }
