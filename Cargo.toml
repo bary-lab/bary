@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/prism-math",
+    "crates/prism-geo",
+    "crates/prism-scene",
+    "crates/prism-command",
+    "crates/prism-io",
+    "crates/prism-render",
+    "crates/prism-mcp",
+    "crates/prism-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Prism3D Contributors"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+prism-math = { path = "crates/prism-math" }
+prism-geo = { path = "crates/prism-geo" }
+prism-scene = { path = "crates/prism-scene" }
+prism-command = { path = "crates/prism-command" }
+prism-io = { path = "crates/prism-io" }
+prism-render = { path = "crates/prism-render" }
+prism-mcp = { path = "crates/prism-mcp" }
+
+glam = { version = "0.34", features = ["serde", "bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+rayon = "1.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+gltf = { version = "1.4", features = ["import", "utils", "names", "extras"] }
+base64 = "0.22"
+wgpu = "30"
+winit = "0.30"
+egui = "0.38.1"
+egui-wgpu = "0.38.1"
+egui-winit = "0.38.1"
+egui_dock = "0.23.0"
+pollster = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.9"
+noise = "0.9"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,312 @@
+use bytemuck::{Pod, Zeroable};
+use prism_math::{Mat4, Vec3};
+use prism_scene::{Camera, EntityId, LightKind, PbrMaterial, Scene};
+use serde::{Deserialize, Serialize};
+
+/// Viewport & offscreen shading modes (shared between Desktop UI & AI MCP `viewport_render`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadingMode {
+    #[default]
+    Pbr,
+    Wireframe,
+    Normals,
+    Depth,
+    EntityId,
+    Unlit,
+    /// Phase 3 interactive/offline WGSL Compute GPU Path Tracer.
+    PathTrace,
+}
+
+impl ShadingMode {
+    pub fn as_shader_id(self) -> f32 {
+        match self {
+            ShadingMode::Pbr => 0.0,
+            ShadingMode::Wireframe => 1.0,
+            ShadingMode::Normals => 2.0,
+            ShadingMode::Depth => 3.0,
+            ShadingMode::EntityId => 4.0,
+            ShadingMode::Unlit => 5.0,
+            ShadingMode::PathTrace => 0.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShadingMode::Pbr => "PBR",
+            ShadingMode::Wireframe => "Wireframe",
+            ShadingMode::Normals => "Normals",
+            ShadingMode::Depth => "Depth",
+            ShadingMode::EntityId => "Entity ID",
+            ShadingMode::Unlit => "Unlit",
+            ShadingMode::PathTrace => "PathTrace",
+        }
+    }
+}
+
+/// Interactive 3D Transform Gizmo mode (Blender shortcuts: G / R / S).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GizmoMode {
+    #[default]
+    Translate,
+    Rotate,
+    Scale,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GizmoAxis {
+    X,
+    Y,
+    Z,
+}
+
+/// Configuration for headless or MCP viewport rendering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OffscreenRenderRequest {
+    pub width: u32,
+    pub height: u32,
+    pub shading: ShadingMode,
+    pub show_grid: bool,
+    pub show_wireframe_overlay: bool,
+    pub quad_view: bool,
+    pub selected_entity: Option<EntityId>,
+    /// Optional explicit camera override; falls back to `scene.active_camera()`.
+    pub camera_override: Option<Camera>,
+}
+
+impl Default for OffscreenRenderRequest {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            height: 600,
+            shading: ShadingMode::Pbr,
+            show_grid: true,
+            show_wireframe_overlay: false,
+            quad_view: false,
+            selected_entity: None,
+            camera_override: None,
+        }
+    }
+}
+
+/// Result of a GPU render pass (raw RGBA8 pixels + optional PNG bytes).
+#[derive(Debug, Clone)]
+pub struct RenderFrameOutput {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub render_ms: f64,
+    pub draw_calls: u32,
+    pub triangles: usize,
+}
+
+impl RenderFrameOutput {
+    pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
+        let img = image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
+            .ok_or_else(|| "invalid RGBA buffer size".to_string())?;
+        let mut bytes = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut bytes);
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    pub fn save_png(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
+        let bytes = self.to_png_bytes()?;
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    }
+
+    /// Mean perceptual brightness in `0..=1` (useful for AI exposure auditing & automated visual checks).
+    pub fn mean_luminance(&self) -> f32 {
+        if self.rgba.is_empty() {
+            return 0.0;
+        }
+        let mut sum = 0.0f64;
+        let count = (self.rgba.len() / 4) as f64;
+        for px in self.rgba.chunks_exact(4) {
+            let r = px[0] as f64 / 255.0;
+            let g = px[1] as f64 / 255.0;
+            let b = px[2] as f64 / 255.0;
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+        (sum / count) as f32
+    }
+}
+
+/// Real-time frame telemetry for the workbench HUD.
+#[derive(Debug, Clone, Default)]
+pub struct RenderStats {
+    pub adapter_name: String,
+    pub backend: String,
+    pub draw_calls: u32,
+    pub triangles: usize,
+    pub vertices: usize,
+    pub frame_ms: f32,
+    pub fps: f32,
+}
+
+// ---------- GPU Uniform Layouts (matching WGSL structs 1:1) ----------
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct CameraUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub camera_pos: [f32; 4],
+    pub params: [f32; 4],
+    pub sky_zenith: [f32; 4],
+    pub sky_horizon: [f32; 4],
+    pub ground_color: [f32; 4],
+    pub sun_dir_color: [f32; 4],
+    pub light_view_proj: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ShadowUniform {
+    pub light_view_proj: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GpuLight {
+    pub pos_kind: [f32; 4],
+    pub dir_range: [f32; 4],
+    pub color_int: [f32; 4],
+    pub spot_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ModelUniform {
+    pub model: [[f32; 4]; 4],
+    pub normal_mat: [[f32; 4]; 4],
+    pub entity_meta: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MaterialUniform {
+    pub base_color: [f32; 4],
+    pub pbr_params: [f32; 4],
+    pub emissive: [f32; 4],
+    pub extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LineVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+impl MaterialUniform {
+    pub fn from_pbr(mat: &PbrMaterial) -> Self {
+        Self {
+            base_color: mat.base_color,
+            pbr_params: [
+                mat.metallic,
+                mat.roughness.clamp(0.04, 1.0),
+                mat.clearcoat,
+                mat.clearcoat_roughness.clamp(0.04, 1.0),
+            ],
+            emissive: [
+                mat.emissive[0] * mat.emissive_strength,
+                mat.emissive[1] * mat.emissive_strength,
+                mat.emissive[2] * mat.emissive_strength,
+                mat.transmission,
+            ],
+            extra: [
+                mat.ior,
+                if mat.albedo_texture.is_some() { 1.0 } else { 0.0 },
+                if mat.normal_texture.is_some() { 1.0 } else { 0.0 },
+                if mat.metallic_roughness_texture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+        }
+    }
+}
+
+/// Compute tight orthographic light view-projection matrix for the primary shadow-casting directional light.
+pub fn compute_shadow_matrix(scene: &Scene) -> (Mat4, Vec3) {
+    let sun_dir = scene
+        .lights
+        .values()
+        .find(|l| l.enabled && l.kind == LightKind::Directional && l.cast_shadows)
+        .map(|l| l.direction.normalize_or(Vec3::NEG_Y))
+        .unwrap_or_else(|| scene.environment.sun_direction.normalize_or(Vec3::NEG_Y));
+
+    let bounds = scene.scene_bounds(true);
+    let center = if bounds.is_valid() {
+        bounds.center()
+    } else {
+        Vec3::ZERO
+    };
+    let radius = if bounds.is_valid() {
+        bounds.half_extents().length().clamp(6.0, 45.0)
+    } else {
+        12.0
+    };
+
+    let light_pos = center - sun_dir * (radius * 2.0);
+    let up = if sun_dir.y.abs() > 0.95 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let view = prism_math::look_at_rh(light_pos, center, up);
+    let extent = radius * 1.15;
+    let proj = prism_math::orthographic_rh(-extent, extent, -extent, extent, 0.5, radius * 4.5);
+    (proj * view, -sun_dir)
+}
+
+/// Deterministic unique RGB color encoding an `EntityId` for EntityId AOV segmentation.
+pub fn entity_id_to_rgb(id: EntityId) -> [f32; 3] {
+    let v = id.0 as u32;
+    let r = ((v & 0xFF) as f32) / 255.0;
+    let g = (((v >> 8) & 0xFF) as f32) / 255.0;
+    let b = (((v >> 16) & 0xFF) as f32) / 255.0;
+    [r, g, b]
+}
+
+pub fn build_gpu_lights(scene: &Scene) -> Vec<GpuLight> {
+    let mut out = Vec::new();
+    for l in scene.lights.values().take(64) {
+        let kind = match l.kind {
+            LightKind::Directional => 0.0,
+            LightKind::Point => 1.0,
+            LightKind::Spot => 2.0,
+        };
+        out.push(GpuLight {
+            pos_kind: [l.position.x, l.position.y, l.position.z, kind],
+            dir_range: [l.direction.x, l.direction.y, l.direction.z, l.range],
+            color_int: [l.color[0], l.color[1], l.color[2], l.intensity],
+            spot_params: [
+                l.inner_cone_deg.to_radians().cos(),
+                l.outer_cone_deg.to_radians().cos(),
+                if l.cast_shadows { 1.0 } else { 0.0 },
+                if l.enabled { 1.0 } else { 0.0 },
+            ],
+        });
+    }
+    if out.is_empty() {
+        // Guarantee non-zero storage buffer binding with a disabled dummy light
+        out.push(GpuLight {
+            pos_kind: [0.0; 4],
+            dir_range: [0.0, -1.0, 0.0, 10.0],
+            color_int: [1.0, 1.0, 1.0, 0.0],
+            spot_params: [0.9, 0.8, 0.0, 0.0],
+        });
+    }
+    out
+}

@@ -1,0 +1,11 @@
+[package]
+name = "prism-scene"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+prism-math.workspace = true
+prism-geo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

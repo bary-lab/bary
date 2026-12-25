@@ -1,0 +1,1190 @@
+use crate::protocol::{ToolCallOutput, ToolDefinition};
+use crate::state::SharedEngine;
+use base64::Engine as _;
+use prism_command::{Command, CommandSource};
+use prism_geo::PrimitiveSpec;
+use prism_math::{Ray, Vec3};
+use prism_render::{OffscreenRenderRequest, ShadingMode};
+use prism_scene::{Camera, CameraId, EntityId, LightId, LightKind, MaterialId, SpatialRelation};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// Full list of Phase 1 MCP tools (explicit IDs, zero implicit context, atomic batches,
+/// spatial intelligence, and multi-view visual feedback).
+pub fn list_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "scene_summary",
+            description: "Return a complete structured summary of the 3D scene: entities (IDs, names, parents, transforms, world AABBs, materials, tags), materials, lights, cameras, triangle/vertex counts, and undo stack depth.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tag_filter": { "type": "string", "description": "Optional tag filter to return only matching entities." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "scene_inspect",
+            description: "Inspect detailed properties of a specific entity by entity_id or exact name, including local/world transforms, world AABB, mesh stats, topology health, and assigned material.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "name": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "scene_batch",
+            description: "Execute an atomic list of Prism3D Command objects in one transaction. Supports dry_run=true for pre-flight validation without mutation. Any failure rolls back the entire batch; commits appear as a single Undo step.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["commands"],
+                "properties": {
+                    "label": { "type": "string", "description": "Human-readable Undo label for this batch." },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "commands": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Ordered array of Command JSON objects (each tagged with 'op')."
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "scene_undo",
+            description: "Undo the last committed command or atomic batch.",
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDefinition {
+            name: "scene_redo",
+            description: "Redo the previously undone command or batch.",
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDefinition {
+            name: "scene_snapshot",
+            description: "Save a named in-memory checkpoint of the entire scene so you can explore variations and restore cleanly.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": { "name": { "type": "string" } }
+            }),
+        },
+        ToolDefinition {
+            name: "scene_restore",
+            description: "Restore the scene to a previously saved named snapshot (undoable).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": { "name": { "type": "string" } }
+            }),
+        },
+        ToolDefinition {
+            name: "scene_save",
+            description: "Save the full Prism3D project (.prism JSON) to disk.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": { "path": { "type": "string" } }
+            }),
+        },
+        ToolDefinition {
+            name: "scene_load",
+            description: "Load a Prism3D project (.prism JSON) from disk.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": { "path": { "type": "string" } }
+            }),
+        },
+        ToolDefinition {
+            name: "scene_clear",
+            description: "Clear the scene to empty or reset back to the default studio scene.",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "reset_studio": { "type": "boolean", "default": false } }
+            }),
+        },
+        ToolDefinition {
+            name: "entity_create_primitive",
+            description: "Create a parametric 3D primitive entity (cube, uv_sphere, ico_sphere, cylinder, cone, torus, plane, capsule) with explicit transform, material, parent, and semantic tags.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name", "primitive"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "primitive": {
+                        "type": "object",
+                        "description": "Tagged PrimitiveSpec, e.g. {\"kind\":\"cube\",\"size\":[1,1,1]} or {\"kind\":\"uv_sphere\",\"radius\":0.5,\"segments\":32,\"rings\":16}"
+                    },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "material_id": { "type": "integer" },
+                    "parent": { "type": "integer" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "metadata": { "type": "object" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "entity_transform",
+            description: "Set or offset an entity's translation, Euler XYZ rotation (degrees), and scale.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "translation": { "type": "array", "items": { "type": "number" } },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "scale": { "type": "array", "items": { "type": "number" } },
+                    "relative": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "entity_duplicate",
+            description: "Duplicate an existing entity (cloning its mesh) with an optional name and position offset.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "new_name": { "type": "string" },
+                    "offset": { "type": "array", "items": { "type": "number" } }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "entity_delete",
+            description: "Delete an entity (and optionally its descendants).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "recursive": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "entity_set_parent",
+            description: "Set or clear an entity's parent (validated against hierarchy cycles).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "parent": { "type": ["integer", "null"] }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "entity_set_tags",
+            description: "Replace semantic tags on an entity (useful for grouping, filtering, and AI audits).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "tags"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "entity_set_visibility",
+            description: "Show or hide an entity in viewport and offscreen renders.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "visible"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "visible": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "material_create",
+            description: "Create a PBR Metallic-Roughness / Dielectric material (supports clearcoat, glass transmission, IOR, and emission).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "base_color": { "type": "array", "items": { "type": "number" } },
+                    "metallic": { "type": "number" },
+                    "roughness": { "type": "number" },
+                    "emissive": { "type": "array", "items": { "type": "number" } },
+                    "emissive_strength": { "type": "number" },
+                    "ior": { "type": "number" },
+                    "transmission": { "type": "number" },
+                    "clearcoat": { "type": "number" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "material_update",
+            description: "Modify properties of an existing PBR material.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["material_id"],
+                "properties": {
+                    "material_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "base_color": { "type": "array", "items": { "type": "number" } },
+                    "metallic": { "type": "number" },
+                    "roughness": { "type": "number" },
+                    "emissive": { "type": "array", "items": { "type": "number" } },
+                    "emissive_strength": { "type": "number" },
+                    "ior": { "type": "number" },
+                    "transmission": { "type": "number" },
+                    "clearcoat": { "type": "number" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "material_assign",
+            description: "Assign an existing material to an entity.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "material_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "material_id": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "light_create",
+            description: "Create a Directional, Point, or Spot light in the scene.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name", "kind"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["directional", "point", "spot"] },
+                    "position": { "type": "array", "items": { "type": "number" } },
+                    "direction": { "type": "array", "items": { "type": "number" } },
+                    "color": { "type": "array", "items": { "type": "number" } },
+                    "intensity": { "type": "number" },
+                    "range": { "type": "number" },
+                    "cast_shadows": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "light_update",
+            description: "Update an existing light's position, direction, color, intensity, range, shadows, or enabled state.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["light_id"],
+                "properties": {
+                    "light_id": { "type": "integer" },
+                    "position": { "type": "array", "items": { "type": "number" } },
+                    "direction": { "type": "array", "items": { "type": "number" } },
+                    "color": { "type": "array", "items": { "type": "number" } },
+                    "intensity": { "type": "number" },
+                    "range": { "type": "number" },
+                    "cast_shadows": { "type": "boolean" },
+                    "enabled": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "light_delete",
+            description: "Remove a light by light_id.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["light_id"],
+                "properties": { "light_id": { "type": "integer" } }
+            }),
+        },
+        ToolDefinition {
+            name: "camera_create",
+            description: "Create a new perspective camera and optionally set it as active.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name", "position", "target"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "position": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": "array", "items": { "type": "number" } },
+                    "fov_y_deg": { "type": "number", "default": 45.0 },
+                    "set_active": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "camera_update",
+            description: "Move or update the active camera (or a specific camera_id).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "camera_id": { "type": "integer" },
+                    "position": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": "array", "items": { "type": "number" } },
+                    "fov_y_deg": { "type": "number" },
+                    "set_active": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "camera_frame_targets",
+            description: "Automatically frame the camera to fit specified entity_ids (or the entire hero scene if empty) cleanly in view.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "camera_id": { "type": "integer" },
+                    "entity_ids": { "type": "array", "items": { "type": "integer" } },
+                    "view_direction": { "type": "array", "items": { "type": "number" } },
+                    "padding": { "type": "number", "default": 1.35 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "environment_update",
+            description: "Update procedural sky colors, sun direction/color, ambient IBL intensity, exposure, or grid visibility.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sky_zenith": { "type": "array", "items": { "type": "number" } },
+                    "sky_horizon": { "type": "array", "items": { "type": "number" } },
+                    "ground_color": { "type": "array", "items": { "type": "number" } },
+                    "sun_direction": { "type": "array", "items": { "type": "number" } },
+                    "sun_color": { "type": "array", "items": { "type": "number" } },
+                    "ambient_intensity": { "type": "number" },
+                    "exposure": { "type": "number" },
+                    "show_grid": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "spatial_bounds",
+            description: "Query exact world-space AABB (min, max, center, size) for an entity or for the entire scene.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entity_id": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "spatial_measure",
+            description: "Measure center-to-center distance, surface AABB gap distance, and overlap status between two entities.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_a", "entity_b"],
+                "properties": {
+                    "entity_a": { "type": "integer" },
+                    "entity_b": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "spatial_place_relative",
+            description: "Declaratively place entity_id relative to target_id using exact world bounding boxes (eliminating floating & clipping): on_top_of, under, left_of, right_of, in_front_of, behind, center_on, align_ground.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "relation"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "target_id": { "type": "integer" },
+                    "relation": {
+                        "type": "string",
+                        "enum": ["on_top_of", "under", "left_of", "right_of", "in_front_of", "behind", "center_on", "align_ground"]
+                    },
+                    "gap": { "type": "number", "default": 0.0 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "spatial_raycast",
+            description: "Cast an exact BVH-accelerated 3D ray through the scene and return the closest mesh hit (entity_id, distance, world point, normal, triangle_index).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["origin", "direction"],
+                "properties": {
+                    "origin": { "type": "array", "items": { "type": "number" } },
+                    "direction": { "type": "array", "items": { "type": "number" } },
+                    "max_distance": { "type": "number", "default": 200.0 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "spatial_check_overlap",
+            description: "Scan all visible mesh entities for interpenetration/clipping pairs, reporting overlap dimensions and volumes.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "epsilon": { "type": "number", "default": 0.002 },
+                    "ignore_environment": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "viewport_render",
+            description: "Render the scene on the real GPU (PBR, wireframe, normals, depth, entity_id, unlit) as a single camera view or a 2x2 quad-view contact sheet (Perspective/Front/Right/Top). Returns both telemetry JSON and an MCP PNG image block for direct multimodal vision feedback!",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "default": 800 },
+                    "height": { "type": "integer", "default": 600 },
+                    "shading": { "type": "string", "enum": ["pbr", "wireframe", "normals", "depth", "entity_id", "unlit"], "default": "pbr" },
+                    "quad_view": { "type": "boolean", "default": false },
+                    "show_grid": { "type": "boolean", "default": true },
+                    "show_wireframe_overlay": { "type": "boolean", "default": false },
+                    "camera_position": { "type": "array", "items": { "type": "number" } },
+                    "camera_target": { "type": "array", "items": { "type": "number" } },
+                    "fov_y_deg": { "type": "number" },
+                    "save_path": { "type": "string", "description": "Optional file path to also save the rendered PNG." },
+                    "include_image": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "io_import",
+            description: "Import a 3D asset (.glb, .gltf, .obj) into the scene (undoable).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": { "path": { "type": "string" } }
+            }),
+        },
+        ToolDefinition {
+            name: "io_export",
+            description: "Export the visible scene to glTF 2.0 binary (.glb) or Wavefront (.obj).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": { "path": { "type": "string" } }
+            }),
+        },
+    ]
+}
+
+pub fn call_tool(shared: &SharedEngine, name: &str, args: Value) -> ToolCallOutput {
+    match dispatch_tool(shared, name, args) {
+        Ok(out) => out,
+        Err(msg) => ToolCallOutput::error(msg),
+    }
+}
+
+fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolCallOutput, String> {
+    match name {
+        "scene_summary" => {
+            let tag_filter = args.get("tag_filter").and_then(|v| v.as_str());
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let scene = eng.scene();
+            let entities: Vec<Value> = scene
+                .entities
+                .values()
+                .filter(|e| match tag_filter {
+                    Some(t) => e.tags.iter().any(|x| x == t),
+                    None => true,
+                })
+                .map(|e| {
+                    let aabb = scene.world_aabb(e.id);
+                    json!({
+                        "entity_id": e.id,
+                        "name": e.name,
+                        "parent": e.parent,
+                        "visible": e.visible,
+                        "translation": e.transform.translation.to_array(),
+                        "rotation_deg": e.transform.euler_deg().to_array(),
+                        "scale": e.transform.scale.to_array(),
+                        "material_id": e.material_id,
+                        "mesh_id": e.mesh_id,
+                        "tags": e.tags,
+                        "world_aabb": aabb.map(|b| json!({
+                            "min": b.min.to_array(),
+                            "max": b.max.to_array(),
+                            "size": b.size().to_array(),
+                        })),
+                    })
+                })
+                .collect();
+            let materials: Vec<Value> = scene
+                .materials
+                .values()
+                .map(|m| {
+                    json!({
+                        "material_id": m.id,
+                        "name": m.name,
+                        "base_color": m.base_color,
+                        "metallic": m.metallic,
+                        "roughness": m.roughness,
+                        "transmission": m.transmission,
+                        "emissive": m.emissive,
+                        "emissive_strength": m.emissive_strength,
+                    })
+                })
+                .collect();
+            let lights: Vec<Value> = scene
+                .lights
+                .values()
+                .map(|l| {
+                    json!({
+                        "light_id": l.id,
+                        "name": l.name,
+                        "kind": l.kind,
+                        "position": l.position.to_array(),
+                        "direction": l.direction.to_array(),
+                        "color": l.color,
+                        "intensity": l.intensity,
+                        "enabled": l.enabled,
+                    })
+                })
+                .collect();
+            let cameras: Vec<Value> = scene
+                .cameras
+                .values()
+                .map(|c| {
+                    json!({
+                        "camera_id": c.id,
+                        "name": c.name,
+                        "active": c.id == scene.active_camera,
+                        "position": c.position.to_array(),
+                        "target": c.target.to_array(),
+                        "fov_y_deg": c.fov_y_deg,
+                    })
+                })
+                .collect();
+            Ok(ToolCallOutput::text(json!({
+                "scene_name": scene.name,
+                "version": scene.version,
+                "total_triangles": scene.total_triangles(),
+                "total_vertices": scene.total_vertices(),
+                "undo_depth": eng.undo_depth(),
+                "redo_depth": eng.redo_depth(),
+                "snapshots": eng.snapshot_names(),
+                "entities": entities,
+                "materials": materials,
+                "lights": lights,
+                "cameras": cameras,
+            })))
+        }
+        "scene_inspect" => {
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let scene = eng.scene();
+            let eid = if let Some(id) = args.get("entity_id").and_then(|v| v.as_u64()) {
+                EntityId(id)
+            } else if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+                scene
+                    .find_entity_by_name(n)
+                    .ok_or_else(|| format!("entity named '{n}' not found"))?
+            } else {
+                return Err("provide entity_id or name".into());
+            };
+            let ent = scene
+                .entities
+                .get(&eid)
+                .ok_or_else(|| format!("entity {eid} not found"))?;
+            let world_aabb = scene.world_aabb(eid);
+            let mesh_info = ent.mesh_id.and_then(|mid| scene.meshes.get(&mid)).map(|m| {
+                let stats = m.mesh.topology_stats();
+                json!({
+                    "mesh_id": m.id,
+                    "name": m.name,
+                    "vertices": stats.vertex_count,
+                    "triangles": stats.triangle_count,
+                    "boundary_edges": stats.boundary_edges,
+                    "non_manifold_edges": stats.non_manifold_edges,
+                    "watertight": stats.is_watertight_manifold(),
+                })
+            });
+            let material_info = ent
+                .material_id
+                .and_then(|mid| scene.materials.get(&mid))
+                .cloned();
+            Ok(ToolCallOutput::text(json!({
+                "entity": ent,
+                "euler_deg": ent.transform.euler_deg().to_array(),
+                "world_aabb": world_aabb.map(|b| json!({
+                    "min": b.min.to_array(),
+                    "max": b.max.to_array(),
+                    "center": b.center().to_array(),
+                    "size": b.size().to_array(),
+                })),
+                "mesh": mesh_info,
+                "material": material_info,
+            })))
+        }
+        "scene_batch" => {
+            let label = args
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MCP Batch")
+                .to_string();
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let cmds_val = args
+                .get("commands")
+                .cloned()
+                .ok_or_else(|| "missing 'commands' array".to_string())?;
+            let cmds: Vec<Command> =
+                serde_json::from_value(cmds_val).map_err(|e| format!("invalid commands: {e}"))?;
+            let res = {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.execute_batch(cmds, label, CommandSource::Mcp, dry_run)
+                    .map_err(|e| e.to_string())?
+            };
+            if !dry_run {
+                shared.notify_changed();
+            }
+            Ok(ToolCallOutput::text(res))
+        }
+        "scene_undo" => {
+            let label = {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.undo(CommandSource::Mcp).map_err(|e| e.to_string())?
+            };
+            shared.notify_changed();
+            Ok(ToolCallOutput::text(json!({ "undone": label })))
+        }
+        "scene_redo" => {
+            let label = {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.redo(CommandSource::Mcp).map_err(|e| e.to_string())?
+            };
+            shared.notify_changed();
+            Ok(ToolCallOutput::text(json!({ "redone": label })))
+        }
+        "scene_snapshot" => {
+            let snap_name = req_str(&args, "name")?;
+            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            eng.create_snapshot(snap_name);
+            Ok(ToolCallOutput::text(json!({ "snapshot": snap_name })))
+        }
+        "scene_restore" => {
+            let snap_name = req_str(&args, "name")?;
+            {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.restore_snapshot(snap_name, CommandSource::Mcp)
+                    .map_err(|e| e.to_string())?;
+            }
+            shared.notify_changed();
+            Ok(ToolCallOutput::text(json!({ "restored": snap_name })))
+        }
+        "scene_save" => {
+            let path = req_str(&args, "path")?;
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            eng.save_project(path).map_err(|e| e.to_string())?;
+            Ok(ToolCallOutput::text(json!({ "saved": path })))
+        }
+        "scene_load" => {
+            let path = req_str(&args, "path")?;
+            {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.load_project(path, CommandSource::Mcp)
+                    .map_err(|e| e.to_string())?;
+            }
+            shared.notify_changed();
+            Ok(ToolCallOutput::text(json!({ "loaded": path })))
+        }
+        "scene_clear" => {
+            let reset_studio = args
+                .get("reset_studio")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = exec_one(shared, Command::ClearScene { reset_studio })?;
+            Ok(ToolCallOutput::text(res))
+        }
+        "entity_create_primitive" => {
+            let prim_val = args
+                .get("primitive")
+                .cloned()
+                .ok_or_else(|| "missing 'primitive'".to_string())?;
+            let primitive: PrimitiveSpec =
+                serde_json::from_value(prim_val).map_err(|e| format!("invalid primitive: {e}"))?;
+            let cmd = Command::CreatePrimitive {
+                name: req_str(&args, "name")?.to_string(),
+                primitive,
+                translation: opt_vec3(&args, "translation").unwrap_or([0.0, 0.0, 0.0]),
+                rotation_deg: opt_vec3(&args, "rotation_deg").unwrap_or([0.0, 0.0, 0.0]),
+                scale: opt_vec3(&args, "scale").unwrap_or([1.0, 1.0, 1.0]),
+                material_id: args
+                    .get("material_id")
+                    .and_then(|v| v.as_u64())
+                    .map(MaterialId),
+                parent: args.get("parent").and_then(|v| v.as_u64()).map(EntityId),
+                tags: opt_string_vec(&args, "tags").unwrap_or_default(),
+                metadata: args.get("metadata").cloned().unwrap_or(Value::Null),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "entity_transform" => {
+            let cmd = Command::TransformEntity {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                translation: opt_vec3(&args, "translation"),
+                rotation_deg: opt_vec3(&args, "rotation_deg"),
+                scale: opt_vec3(&args, "scale"),
+                relative: args
+                    .get("relative")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "entity_duplicate" => {
+            let cmd = Command::DuplicateEntity {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                new_name: args.get("new_name").and_then(|v| v.as_str()).map(String::from),
+                offset: opt_vec3(&args, "offset").unwrap_or([0.0, 0.0, 0.0]),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "entity_delete" => {
+            let cmd = Command::DeleteEntity {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                recursive: args
+                    .get("recursive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "entity_set_parent" => {
+            let cmd = Command::SetParent {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                parent: args.get("parent").and_then(|v| v.as_u64()).map(EntityId),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "entity_set_tags" => {
+            let cmd = Command::SetTags {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                tags: opt_string_vec(&args, "tags").ok_or_else(|| "missing 'tags'".to_string())?,
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "entity_set_visibility" => {
+            let cmd = Command::SetVisibility {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                visible: args
+                    .get("visible")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "missing 'visible'".to_string())?,
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "material_create" => {
+            let cmd = Command::CreateMaterial {
+                name: req_str(&args, "name")?.to_string(),
+                base_color: opt_vec4(&args, "base_color").unwrap_or([0.8, 0.8, 0.8, 1.0]),
+                metallic: opt_f32(&args, "metallic").unwrap_or(0.0),
+                roughness: opt_f32(&args, "roughness").unwrap_or(0.45),
+                emissive: opt_vec3(&args, "emissive").unwrap_or([0.0, 0.0, 0.0]),
+                emissive_strength: opt_f32(&args, "emissive_strength").unwrap_or(0.0),
+                ior: opt_f32(&args, "ior").unwrap_or(1.5),
+                transmission: opt_f32(&args, "transmission").unwrap_or(0.0),
+                clearcoat: opt_f32(&args, "clearcoat").unwrap_or(0.0),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "material_update" => {
+            let cmd = Command::UpdateMaterial {
+                material_id: MaterialId(req_u64(&args, "material_id")?),
+                name: args.get("name").and_then(|v| v.as_str()).map(String::from),
+                base_color: opt_vec4(&args, "base_color"),
+                metallic: opt_f32(&args, "metallic"),
+                roughness: opt_f32(&args, "roughness"),
+                emissive: opt_vec3(&args, "emissive"),
+                emissive_strength: opt_f32(&args, "emissive_strength"),
+                ior: opt_f32(&args, "ior"),
+                transmission: opt_f32(&args, "transmission"),
+                clearcoat: opt_f32(&args, "clearcoat"),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "material_assign" => {
+            let cmd = Command::AssignMaterial {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                material_id: MaterialId(req_u64(&args, "material_id")?),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "light_create" => {
+            let kind: LightKind = serde_json::from_value(
+                args.get("kind")
+                    .cloned()
+                    .ok_or_else(|| "missing 'kind'".to_string())?,
+            )
+            .map_err(|e| format!("invalid light kind: {e}"))?;
+            let cmd = Command::CreateLight {
+                name: req_str(&args, "name")?.to_string(),
+                kind,
+                position: opt_vec3(&args, "position").unwrap_or([0.0, 5.0, 0.0]),
+                direction: opt_vec3(&args, "direction").unwrap_or([-0.5, -0.8, -0.3]),
+                color: opt_vec3(&args, "color").unwrap_or([1.0, 1.0, 1.0]),
+                intensity: opt_f32(&args, "intensity").unwrap_or(3.0),
+                range: opt_f32(&args, "range").unwrap_or(25.0),
+                cast_shadows: args
+                    .get("cast_shadows")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "light_update" => {
+            let cmd = Command::UpdateLight {
+                light_id: LightId(req_u64(&args, "light_id")?),
+                position: opt_vec3(&args, "position"),
+                direction: opt_vec3(&args, "direction"),
+                color: opt_vec3(&args, "color"),
+                intensity: opt_f32(&args, "intensity"),
+                range: opt_f32(&args, "range"),
+                cast_shadows: args.get("cast_shadows").and_then(|v| v.as_bool()),
+                enabled: args.get("enabled").and_then(|v| v.as_bool()),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "light_delete" => {
+            let cmd = Command::DeleteLight {
+                light_id: LightId(req_u64(&args, "light_id")?),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "camera_create" => {
+            let cmd = Command::CreateCamera {
+                name: req_str(&args, "name")?.to_string(),
+                position: opt_vec3(&args, "position")
+                    .ok_or_else(|| "missing 'position'".to_string())?,
+                target: opt_vec3(&args, "target").ok_or_else(|| "missing 'target'".to_string())?,
+                fov_y_deg: opt_f32(&args, "fov_y_deg").unwrap_or(45.0),
+                set_active: args
+                    .get("set_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "camera_update" => {
+            let cmd = Command::UpdateCamera {
+                camera_id: args.get("camera_id").and_then(|v| v.as_u64()).map(CameraId),
+                position: opt_vec3(&args, "position"),
+                target: opt_vec3(&args, "target"),
+                fov_y_deg: opt_f32(&args, "fov_y_deg"),
+                set_active: args
+                    .get("set_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "camera_frame_targets" => {
+            let entity_ids = args
+                .get("entity_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(EntityId))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cmd = Command::FrameTargets {
+                camera_id: args.get("camera_id").and_then(|v| v.as_u64()).map(CameraId),
+                entity_ids,
+                view_direction: opt_vec3(&args, "view_direction"),
+                padding: opt_f32(&args, "padding").unwrap_or(1.35),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "environment_update" => {
+            let cmd = Command::UpdateEnvironment {
+                sky_zenith: opt_vec3(&args, "sky_zenith"),
+                sky_horizon: opt_vec3(&args, "sky_horizon"),
+                ground_color: opt_vec3(&args, "ground_color"),
+                sun_direction: opt_vec3(&args, "sun_direction"),
+                sun_color: opt_vec3(&args, "sun_color"),
+                ambient_intensity: opt_f32(&args, "ambient_intensity"),
+                exposure: opt_f32(&args, "exposure"),
+                show_grid: args.get("show_grid").and_then(|v| v.as_bool()),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "spatial_bounds" => {
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let scene = eng.scene();
+            let aabb = if let Some(id) = args.get("entity_id").and_then(|v| v.as_u64()) {
+                scene
+                    .world_aabb(EntityId(id))
+                    .ok_or_else(|| format!("entity {id} not found"))?
+            } else {
+                scene.scene_bounds(false)
+            };
+            Ok(ToolCallOutput::text(json!({
+                "valid": aabb.is_valid(),
+                "min": aabb.min.to_array(),
+                "max": aabb.max.to_array(),
+                "center": aabb.center().to_array(),
+                "size": aabb.size().to_array(),
+                "volume": aabb.volume(),
+            })))
+        }
+        "spatial_measure" => {
+            let a = EntityId(req_u64(&args, "entity_a")?);
+            let b = EntityId(req_u64(&args, "entity_b")?);
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let scene = eng.scene();
+            let ba = scene
+                .world_aabb(a)
+                .ok_or_else(|| format!("entity {a} not found"))?;
+            let bb = scene
+                .world_aabb(b)
+                .ok_or_else(|| format!("entity {b} not found"))?;
+            Ok(ToolCallOutput::text(json!({
+                "center_distance": ba.center().distance(bb.center()),
+                "surface_aabb_gap": ba.distance_to_aabb(&bb),
+                "overlapping": ba.overlaps(&bb, 1e-4),
+                "delta_a_to_b": (bb.center() - ba.center()).to_array(),
+            })))
+        }
+        "spatial_place_relative" => {
+            let relation: SpatialRelation = serde_json::from_value(
+                args.get("relation")
+                    .cloned()
+                    .ok_or_else(|| "missing 'relation'".to_string())?,
+            )
+            .map_err(|e| format!("invalid relation: {e}"))?;
+            let cmd = Command::PlaceRelative {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                target_id: args.get("target_id").and_then(|v| v.as_u64()).map(EntityId),
+                relation,
+                gap: opt_f32(&args, "gap").unwrap_or(0.0),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "spatial_raycast" => {
+            let origin = Vec3::from_array(
+                opt_vec3(&args, "origin").ok_or_else(|| "missing 'origin'".to_string())?,
+            );
+            let dir = Vec3::from_array(
+                opt_vec3(&args, "direction").ok_or_else(|| "missing 'direction'".to_string())?,
+            );
+            let max_dist = opt_f32(&args, "max_distance").unwrap_or(200.0);
+            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let hit = eng.scene_mut().raycast(&Ray::new(origin, dir), max_dist);
+            Ok(ToolCallOutput::text(json!({
+                "hit": hit.is_some(),
+                "result": hit,
+            })))
+        }
+        "spatial_check_overlap" => {
+            let eps = opt_f32(&args, "epsilon").unwrap_or(0.002);
+            let ignore_env = args
+                .get("ignore_environment")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let overlaps = eng.scene().check_overlaps(eps, ignore_env);
+            Ok(ToolCallOutput::text(json!({
+                "overlap_count": overlaps.len(),
+                "overlaps": overlaps,
+            })))
+        }
+        "viewport_render" => {
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(800)
+                .clamp(64, 4096) as u32;
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(600)
+                .clamp(64, 4096) as u32;
+            let shading: ShadingMode = args
+                .get("shading")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid shading mode: {e}"))?
+                .unwrap_or(ShadingMode::Pbr);
+            let quad_view = args
+                .get("quad_view")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let show_grid = args
+                .get("show_grid")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let show_wireframe_overlay = args
+                .get("show_wireframe_overlay")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let include_image = args
+                .get("include_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let save_path = args.get("save_path").and_then(|v| v.as_str()).map(PathBuf::from);
+
+            let scene_snapshot = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.scene().clone()
+            };
+
+            let camera_override = if opt_vec3(&args, "camera_position").is_some()
+                || opt_vec3(&args, "camera_target").is_some()
+                || opt_f32(&args, "fov_y_deg").is_some()
+            {
+                let mut cam: Camera = scene_snapshot.active_camera().clone();
+                if let Some(p) = opt_vec3(&args, "camera_position") {
+                    cam.position = Vec3::from_array(p);
+                }
+                if let Some(t) = opt_vec3(&args, "camera_target") {
+                    cam.target = Vec3::from_array(t);
+                }
+                if let Some(f) = opt_f32(&args, "fov_y_deg") {
+                    cam.fov_y_deg = f.clamp(5.0, 140.0);
+                }
+                Some(cam)
+            } else {
+                None
+            };
+
+            let req = OffscreenRenderRequest {
+                width,
+                height,
+                shading,
+                show_grid,
+                show_wireframe_overlay,
+                quad_view,
+                selected_entity: None,
+                camera_override,
+            };
+
+            let frame = shared.viewport.render_offscreen(&scene_snapshot, &req)?;
+            let png_bytes = frame.to_png_bytes()?;
+            if let Some(ref path) = save_path {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
+            }
+
+            let meta = json!({
+                "width": frame.width,
+                "height": frame.height,
+                "shading": shading,
+                "quad_view": quad_view,
+                "render_ms": frame.render_ms,
+                "draw_calls": frame.draw_calls,
+                "triangles": frame.triangles,
+                "mean_luminance": frame.mean_luminance(),
+                "png_bytes": png_bytes.len(),
+                "saved_path": save_path.map(|p| p.display().to_string()),
+            });
+
+            if include_image {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                Ok(ToolCallOutput::text_and_image(meta, b64))
+            } else {
+                Ok(ToolCallOutput::text(meta))
+            }
+        }
+        "io_import" => {
+            let path = req_str(&args, "path")?;
+            let mut imported = Vec::new();
+            {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.commit_external_mutation(
+                    format!("Import {path}"),
+                    CommandSource::Mcp,
+                    |scene| {
+                        imported = prism_io::import_asset(scene, path).map_err(|e| {
+                            prism_command::CommandError::Scene(
+                                prism_scene::SceneError::InvalidArgument(e.to_string()),
+                            )
+                        })?;
+                        Ok(())
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            shared.notify_changed();
+            Ok(ToolCallOutput::text(json!({
+                "imported_count": imported.len(),
+                "entity_ids": imported,
+            })))
+        }
+        "io_export" => {
+            let path = req_str(&args, "path")?;
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            prism_io::export_asset(eng.scene(), path).map_err(|e| e.to_string())?;
+            Ok(ToolCallOutput::text(json!({ "exported": path })))
+        }
+        other => Err(format!("unknown tool '{other}'")),
+    }
+}
+
+fn exec_one(shared: &SharedEngine, cmd: Command) -> Result<prism_command::CommandResult, String> {
+    let res = {
+        let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+        eng.execute(cmd, CommandSource::Mcp)
+            .map_err(|e| e.to_string())?
+    };
+    shared.notify_changed();
+    Ok(res)
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("missing string argument '{key}'"))
+}
+
+fn req_u64(args: &Value, key: &str) -> Result<u64, String> {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("missing integer argument '{key}'"))
+}
+
+fn opt_f32(args: &Value, key: &str) -> Option<f32> {
+    args.get(key).and_then(|v| v.as_f64()).map(|x| x as f32)
+}
+
+fn opt_vec3(args: &Value, key: &str) -> Option<[f32; 3]> {
+    let arr = args.get(key)?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
+}
+
+fn opt_vec4(args: &Value, key: &str) -> Option<[f32; 4]> {
+    let arr = args.get(key)?.as_array()?;
+    if arr.len() == 3 {
+        return Some([
+            arr[0].as_f64()? as f32,
+            arr[1].as_f64()? as f32,
+            arr[2].as_f64()? as f32,
+            1.0,
+        ]);
+    }
+    if arr.len() < 4 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+        arr[3].as_f64()? as f32,
+    ])
+}
+
+fn opt_string_vec(args: &Value, key: &str) -> Option<Vec<String>> {
+    let arr = args.get(key)?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+    )
+}

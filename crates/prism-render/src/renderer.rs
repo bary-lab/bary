@@ -1,0 +1,1439 @@
+use crate::gizmo::{build_aabb_wireframe, build_gizmo_lines, build_mesh_wireframe_lines};
+use crate::types::{
+    CameraUniform, GizmoAxis, GizmoMode, GpuLight, LineVertex, MaterialUniform, ModelUniform,
+    OffscreenRenderRequest, RenderFrameOutput, RenderStats, ShadingMode, ShadowUniform,
+    build_gpu_lights, compute_shadow_matrix, entity_id_to_rgb,
+};
+use prism_geo::Vertex;
+use prism_math::{Mat4, Vec3};
+use prism_scene::{Camera, EntityId, MeshId, PbrMaterial, Scene, TextureData, TextureId};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+use thiserror::Error;
+use wgpu::util::DeviceExt;
+
+pub const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub const MSAA_SAMPLES: u32 = 4;
+const SHADOW_MAP_SIZE: u32 = 2048;
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("no suitable GPU adapter found")]
+    NoAdapter,
+    #[error("failed to request GPU device: {0}")]
+    DeviceRequest(String),
+    #[error("buffer map failed: {0}")]
+    BufferMap(String),
+}
+
+/// Shared native GPU device & queue (Metal on Apple Silicon, Vulkan/DX12 elsewhere).
+#[derive(Clone)]
+pub struct GpuContext {
+    pub device: Arc<wgpu::Device>,
+    pub queue: Arc<wgpu::Queue>,
+    pub adapter_name: String,
+    pub backend_name: String,
+}
+
+impl GpuContext {
+    pub fn new_headless() -> Result<Self, RenderError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|_| RenderError::NoAdapter)?;
+
+        let info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Prism3D Headless GPU"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| RenderError::DeviceRequest(e.to_string()))?;
+
+        Ok(Self {
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            adapter_name: info.name,
+            backend_name: format!("{:?}", info.backend),
+        })
+    }
+
+    pub fn from_parts(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        adapter_name: String,
+        backend_name: String,
+    ) -> Self {
+        Self {
+            device,
+            queue,
+            adapter_name,
+            backend_name,
+        }
+    }
+}
+
+/// Cached GPU buffers for a `TriMesh` keyed by `MeshId` + `generation`.
+struct GpuMesh {
+    generation: u64,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+}
+
+struct GpuTexture {
+    generation: u64,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// Managed render target textures (resolve color + 4x MSAA color + 4x MSAA depth).
+pub struct ViewportTarget {
+    pub width: u32,
+    pub height: u32,
+    pub color_texture: wgpu::Texture,
+    pub color_view: wgpu::TextureView,
+    pub msaa_texture: wgpu::Texture,
+    pub msaa_view: wgpu::TextureView,
+    pub depth_texture: wgpu::Texture,
+    pub depth_view: wgpu::TextureView,
+}
+
+impl ViewportTarget {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let color_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Prism3D Viewport Color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: VIEWPORT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let msaa_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Prism3D Viewport MSAA"),
+            size,
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: VIEWPORT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let msaa_view = msaa_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Prism3D Viewport Depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Self {
+            width: w,
+            height: h,
+            color_texture,
+            color_view,
+            msaa_texture,
+            msaa_view,
+            depth_texture,
+            depth_view,
+        }
+    }
+}
+
+/// Interactive viewport pass options passed per frame from `prism-app`.
+#[derive(Debug, Clone)]
+pub struct ViewportDrawOptions {
+    pub shading: ShadingMode,
+    pub show_grid: bool,
+    pub show_wireframe_overlay: bool,
+    pub selected_entity: Option<EntityId>,
+    pub gizmo_mode: GizmoMode,
+    pub active_gizmo_axis: Option<GizmoAxis>,
+    pub extra_overlay_lines: Vec<LineVertex>,
+}
+
+impl Default for ViewportDrawOptions {
+    fn default() -> Self {
+        Self {
+            shading: ShadingMode::Pbr,
+            show_grid: true,
+            show_wireframe_overlay: false,
+            selected_entity: None,
+            gizmo_mode: GizmoMode::Translate,
+            active_gizmo_axis: None,
+            extra_overlay_lines: Vec::new(),
+        }
+    }
+}
+
+/// Native `wgpu` PBR Realtime & Offscreen Renderer.
+pub struct PrismRenderer {
+    pub ctx: GpuContext,
+    _camera_bgl: wgpu::BindGroupLayout,
+    model_bgl: wgpu::BindGroupLayout,
+    material_bgl: wgpu::BindGroupLayout,
+    _shadow_cam_bgl: wgpu::BindGroupLayout,
+
+    shadow_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    pbr_pipeline: wgpu::RenderPipeline,
+    pbr_double_sided_pipeline: wgpu::RenderPipeline,
+    grid_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    gizmo_pipeline: wgpu::RenderPipeline,
+
+    camera_buffer: wgpu::Buffer,
+    shadow_cam_buffer: wgpu::Buffer,
+    shadow_cam_bg: wgpu::BindGroup,
+    light_buffer: wgpu::Buffer,
+    light_capacity: usize,
+    _shadow_texture: wgpu::Texture,
+    shadow_view: wgpu::TextureView,
+    _shadow_sampler: wgpu::Sampler,
+    linear_sampler: wgpu::Sampler,
+    camera_bg: wgpu::BindGroup,
+
+    white_texture: GpuTexture,
+    flat_normal_texture: GpuTexture,
+
+    mesh_cache: HashMap<MeshId, GpuMesh>,
+    texture_cache: HashMap<TextureId, GpuTexture>,
+    offscreen_target: Option<ViewportTarget>,
+}
+
+impl PrismRenderer {
+    pub fn new(ctx: GpuContext) -> Self {
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+
+        // Bind group layouts
+        let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Prism3D Camera BGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+
+        let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Prism3D Model BGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Prism3D Material BGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let shadow_cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Prism3D Shadow Camera BGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        // Persistent buffers & shadow map
+        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Prism3D Camera Uniform"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Prism3D Shadow Uniform"),
+            size: std::mem::size_of::<ShadowUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Prism3D Shadow Cam BG"),
+            layout: &shadow_cam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_cam_buffer.as_entire_binding(),
+            }],
+        });
+
+        let light_capacity = 64usize;
+        let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Prism3D Lights Storage"),
+            size: (std::mem::size_of::<GpuLight>() * light_capacity) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Prism3D Shadow Map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Prism3D Shadow Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Prism3D Linear Sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Prism3D Camera BG"),
+            layout: &camera_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: light_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
+        // Default 1x1 textures
+        let white_texture = upload_texture(
+            device,
+            queue,
+            &TextureData::solid_color(TextureId(0), "White1x1", [255, 255, 255, 255], true),
+        );
+        let flat_normal_texture = upload_texture(
+            device,
+            queue,
+            &TextureData::solid_color(TextureId(0), "FlatNormal1x1", [128, 128, 255, 255], false),
+        );
+
+        // Compile WGSL shaders
+        let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Prism3D PBR Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/pbr.wgsl").into()),
+        });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Prism3D Shadow Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadow.wgsl").into()),
+        });
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Prism3D Sky Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sky.wgsl").into()),
+        });
+        let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Prism3D Grid Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/grid.wgsl").into()),
+        });
+        let gizmo_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Prism3D Gizmo Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/gizmo.wgsl").into()),
+        });
+
+        let mesh_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 40,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+
+        let line_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<LineVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+
+        // 1. Shadow pipeline
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Prism3D Shadow Layout"),
+            bind_group_layouts: &[Some(&shadow_cam_bgl), Some(&model_bgl)],
+            immediate_size: 0,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Prism3D Shadow Pipeline"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(mesh_vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 2. Sky pipeline
+        let cam_only_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Prism3D Camera-Only Layout"),
+            bind_group_layouts: &[Some(&camera_bgl)],
+            immediate_size: 0,
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Prism3D Sky Pipeline"),
+            layout: Some(&cam_only_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: VIEWPORT_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 3. PBR pipelines (culled & double-sided)
+        let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Prism3D PBR Layout"),
+            bind_group_layouts: &[Some(&camera_bgl), Some(&model_bgl), Some(&material_bgl)],
+            immediate_size: 0,
+        });
+        let build_pbr_pipeline = |cull_mode: Option<wgpu::Face>, label: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pbr_layout),
+                vertex: wgpu::VertexState {
+                    module: &pbr_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(mesh_vertex_layout.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &pbr_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: VIEWPORT_FORMAT,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pbr_pipeline = build_pbr_pipeline(Some(wgpu::Face::Back), "Prism3D PBR Pipeline");
+        let pbr_double_sided_pipeline =
+            build_pbr_pipeline(None, "Prism3D PBR Double-Sided Pipeline");
+
+        // 4. Infinite grid pipeline
+        let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Prism3D Grid Pipeline"),
+            layout: Some(&cam_only_layout),
+            vertex: wgpu::VertexState {
+                module: &grid_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &grid_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: VIEWPORT_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 5. Depth-tested wireframe/AABB line pipeline & Always-on-top Gizmo pipeline
+        let build_line_pipeline = |depth_cmp: wgpu::CompareFunction, label: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&cam_only_layout),
+                vertex: wgpu::VertexState {
+                    module: &gizmo_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(line_vertex_layout.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(depth_cmp),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &gizmo_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: VIEWPORT_FORMAT,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let line_pipeline =
+            build_line_pipeline(wgpu::CompareFunction::LessEqual, "Prism3D Wireframe Pipeline");
+        let gizmo_pipeline =
+            build_line_pipeline(wgpu::CompareFunction::Always, "Prism3D Gizmo Pipeline");
+
+        Self {
+            ctx,
+            _camera_bgl: camera_bgl,
+            model_bgl,
+            material_bgl,
+            _shadow_cam_bgl: shadow_cam_bgl,
+            shadow_pipeline,
+            sky_pipeline,
+            pbr_pipeline,
+            pbr_double_sided_pipeline,
+            grid_pipeline,
+            line_pipeline,
+            gizmo_pipeline,
+            camera_buffer,
+            shadow_cam_buffer,
+            shadow_cam_bg,
+            light_buffer,
+            light_capacity,
+            _shadow_texture: shadow_texture,
+            shadow_view,
+            _shadow_sampler: shadow_sampler,
+            linear_sampler,
+            camera_bg,
+            white_texture,
+            flat_normal_texture,
+            mesh_cache: HashMap::new(),
+            texture_cache: HashMap::new(),
+            offscreen_target: None,
+        }
+    }
+
+    pub fn stats_header(&self) -> RenderStats {
+        RenderStats {
+            adapter_name: self.ctx.adapter_name.clone(),
+            backend: self.ctx.backend_name.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Synchronize dirty scene meshes & textures to GPU buffers incrementally.
+    fn sync_resources(&mut self, scene: &Scene) {
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+
+        // Prune deleted meshes
+        self.mesh_cache.retain(|id, _| scene.meshes.contains_key(id));
+        for (&mid, asset) in &scene.meshes {
+            let needs_upload = match self.mesh_cache.get(&mid) {
+                Some(gpu) => gpu.generation != asset.mesh.generation,
+                None => true,
+            };
+            if needs_upload && !asset.mesh.vertices.is_empty() && !asset.mesh.indices.is_empty() {
+                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&asset.name),
+                    contents: bytemuck::cast_slice(&asset.mesh.vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&asset.name),
+                    contents: bytemuck::cast_slice(&asset.mesh.indices),
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                });
+                self.mesh_cache.insert(
+                    mid,
+                    GpuMesh {
+                        generation: asset.mesh.generation,
+                        vertex_buffer: vb,
+                        index_buffer: ib,
+                        index_count: asset.mesh.indices.len() as u32,
+                    },
+                );
+            }
+        }
+
+        self.texture_cache
+            .retain(|id, _| scene.textures.contains_key(id));
+        for (&tid, tex) in &scene.textures {
+            let needs_upload = match self.texture_cache.get(&tid) {
+                Some(g) => g.generation != tex.generation,
+                None => true,
+            };
+            if needs_upload && tex.width > 0 && tex.height > 0 {
+                self.texture_cache
+                    .insert(tid, upload_texture(device, queue, tex));
+            }
+        }
+    }
+
+    /// Render the scene into an existing `ViewportTarget` (used both by the live `egui_dock` viewport and offscreen renders).
+    pub fn render_into_target(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        target: &ViewportTarget,
+        options: &ViewportDrawOptions,
+    ) -> (u32, usize) {
+        self.sync_resources(scene);
+
+        let aspect = target.width as f32 / target.height.max(1) as f32;
+        let view_proj = camera.view_proj(aspect);
+        let inv_view_proj = view_proj.inverse();
+        let (light_vp, sun_to_light) = compute_shadow_matrix(scene);
+
+        let gpu_lights = build_gpu_lights(scene);
+        let active_light_count = scene.lights.len().min(self.light_capacity) as f32;
+        self.ctx
+            .queue
+            .write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&gpu_lights));
+
+        let cam_uniform = CameraUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            camera_pos: [
+                camera.position.x,
+                camera.position.y,
+                camera.position.z,
+                scene.environment.exposure,
+            ],
+            params: [
+                options.shading.as_shader_id(),
+                scene.environment.ambient_intensity,
+                camera.near,
+                camera.far,
+            ],
+            sky_zenith: [
+                scene.environment.sky_zenith[0],
+                scene.environment.sky_zenith[1],
+                scene.environment.sky_zenith[2],
+                active_light_count,
+            ],
+            sky_horizon: [
+                scene.environment.sky_horizon[0],
+                scene.environment.sky_horizon[1],
+                scene.environment.sky_horizon[2],
+                0.0,
+            ],
+            ground_color: [
+                scene.environment.ground_color[0],
+                scene.environment.ground_color[1],
+                scene.environment.ground_color[2],
+                0.0,
+            ],
+            sun_dir_color: [sun_to_light.x, sun_to_light.y, sun_to_light.z, 0.0],
+            light_view_proj: light_vp.to_cols_array_2d(),
+        };
+        self.ctx
+            .queue
+            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
+
+        let shadow_u = ShadowUniform {
+            light_view_proj: light_vp.to_cols_array_2d(),
+        };
+        self.ctx
+            .queue
+            .write_buffer(&self.shadow_cam_buffer, 0, bytemuck::bytes_of(&shadow_u));
+
+        // Build per-entity draw list (model & material bind groups)
+        struct DrawItem {
+            mesh_id: MeshId,
+            double_sided: bool,
+            model_bg: wgpu::BindGroup,
+            mat_bg: wgpu::BindGroup,
+            tris: usize,
+        }
+
+        let default_mat = PbrMaterial::default_clay(prism_scene::MaterialId(0), "Fallback");
+        let mut items = Vec::with_capacity(scene.entities.len());
+        let mut wire_lines: Vec<LineVertex> = Vec::new();
+        let mut gizmo_lines: Vec<LineVertex> = Vec::new();
+
+        for (&eid, ent) in &scene.entities {
+            if !scene.is_effectively_visible(eid) {
+                continue;
+            }
+            let Some(mesh_id) = ent.mesh_id else { continue };
+            let Some(gpu_mesh) = self.mesh_cache.get(&mesh_id) else {
+                continue;
+            };
+            let world_mat = scene.world_matrix(eid);
+            let normal_mat = if world_mat.determinant().abs() > 1e-8 {
+                world_mat.inverse().transpose()
+            } else {
+                Mat4::IDENTITY
+            };
+            let id_rgb = entity_id_to_rgb(eid);
+            let is_selected = options.selected_entity == Some(eid);
+
+            let model_u = ModelUniform {
+                model: world_mat.to_cols_array_2d(),
+                normal_mat: normal_mat.to_cols_array_2d(),
+                entity_meta: [
+                    id_rgb[0],
+                    id_rgb[1],
+                    id_rgb[2],
+                    if is_selected { 1.0 } else { 0.0 },
+                ],
+            };
+            let model_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ModelUniform"),
+                contents: bytemuck::bytes_of(&model_u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let model_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ModelBG"),
+                layout: &self.model_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: model_buf.as_entire_binding(),
+                }],
+            });
+
+            let mat = ent
+                .material_id
+                .and_then(|mid| scene.materials.get(&mid))
+                .unwrap_or(&default_mat);
+            let mat_u = MaterialUniform::from_pbr(mat);
+            let mat_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("MaterialUniform"),
+                contents: bytemuck::bytes_of(&mat_u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let albedo_view = mat
+                .albedo_texture
+                .and_then(|t| self.texture_cache.get(&t))
+                .map(|g| &g.view)
+                .unwrap_or(&self.white_texture.view);
+            let normal_view = mat
+                .normal_texture
+                .and_then(|t| self.texture_cache.get(&t))
+                .map(|g| &g.view)
+                .unwrap_or(&self.flat_normal_texture.view);
+            let mr_view = mat
+                .metallic_roughness_texture
+                .and_then(|t| self.texture_cache.get(&t))
+                .map(|g| &g.view)
+                .unwrap_or(&self.white_texture.view);
+
+            let mat_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("MaterialBG"),
+                layout: &self.material_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: mat_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(albedo_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(normal_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(mr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                ],
+            });
+
+            // Double-sided automatically for open meshes like planes or explicit double_sided materials
+            let double_sided = mat.double_sided || matches!(ent.primitive, Some(prism_geo::PrimitiveSpec::Plane { .. }));
+
+            if options.shading == ShadingMode::Wireframe || options.show_wireframe_overlay {
+                if let Some(asset) = scene.meshes.get(&mesh_id) {
+                    if asset.mesh.triangle_count() <= 40_000 {
+                        let col = if is_selected {
+                            [1.0, 0.62, 0.16, 0.9]
+                        } else {
+                            [0.10, 0.12, 0.15, 0.55]
+                        };
+                        wire_lines.extend(build_mesh_wireframe_lines(&asset.mesh, world_mat, col));
+                    }
+                }
+            }
+
+            if is_selected {
+                if let Some(aabb) = scene.world_aabb(eid) {
+                    wire_lines.extend(build_aabb_wireframe(aabb, [1.0, 0.62, 0.16, 0.85]));
+                }
+                let origin = world_mat.transform_point3(Vec3::ZERO);
+                gizmo_lines.extend(build_gizmo_lines(
+                    origin,
+                    camera.position,
+                    options.gizmo_mode,
+                    options.active_gizmo_axis,
+                ));
+            }
+
+            items.push(DrawItem {
+                mesh_id,
+                double_sided,
+                model_bg,
+                mat_bg,
+                tris: (gpu_mesh.index_count / 3) as usize,
+            });
+        }
+
+        wire_lines.extend_from_slice(&options.extra_overlay_lines);
+
+        let wire_vb = (!wire_lines.is_empty()).then(|| {
+            self.ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("WireframeVB"),
+                    contents: bytemuck::cast_slice(&wire_lines),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        });
+        let gizmo_vb = (!gizmo_lines.is_empty()).then(|| {
+            self.ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("GizmoVB"),
+                    contents: bytemuck::cast_slice(&gizmo_lines),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        });
+
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Prism3D Frame Encoder"),
+            });
+
+        // Pass 1: Directional Shadow Map
+        if options.shading == ShadingMode::Pbr {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Prism3D Shadow Pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            spass.set_pipeline(&self.shadow_pipeline);
+            spass.set_bind_group(0, &self.shadow_cam_bg, &[]);
+            for item in &items {
+                if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                    spass.set_bind_group(1, &item.model_bg, &[]);
+                    spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                    spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    spass.draw_indexed(0..gm.index_count, 0, 0..1);
+                }
+            }
+        }
+
+        // Pass 2: Main 4x MSAA Color + Depth Pass
+        let mut draw_calls = 0u32;
+        let mut total_tris = 0usize;
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Prism3D Main Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.msaa_view,
+                    depth_slice: None,
+                    resolve_target: Some(&target.color_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.08,
+                            g: 0.09,
+                            b: 0.11,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // Sky backdrop
+            rpass.set_pipeline(&self.sky_pipeline);
+            rpass.set_bind_group(0, &self.camera_bg, &[]);
+            rpass.draw(0..3, 0..1);
+            draw_calls += 1;
+
+            // Scene meshes
+            for item in &items {
+                if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                    if item.double_sided {
+                        rpass.set_pipeline(&self.pbr_double_sided_pipeline);
+                    } else {
+                        rpass.set_pipeline(&self.pbr_pipeline);
+                    }
+                    rpass.set_bind_group(0, &self.camera_bg, &[]);
+                    rpass.set_bind_group(1, &item.model_bg, &[]);
+                    rpass.set_bind_group(2, &item.mat_bg, &[]);
+                    rpass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                    rpass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..gm.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    total_tris += item.tris;
+                }
+            }
+
+            // Infinite ground grid (skip for pure segmentation/depth channels)
+            if options.show_grid
+                && scene.environment.show_grid
+                && !matches!(options.shading, ShadingMode::EntityId | ShadingMode::Depth)
+            {
+                rpass.set_pipeline(&self.grid_pipeline);
+                rpass.set_bind_group(0, &self.camera_bg, &[]);
+                rpass.draw(0..6, 0..1);
+                draw_calls += 1;
+            }
+
+            // Wireframe / AABB overlays
+            if let Some(ref vb) = wire_vb {
+                rpass.set_pipeline(&self.line_pipeline);
+                rpass.set_bind_group(0, &self.camera_bg, &[]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.draw(0..wire_lines.len() as u32, 0..1);
+                draw_calls += 1;
+            }
+
+            // 3D Transform Gizmo (always crisp on top)
+            if let Some(ref vb) = gizmo_vb {
+                rpass.set_pipeline(&self.gizmo_pipeline);
+                rpass.set_bind_group(0, &self.camera_bg, &[]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.draw(0..gizmo_lines.len() as u32, 0..1);
+                draw_calls += 1;
+            }
+        }
+
+        self.ctx.queue.submit(Some(encoder.finish()));
+        (draw_calls, total_tris)
+    }
+
+    /// Render to CPU RGBA8 pixels (supports both single-camera and 2x2 quad-view contact sheets).
+    pub fn render_offscreen(
+        &mut self,
+        scene: &Scene,
+        req: &OffscreenRenderRequest,
+    ) -> Result<RenderFrameOutput, RenderError> {
+        let start = Instant::now();
+        if req.quad_view {
+            return self.render_quad_view(scene, req, start);
+        }
+
+        let w = req.width.max(16);
+        let h = req.height.max(16);
+        let cam = req
+            .camera_override
+            .clone()
+            .unwrap_or_else(|| scene.active_camera().clone());
+        let opts = ViewportDrawOptions {
+            shading: req.shading,
+            show_grid: req.show_grid,
+            show_wireframe_overlay: req.show_wireframe_overlay,
+            selected_entity: req.selected_entity,
+            gizmo_mode: GizmoMode::None,
+            active_gizmo_axis: None,
+            extra_overlay_lines: Vec::new(),
+        };
+
+        let (rgba, draw_calls, triangles) = self.render_and_readback(scene, &cam, w, h, &opts)?;
+        Ok(RenderFrameOutput {
+            width: w,
+            height: h,
+            rgba,
+            render_ms: start.elapsed().as_secs_f64() * 1000.0,
+            draw_calls,
+            triangles,
+        })
+    }
+
+    fn render_quad_view(
+        &mut self,
+        scene: &Scene,
+        req: &OffscreenRenderRequest,
+        start: Instant,
+    ) -> Result<RenderFrameOutput, RenderError> {
+        let total_w = (req.width.max(64) / 2) * 2;
+        let total_h = (req.height.max(64) / 2) * 2;
+        let half_w = total_w / 2;
+        let half_h = total_h / 2;
+
+        let bounds = scene.scene_bounds(false);
+        let base_cam = req
+            .camera_override
+            .clone()
+            .unwrap_or_else(|| scene.active_camera().clone());
+
+        let mut cam_front = base_cam.clone();
+        cam_front.frame_aabb(bounds, Vec3::Z, 1.35);
+        let mut cam_right = base_cam.clone();
+        cam_right.frame_aabb(bounds, Vec3::X, 1.35);
+        let mut cam_top = base_cam.clone();
+        cam_top.frame_aabb(bounds, Vec3::new(0.001, 1.0, 0.001), 1.35);
+
+        let cams = [base_cam, cam_front, cam_right, cam_top];
+        let opts = ViewportDrawOptions {
+            shading: req.shading,
+            show_grid: req.show_grid,
+            show_wireframe_overlay: req.show_wireframe_overlay,
+            selected_entity: req.selected_entity,
+            gizmo_mode: GizmoMode::None,
+            active_gizmo_axis: None,
+            extra_overlay_lines: Vec::new(),
+        };
+
+        let mut composite = vec![0u8; (total_w * total_h * 4) as usize];
+        let mut total_draws = 0u32;
+        let mut total_tris = 0usize;
+
+        let offsets = [(0, 0), (half_w, 0), (0, half_h), (half_w, half_h)];
+        for (cam, (ox, oy)) in cams.iter().zip(offsets) {
+            let (tile, dc, tris) =
+                self.render_and_readback(scene, cam, half_w, half_h, &opts)?;
+            total_draws += dc;
+            total_tris = total_tris.max(tris);
+            for y in 0..half_h {
+                let src_row = (y * half_w * 4) as usize;
+                let dst_row = (((oy + y) * total_w + ox) * 4) as usize;
+                let row_bytes = (half_w * 4) as usize;
+                composite[dst_row..dst_row + row_bytes]
+                    .copy_from_slice(&tile[src_row..src_row + row_bytes]);
+            }
+        }
+
+        // Draw crisp 2px crosshair divider lines between the 4 tiles
+        let divider = [240u8, 155, 45, 255];
+        for x in 0..total_w {
+            for dy in [half_h.saturating_sub(1), half_h] {
+                let idx = ((dy * total_w + x) * 4) as usize;
+                composite[idx..idx + 4].copy_from_slice(&divider);
+            }
+        }
+        for y in 0..total_h {
+            for dx in [half_w.saturating_sub(1), half_w] {
+                let idx = ((y * total_w + dx) * 4) as usize;
+                composite[idx..idx + 4].copy_from_slice(&divider);
+            }
+        }
+
+        Ok(RenderFrameOutput {
+            width: total_w,
+            height: total_h,
+            rgba: composite,
+            render_ms: start.elapsed().as_secs_f64() * 1000.0,
+            draw_calls: total_draws,
+            triangles: total_tris,
+        })
+    }
+
+    fn render_and_readback(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        opts: &ViewportDrawOptions,
+    ) -> Result<(Vec<u8>, u32, usize), RenderError> {
+        let recreate = match &self.offscreen_target {
+            Some(t) => t.width != width || t.height != height,
+            None => true,
+        };
+        if recreate {
+            self.offscreen_target = Some(ViewportTarget::new(&self.ctx.device, width, height));
+        }
+
+        // Temporarily take target out to satisfy borrow checker cleanly
+        let target = self.offscreen_target.take().unwrap();
+        let (dc, tris) = self.render_into_target(scene, camera, &target, opts);
+
+        let bytes_per_pixel = 4u32;
+        let unpadded_bpr = width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+
+        let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Prism3D Readback Staging"),
+            size: (padded_bpr * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Prism3D Readback Encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.color_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.ctx.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| RenderError::BufferMap(e.to_string()))?
+            .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
+
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
+        let mut rgba = Vec::with_capacity((unpadded_bpr * height) as usize);
+        for row in 0..height as usize {
+            let start_off = row * padded_bpr as usize;
+            rgba.extend_from_slice(&data[start_off..start_off + unpadded_bpr as usize]);
+        }
+        drop(data);
+        staging.unmap();
+        self.offscreen_target = Some(target);
+        Ok((rgba, dc, tris))
+    }
+}
+
+fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &TextureData) -> GpuTexture {
+    let format = if tex.srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let size = wgpu::Extent3d {
+        width: tex.width.max(1),
+        height: tex.height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let gpu_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(&tex.name),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &gpu_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &tex.pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * size.width),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+    let view = gpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    GpuTexture {
+        generation: tex.generation,
+        _texture: gpu_tex,
+        view,
+    }
+}

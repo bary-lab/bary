@@ -1,0 +1,689 @@
+use crate::camera::Camera;
+use crate::ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
+use crate::light::{EnvironmentSettings, Light};
+use crate::material::{PbrMaterial, TextureData};
+use prism_geo::{MeshBvh, PrimitiveSpec, TriMesh};
+use prism_math::{Aabb, Mat4, Ray, Transform, Vec3};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SceneError {
+    #[error("entity {0} not found")]
+    EntityNotFound(EntityId),
+    #[error("mesh {0} not found")]
+    MeshNotFound(MeshId),
+    #[error("material {0} not found")]
+    MaterialNotFound(MaterialId),
+    #[error("light {0} not found")]
+    LightNotFound(LightId),
+    #[error("camera {0} not found")]
+    CameraNotFound(CameraId),
+    #[error("reparenting entity {0} under {1} would create a cycle")]
+    ParentCycle(EntityId, EntityId),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+}
+
+/// A scene node holding transform, hierarchy, optional mesh/material binding, and AI semantic tags.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entity {
+    pub id: EntityId,
+    pub name: String,
+    pub parent: Option<EntityId>,
+    pub transform: Transform,
+    pub mesh_id: Option<MeshId>,
+    pub material_id: Option<MaterialId>,
+    pub primitive: Option<PrimitiveSpec>,
+    pub visible: bool,
+    pub locked: bool,
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshAsset {
+    pub id: MeshId,
+    pub name: String,
+    pub mesh: TriMesh,
+}
+
+/// Raycast result in world space.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneRaycastHit {
+    pub entity_id: EntityId,
+    pub entity_name: String,
+    pub distance: f32,
+    pub triangle_index: u32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// Reported overlap pair from `Scene::check_overlaps`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlapReport {
+    pub entity_a: EntityId,
+    pub name_a: String,
+    pub entity_b: EntityId,
+    pub name_b: String,
+    pub overlap_size: [f32; 3],
+    pub overlap_volume: f32,
+}
+
+/// Declarative semantic spatial relation for AI placement (`spatial_place_relative`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialRelation {
+    OnTopOf,
+    Under,
+    LeftOf,
+    RightOf,
+    InFrontOf,
+    Behind,
+    CenterOn,
+    AlignGround,
+}
+
+/// Complete headless 3D scene state with deterministic ordering & lazy BVH/world-matrix caches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Scene {
+    pub name: String,
+    pub entities: BTreeMap<EntityId, Entity>,
+    pub meshes: BTreeMap<MeshId, MeshAsset>,
+    pub materials: BTreeMap<MaterialId, PbrMaterial>,
+    pub textures: BTreeMap<TextureId, TextureData>,
+    pub lights: BTreeMap<LightId, Light>,
+    pub cameras: BTreeMap<CameraId, Camera>,
+    pub active_camera: CameraId,
+    pub environment: EnvironmentSettings,
+    next_id: u64,
+    #[serde(default)]
+    pub version: u64,
+    #[serde(skip)]
+    bvh_cache: HashMap<MeshId, (u64, MeshBvh)>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new_empty("Untitled")
+    }
+}
+
+impl Scene {
+    pub fn new_empty(name: impl Into<String>) -> Self {
+        let cam_id = CameraId(1);
+        let default_mat_id = MaterialId(2);
+        let mut cameras = BTreeMap::new();
+        cameras.insert(cam_id, Camera::default_perspective(cam_id));
+        let mut materials = BTreeMap::new();
+        materials.insert(
+            default_mat_id,
+            PbrMaterial::default_clay(default_mat_id, "DefaultClay"),
+        );
+        Self {
+            name: name.into(),
+            entities: BTreeMap::new(),
+            meshes: BTreeMap::new(),
+            materials,
+            textures: BTreeMap::new(),
+            lights: BTreeMap::new(),
+            cameras,
+            active_camera: cam_id,
+            environment: EnvironmentSettings::default(),
+            next_id: 10,
+            version: 1,
+            bvh_cache: HashMap::new(),
+        }
+    }
+
+    /// Creates an attractive ready-to-render default studio scene (similar to Blender startup, but richer).
+    pub fn new_studio_default() -> Self {
+        let mut scene = Self::new_empty("Prism3D Studio");
+
+        // Studio three-point lighting
+        let key_id = scene.alloc_light_id();
+        scene.lights.insert(
+            key_id,
+            Light::directional(
+                key_id,
+                "SunKeyLight",
+                Vec3::new(-0.55, -0.78, -0.35),
+                [1.0, 0.96, 0.90],
+                3.2,
+            ),
+        );
+        let fill_id = scene.alloc_light_id();
+        scene.lights.insert(
+            fill_id,
+            Light::point(
+                fill_id,
+                "CoolFillLight",
+                Vec3::new(-4.5, 3.2, 4.0),
+                [0.65, 0.80, 1.0],
+                14.0,
+                18.0,
+            ),
+        );
+        let rim_id = scene.alloc_light_id();
+        scene.lights.insert(
+            rim_id,
+            Light::point(
+                rim_id,
+                "WarmRimLight",
+                Vec3::new(3.5, 3.0, -4.5),
+                [1.0, 0.72, 0.45],
+                18.0,
+                18.0,
+            ),
+        );
+
+        // Materials
+        let mat_floor = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "StudioFloor".into(),
+            base_color: [0.22, 0.24, 0.27, 1.0],
+            metallic: 0.05,
+            roughness: 0.65,
+            ..PbrMaterial::default_clay(MaterialId(0), "StudioFloor")
+        });
+        let mat_copper = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "BrushedCopper".into(),
+            base_color: [0.92, 0.56, 0.36, 1.0],
+            metallic: 0.92,
+            roughness: 0.22,
+            ..PbrMaterial::default_clay(MaterialId(0), "BrushedCopper")
+        });
+        let mat_cobalt = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "CobaltCeramic".into(),
+            base_color: [0.18, 0.48, 0.86, 1.0],
+            metallic: 0.08,
+            roughness: 0.28,
+            clearcoat: 0.6,
+            ..PbrMaterial::default_clay(MaterialId(0), "CobaltCeramic")
+        });
+        let mat_gold = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "PolishedGold".into(),
+            base_color: [0.98, 0.80, 0.32, 1.0],
+            metallic: 0.98,
+            roughness: 0.14,
+            ..PbrMaterial::default_clay(MaterialId(0), "PolishedGold")
+        });
+
+        // Floor pedestal (placed at y = -0.002 to sit cleanly beneath the y = 0 reference grid)
+        scene.create_primitive_entity(
+            "StudioFloor",
+            PrimitiveSpec::Plane {
+                width: 16.0,
+                depth: 16.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            },
+            Transform::from_translation(Vec3::new(0.0, -0.002, 0.0)),
+            Some(mat_floor),
+            vec!["environment".into(), "floor".into()],
+        );
+
+        // Hero beveled-feel composition: Pedestal cube + floating gold torus + cobalt sphere
+        scene.create_primitive_entity(
+            "HeroCube",
+            PrimitiveSpec::Cube {
+                size: [1.4, 1.4, 1.4],
+            },
+            Transform::from_euler_deg(Vec3::new(0.0, 0.7, 0.0), Vec3::new(0.0, 22.0, 0.0), Vec3::ONE),
+            Some(mat_cobalt),
+            vec!["hero".into(), "sculpture".into()],
+        );
+
+        scene.create_primitive_entity(
+            "CopperSphere",
+            PrimitiveSpec::UvSphere {
+                radius: 0.65,
+                segments: 48,
+                rings: 24,
+            },
+            Transform::from_translation(Vec3::new(-1.85, 0.65, 0.65)),
+            Some(mat_copper),
+            vec!["hero".into(), "sphere".into()],
+        );
+
+        scene.create_primitive_entity(
+            "GoldTorus",
+            PrimitiveSpec::Torus {
+                major_radius: 0.62,
+                minor_radius: 0.22,
+                major_segments: 48,
+                minor_segments: 24,
+            },
+            Transform::from_euler_deg(
+                Vec3::new(1.75, 0.85, 0.4),
+                Vec3::new(55.0, -25.0, 15.0),
+                Vec3::ONE,
+            ),
+            Some(mat_gold),
+            vec!["hero".into(), "torus".into()],
+        );
+
+        scene.bump_version();
+        scene
+    }
+
+    #[inline]
+    pub fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(1).max(1);
+    }
+
+    fn alloc_raw(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn alloc_entity_id(&mut self) -> EntityId {
+        EntityId(self.alloc_raw())
+    }
+
+    pub fn alloc_mesh_id(&mut self) -> MeshId {
+        MeshId(self.alloc_raw())
+    }
+
+    pub fn alloc_material_id(&mut self) -> MaterialId {
+        MaterialId(self.alloc_raw())
+    }
+
+    pub fn alloc_light_id(&mut self) -> LightId {
+        LightId(self.alloc_raw())
+    }
+
+    pub fn alloc_camera_id(&mut self) -> CameraId {
+        CameraId(self.alloc_raw())
+    }
+
+    pub fn alloc_texture_id(&mut self) -> TextureId {
+        TextureId(self.alloc_raw())
+    }
+
+    pub fn add_mesh(&mut self, name: impl Into<String>, mesh: TriMesh) -> MeshId {
+        let id = self.alloc_mesh_id();
+        self.meshes.insert(
+            id,
+            MeshAsset {
+                id,
+                name: name.into(),
+                mesh,
+            },
+        );
+        self.bump_version();
+        id
+    }
+
+    pub fn add_material(&mut self, mut mat: PbrMaterial) -> MaterialId {
+        let id = if mat.id.0 == 0 || self.materials.contains_key(&mat.id) {
+            self.alloc_material_id()
+        } else {
+            mat.id
+        };
+        mat.id = id;
+        self.materials.insert(id, mat);
+        self.bump_version();
+        id
+    }
+
+    pub fn add_texture(&mut self, mut tex: TextureData) -> TextureId {
+        let id = if tex.id.0 == 0 || self.textures.contains_key(&tex.id) {
+            self.alloc_texture_id()
+        } else {
+            tex.id
+        };
+        tex.id = id;
+        self.textures.insert(id, tex);
+        self.bump_version();
+        id
+    }
+
+    pub fn create_primitive_entity(
+        &mut self,
+        name: impl Into<String>,
+        spec: PrimitiveSpec,
+        transform: Transform,
+        material_id: Option<MaterialId>,
+        tags: Vec<String>,
+    ) -> EntityId {
+        let name_str = name.into();
+        let mesh = spec.build();
+        let mesh_id = self.add_mesh(format!("{name_str}_Mesh"), mesh);
+        let mat_id = material_id.or_else(|| self.materials.keys().next().copied());
+        let id = self.alloc_entity_id();
+        self.entities.insert(
+            id,
+            Entity {
+                id,
+                name: name_str,
+                parent: None,
+                transform,
+                mesh_id: Some(mesh_id),
+                material_id: mat_id,
+                primitive: Some(spec),
+                visible: true,
+                locked: false,
+                tags,
+                metadata: serde_json::Value::Null,
+            },
+        );
+        self.bump_version();
+        id
+    }
+
+    /// Find entities by exact name or tag (helpful for AI queries without fragile implicit context).
+    pub fn find_entity_by_name(&self, name: &str) -> Option<EntityId> {
+        self.entities
+            .values()
+            .find(|e| e.name == name)
+            .map(|e| e.id)
+    }
+
+    pub fn find_entities_by_tag(&self, tag: &str) -> Vec<EntityId> {
+        self.entities
+            .values()
+            .filter(|e| e.tags.iter().any(|t| t == tag))
+            .map(|e| e.id)
+            .collect()
+    }
+
+    pub fn active_camera(&self) -> &Camera {
+        self.cameras
+            .get(&self.active_camera)
+            .or_else(|| self.cameras.values().next())
+            .expect("scene always contains at least one camera")
+    }
+
+    pub fn active_camera_mut(&mut self) -> &mut Camera {
+        let id = self.active_camera;
+        if self.cameras.contains_key(&id) {
+            self.cameras.get_mut(&id).unwrap()
+        } else {
+            self.cameras.values_mut().next().unwrap()
+        }
+    }
+
+    /// Check whether setting `entity`'s parent to `new_parent` would introduce a cycle.
+    pub fn would_create_cycle(&self, entity: EntityId, new_parent: EntityId) -> bool {
+        let mut cursor = Some(new_parent);
+        let mut visited = HashSet::new();
+        while let Some(cur) = cursor {
+            if cur == entity || !visited.insert(cur) {
+                return true;
+            }
+            cursor = self.entities.get(&cur).and_then(|e| e.parent);
+        }
+        false
+    }
+
+    /// Compute full world transform matrix by walking parent chain (cycle-safe).
+    pub fn world_matrix(&self, id: EntityId) -> Mat4 {
+        let mut chain = Vec::new();
+        let mut cur = Some(id);
+        let mut guard = 0usize;
+        while let Some(cid) = cur {
+            if guard > 128 {
+                break;
+            }
+            guard += 1;
+            if let Some(ent) = self.entities.get(&cid) {
+                chain.push(ent.transform.to_mat4());
+                cur = ent.parent;
+            } else {
+                break;
+            }
+        }
+        let mut mat = Mat4::IDENTITY;
+        for m in chain.into_iter().rev() {
+            mat *= m;
+        }
+        mat
+    }
+
+    /// Check effective visibility including ancestor visibility.
+    pub fn is_effectively_visible(&self, id: EntityId) -> bool {
+        let mut cur = Some(id);
+        let mut guard = 0usize;
+        while let Some(cid) = cur {
+            if guard > 128 {
+                break;
+            }
+            guard += 1;
+            let Some(ent) = self.entities.get(&cid) else {
+                return false;
+            };
+            if !ent.visible {
+                return false;
+            }
+            cur = ent.parent;
+        }
+        true
+    }
+
+    /// Compute tight world-space AABB for an entity (using its transformed mesh vertices).
+    pub fn world_aabb(&self, id: EntityId) -> Option<Aabb> {
+        let ent = self.entities.get(&id)?;
+        let mat = self.world_matrix(id);
+        if let Some(mesh_id) = ent.mesh_id {
+            if let Some(asset) = self.meshes.get(&mesh_id) {
+                let mut aabb = Aabb::EMPTY;
+                for v in &asset.mesh.vertices {
+                    aabb.expand_point(mat.transform_point3(v.pos()));
+                }
+                if aabb.is_valid() {
+                    return Some(aabb);
+                }
+            }
+        }
+        Some(Aabb::from_point(mat.transform_point3(Vec3::ZERO)))
+    }
+
+    /// Compute combined world AABB of all visible mesh entities (optionally filtering out `floor` tag).
+    pub fn scene_bounds(&self, include_floor: bool) -> Aabb {
+        let mut total = Aabb::EMPTY;
+        for (&id, ent) in &self.entities {
+            if !self.is_effectively_visible(id) || ent.mesh_id.is_none() {
+                continue;
+            }
+            if !include_floor && ent.tags.iter().any(|t| t == "floor" || t == "environment") {
+                continue;
+            }
+            if let Some(b) = self.world_aabb(id) {
+                total.expand_aabb(b);
+            }
+        }
+        if !total.is_valid() && !include_floor {
+            return self.scene_bounds(true);
+        }
+        total
+    }
+
+    /// Ensure cached SAH BVH is up-to-date for a mesh.
+    pub fn get_or_build_bvh(&mut self, mesh_id: MeshId) -> Option<&MeshBvh> {
+        let mesh_gen = self.meshes.get(&mesh_id)?.mesh.generation;
+        let needs_rebuild = match self.bvh_cache.get(&mesh_id) {
+            Some((cached_gen, _)) => *cached_gen != mesh_gen,
+            None => true,
+        };
+        if needs_rebuild {
+            let bvh = MeshBvh::build(&self.meshes.get(&mesh_id)?.mesh);
+            self.bvh_cache.insert(mesh_id, (mesh_gen, bvh));
+        }
+        self.bvh_cache.get(&mesh_id).map(|(_, bvh)| bvh)
+    }
+
+    /// Exact BVH-accelerated world-space raycast across all visible entities.
+    pub fn raycast(&mut self, ray: &Ray, max_distance: f32) -> Option<SceneRaycastHit> {
+        let candidates: Vec<(EntityId, String, MeshId, Mat4)> = self
+            .entities
+            .values()
+            .filter(|e| self.is_effectively_visible(e.id) && e.mesh_id.is_some())
+            .map(|e| (e.id, e.name.clone(), e.mesh_id.unwrap(), self.world_matrix(e.id)))
+            .collect();
+
+        let mut best_dist = max_distance;
+        let mut best: Option<SceneRaycastHit> = None;
+
+        for (eid, ename, mesh_id, world_mat) in candidates {
+            let Some(inv_mat) = (world_mat.determinant().abs() > 1e-8).then(|| world_mat.inverse())
+            else {
+                continue;
+            };
+            let local_ray = ray.transformed_by(inv_mat);
+            // Make sure BVH exists
+            let _ = self.get_or_build_bvh(mesh_id);
+            let Some((_, bvh)) = self.bvh_cache.get(&mesh_id) else {
+                continue;
+            };
+            let Some(asset) = self.meshes.get(&mesh_id) else {
+                continue;
+            };
+            if let Some(hit) = bvh.intersect_ray(&asset.mesh, &local_ray, 1e-4, f32::INFINITY) {
+                let world_pt = world_mat.transform_point3(hit.point);
+                let dist = (world_pt - ray.origin).dot(ray.direction);
+                if dist >= 0.0 && dist < best_dist {
+                    best_dist = dist;
+                    let normal_mat = inv_mat.transpose();
+                    let world_n = normal_mat
+                        .transform_vector3(hit.normal)
+                        .normalize_or(Vec3::Y);
+                    best = Some(SceneRaycastHit {
+                        entity_id: eid,
+                        entity_name: ename,
+                        distance: dist,
+                        triangle_index: hit.triangle_index,
+                        point: world_pt.to_array(),
+                        normal: world_n.to_array(),
+                    });
+                }
+            }
+        }
+        best
+    }
+
+    /// Detect overlapping visible mesh entities (ignoring parent-child pairs if desired).
+    pub fn check_overlaps(&self, epsilon: f32, ignore_environment: bool) -> Vec<OverlapReport> {
+        let items: Vec<(EntityId, String, Aabb)> = self
+            .entities
+            .values()
+            .filter(|e| {
+                self.is_effectively_visible(e.id)
+                    && e.mesh_id.is_some()
+                    && (!ignore_environment
+                        || !e.tags.iter().any(|t| t == "floor" || t == "environment"))
+            })
+            .filter_map(|e| self.world_aabb(e.id).map(|b| (e.id, e.name.clone(), b)))
+            .collect();
+
+        let mut reports = Vec::new();
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                if items[i].2.overlaps(&items[j].2, epsilon) {
+                    if let Some(inter) = items[i].2.intersection(&items[j].2) {
+                        let vol = inter.volume();
+                        if vol > epsilon * epsilon * epsilon {
+                            reports.push(OverlapReport {
+                                entity_a: items[i].0,
+                                name_a: items[i].1.clone(),
+                                entity_b: items[j].0,
+                                name_b: items[j].1.clone(),
+                                overlap_size: inter.size().to_array(),
+                                overlap_volume: vol,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        reports
+    }
+
+    /// Compute the exact world-space translation delta required to place `source` relative to `target`.
+    pub fn compute_relative_placement_delta(
+        &self,
+        source: EntityId,
+        target: Option<EntityId>,
+        relation: SpatialRelation,
+        gap: f32,
+    ) -> Result<Vec3, SceneError> {
+        let src_box = self
+            .world_aabb(source)
+            .ok_or(SceneError::EntityNotFound(source))?;
+        let src_center = src_box.center();
+
+        if relation == SpatialRelation::AlignGround {
+            return Ok(Vec3::new(0.0, gap - src_box.min.y, 0.0));
+        }
+
+        let target_id = target.ok_or_else(|| {
+            SceneError::InvalidArgument("target entity is required for this relation".into())
+        })?;
+        let tgt_box = self
+            .world_aabb(target_id)
+            .ok_or(SceneError::EntityNotFound(target_id))?;
+        let tgt_center = tgt_box.center();
+
+        let delta = match relation {
+            SpatialRelation::OnTopOf => Vec3::new(
+                tgt_center.x - src_center.x,
+                (tgt_box.max.y + gap) - src_box.min.y,
+                tgt_center.z - src_center.z,
+            ),
+            SpatialRelation::Under => Vec3::new(
+                tgt_center.x - src_center.x,
+                (tgt_box.min.y - gap) - src_box.max.y,
+                tgt_center.z - src_center.z,
+            ),
+            SpatialRelation::LeftOf => Vec3::new(
+                (tgt_box.min.x - gap) - src_box.max.x,
+                tgt_box.min.y - src_box.min.y,
+                tgt_center.z - src_center.z,
+            ),
+            SpatialRelation::RightOf => Vec3::new(
+                (tgt_box.max.x + gap) - src_box.min.x,
+                tgt_box.min.y - src_box.min.y,
+                tgt_center.z - src_center.z,
+            ),
+            SpatialRelation::InFrontOf => Vec3::new(
+                tgt_center.x - src_center.x,
+                tgt_box.min.y - src_box.min.y,
+                (tgt_box.max.z + gap) - src_box.min.z,
+            ),
+            SpatialRelation::Behind => Vec3::new(
+                tgt_center.x - src_center.x,
+                tgt_box.min.y - src_box.min.y,
+                (tgt_box.min.z - gap) - src_box.max.z,
+            ),
+            SpatialRelation::CenterOn => tgt_center - src_center,
+            SpatialRelation::AlignGround => unreachable!(),
+        };
+        Ok(delta)
+    }
+
+    pub fn total_triangles(&self) -> usize {
+        self.entities
+            .values()
+            .filter(|e| self.is_effectively_visible(e.id))
+            .filter_map(|e| e.mesh_id)
+            .filter_map(|mid| self.meshes.get(&mid))
+            .map(|m| m.mesh.triangle_count())
+            .sum()
+    }
+
+    pub fn total_vertices(&self) -> usize {
+        self.entities
+            .values()
+            .filter(|e| self.is_effectively_visible(e.id))
+            .filter_map(|e| e.mesh_id)
+            .filter_map(|mid| self.meshes.get(&mid))
+            .map(|m| m.mesh.vertex_count())
+            .sum()
+    }
+}
