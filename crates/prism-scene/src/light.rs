@@ -8,6 +8,20 @@ pub enum LightKind {
     Directional,
     Point,
     Spot,
+    /// Physical rectangular softbox / window / neon sign area light.
+    RectArea,
+    /// Physical circular disk softbox / studio beauty dish.
+    DiskArea,
+}
+
+fn default_area_size() -> [f32; 2] {
+    [1.0, 1.0]
+}
+fn default_up() -> Vec3 {
+    Vec3::Y
+}
+fn default_spread_deg() -> f32 {
+    180.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,7 +30,7 @@ pub struct Light {
     pub name: String,
     pub kind: LightKind,
     pub position: Vec3,
-    /// Normalized world-space direction the light shines toward (for Directional / Spot).
+    /// Normalized world-space direction the light shines toward (Directional / Spot / Area normal).
     pub direction: Vec3,
     pub color: [f32; 3],
     pub intensity: f32,
@@ -25,6 +39,18 @@ pub struct Light {
     pub outer_cone_deg: f32,
     pub cast_shadows: bool,
     pub enabled: bool,
+    /// Physical width/height for `RectArea`, diameter `[d, d]` for `DiskArea`, soft sphere radius for `Point`/`Spot`.
+    #[serde(default = "default_area_size")]
+    pub size: [f32; 2],
+    /// Local up orientation hint for `RectArea` lights.
+    #[serde(default = "default_up")]
+    pub up: Vec3,
+    /// Beam spread cone in degrees (`180` = full cosine hemisphere, smaller = gridded softbox).
+    #[serde(default = "default_spread_deg")]
+    pub spread_deg: f32,
+    /// Whether the physical light emitter appears directly in camera rays and specular reflections.
+    #[serde(default)]
+    pub visible_to_camera: bool,
 }
 
 impl Light {
@@ -48,6 +74,10 @@ impl Light {
             outer_cone_deg: 40.0,
             cast_shadows: true,
             enabled: true,
+            size: [0.53, 0.53],
+            up: Vec3::Y,
+            spread_deg: 180.0,
+            visible_to_camera: false,
         }
     }
 
@@ -72,11 +102,126 @@ impl Light {
             outer_cone_deg: 45.0,
             cast_shadows: false,
             enabled: true,
+            size: [0.15, 0.15],
+            up: Vec3::Y,
+            spread_deg: 180.0,
+            visible_to_camera: false,
+        }
+    }
+
+    /// Physical rectangular softbox / window / neon area light oriented from `position` toward `target`.
+    pub fn rect_area(
+        id: LightId,
+        name: impl Into<String>,
+        position: Vec3,
+        target: Vec3,
+        size: [f32; 2],
+        color: [f32; 3],
+        intensity: f32,
+        visible_to_camera: bool,
+    ) -> Self {
+        let dir = (target - position).normalize_or(Vec3::NEG_Y);
+        let up = if dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        Self {
+            id,
+            name: name.into(),
+            kind: LightKind::RectArea,
+            position,
+            direction: dir,
+            color,
+            intensity,
+            range: 60.0,
+            inner_cone_deg: 60.0,
+            outer_cone_deg: 90.0,
+            cast_shadows: true,
+            enabled: true,
+            size: [size[0].max(0.02), size[1].max(0.02)],
+            up,
+            spread_deg: 180.0,
+            visible_to_camera,
+        }
+    }
+
+    /// Physical circular disk softbox / beauty dish oriented from `position` toward `target`.
+    pub fn disk_area(
+        id: LightId,
+        name: impl Into<String>,
+        position: Vec3,
+        target: Vec3,
+        diameter: f32,
+        color: [f32; 3],
+        intensity: f32,
+        visible_to_camera: bool,
+    ) -> Self {
+        let dir = (target - position).normalize_or(Vec3::NEG_Y);
+        let up = if dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        let d = diameter.max(0.02);
+        Self {
+            id,
+            name: name.into(),
+            kind: LightKind::DiskArea,
+            position,
+            direction: dir,
+            color,
+            intensity,
+            range: 60.0,
+            inner_cone_deg: 60.0,
+            outer_cone_deg: 90.0,
+            cast_shadows: true,
+            enabled: true,
+            size: [d, d],
+            up,
+            spread_deg: 180.0,
+            visible_to_camera,
         }
     }
 }
 
-/// Procedural studio / physical sky lighting settings.
+/// Atmospheric / World Sky model used by the Cinema GPU Path Tracer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SkyModel {
+    #[default]
+    StudioGradient,
+    /// Physically-based Nishita Rayleigh + Mie atmospheric scattering (golden hour / daylight).
+    NishitaPhysical,
+    /// Clean studio softbox overhead + subtle architectural gradient dome.
+    StudioSoftboxDome,
+    /// Moody night city horizon glow for neon / cyberpunk scenes.
+    NightCityGlow,
+    /// Pure black controlled studio (only explicit physical area lights illuminate the scene).
+    BlackStudio,
+}
+
+/// Cinema Color Management / Display Tone Mapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneMapper {
+    /// Blender 4.x / 5.x AgX with Punchy filmic look (gold standard for photorealism).
+    #[default]
+    AgxPunchy,
+    /// Blender AgX Base (neutral wide-gamut highlight rolloff).
+    AgxBase,
+    /// ACES Filmic curve.
+    AcesFilmic,
+    /// Minimal neutral Reinhard-like curve.
+    Neutral,
+}
+
+fn default_sun_elev() -> f32 { 32.0 }
+fn default_sun_azim() -> f32 { 38.0 }
+fn default_turbidity() -> f32 { 2.4 }
+fn default_ozone() -> f32 { 1.0 }
+fn default_fog_falloff() -> f32 { 0.18 }
+fn default_fog_g() -> f32 { 0.62 }
+fn default_fog_albedo() -> [f32; 3] { [0.88, 0.90, 0.95] }
+fn default_bloom_int() -> f32 { 0.05 }
+fn default_bloom_thresh() -> f32 { 1.35 }
+fn default_vignette() -> f32 { 0.10 }
+fn default_ca() -> f32 { 0.0005 }
+fn default_bokeh_blades() -> u32 { 6 }
+
+/// Procedural studio / Nishita physical sky, volumetric fog, HDRI & Cinema Optics settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentSettings {
     pub sky_zenith: [f32; 3],
@@ -87,6 +232,44 @@ pub struct EnvironmentSettings {
     pub ambient_intensity: f32,
     pub exposure: f32,
     pub show_grid: bool,
+    #[serde(default)]
+    pub sky_model: SkyModel,
+    #[serde(default = "default_sun_elev")]
+    pub sun_elevation_deg: f32,
+    #[serde(default = "default_sun_azim")]
+    pub sun_azimuth_deg: f32,
+    #[serde(default = "default_turbidity")]
+    pub turbidity: f32,
+    #[serde(default = "default_ozone")]
+    pub ozone: f32,
+    #[serde(default)]
+    pub hdri_path: Option<String>,
+    /// Volumetric fog density (`0.0` off, `0.015..0.08` atmospheric God Rays / neon mist).
+    #[serde(default)]
+    pub fog_density: f32,
+    #[serde(default = "default_fog_falloff")]
+    pub fog_height_falloff: f32,
+    #[serde(default = "default_fog_g")]
+    pub fog_anisotropy: f32,
+    #[serde(default = "default_fog_albedo")]
+    pub fog_albedo: [f32; 3],
+    #[serde(default)]
+    pub tone_mapper: ToneMapper,
+    #[serde(default = "default_bloom_int")]
+    pub bloom_intensity: f32,
+    #[serde(default = "default_bloom_thresh")]
+    pub bloom_threshold: f32,
+    #[serde(default = "default_vignette")]
+    pub vignette: f32,
+    #[serde(default = "default_ca")]
+    pub chromatic_aberration: f32,
+    #[serde(default)]
+    pub film_grain: f32,
+    #[serde(default = "default_bokeh_blades")]
+    pub bokeh_blades: u32,
+    /// Cinema shutter angle (`0.0` off, `0.5` = 180° motion blur).
+    #[serde(default)]
+    pub shutter_angle: f32,
 }
 
 impl Default for EnvironmentSettings {
@@ -100,6 +283,24 @@ impl Default for EnvironmentSettings {
             ambient_intensity: 0.58,
             exposure: 1.15,
             show_grid: true,
+            sky_model: SkyModel::StudioGradient,
+            sun_elevation_deg: default_sun_elev(),
+            sun_azimuth_deg: default_sun_azim(),
+            turbidity: default_turbidity(),
+            ozone: default_ozone(),
+            hdri_path: None,
+            fog_density: 0.0,
+            fog_height_falloff: default_fog_falloff(),
+            fog_anisotropy: default_fog_g(),
+            fog_albedo: default_fog_albedo(),
+            tone_mapper: ToneMapper::AgxPunchy,
+            bloom_intensity: default_bloom_int(),
+            bloom_threshold: default_bloom_thresh(),
+            vignette: default_vignette(),
+            chromatic_aberration: default_ca(),
+            film_grain: 0.0,
+            bokeh_blades: default_bokeh_blades(),
+            shutter_angle: 0.0,
         }
     }
 }

@@ -597,10 +597,13 @@ impl ApplicationHandler<AppEvent> for PrismDesktopApp {
         .expect("find Metal/Vulkan GPU adapter");
 
         let info = adapter.get_info();
+        let mut required_limits = wgpu::Limits::default();
+        required_limits.max_storage_buffers_per_shader_stage =
+            adapter.limits().max_storage_buffers_per_shader_stage.min(16);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Prism3D Desktop GPU"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,

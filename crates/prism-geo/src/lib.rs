@@ -1,6 +1,7 @@
 //! Geometry, parametric primitives, SAH BVH, Half-Edge topology modeling,
 //! solid CSG Booleans, high-poly parallel Sculpting, and Procedural Geometry Nodes.
 
+pub mod assets;
 pub mod boolean;
 pub mod bvh;
 pub mod half_edge;
@@ -10,6 +11,12 @@ pub mod physics;
 pub mod primitives;
 pub mod sculpt;
 
+pub use assets::{
+    CinemaAssetSpec, build_arch_window_wall, build_beveled_box, build_cyber_facade,
+    build_draped_curtain, build_fluted_backdrop, build_jade_bowl, build_perfume_flacon_cap,
+    build_perfume_flacon_collar, build_perfume_flacon_glass, build_perfume_flacon_liquid,
+    build_sculpted_vase, build_studio_cyclorama, revolve_profile,
+};
 pub use boolean::{BooleanOp, csg_boolean};
 pub use bvh::{BvhHit, BvhNode, MeshBvh};
 pub use half_edge::{HalfEdgeMesh, HalfEdgeTopologySummary};

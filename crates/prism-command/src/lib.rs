@@ -5,14 +5,14 @@
 //! exclusively through `CommandEngine`.
 
 use prism_geo::{
-    BooleanOp, ClothState, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec, RigidBodyState,
-    SculptStroke, TriMesh, apply_sculpt_stroke, csg_boolean,
+    BooleanOp, CinemaAssetSpec, ClothState, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec,
+    RigidBodyState, SculptStroke, TriMesh, apply_sculpt_stroke, csg_boolean,
 };
 use prism_math::{Aabb, Transform, Vec3};
 use prism_scene::{
     Camera, CameraId, Entity, EntityId, InterpolationMode, Keyframe, Light, LightId, LightKind,
-    MaterialId, PbrMaterial, Scene, SceneError, ShaderNodeGraph, SkeletonRig, SpatialRelation,
-    TrackTarget,
+    MaterialId, PbrMaterial, ProceduralSurface, Scene, SceneError, ShaderNodeGraph, SkeletonRig,
+    SkyModel, SpatialRelation, ToneMapper, TrackTarget,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -377,6 +377,145 @@ pub enum Command {
         #[serde(default = "default_fps")]
         fps: f32,
     },
+    // ---- Prism3D v2.0 Cinema Engine Commands ----
+    CreateCinemaAsset {
+        name: String,
+        asset: CinemaAssetSpec,
+        #[serde(default)]
+        translation: [f32; 3],
+        #[serde(default)]
+        rotation_deg: [f32; 3],
+        #[serde(default = "default_scale")]
+        scale: [f32; 3],
+        #[serde(default)]
+        material_id: Option<MaterialId>,
+        #[serde(default)]
+        parent: Option<EntityId>,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    CreateCinemaMaterial {
+        name: String,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        base_color: Option<[f32; 4]>,
+        #[serde(default)]
+        metallic: Option<f32>,
+        #[serde(default)]
+        roughness: Option<f32>,
+        #[serde(default)]
+        emissive: Option<[f32; 3]>,
+        #[serde(default)]
+        emissive_strength: Option<f32>,
+        #[serde(default)]
+        ior: Option<f32>,
+        #[serde(default)]
+        transmission: Option<f32>,
+        #[serde(default)]
+        clearcoat: Option<f32>,
+        #[serde(default)]
+        clearcoat_roughness: Option<f32>,
+        #[serde(default)]
+        subsurface: Option<f32>,
+        #[serde(default)]
+        subsurface_color: Option<[f32; 3]>,
+        #[serde(default)]
+        subsurface_radius: Option<[f32; 3]>,
+        #[serde(default)]
+        anisotropy: Option<f32>,
+        #[serde(default)]
+        sheen: Option<f32>,
+        #[serde(default)]
+        sheen_tint: Option<[f32; 3]>,
+        #[serde(default)]
+        absorption_color: Option<[f32; 3]>,
+        #[serde(default)]
+        absorption_distance: Option<f32>,
+        #[serde(default)]
+        dispersion: Option<f32>,
+        #[serde(default)]
+        procedural_surface: Option<ProceduralSurface>,
+    },
+    CreateAreaLight {
+        name: String,
+        #[serde(default)]
+        is_disk: bool,
+        position: [f32; 3],
+        target: [f32; 3],
+        #[serde(default = "default_area_wh")]
+        size: [f32; 2],
+        #[serde(default = "default_rgb_white")]
+        color: [f32; 3],
+        #[serde(default = "default_area_intensity")]
+        intensity: f32,
+        #[serde(default = "default_spread")]
+        spread_deg: f32,
+        #[serde(default = "default_true")]
+        visible_to_camera: bool,
+    },
+    SetCinemaEnvironment {
+        #[serde(default)]
+        sky_model: Option<SkyModel>,
+        #[serde(default)]
+        sun_elevation_deg: Option<f32>,
+        #[serde(default)]
+        sun_azimuth_deg: Option<f32>,
+        #[serde(default)]
+        turbidity: Option<f32>,
+        #[serde(default)]
+        ozone: Option<f32>,
+        #[serde(default)]
+        hdri_path: Option<String>,
+        #[serde(default)]
+        fog_density: Option<f32>,
+        #[serde(default)]
+        fog_height_falloff: Option<f32>,
+        #[serde(default)]
+        fog_anisotropy: Option<f32>,
+        #[serde(default)]
+        fog_albedo: Option<[f32; 3]>,
+        #[serde(default)]
+        tone_mapper: Option<ToneMapper>,
+        #[serde(default)]
+        exposure: Option<f32>,
+        #[serde(default)]
+        ambient_intensity: Option<f32>,
+        #[serde(default)]
+        bloom_intensity: Option<f32>,
+        #[serde(default)]
+        bloom_threshold: Option<f32>,
+        #[serde(default)]
+        vignette: Option<f32>,
+        #[serde(default)]
+        chromatic_aberration: Option<f32>,
+        #[serde(default)]
+        film_grain: Option<f32>,
+        #[serde(default)]
+        bokeh_blades: Option<u32>,
+        #[serde(default)]
+        shutter_angle: Option<f32>,
+    },
+    ApplyLightingRig {
+        preset: String,
+        #[serde(default)]
+        target: [f32; 3],
+        #[serde(default = "default_rig_scale")]
+        scale: f32,
+    },
+}
+
+fn default_area_wh() -> [f32; 2] {
+    [2.0, 2.0]
+}
+fn default_area_intensity() -> f32 {
+    8.0
+}
+fn default_spread() -> f32 {
+    150.0
+}
+fn default_rig_scale() -> f32 {
+    1.0
 }
 
 fn default_cloth_stiffness() -> f32 {
@@ -775,6 +914,11 @@ fn command_label(cmd: &Command) -> String {
         Command::PhysicsAttachCloth { entity_id, .. } => format!("AttachCloth #{entity_id}"),
         Command::PhysicsStep { steps, .. } => format!("PhysicsStep x{steps}"),
         Command::PhysicsBakeToKeyframes { frames, .. } => format!("BakePhysics {frames}f"),
+        Command::CreateCinemaAsset { name, .. } => format!("CinemaAsset {name}"),
+        Command::CreateCinemaMaterial { name, .. } => format!("CinemaMaterial {name}"),
+        Command::CreateAreaLight { name, .. } => format!("AreaLight {name}"),
+        Command::SetCinemaEnvironment { .. } => "SetCinemaEnvironment".into(),
+        Command::ApplyLightingRig { preset, .. } => format!("LightingRig({preset})"),
     }
 }
 
@@ -1064,6 +1208,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 metallic_roughness_texture: None,
                 emissive_texture: None,
                 shader_graph: None,
+                ..PbrMaterial::default_clay(MaterialId(0), "")
             };
             let id = scene.add_material(mat);
             Ok(CommandResult {
@@ -1166,6 +1311,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     outer_cone_deg: 42.0,
                     cast_shadows,
                     enabled: true,
+                    size: [1.0, 1.0],
+                    up: Vec3::Y,
+                    spread_deg: 180.0,
+                    visible_to_camera: matches!(kind, LightKind::RectArea | LightKind::DiskArea),
                 },
             );
             Ok(CommandResult {
@@ -1746,6 +1895,300 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     fps,
                     dyn_ids.len()
                 ),
+                ..Default::default()
+            })
+        }
+        Command::CreateCinemaAsset {
+            name,
+            asset,
+            translation,
+            rotation_deg,
+            scale,
+            material_id,
+            parent,
+            tags,
+        } => {
+            if let Some(pid) = parent {
+                if !scene.entities.contains_key(&pid) {
+                    return Err(SceneError::EntityNotFound(pid));
+                }
+            }
+            if let Some(mid) = material_id {
+                if !scene.materials.contains_key(&mid) {
+                    return Err(SceneError::MaterialNotFound(mid));
+                }
+            }
+            let mesh = asset.build();
+            let mesh_id = scene.add_mesh(format!("{name}_Mesh"), mesh);
+            let eid = scene.alloc_entity_id();
+            let tr = Transform::from_euler_deg(
+                Vec3::from_array(translation),
+                Vec3::from_array(rotation_deg),
+                Vec3::from_array(scale),
+            );
+            scene.entities.insert(
+                eid,
+                Entity {
+                    id: eid,
+                    name: name.clone(),
+                    parent,
+                    transform: tr,
+                    mesh_id: Some(mesh_id),
+                    material_id,
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags,
+                    metadata: serde_json::Value::Null,
+                },
+            );
+            Ok(CommandResult {
+                entity_id: Some(eid),
+                summary: format!("Created cinema asset '{name}' (id={eid})"),
+                ..Default::default()
+            })
+        }
+        Command::CreateCinemaMaterial {
+            name,
+            preset,
+            base_color,
+            metallic,
+            roughness,
+            emissive,
+            emissive_strength,
+            ior,
+            transmission,
+            clearcoat,
+            clearcoat_roughness,
+            subsurface,
+            subsurface_color,
+            subsurface_radius,
+            anisotropy,
+            sheen,
+            sheen_tint,
+            absorption_color,
+            absorption_distance,
+            dispersion,
+            procedural_surface,
+        } => {
+            let mut mat = match preset.as_deref() {
+                Some(p) => PbrMaterial::cinema_preset(p, name.clone()),
+                None => PbrMaterial::default_clay(MaterialId(0), name.clone()),
+            };
+            if let Some(v) = base_color { mat.base_color = v; }
+            if let Some(v) = metallic { mat.metallic = v.clamp(0.0, 1.0); }
+            if let Some(v) = roughness { mat.roughness = v.clamp(0.012, 1.0); }
+            if let Some(v) = emissive { mat.emissive = v; }
+            if let Some(v) = emissive_strength { mat.emissive_strength = v.max(0.0); }
+            if let Some(v) = ior { mat.ior = v.clamp(1.01, 3.0); }
+            if let Some(v) = transmission { mat.transmission = v.clamp(0.0, 1.0); }
+            if let Some(v) = clearcoat { mat.clearcoat = v.clamp(0.0, 1.0); }
+            if let Some(v) = clearcoat_roughness { mat.clearcoat_roughness = v.clamp(0.01, 0.8); }
+            if let Some(v) = subsurface { mat.subsurface = v.clamp(0.0, 1.0); }
+            if let Some(v) = subsurface_color { mat.subsurface_color = v; }
+            if let Some(v) = subsurface_radius { mat.subsurface_radius = v; }
+            if let Some(v) = anisotropy { mat.anisotropy = v.clamp(0.0, 0.98); }
+            if let Some(v) = sheen { mat.sheen = v.clamp(0.0, 1.0); }
+            if let Some(v) = sheen_tint { mat.sheen_tint = v; }
+            if let Some(v) = absorption_color { mat.absorption_color = v; }
+            if let Some(v) = absorption_distance { mat.absorption_distance = v.max(0.005); }
+            if let Some(v) = dispersion { mat.dispersion = v.clamp(0.0, 0.2); }
+            if let Some(ps) = procedural_surface { mat.procedural_surface = ps; }
+            let id = scene.add_material(mat);
+            Ok(CommandResult {
+                material_id: Some(id),
+                summary: format!("Created cinema material '{name}' (id={id})"),
+                ..Default::default()
+            })
+        }
+        Command::CreateAreaLight {
+            name,
+            is_disk,
+            position,
+            target,
+            size,
+            color,
+            intensity,
+            spread_deg,
+            visible_to_camera,
+        } => {
+            let id = scene.alloc_light_id();
+            let mut l = if is_disk {
+                Light::disk_area(
+                    id,
+                    name.clone(),
+                    Vec3::from_array(position),
+                    Vec3::from_array(target),
+                    size[0],
+                    color,
+                    intensity,
+                    visible_to_camera,
+                )
+            } else {
+                Light::rect_area(
+                    id,
+                    name.clone(),
+                    Vec3::from_array(position),
+                    Vec3::from_array(target),
+                    size,
+                    color,
+                    intensity,
+                    visible_to_camera,
+                )
+            };
+            l.spread_deg = spread_deg.clamp(10.0, 180.0);
+            scene.lights.insert(id, l);
+            Ok(CommandResult {
+                light_id: Some(id),
+                summary: format!("Created physical area light '{name}' (id={id})"),
+                ..Default::default()
+            })
+        }
+        Command::SetCinemaEnvironment {
+            sky_model,
+            sun_elevation_deg,
+            sun_azimuth_deg,
+            turbidity,
+            ozone,
+            hdri_path,
+            fog_density,
+            fog_height_falloff,
+            fog_anisotropy,
+            fog_albedo,
+            tone_mapper,
+            exposure,
+            ambient_intensity,
+            bloom_intensity,
+            bloom_threshold,
+            vignette,
+            chromatic_aberration,
+            film_grain,
+            bokeh_blades,
+            shutter_angle,
+        } => {
+            let env = &mut scene.environment;
+            if let Some(v) = sky_model { env.sky_model = v; }
+            if let Some(v) = sun_elevation_deg { env.sun_elevation_deg = v.clamp(-10.0, 89.0); }
+            if let Some(v) = sun_azimuth_deg { env.sun_azimuth_deg = v; }
+            if let Some(v) = turbidity { env.turbidity = v.clamp(1.2, 10.0); }
+            if let Some(v) = ozone { env.ozone = v.clamp(0.0, 3.0); }
+            if let Some(v) = hdri_path { env.hdri_path = if v.is_empty() { None } else { Some(v) }; }
+            if let Some(v) = fog_density { env.fog_density = v.max(0.0); }
+            if let Some(v) = fog_height_falloff { env.fog_height_falloff = v.max(0.0); }
+            if let Some(v) = fog_anisotropy { env.fog_anisotropy = v.clamp(-0.85, 0.88); }
+            if let Some(v) = fog_albedo { env.fog_albedo = v; }
+            if let Some(v) = tone_mapper { env.tone_mapper = v; }
+            if let Some(v) = exposure { env.exposure = v.clamp(0.05, 10.0); }
+            if let Some(v) = ambient_intensity { env.ambient_intensity = v.clamp(0.0, 5.0); }
+            if let Some(v) = bloom_intensity { env.bloom_intensity = v.clamp(0.0, 2.0); }
+            if let Some(v) = bloom_threshold { env.bloom_threshold = v.clamp(0.1, 20.0); }
+            if let Some(v) = vignette { env.vignette = v.clamp(0.0, 1.0); }
+            if let Some(v) = chromatic_aberration { env.chromatic_aberration = v.clamp(0.0, 0.02); }
+            if let Some(v) = film_grain { env.film_grain = v.clamp(0.0, 0.25); }
+            if let Some(v) = bokeh_blades { env.bokeh_blades = v; }
+            if let Some(v) = shutter_angle { env.shutter_angle = v.clamp(0.0, 1.0); }
+            Ok(CommandResult {
+                summary: "Updated cinema environment, atmosphere & optics".into(),
+                ..Default::default()
+            })
+        }
+        Command::ApplyLightingRig {
+            preset,
+            target,
+            scale,
+        } => {
+            let tgt = Vec3::from_array(target);
+            let s = scale.max(0.2);
+            scene.lights.clear();
+            let mut created = 0usize;
+            match preset.as_str() {
+                "luxury_studio" | "product_studio" => {
+                    scene.environment.sky_model = SkyModel::StudioSoftboxDome;
+                    scene.environment.sky_zenith = [0.16, 0.17, 0.20];
+                    scene.environment.sky_horizon = [0.05, 0.055, 0.065];
+                    scene.environment.ground_color = [0.02, 0.02, 0.025];
+                    scene.environment.ambient_intensity = 0.22;
+                    scene.environment.tone_mapper = ToneMapper::AgxPunchy;
+                    scene.environment.exposure = 1.05;
+                    scene.environment.bloom_intensity = 0.06;
+
+                    let specs = [
+                        ("KeySoftboxLeft", [-2.4, 2.2, 1.6], [1.4, 2.6], [1.0, 0.96, 0.90], 12.0, false),
+                        ("RimStripRight", [2.3, 1.8, -0.8], [0.65, 2.8], [0.82, 0.90, 1.0], 18.0, false),
+                        ("OverheadFillBox", [0.0, 3.6, 0.3], [2.8, 1.8], [1.0, 0.98, 0.95], 4.5, false),
+                        ("WarmBackGlow", [-0.6, 0.9, -2.4], [1.4, 1.2], [1.0, 0.72, 0.42], 9.0, false),
+                    ];
+                    for (lname, off, sz, col, int, vis) in specs {
+                        let id = scene.alloc_light_id();
+                        let pos = tgt + Vec3::from_array(off) * s;
+                        scene.lights.insert(
+                            id,
+                            Light::rect_area(id, lname, pos, tgt, [sz[0] * s, sz[1] * s], col, int, vis),
+                        );
+                        created += 1;
+                    }
+                }
+                "golden_hour" | "archviz_sun" => {
+                    scene.environment.sky_model = SkyModel::NishitaPhysical;
+                    scene.environment.sun_elevation_deg = 19.0;
+                    scene.environment.sun_azimuth_deg = 32.0;
+                    scene.environment.turbidity = 3.2;
+                    scene.environment.fog_density = 0.022;
+                    scene.environment.fog_height_falloff = 0.22;
+                    scene.environment.fog_anisotropy = 0.68;
+                    scene.environment.tone_mapper = ToneMapper::AgxPunchy;
+                    scene.environment.exposure = 1.0;
+                    let sun_id = scene.alloc_light_id();
+                    let elev = 19.0f32.to_radians();
+                    let azim = 32.0f32.to_radians();
+                    let to_sun = Vec3::new(elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize();
+                    scene.lights.insert(
+                        sun_id,
+                        Light::directional(sun_id, "GoldenHourSun", -to_sun, [1.0, 0.84, 0.62], 8.5),
+                    );
+                    created += 1;
+                }
+                "rembrandt" => {
+                    scene.environment.sky_model = SkyModel::BlackStudio;
+                    scene.environment.tone_mapper = ToneMapper::AgxPunchy;
+                    scene.environment.exposure = 1.1;
+                    let k_id = scene.alloc_light_id();
+                    scene.lights.insert(
+                        k_id,
+                        Light::disk_area(k_id, "RembrandtKey", tgt + Vec3::new(-2.2, 2.4, 2.0) * s, tgt, 1.3 * s, [1.0, 0.92, 0.80], 18.0, false),
+                    );
+                    let r_id = scene.alloc_light_id();
+                    scene.lights.insert(
+                        r_id,
+                        Light::rect_area(r_id, "CoolBackRim", tgt + Vec3::new(2.0, 1.8, -2.2) * s, tgt, [0.8 * s, 2.0 * s], [0.65, 0.82, 1.0], 14.0, false),
+                    );
+                    created += 2;
+                }
+                _ => {
+                    // neon_noir
+                    scene.environment.sky_model = SkyModel::NightCityGlow;
+                    scene.environment.fog_density = 0.026;
+                    scene.environment.bloom_intensity = 0.14;
+                    scene.environment.tone_mapper = ToneMapper::AgxPunchy;
+                    let l1 = scene.alloc_light_id();
+                    scene.lights.insert(
+                        l1,
+                        Light::rect_area(l1, "CyanNeonKey", tgt + Vec3::new(-3.0, 2.4, 1.5) * s, tgt, [1.8 * s, 0.7 * s], [0.1, 0.92, 1.0], 20.0, true),
+                    );
+                    let l2 = scene.alloc_light_id();
+                    scene.lights.insert(
+                        l2,
+                        Light::rect_area(l2, "MagentaNeonRim", tgt + Vec3::new(3.0, 2.2, -1.2) * s, tgt, [1.6 * s, 0.8 * s], [1.0, 0.14, 0.58], 22.0, true),
+                    );
+                    created += 2;
+                }
+            }
+            Ok(CommandResult {
+                summary: format!("Applied '{preset}' cinema lighting rig ({created} physical lights)"),
                 ..Default::default()
             })
         }

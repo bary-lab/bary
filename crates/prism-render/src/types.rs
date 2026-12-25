@@ -284,7 +284,7 @@ pub fn build_gpu_lights(scene: &Scene) -> Vec<GpuLight> {
     for l in scene.lights.values().take(64) {
         let kind = match l.kind {
             LightKind::Directional => 0.0,
-            LightKind::Point => 1.0,
+            LightKind::Point | LightKind::RectArea | LightKind::DiskArea => 1.0,
             LightKind::Spot => 2.0,
         };
         out.push(GpuLight {

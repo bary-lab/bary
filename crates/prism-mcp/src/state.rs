@@ -1,7 +1,7 @@
 use prism_command::CommandEngine;
 use prism_render::{
-    GpuContext, GpuPathTracer, OffscreenRenderRequest, PathTraceConfig, PrismRenderer,
-    RenderFrameOutput,
+    CinemaAovOutput, GpuContext, GpuPathTracer, OffscreenRenderRequest, PathTraceConfig,
+    PrismRenderer, RenderFrameOutput,
 };
 use prism_scene::Scene;
 use std::sync::{Arc, Mutex};
@@ -20,9 +20,17 @@ pub trait ViewportBackend: Send + Sync {
         scene: &Scene,
         config: &PathTraceConfig,
     ) -> Result<RenderFrameOutput, String>;
+
+    fn render_pathtrace_aovs(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<CinemaAovOutput, String>;
+
+    fn reset_temporal_history(&self) {}
 }
 
-/// Real `wgpu` GPU offscreen rasterizer + WGSL Compute Path Tracer backend.
+/// Real `wgpu` GPU offscreen rasterizer + WGSL Compute Cinema Path Tracer backend.
 pub struct GpuViewportBackend {
     renderer: Mutex<PrismRenderer>,
     pathtracer: Mutex<GpuPathTracer>,
@@ -64,6 +72,23 @@ impl ViewportBackend for GpuViewportBackend {
         let mut guard = self.pathtracer.lock().map_err(|e| e.to_string())?;
         guard.render_offline(scene, config).map_err(|e| e.to_string())
     }
+
+    fn render_pathtrace_aovs(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<CinemaAovOutput, String> {
+        let mut guard = self.pathtracer.lock().map_err(|e| e.to_string())?;
+        guard
+            .render_offline_aovs(scene, config)
+            .map_err(|e| e.to_string())
+    }
+
+    fn reset_temporal_history(&self) {
+        if let Ok(mut guard) = self.pathtracer.lock() {
+            guard.reset_temporal_history();
+        }
+    }
 }
 
 /// Null backend used strictly in lightweight unit tests when no GPU render is needed.
@@ -104,6 +129,26 @@ impl ViewportBackend for NullViewportBackend {
                 ..Default::default()
             },
         )
+    }
+
+    fn render_pathtrace_aovs(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<CinemaAovOutput, String> {
+        let beauty = self.render_pathtrace(scene, config)?;
+        let n = beauty.rgba.len();
+        Ok(CinemaAovOutput {
+            albedo_rgba: vec![128u8; n],
+            normal_rgba: vec![128u8; n],
+            depth_rgba: vec![128u8; n],
+            motion_rgba: vec![128u8; n],
+            entity_id_rgba: vec![128u8; n],
+            mean_luminance: beauty.mean_luminance(),
+            clipped_highlight_ratio: 0.0,
+            crushed_shadow_ratio: 0.0,
+            beauty,
+        })
     }
 }
 

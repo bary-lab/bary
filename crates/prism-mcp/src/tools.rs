@@ -3,12 +3,12 @@ use crate::protocol::{ToolCallOutput, ToolDefinition};
 use crate::state::SharedEngine;
 use base64::Engine as _;
 use prism_command::{Command, CommandSource};
-use prism_geo::{BooleanOp, GeoNodeGraph, PrimitiveSpec, RigidBodyState, SculptStroke};
+use prism_geo::{BooleanOp, CinemaAssetSpec, GeoNodeGraph, PrimitiveSpec, RigidBodyState, SculptStroke};
 use prism_math::{Ray, Vec3};
 use prism_render::{OffscreenRenderRequest, PathTraceConfig, ShadingMode};
 use prism_scene::{
-    Camera, CameraId, EntityId, InterpolationMode, LightId, LightKind, MaterialId, ShaderNodeGraph,
-    SpatialRelation, TrackTarget,
+    Camera, CameraId, EntityId, InterpolationMode, LightId, LightKind, MaterialId,
+    ProceduralSurface, ShaderNodeGraph, SkyModel, SpatialRelation, ToneMapper, TrackTarget,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -818,6 +818,149 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "height": { "type": "integer", "default": 540 },
                     "pathtrace": { "type": "boolean", "default": false },
                     "samples": { "type": "integer", "default": 24 }
+                }
+            }),
+        },
+        // ---- Prism3D v2.0 Cinema Engine AI Director Tools ----
+        ToolDefinition {
+            name: "cinema_create_asset",
+            description: "Create a high-precision micro-beveled cinema 3D asset (studio_cyclorama, beveled_box, fluted_backdrop, perfume_flacon_glass/liquid/collar/cap, arch_window_wall/mullions, sculpted_vase, jade_bowl, draped_curtain, cyber_facade).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name", "asset"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "asset": { "type": "object", "description": "Tagged CinemaAssetSpec, e.g. {\"asset\":\"beveled_box\",\"size\":[1.4,0.4,1.4],\"bevel\":0.03}" },
+                    "translation": { "type": "array", "items": { "type": "number" } },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "scale": { "type": "array", "items": { "type": "number" } },
+                    "material_id": { "type": "integer" },
+                    "parent": { "type": "integer" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "cinema_create_material",
+            description: "Create a Principled BSDF v2 Cinema Material with presets (crystal_glass, amber_perfume, rose_perfume, brushed_gold, brushed_titanium, obsidian, carrara_marble, nero_marble, travertine, oak_wood, walnut_wood, plaster, jade_sss, terracotta_sss, velvet, linen_fabric, wet_asphalt, wet_concrete, dark_bronze) and GPU 3D micro-surface, SSS, Beer-Lambert absorption, and glass dispersion overrides.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "preset": { "type": "string" },
+                    "base_color": { "type": "array", "items": { "type": "number" } },
+                    "metallic": { "type": "number" },
+                    "roughness": { "type": "number" },
+                    "ior": { "type": "number" },
+                    "transmission": { "type": "number" },
+                    "clearcoat": { "type": "number" },
+                    "subsurface": { "type": "number" },
+                    "subsurface_color": { "type": "array", "items": { "type": "number" } },
+                    "anisotropy": { "type": "number" },
+                    "sheen": { "type": "number" },
+                    "absorption_color": { "type": "array", "items": { "type": "number" } },
+                    "absorption_distance": { "type": "number" },
+                    "dispersion": { "type": "number" },
+                    "procedural_surface": { "type": "object" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "cinema_add_area_light",
+            description: "Add an oriented physical RectArea softbox / neon sign or DiskArea beauty dish light aimed cleanly at target, with physical beam spread and optional camera/reflection visibility.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name", "position", "target"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "is_disk": { "type": "boolean", "default": false },
+                    "position": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": "array", "items": { "type": "number" } },
+                    "size": { "type": "array", "items": { "type": "number" }, "default": [2.0, 2.0] },
+                    "color": { "type": "array", "items": { "type": "number" }, "default": [1.0, 1.0, 1.0] },
+                    "intensity": { "type": "number", "default": 10.0 },
+                    "spread_deg": { "type": "number", "default": 150.0 },
+                    "visible_to_camera": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "cinema_set_environment",
+            description: "Configure Nishita physical sky, HDRI (.hdr), heterogeneous volumetric God-Ray fog, Blender AgX Punchy/Base/ACES color management, physical lens bloom, vignette, chromatic aberration, bokeh blades, and 180-degree shutter motion blur.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sky_model": { "type": "string", "enum": ["studio_gradient", "nishita_physical", "studio_softbox_dome", "night_city_glow", "black_studio"] },
+                    "sun_elevation_deg": { "type": "number" },
+                    "sun_azimuth_deg": { "type": "number" },
+                    "turbidity": { "type": "number" },
+                    "ozone": { "type": "number" },
+                    "hdri_path": { "type": "string" },
+                    "fog_density": { "type": "number" },
+                    "fog_height_falloff": { "type": "number" },
+                    "fog_anisotropy": { "type": "number" },
+                    "fog_albedo": { "type": "array", "items": { "type": "number" } },
+                    "tone_mapper": { "type": "string", "enum": ["agx_punchy", "agx_base", "aces_filmic", "neutral"] },
+                    "exposure": { "type": "number" },
+                    "ambient_intensity": { "type": "number" },
+                    "bloom_intensity": { "type": "number" },
+                    "bloom_threshold": { "type": "number" },
+                    "vignette": { "type": "number" },
+                    "chromatic_aberration": { "type": "number" },
+                    "film_grain": { "type": "number" },
+                    "bokeh_blades": { "type": "integer" },
+                    "shutter_angle": { "type": "number" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "cinema_apply_lighting_rig",
+            description: "Apply a one-click cinematography lighting preset (luxury_studio, golden_hour, rembrandt, neon_noir) aimed at target.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["preset"],
+                "properties": {
+                    "preset": { "type": "string", "enum": ["luxury_studio", "golden_hour", "rembrandt", "neon_noir"] },
+                    "target": { "type": "array", "items": { "type": "number" }, "default": [0.0, 0.5, 0.0] },
+                    "scale": { "type": "number", "default": 1.0 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "cinema_render_aov",
+            description: "Render Cinema GPU PathTraced Beauty + full pixel-aligned AOV channels (albedo, normal, depth, motion_flow, entity_id) into output_dir, returning Beauty PNG inline plus exposure/highlight/shadow AI visual diagnostics.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["output_dir"],
+                "properties": {
+                    "output_dir": { "type": "string" },
+                    "width": { "type": "integer", "default": 1280 },
+                    "height": { "type": "integer", "default": 720 },
+                    "samples": { "type": "integer", "default": 64 },
+                    "max_bounces": { "type": "integer", "default": 6 },
+                    "aperture": { "type": "number", "default": 0.0 },
+                    "focus_distance": { "type": "number", "default": 4.0 },
+                    "include_image": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "cinema_render_sequence",
+            description: "Render a cinema GPU path-traced video sequence with TLAS zero-rebuild, power-weighted RIS multi-light sampling, SVGF cross-frame temporal denoising, and 3D motion blur.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["output_dir"],
+                "properties": {
+                    "output_dir": { "type": "string" },
+                    "frames": { "type": "integer", "default": 60 },
+                    "width": { "type": "integer", "default": 1280 },
+                    "height": { "type": "integer", "default": 720 },
+                    "samples": { "type": "integer", "default": 24 },
+                    "max_bounces": { "type": "integer", "default": 5 },
+                    "aperture": { "type": "number", "default": 0.0 },
+                    "focus_distance": { "type": "number", "default": 5.0 },
+                    "temporal_reuse": { "type": "boolean", "default": true }
                 }
             }),
         },
@@ -1668,8 +1811,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 denoise,
                 aperture,
                 focus_distance,
-                sun_angular_deg: 2.2,
+                sun_angular_deg: 0.65,
                 camera_override,
+                temporal_reuse: false,
+                frame_index: 0,
             };
             let frame = shared.viewport.render_pathtrace(&scene_snapshot, &cfg)?;
             let png_bytes = frame.to_png_bytes()?;
@@ -2004,6 +2149,250 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 "avg_ms_per_frame": total_ms / frames as f64,
             })))
         }
+        "cinema_create_asset" => {
+            let asset: CinemaAssetSpec = serde_json::from_value(
+                args.get("asset")
+                    .cloned()
+                    .ok_or_else(|| "missing 'asset'".to_string())?,
+            )
+            .map_err(|e| format!("invalid cinema asset: {e}"))?;
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::CreateCinemaAsset {
+                    name: req_str(&args, "name")?.to_string(),
+                    asset,
+                    translation: opt_vec3(&args, "translation").unwrap_or([0.0; 3]),
+                    rotation_deg: opt_vec3(&args, "rotation_deg").unwrap_or([0.0; 3]),
+                    scale: opt_vec3(&args, "scale").unwrap_or([1.0; 3]),
+                    material_id: args.get("material_id").and_then(|v| v.as_u64()).map(MaterialId),
+                    parent: args.get("parent").and_then(|v| v.as_u64()).map(EntityId),
+                    tags: opt_string_vec(&args, "tags").unwrap_or_default(),
+                },
+            )?))
+        }
+        "cinema_create_material" => {
+            let procedural_surface: Option<ProceduralSurface> = args
+                .get("procedural_surface")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid procedural_surface: {e}"))?;
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::CreateCinemaMaterial {
+                    name: req_str(&args, "name")?.to_string(),
+                    preset: args.get("preset").and_then(|v| v.as_str()).map(String::from),
+                    base_color: opt_vec4(&args, "base_color"),
+                    metallic: opt_f32(&args, "metallic"),
+                    roughness: opt_f32(&args, "roughness"),
+                    emissive: opt_vec3(&args, "emissive"),
+                    emissive_strength: opt_f32(&args, "emissive_strength"),
+                    ior: opt_f32(&args, "ior"),
+                    transmission: opt_f32(&args, "transmission"),
+                    clearcoat: opt_f32(&args, "clearcoat"),
+                    clearcoat_roughness: opt_f32(&args, "clearcoat_roughness"),
+                    subsurface: opt_f32(&args, "subsurface"),
+                    subsurface_color: opt_vec3(&args, "subsurface_color"),
+                    subsurface_radius: opt_vec3(&args, "subsurface_radius"),
+                    anisotropy: opt_f32(&args, "anisotropy"),
+                    sheen: opt_f32(&args, "sheen"),
+                    sheen_tint: opt_vec3(&args, "sheen_tint"),
+                    absorption_color: opt_vec3(&args, "absorption_color"),
+                    absorption_distance: opt_f32(&args, "absorption_distance"),
+                    dispersion: opt_f32(&args, "dispersion"),
+                    procedural_surface,
+                },
+            )?))
+        }
+        "cinema_add_area_light" => {
+            let position = opt_vec3(&args, "position").ok_or_else(|| "missing 'position'".to_string())?;
+            let target = opt_vec3(&args, "target").ok_or_else(|| "missing 'target'".to_string())?;
+            let size = args
+                .get("size")
+                .and_then(|v| v.as_array())
+                .and_then(|a| {
+                    if a.len() >= 2 {
+                        Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or([2.0, 2.0]);
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::CreateAreaLight {
+                    name: req_str(&args, "name")?.to_string(),
+                    is_disk: args.get("is_disk").and_then(|v| v.as_bool()).unwrap_or(false),
+                    position,
+                    target,
+                    size,
+                    color: opt_vec3(&args, "color").unwrap_or([1.0, 1.0, 1.0]),
+                    intensity: opt_f32(&args, "intensity").unwrap_or(10.0),
+                    spread_deg: opt_f32(&args, "spread_deg").unwrap_or(150.0),
+                    visible_to_camera: args
+                        .get("visible_to_camera")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                },
+            )?))
+        }
+        "cinema_set_environment" => {
+            let sky_model: Option<SkyModel> = args
+                .get("sky_model")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid sky_model: {e}"))?;
+            let tone_mapper: Option<ToneMapper> = args
+                .get("tone_mapper")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid tone_mapper: {e}"))?;
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::SetCinemaEnvironment {
+                    sky_model,
+                    sun_elevation_deg: opt_f32(&args, "sun_elevation_deg"),
+                    sun_azimuth_deg: opt_f32(&args, "sun_azimuth_deg"),
+                    turbidity: opt_f32(&args, "turbidity"),
+                    ozone: opt_f32(&args, "ozone"),
+                    hdri_path: args.get("hdri_path").and_then(|v| v.as_str()).map(String::from),
+                    fog_density: opt_f32(&args, "fog_density"),
+                    fog_height_falloff: opt_f32(&args, "fog_height_falloff"),
+                    fog_anisotropy: opt_f32(&args, "fog_anisotropy"),
+                    fog_albedo: opt_vec3(&args, "fog_albedo"),
+                    tone_mapper,
+                    exposure: opt_f32(&args, "exposure"),
+                    ambient_intensity: opt_f32(&args, "ambient_intensity"),
+                    bloom_intensity: opt_f32(&args, "bloom_intensity"),
+                    bloom_threshold: opt_f32(&args, "bloom_threshold"),
+                    vignette: opt_f32(&args, "vignette"),
+                    chromatic_aberration: opt_f32(&args, "chromatic_aberration"),
+                    film_grain: opt_f32(&args, "film_grain"),
+                    bokeh_blades: args.get("bokeh_blades").and_then(|v| v.as_u64()).map(|u| u as u32),
+                    shutter_angle: opt_f32(&args, "shutter_angle"),
+                },
+            )?))
+        }
+        "cinema_apply_lighting_rig" => {
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::ApplyLightingRig {
+                    preset: req_str(&args, "preset")?.to_string(),
+                    target: opt_vec3(&args, "target").unwrap_or([0.0, 0.5, 0.0]),
+                    scale: opt_f32(&args, "scale").unwrap_or(1.0),
+                },
+            )?))
+        }
+        "cinema_render_aov" => {
+            let out_dir = PathBuf::from(req_str(&args, "output_dir")?);
+            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32;
+            let samples = args.get("samples").and_then(|v| v.as_u64()).unwrap_or(64) as u32;
+            let max_bounces = args.get("max_bounces").and_then(|v| v.as_u64()).unwrap_or(6) as u32;
+            let aperture = opt_f32(&args, "aperture").unwrap_or(0.0);
+            let focus_distance = opt_f32(&args, "focus_distance").unwrap_or(4.0);
+            let include_image = args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(true);
+
+            let scene_snapshot = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.scene().clone()
+            };
+            let aovs = shared.viewport.render_pathtrace_aovs(
+                &scene_snapshot,
+                &PathTraceConfig {
+                    width,
+                    height,
+                    samples,
+                    max_bounces,
+                    denoise: true,
+                    aperture,
+                    focus_distance,
+                    ..Default::default()
+                },
+            )?;
+            let beauty_png = aovs.beauty.to_png_bytes()?;
+            std::fs::write(out_dir.join("beauty.png"), &beauty_png).map_err(|e| e.to_string())?;
+            save_rgba_png(&out_dir.join("albedo.png"), width, height, &aovs.albedo_rgba)?;
+            save_rgba_png(&out_dir.join("normal.png"), width, height, &aovs.normal_rgba)?;
+            save_rgba_png(&out_dir.join("depth.png"), width, height, &aovs.depth_rgba)?;
+            save_rgba_png(&out_dir.join("motion.png"), width, height, &aovs.motion_rgba)?;
+            save_rgba_png(&out_dir.join("entity_id.png"), width, height, &aovs.entity_id_rgba)?;
+
+            let meta = json!({
+                "output_dir": out_dir.display().to_string(),
+                "width": width,
+                "height": height,
+                "samples": samples,
+                "render_ms": aovs.beauty.render_ms,
+                "triangles": aovs.beauty.triangles,
+                "aovs": ["beauty.png", "albedo.png", "normal.png", "depth.png", "motion.png", "entity_id.png"],
+                "diagnostics": {
+                    "mean_luminance": aovs.mean_luminance,
+                    "clipped_highlight_ratio": aovs.clipped_highlight_ratio,
+                    "crushed_shadow_ratio": aovs.crushed_shadow_ratio,
+                }
+            });
+            if include_image {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&beauty_png);
+                Ok(ToolCallOutput::text_and_image(meta, b64))
+            } else {
+                Ok(ToolCallOutput::text(meta))
+            }
+        }
+        "cinema_render_sequence" => {
+            let out_dir = PathBuf::from(req_str(&args, "output_dir")?);
+            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let frames = args.get("frames").and_then(|v| v.as_u64()).unwrap_or(60).clamp(1, 600) as u32;
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32;
+            let samples = args.get("samples").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+            let max_bounces = args.get("max_bounces").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
+            let aperture = opt_f32(&args, "aperture").unwrap_or(0.0);
+            let focus_distance = opt_f32(&args, "focus_distance").unwrap_or(5.0);
+            let temporal_reuse = args.get("temporal_reuse").and_then(|v| v.as_bool()).unwrap_or(true);
+
+            let mut scene_copy = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.scene().clone()
+            };
+            shared.viewport.reset_temporal_history();
+            let dur = scene_copy.animation.duration.max(0.1);
+            let mut total_ms = 0.0;
+            for f in 0..frames {
+                let t = if frames > 1 { (f as f32 / (frames - 1) as f32) * dur } else { 0.0 };
+                scene_copy.evaluate_animation(t);
+                let frame = shared.viewport.render_pathtrace(
+                    &scene_copy,
+                    &PathTraceConfig {
+                        width,
+                        height,
+                        samples,
+                        max_bounces,
+                        denoise: true,
+                        aperture,
+                        focus_distance,
+                        temporal_reuse,
+                        frame_index: f,
+                        ..Default::default()
+                    },
+                )?;
+                total_ms += frame.render_ms;
+                frame.save_png(out_dir.join(format!("frame_{f:04}.png")))?;
+            }
+            Ok(ToolCallOutput::text(json!({
+                "output_dir": out_dir.display().to_string(),
+                "frames_rendered": frames,
+                "width": width,
+                "height": height,
+                "samples": samples,
+                "temporal_reuse": temporal_reuse,
+                "total_ms": total_ms,
+                "avg_ms_per_frame": total_ms / frames as f64,
+            })))
+        }
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -2083,4 +2472,16 @@ fn opt_usize_vec(args: &Value, key: &str) -> Option<Vec<usize>> {
             .filter_map(|v| v.as_u64().map(|x| x as usize))
             .collect(),
     )
+}
+
+fn save_rgba_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    prism_render::RenderFrameOutput {
+        width,
+        height,
+        rgba: rgba.to_vec(),
+        render_ms: 0.0,
+        draw_calls: 0,
+        triangles: 0,
+    }
+    .save_png(path)
 }

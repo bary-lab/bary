@@ -66,6 +66,7 @@ pub fn import_gltf(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoEr
             metallic_roughness_texture: mr_texture,
             emissive_texture: None,
             shader_graph: None,
+            ..PbrMaterial::default_clay(MaterialId(0), "")
         };
         let mid = scene.add_material(pbr_mat);
         if let Some(idx) = mat.index() {

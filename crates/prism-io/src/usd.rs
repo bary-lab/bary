@@ -193,6 +193,8 @@ pub fn export_usda(scene: &Scene, path: &Path) -> Result<(), IoError> {
         let usd_type = match light.kind {
             LightKind::Directional => "DistantLight",
             LightKind::Point | LightKind::Spot => "SphereLight",
+            LightKind::RectArea => "RectLight",
+            LightKind::DiskArea => "DiskLight",
         };
         let _ = writeln!(out, "    def {usd_type} \"{lname}\"");
         let _ = writeln!(out, "    {{");

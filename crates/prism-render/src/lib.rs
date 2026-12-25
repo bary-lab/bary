@@ -7,7 +7,7 @@ pub mod renderer;
 pub mod types;
 
 pub use gizmo::{build_aabb_wireframe, build_gizmo_lines, build_mesh_wireframe_lines, pick_gizmo_axis};
-pub use pathtracer::{GpuPathTracer, PathTraceConfig};
+pub use pathtracer::{CinemaAovOutput, GpuPathTracer, PathTraceConfig};
 pub use renderer::{
     DEPTH_FORMAT, GpuContext, MSAA_SAMPLES, PrismRenderer, RenderError, VIEWPORT_FORMAT,
     ViewportDrawOptions, ViewportTarget,

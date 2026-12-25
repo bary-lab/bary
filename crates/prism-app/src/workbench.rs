@@ -915,8 +915,13 @@ impl<'a> PrismTabViewer<'a> {
                         }
                     }
                     let selected = self.state.selected_entity == Some(eid);
+                    let short_name = if name.chars().count() > 15 {
+                        format!("{}..", name.chars().take(13).collect::<String>())
+                    } else {
+                        name.clone()
+                    };
                     if ui
-                        .selectable_label(selected, format!("{name} #{eid}"))
+                        .selectable_label(selected, format!("{short_name} #{eid}"))
                         .clicked()
                     {
                         self.state.selected_entity = Some(eid);
