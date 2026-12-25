@@ -5,12 +5,14 @@ pub mod ids;
 pub mod light;
 pub mod material;
 pub mod scene;
+pub mod shader_nodes;
 
 pub use camera::Camera;
 pub use ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
 pub use light::{EnvironmentSettings, Light, LightKind};
 pub use material::{PbrMaterial, TextureData};
 pub use scene::{Entity, MeshAsset, OverlapReport, Scene, SceneError, SceneRaycastHit, SpatialRelation};
+pub use shader_nodes::{BakedPbrMaps, ShaderNodeGraph, ShaderPattern};
 
 #[cfg(test)]
 mod tests {

@@ -4,8 +4,10 @@ use base64::Engine as _;
 use prism_command::{Command, CommandSource};
 use prism_geo::{BooleanOp, GeoNodeGraph, PrimitiveSpec, SculptStroke};
 use prism_math::{Ray, Vec3};
-use prism_render::{OffscreenRenderRequest, ShadingMode};
-use prism_scene::{Camera, CameraId, EntityId, LightId, LightKind, MaterialId, SpatialRelation};
+use prism_render::{OffscreenRenderRequest, PathTraceConfig, ShadingMode};
+use prism_scene::{
+    Camera, CameraId, EntityId, LightId, LightKind, MaterialId, ShaderNodeGraph, SpatialRelation,
+};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -443,7 +445,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "io_import",
-            description: "Import a 3D asset (.glb, .gltf, .obj) into the scene (undoable).",
+            description: "Import a 3D asset (.glb, .gltf, .obj, .usda OpenUSD) into the scene (undoable).",
             input_schema: json!({
                 "type": "object",
                 "required": ["path"],
@@ -452,7 +454,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "io_export",
-            description: "Export the visible scene to glTF 2.0 binary (.glb) or Wavefront (.obj).",
+            description: "Export the visible scene to glTF 2.0 binary (.glb), Wavefront (.obj), or Pixar OpenUSD (.usda).",
             input_schema: json!({
                 "type": "object",
                 "required": ["path"],
@@ -603,6 +605,52 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "required": ["entity_id"],
                 "properties": { "entity_id": { "type": "integer" } }
+            }),
+        },
+        // ---------- Phase 3: GPU Compute Path Tracer & Procedural PBR Shader Nodes ----------
+        ToolDefinition {
+            name: "pathtrace_render",
+            description: "Render the scene using Prism3D's Cycles-class native GPU Compute Path Tracer with GGX reflections, glass refraction, global illumination, soft shadows, Depth-of-Field, and À-Trous edge-avoiding wavelet denoising. Returns telemetry + native MCP PNG image.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "default": 800 },
+                    "height": { "type": "integer", "default": 600 },
+                    "samples": { "type": "integer", "default": 48 },
+                    "max_bounces": { "type": "integer", "default": 5 },
+                    "denoise": { "type": "boolean", "default": true },
+                    "aperture": { "type": "number", "default": 0.0 },
+                    "focus_distance": { "type": "number", "default": 6.0 },
+                    "camera_position": { "type": "array", "items": { "type": "number" } },
+                    "camera_target": { "type": "array", "items": { "type": "number" } },
+                    "save_path": { "type": "string" },
+                    "include_image": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "shader_graph_preset",
+            description: "Bake and bind a procedural PBR Shader Node Graph preset (marble, wood, checker, cyber_grid, brushed_metal) generating Albedo, Normal, and Metallic-Roughness maps on a material.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["material_id", "preset"],
+                "properties": {
+                    "material_id": { "type": "integer" },
+                    "preset": { "type": "string", "enum": ["marble", "wood", "checker", "cyber_grid", "brushed_metal"] },
+                    "resolution": { "type": "integer", "default": 256 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "shader_graph_set",
+            description: "Bake and bind a custom JSON ShaderNodeGraph onto an existing material.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["material_id", "graph"],
+                "properties": {
+                    "material_id": { "type": "integer" },
+                    "graph": { "type": "object" }
+                }
             }),
         },
     ]
@@ -1391,6 +1439,136 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 "entity_id": eid,
                 "geo_node_graph": ent.geo_node_graph,
             })))
+        }
+        "pathtrace_render" => {
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(800)
+                .clamp(64, 4096) as u32;
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(600)
+                .clamp(64, 4096) as u32;
+            let samples = args
+                .get("samples")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(48)
+                .clamp(1, 1024) as u32;
+            let max_bounces = args
+                .get("max_bounces")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .clamp(1, 10) as u32;
+            let denoise = args
+                .get("denoise")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let aperture = opt_f32(&args, "aperture").unwrap_or(0.0).max(0.0);
+            let focus_distance = opt_f32(&args, "focus_distance").unwrap_or(6.0).max(0.2);
+            let include_image = args
+                .get("include_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let save_path = args.get("save_path").and_then(|v| v.as_str()).map(PathBuf::from);
+
+            let scene_snapshot = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.scene().clone()
+            };
+            let camera_override = if opt_vec3(&args, "camera_position").is_some()
+                || opt_vec3(&args, "camera_target").is_some()
+            {
+                let mut cam = scene_snapshot.active_camera().clone();
+                if let Some(p) = opt_vec3(&args, "camera_position") {
+                    cam.position = Vec3::from_array(p);
+                }
+                if let Some(t) = opt_vec3(&args, "camera_target") {
+                    cam.target = Vec3::from_array(t);
+                }
+                Some(cam)
+            } else {
+                None
+            };
+
+            let cfg = PathTraceConfig {
+                width,
+                height,
+                samples,
+                max_bounces,
+                denoise,
+                aperture,
+                focus_distance,
+                sun_angular_deg: 2.2,
+                camera_override,
+            };
+            let frame = shared.viewport.render_pathtrace(&scene_snapshot, &cfg)?;
+            let png_bytes = frame.to_png_bytes()?;
+            if let Some(ref path) = save_path {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
+            }
+            let meta = json!({
+                "renderer": "gpu_compute_pathtracer",
+                "width": frame.width,
+                "height": frame.height,
+                "samples": samples,
+                "max_bounces": max_bounces,
+                "denoise": denoise,
+                "render_ms": frame.render_ms,
+                "triangles": frame.triangles,
+                "mean_luminance": frame.mean_luminance(),
+                "png_bytes": png_bytes.len(),
+                "saved_path": save_path.map(|p| p.display().to_string()),
+            });
+            if include_image {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                Ok(ToolCallOutput::text_and_image(meta, b64))
+            } else {
+                Ok(ToolCallOutput::text(meta))
+            }
+        }
+        "shader_graph_preset" => {
+            let mid = MaterialId(req_u64(&args, "material_id")?);
+            let preset = req_str(&args, "preset")?;
+            let res = args.get("resolution").and_then(|v| v.as_u64()).unwrap_or(256) as u32;
+            let mut graph = match preset {
+                "marble" => ShaderNodeGraph::preset_marble(),
+                "wood" => ShaderNodeGraph::preset_wood(),
+                "checker" => ShaderNodeGraph::preset_checker(),
+                "cyber_grid" => ShaderNodeGraph::preset_cyber_grid(),
+                "brushed_metal" => ShaderNodeGraph::preset_brushed_metal(),
+                other => return Err(format!("unknown shader preset '{other}'")),
+            };
+            graph.resolution = res.clamp(32, 1024);
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::SetShaderNodeGraph {
+                    material_id: mid,
+                    graph,
+                },
+            )?))
+        }
+        "shader_graph_set" => {
+            let mid = MaterialId(req_u64(&args, "material_id")?);
+            let graph: ShaderNodeGraph = serde_json::from_value(
+                args.get("graph")
+                    .cloned()
+                    .ok_or_else(|| "missing 'graph'".to_string())?,
+            )
+            .map_err(|e| format!("invalid shader graph: {e}"))?;
+            Ok(ToolCallOutput::text(exec_one(
+                shared,
+                Command::SetShaderNodeGraph {
+                    material_id: mid,
+                    graph,
+                },
+            )?))
         }
         other => Err(format!("unknown tool '{other}'")),
     }

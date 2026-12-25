@@ -1,34 +1,45 @@
 use prism_command::CommandEngine;
-use prism_render::{GpuContext, OffscreenRenderRequest, PrismRenderer, RenderFrameOutput};
+use prism_render::{
+    GpuContext, GpuPathTracer, OffscreenRenderRequest, PathTraceConfig, PrismRenderer,
+    RenderFrameOutput,
+};
 use prism_scene::Scene;
 use std::sync::{Arc, Mutex};
 
-/// Abstraction over GPU offscreen rendering so `prism-mcp` can run both headlessly
-/// and embedded inside the live `prism-app` desktop workbench sharing the Metal GPU device.
+/// Abstraction over GPU offscreen rendering & compute path tracing so `prism-mcp`
+/// can run both headlessly and embedded inside the live `prism-app` desktop workbench.
 pub trait ViewportBackend: Send + Sync {
     fn render_offscreen(
         &self,
         scene: &Scene,
         request: &OffscreenRenderRequest,
     ) -> Result<RenderFrameOutput, String>;
+
+    fn render_pathtrace(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<RenderFrameOutput, String>;
 }
 
-/// Real `wgpu` GPU offscreen backend (runs on Metal/Vulkan/DX12, shared with desktop app or headless).
+/// Real `wgpu` GPU offscreen rasterizer + WGSL Compute Path Tracer backend.
 pub struct GpuViewportBackend {
     renderer: Mutex<PrismRenderer>,
+    pathtracer: Mutex<GpuPathTracer>,
 }
 
 impl GpuViewportBackend {
     pub fn new_headless() -> Result<Self, String> {
         let ctx = GpuContext::new_headless().map_err(|e| e.to_string())?;
-        Ok(Self {
-            renderer: Mutex::new(PrismRenderer::new(ctx)),
-        })
+        Ok(Self::from_context(ctx))
     }
 
     pub fn from_context(ctx: GpuContext) -> Self {
+        let pathtracer = GpuPathTracer::new(ctx.clone());
+        let renderer = PrismRenderer::new(ctx);
         Self {
-            renderer: Mutex::new(PrismRenderer::new(ctx)),
+            renderer: Mutex::new(renderer),
+            pathtracer: Mutex::new(pathtracer),
         }
     }
 }
@@ -43,6 +54,15 @@ impl ViewportBackend for GpuViewportBackend {
         guard
             .render_offscreen(scene, request)
             .map_err(|e| e.to_string())
+    }
+
+    fn render_pathtrace(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<RenderFrameOutput, String> {
+        let mut guard = self.pathtracer.lock().map_err(|e| e.to_string())?;
+        guard.render_offline(scene, config).map_err(|e| e.to_string())
     }
 }
 
@@ -69,6 +89,21 @@ impl ViewportBackend for NullViewportBackend {
             draw_calls: 0,
             triangles: 0,
         })
+    }
+
+    fn render_pathtrace(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<RenderFrameOutput, String> {
+        self.render_offscreen(
+            scene,
+            &OffscreenRenderRequest {
+                width: config.width,
+                height: config.height,
+                ..Default::default()
+            },
+        )
     }
 }
 

@@ -1,8 +1,9 @@
 //! Industrial 3D asset interoperability: glTF 2.0 (.glb/.gltf), Wavefront (.obj),
-//! and (Phase 3) OpenUSD (.usda).
+//! and Pixar OpenUSD ASCII (.usda).
 
 pub mod gltf_io;
 pub mod obj;
+pub mod usd;
 
 use prism_scene::{EntityId, Scene};
 use std::path::Path;
@@ -20,7 +21,7 @@ pub enum IoError {
     UnsupportedFormat(String),
 }
 
-/// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`).
+/// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`, `.usda`).
 pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<EntityId>, IoError> {
     let path = path.as_ref();
     let ext = path
@@ -31,11 +32,12 @@ pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<Ent
     match ext.as_str() {
         "glb" | "gltf" => gltf_io::import_gltf(scene, path),
         "obj" => obj::import_obj(scene, path),
+        "usda" | "usd" => usd::import_usda(scene, path),
         _ => Err(IoError::UnsupportedFormat(ext)),
     }
 }
 
-/// Auto-dispatch export based on file extension (`.glb`, `.obj`).
+/// Auto-dispatch export based on file extension (`.glb`, `.obj`, `.usda`).
 pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
     let path = path.as_ref();
     let ext = path
@@ -46,6 +48,7 @@ pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError
     match ext.as_str() {
         "glb" => gltf_io::export_glb(scene, path),
         "obj" => obj::export_obj(scene, path),
+        "usda" => usd::export_usda(scene, path),
         _ => Err(IoError::UnsupportedFormat(ext)),
     }
 }
@@ -55,7 +58,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glb_and_obj_roundtrip_preserve_scene_geometry() {
+    fn glb_obj_and_usda_roundtrip_preserve_scene_geometry() {
         let studio = Scene::new_studio_default();
         let orig_tris = studio.total_triangles();
 
@@ -76,5 +79,15 @@ mod tests {
         assert_eq!(ids_obj.len(), studio.entities.len());
         assert_eq!(imported_obj.total_triangles(), orig_tris);
         let _ = std::fs::remove_file(&obj_path);
+
+        // OpenUSD (.usda) round-trip
+        let usd_path = std::env::temp_dir().join("prism3d_test_roundtrip.usda");
+        export_asset(&studio, &usd_path).expect("export usda");
+        let mut imported_usd = Scene::new_empty("UsdImport");
+        let ids_usd = import_asset(&mut imported_usd, &usd_path).expect("import usda");
+        assert_eq!(ids_usd.len(), studio.entities.len());
+        assert_eq!(imported_usd.total_triangles(), orig_tris);
+        assert!(imported_usd.materials.len() >= studio.materials.len());
+        let _ = std::fs::remove_file(&usd_path);
     }
 }

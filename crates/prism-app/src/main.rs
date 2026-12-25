@@ -7,7 +7,9 @@ use app::{DesktopLaunchConfig, PrismDesktopApp};
 use clap::{Parser, Subcommand};
 use prism_command::CommandEngine;
 use prism_mcp::{GpuViewportBackend, McpDispatcher, SharedEngine, serve_http, serve_stdio};
-use prism_render::{GpuContext, OffscreenRenderRequest, PrismRenderer, ShadingMode};
+use prism_render::{
+    GpuContext, GpuPathTracer, OffscreenRenderRequest, PathTraceConfig, PrismRenderer, ShadingMode,
+};
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -86,6 +88,23 @@ enum Commands {
         /// Output 2x2 quad-view contact sheet (Perspective / Front / Right / Top)
         #[arg(long, default_value_t = false)]
         quad_view: bool,
+    },
+    /// Render with Prism3D's Cycles-class GPU Compute Path Tracer + À-Trous Denoiser
+    Pathtrace {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(short, long)]
+        output: String,
+        #[arg(long, default_value_t = 960)]
+        width: u32,
+        #[arg(long, default_value_t = 600)]
+        height: u32,
+        #[arg(long, default_value_t = 64)]
+        samples: u32,
+        #[arg(long, default_value_t = 5)]
+        bounces: u32,
+        #[arg(long, default_value_t = true)]
+        denoise: bool,
     },
 }
 
@@ -186,6 +205,48 @@ fn main() -> anyhow::Result<()> {
                 frame.width,
                 frame.height,
                 mode,
+                frame.render_ms,
+                frame.triangles,
+                frame.mean_luminance(),
+                output
+            );
+        }
+        Some(Commands::Pathtrace {
+            project,
+            output,
+            width,
+            height,
+            samples,
+            bounces,
+            denoise,
+        }) => {
+            let mut engine = CommandEngine::studio_default();
+            if let Some(ref p) = project {
+                engine.load_project(p, prism_command::CommandSource::System)?;
+            }
+            let ctx = GpuContext::new_headless()?;
+            let mut pt = GpuPathTracer::new(ctx);
+            let frame = pt.render_offline(
+                engine.scene(),
+                &PathTraceConfig {
+                    width,
+                    height,
+                    samples,
+                    max_bounces: bounces,
+                    denoise,
+                    ..Default::default()
+                },
+            )?;
+            frame
+                .save_png(&output)
+                .map_err(|e| anyhow::anyhow!("failed to save path-traced PNG: {e}"))?;
+            eprintln!(
+                "GPU PathTraced {}x{} @ {} SPP ({} bounces, denoise={}) in {:.2} ms ({} tris, lum={:.3}) -> {}",
+                frame.width,
+                frame.height,
+                samples,
+                bounces,
+                denoise,
                 frame.render_ms,
                 frame.triangles,
                 frame.mean_luminance(),

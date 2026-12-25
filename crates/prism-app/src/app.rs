@@ -2,7 +2,9 @@ use crate::theme::apply_prism_theme;
 use crate::workbench::WorkbenchState;
 use prism_command::CommandEngine;
 use prism_mcp::{GpuViewportBackend, McpDispatcher, SharedEngine, serve_http};
-use prism_render::{GpuContext, PrismRenderer, ViewportDrawOptions, ViewportTarget};
+use prism_render::{
+    GpuContext, GpuPathTracer, PrismRenderer, ShadingMode, ViewportDrawOptions, ViewportTarget,
+};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -32,7 +34,9 @@ struct GpuWindowState {
     surface_config: wgpu::SurfaceConfiguration,
     gpu_ctx: GpuContext,
     renderer: PrismRenderer,
+    pathtracer: GpuPathTracer,
     viewport_target: ViewportTarget,
+    pt_texture_id: Option<egui::TextureId>,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -143,28 +147,65 @@ impl PrismDesktopApp {
             self.workbench.viewport_texture_id = Some(tex_id);
         }
 
-        // 1. Render 3D scene on Metal GPU into `gpu.viewport_target`
+        // 1. Render 3D scene on Metal GPU (Realtime PBR Rasterizer OR Progressive Compute Path Tracer!)
         let scene_snapshot = self.engine.lock().ok().map(|e| e.scene().clone());
         if let Some(scene) = scene_snapshot {
-            let opts = ViewportDrawOptions {
-                shading: self.workbench.shading,
-                show_grid: self.workbench.show_grid,
-                show_wireframe_overlay: self.workbench.show_wireframe_overlay,
-                selected_entity: self.workbench.selected_entity,
-                gizmo_mode: self.workbench.gizmo_mode,
-                active_gizmo_axis: self.workbench.gizmo_drag.as_ref().map(|d| d.axis),
-                extra_overlay_lines: Vec::new(),
-            };
             let cam = scene.active_camera().clone();
-            let (draw_calls, tris) =
-                gpu.renderer
-                    .render_into_target(&scene, &cam, &gpu.viewport_target, &opts);
-            self.workbench.stats.adapter_name = gpu.gpu_ctx.adapter_name.clone();
-            self.workbench.stats.backend = gpu.gpu_ctx.backend_name.clone();
-            self.workbench.stats.draw_calls = draw_calls;
-            self.workbench.stats.triangles = tris;
-            self.workbench.stats.frame_ms = dt * 1000.0;
-            self.workbench.stats.fps = self.fps_smooth;
+            if self.workbench.shading == ShadingMode::PathTrace {
+                let (resized, spp) =
+                    gpu.pathtracer
+                        .step_progressive(&scene, &cam, vp_w, vp_h, 2, 5, true);
+                if let Some(pt_view) = gpu.pathtracer.output_texture_view() {
+                    if let Some(pt_id) = gpu.pt_texture_id {
+                        if resized {
+                            gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
+                                &gpu.gpu_ctx.device,
+                                pt_view,
+                                wgpu::FilterMode::Linear,
+                                pt_id,
+                            );
+                        }
+                        self.workbench.active_viewport_tex = Some(pt_id);
+                    } else {
+                        let pt_id = gpu.egui_renderer.register_native_texture(
+                            &gpu.gpu_ctx.device,
+                            pt_view,
+                            wgpu::FilterMode::Linear,
+                        );
+                        gpu.pt_texture_id = Some(pt_id);
+                        self.workbench.active_viewport_tex = Some(pt_id);
+                    }
+                }
+                self.workbench.pathtrace_spp = spp;
+                self.workbench.stats.adapter_name = gpu.gpu_ctx.adapter_name.clone();
+                self.workbench.stats.backend = format!("{} PathTrace", gpu.gpu_ctx.backend_name);
+                self.workbench.stats.draw_calls = 4;
+                self.workbench.stats.triangles = scene.total_triangles();
+                self.workbench.stats.frame_ms = dt * 1000.0;
+                self.workbench.stats.fps = self.fps_smooth;
+            } else {
+                self.workbench.active_viewport_tex = self.workbench.viewport_texture_id;
+                gpu.pathtracer.reset_accumulation();
+                self.workbench.pathtrace_spp = 0;
+                let opts = ViewportDrawOptions {
+                    shading: self.workbench.shading,
+                    show_grid: self.workbench.show_grid,
+                    show_wireframe_overlay: self.workbench.show_wireframe_overlay,
+                    selected_entity: self.workbench.selected_entity,
+                    gizmo_mode: self.workbench.gizmo_mode,
+                    active_gizmo_axis: self.workbench.gizmo_drag.as_ref().map(|d| d.axis),
+                    extra_overlay_lines: Vec::new(),
+                };
+                let (draw_calls, tris) =
+                    gpu.renderer
+                        .render_into_target(&scene, &cam, &gpu.viewport_target, &opts);
+                self.workbench.stats.adapter_name = gpu.gpu_ctx.adapter_name.clone();
+                self.workbench.stats.backend = gpu.gpu_ctx.backend_name.clone();
+                self.workbench.stats.draw_calls = draw_calls;
+                self.workbench.stats.triangles = tris;
+                self.workbench.stats.frame_ms = dt * 1000.0;
+                self.workbench.stats.fps = self.fps_smooth;
+            }
         }
 
         // 2. Build egui UI frame
@@ -333,6 +374,7 @@ impl ApplicationHandler<AppEvent> for PrismDesktopApp {
             format!("{:?}", info.backend),
         );
         let renderer = PrismRenderer::new(gpu_ctx.clone());
+        let pathtracer = GpuPathTracer::new(gpu_ctx.clone());
         let viewport_target = ViewportTarget::new(&gpu_ctx.device, 1024, 720);
 
         let egui_ctx = egui::Context::default();
@@ -359,7 +401,9 @@ impl ApplicationHandler<AppEvent> for PrismDesktopApp {
             surface_config,
             gpu_ctx,
             renderer,
+            pathtracer,
             viewport_target,
+            pt_texture_id: None,
             egui_ctx,
             egui_state,
             egui_renderer,

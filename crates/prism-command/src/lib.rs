@@ -11,7 +11,7 @@ use prism_geo::{
 use prism_math::{Aabb, Transform, Vec3};
 use prism_scene::{
     Camera, CameraId, Entity, EntityId, Light, LightId, LightKind, MaterialId, PbrMaterial, Scene,
-    SceneError, SpatialRelation,
+    SceneError, ShaderNodeGraph, SpatialRelation,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -316,6 +316,11 @@ pub enum Command {
     SetGeoNodeGraph {
         entity_id: EntityId,
         graph: GeoNodeGraph,
+    },
+    // ---------- Phase 3: Procedural PBR Shader Node Graph ----------
+    SetShaderNodeGraph {
+        material_id: MaterialId,
+        graph: ShaderNodeGraph,
     },
 }
 
@@ -688,6 +693,9 @@ fn command_label(cmd: &Command) -> String {
         Command::SetGeoNodeGraph { entity_id, graph } => {
             format!("GeoNodes '{}' -> #{entity_id}", graph.name)
         }
+        Command::SetShaderNodeGraph { material_id, graph } => {
+            format!("ShaderNodes '{}' -> Mat #{material_id}", graph.name)
+        }
     }
 }
 
@@ -973,6 +981,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 normal_texture: None,
                 metallic_roughness_texture: None,
                 emissive_texture: None,
+                shader_graph: None,
             };
             let id = scene.add_material(mat);
             Ok(CommandResult {
@@ -1472,6 +1481,16 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             Ok(CommandResult {
                 entity_id: Some(entity_id),
                 summary: format!("Evaluated Geometry Node Graph '{graph_name}' on #{entity_id} -> {tris} tris"),
+                ..Default::default()
+            })
+        }
+        Command::SetShaderNodeGraph { material_id, graph } => {
+            let gname = graph.name.clone();
+            let res = graph.resolution;
+            scene.apply_shader_graph(material_id, graph)?;
+            Ok(CommandResult {
+                material_id: Some(material_id),
+                summary: format!("Baked procedural Shader Graph '{gname}' ({res}x{res} Albedo+Normal+MR) onto material #{material_id}"),
                 ..Default::default()
             })
         }

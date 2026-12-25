@@ -347,6 +347,31 @@ impl Scene {
         id
     }
 
+    /// Bake and bind a procedural `ShaderNodeGraph` onto an existing material.
+    pub fn apply_shader_graph(
+        &mut self,
+        material_id: MaterialId,
+        graph: crate::shader_nodes::ShaderNodeGraph,
+    ) -> Result<(), SceneError> {
+        if !self.materials.contains_key(&material_id) {
+            return Err(SceneError::MaterialNotFound(material_id));
+        }
+        let baked = graph.bake();
+        let albedo_id = self.add_texture(baked.albedo);
+        let normal_id = self.add_texture(baked.normal);
+        let mr_id = self.add_texture(baked.metallic_roughness);
+        let mat = self.materials.get_mut(&material_id).unwrap();
+        mat.base_color = [1.0, 1.0, 1.0, 1.0];
+        mat.metallic = 1.0;
+        mat.roughness = 1.0;
+        mat.albedo_texture = Some(albedo_id);
+        mat.normal_texture = Some(normal_id);
+        mat.metallic_roughness_texture = Some(mr_id);
+        mat.shader_graph = Some(graph);
+        self.bump_version();
+        Ok(())
+    }
+
     pub fn create_primitive_entity(
         &mut self,
         name: impl Into<String>,

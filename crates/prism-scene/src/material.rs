@@ -1,4 +1,5 @@
 use crate::ids::{MaterialId, TextureId};
+use crate::shader_nodes::ShaderNodeGraph;
 use serde::{Deserialize, Serialize};
 
 /// RGBA8 texture buffer stored in scene memory.
@@ -52,6 +53,8 @@ pub struct PbrMaterial {
     pub normal_texture: Option<TextureId>,
     pub metallic_roughness_texture: Option<TextureId>,
     pub emissive_texture: Option<TextureId>,
+    #[serde(default)]
+    pub shader_graph: Option<ShaderNodeGraph>,
 }
 
 impl PbrMaterial {
@@ -73,6 +76,7 @@ impl PbrMaterial {
             normal_texture: None,
             metallic_roughness_texture: None,
             emissive_texture: None,
+            shader_graph: None,
         }
     }
 }

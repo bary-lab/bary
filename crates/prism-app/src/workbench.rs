@@ -7,7 +7,7 @@ use prism_geo::{
 };
 use prism_math::{Transform, Vec2, Vec3};
 use prism_render::{GizmoAxis, GizmoMode, RenderStats, ShadingMode, pick_gizmo_axis};
-use prism_scene::{EntityId, LightKind, MaterialId, SpatialRelation};
+use prism_scene::{EntityId, LightKind, MaterialId, ShaderNodeGraph, SpatialRelation};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,6 +58,8 @@ pub struct WorkbenchState {
     pub mcp_addr: String,
     pub status_message: String,
     pub viewport_texture_id: Option<egui::TextureId>,
+    pub active_viewport_tex: Option<egui::TextureId>,
+    pub pathtrace_spp: u32,
     pub viewport_size_px: [u32; 2],
     pub stats: RenderStats,
     pub gizmo_drag: Option<GizmoDrag>,
@@ -101,6 +103,8 @@ impl WorkbenchState {
             mcp_addr,
             status_message: "Ready · Native Metal GPU & Live MCP Active".into(),
             viewport_texture_id: None,
+            active_viewport_tex: None,
+            pathtrace_spp: 0,
             viewport_size_px: [1280, 720],
             stats: RenderStats::default(),
             gizmo_drag: None,
@@ -293,20 +297,24 @@ impl WorkbenchState {
             }
             ui.separator();
 
-            // Shading mode switcher
+            // Shading mode switcher (including Phase 3 live GPU Compute PathTrace!)
             ui.label(RichText::new("Shading:").weak());
             for mode in [
                 ShadingMode::Pbr,
+                ShadingMode::PathTrace,
                 ShadingMode::Wireframe,
                 ShadingMode::Normals,
                 ShadingMode::Depth,
                 ShadingMode::EntityId,
             ] {
-                if ui
-                    .selectable_label(self.shading == mode, mode.label())
-                    .clicked()
-                {
+                let lbl = if mode == ShadingMode::PathTrace {
+                    "★ PathTrace"
+                } else {
+                    mode.label()
+                };
+                if ui.selectable_label(self.shading == mode, lbl).clicked() {
                     self.shading = mode;
+                    self.status_message = format!("Shading Mode: {}", mode.label());
                 }
             }
 
@@ -439,7 +447,11 @@ impl<'a> PrismTabViewer<'a> {
 
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
 
-        if let Some(tex_id) = self.state.viewport_texture_id {
+        if let Some(tex_id) = self
+            .state
+            .active_viewport_tex
+            .or(self.state.viewport_texture_id)
+        {
             ui.painter().image(
                 tex_id,
                 rect,
@@ -731,8 +743,13 @@ impl<'a> PrismTabViewer<'a> {
                             );
                         }
                         ui.separator();
+                        let hud_stat = if self.state.shading == ShadingMode::PathTrace {
+                            format!("GPU PT · {} SPP", self.state.pathtrace_spp)
+                        } else {
+                            format!("{} FPS", self.state.stats.fps.round())
+                        };
                         ui.label(
-                            RichText::new(format!("{} FPS", self.state.stats.fps.round()))
+                            RichText::new(hud_stat)
                                 .small()
                                 .monospace()
                                 .color(Color32::from_rgb(242, 153, 50)),
@@ -1293,6 +1310,33 @@ impl<'a> PrismTabViewer<'a> {
                         );
                     }
                 }
+
+                // Phase 3: Procedural PBR Shader Node Graph presets
+                ui.separator();
+                ui.label(RichText::new("Procedural Shader Nodes (Albedo+Normal+MR)").small().strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (lbl, preset) in [
+                        ("Marble", ShaderNodeGraph::preset_marble()),
+                        ("Wood", ShaderNodeGraph::preset_wood()),
+                        ("Checker", ShaderNodeGraph::preset_checker()),
+                        ("Cyber", ShaderNodeGraph::preset_cyber_grid()),
+                        ("Brushed", ShaderNodeGraph::preset_brushed_metal()),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            if let Ok(mut eng) = self.engine_arc.lock() {
+                                if let Ok(r) = eng.execute(
+                                    Command::SetShaderNodeGraph {
+                                        material_id: mid,
+                                        graph: preset,
+                                    },
+                                    CommandSource::Ui,
+                                ) {
+                                    self.state.status_message = r.summary;
+                                }
+                            }
+                        }
+                    }
+                });
             }
         }
 
@@ -1332,7 +1376,7 @@ impl<'a> PrismTabViewer<'a> {
             }
             ui.separator();
             ui.add(egui::TextEdit::singleline(&mut self.state.export_path).desired_width(130.0));
-            if ui.small_button("Export GLB/OBJ").clicked() {
+            if ui.small_button("Export GLB/OBJ/USD").clicked() {
                 if let Ok(eng) = self.engine_arc.lock() {
                     match prism_io::export_asset(eng.scene(), &self.state.export_path) {
                         Ok(()) => {

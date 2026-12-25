@@ -2,10 +2,12 @@
 //! 3D Transform Gizmos, and (Phase 3) WGSL Compute GPU Path Tracer.
 
 pub mod gizmo;
+pub mod pathtracer;
 pub mod renderer;
 pub mod types;
 
 pub use gizmo::{build_aabb_wireframe, build_gizmo_lines, build_mesh_wireframe_lines, pick_gizmo_axis};
+pub use pathtracer::{GpuPathTracer, PathTraceConfig};
 pub use renderer::{
     DEPTH_FORMAT, GpuContext, MSAA_SAMPLES, PrismRenderer, RenderError, VIEWPORT_FORMAT,
     ViewportDrawOptions, ViewportTarget,
@@ -26,7 +28,6 @@ mod tests {
         let mut renderer = PrismRenderer::new(ctx);
         let scene = Scene::new_studio_default();
 
-        // 1. PBR render
         let pbr = renderer
             .render_offscreen(
                 &scene,
@@ -43,7 +44,6 @@ mod tests {
         assert!(lum > 0.05 && lum < 0.95, "unexpected mean luminance: {lum}");
         assert!(pbr.to_png_bytes().unwrap().starts_with(b"\x89PNG"));
 
-        // 2. 2x2 Quad-view render
         let quad = renderer
             .render_offscreen(
                 &scene,
@@ -60,7 +60,6 @@ mod tests {
         assert_eq!(quad.height, 300);
         assert!(quad.mean_luminance() > 0.05);
 
-        // 3. Normals AOV channel
         let norms = renderer
             .render_offscreen(
                 &scene,
@@ -73,5 +72,32 @@ mod tests {
             )
             .expect("Normals render");
         assert!(norms.mean_luminance() > 0.05);
+    }
+
+    #[test]
+    fn headless_metal_compute_pathtracer_and_denoiser_converge() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut pt = GpuPathTracer::new(ctx);
+        let scene = Scene::new_studio_default();
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 320,
+                    height: 240,
+                    samples: 16,
+                    max_bounces: 4,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("Metal compute path trace");
+        assert_eq!(frame.rgba.len(), 320 * 240 * 4);
+        let lum = frame.mean_luminance();
+        assert!(lum > 0.05 && lum < 0.95, "unexpected PT luminance: {lum}");
+        println!(
+            "GPU Compute PathTrace 320x240 @ 16 SPP + Denoise: {:.2} ms (lum={:.3})",
+            frame.render_ms, lum
+        );
     }
 }
