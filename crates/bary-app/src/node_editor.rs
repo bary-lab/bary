@@ -30,8 +30,8 @@ pub fn draw_geometry_nodes_panel(
             ("+ Radial Temple", GeoNodeGraph::preset_radial_temple()),
             ("+ Crystal Island", GeoNodeGraph::preset_scattered_crystals()),
         ] {
-            if ui.small_button(label).clicked() {
-                if let Ok(mut eng) = engine_arc.lock() {
+            if ui.small_button(label).clicked()
+                && let Ok(mut eng) = engine_arc.lock() {
                     match eng.execute(
                         Command::SetGeoNodeGraph {
                             entity_id: eid,
@@ -43,7 +43,6 @@ pub fn draw_geometry_nodes_panel(
                         Err(e) => *status_message = format!("GeoNode error: {e}"),
                     }
                 }
-            }
         }
     });
     ui.separator();
@@ -246,8 +245,8 @@ pub fn draw_geometry_nodes_panel(
         });
     });
 
-    if dirty {
-        if let Ok(mut eng) = engine_arc.lock() {
+    if dirty
+        && let Ok(mut eng) = engine_arc.lock() {
             match eng.execute(
                 Command::SetGeoNodeGraph {
                     entity_id: eid,
@@ -259,7 +258,6 @@ pub fn draw_geometry_nodes_panel(
                 Err(e) => *status_message = format!("GeoNode eval error: {e}"),
             }
         }
-    }
 }
 
 fn node_kind_short(kind: &GeoNodeKind) -> &'static str {

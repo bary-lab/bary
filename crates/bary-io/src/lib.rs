@@ -1106,4 +1106,71 @@ f -3 -2 -1
             assert_eq!(asset.mesh.topology_diagnostics().non_finite_vertices, 0);
         }
     }
+
+    #[test]
+    fn bary_ir_v1_determinism_across_repeated_exports_and_signed_zero() {
+        let mut scene = Scene::new_studio_default();
+        // Inject -0.0 coordinates into an entity transform to verify canonical normalization
+        if let Some(ent) = scene.entities.values_mut().next() {
+            ent.transform.translation = bary_math::Vec3::new(-0.0, 0.0, -0.0);
+        }
+        let json_a = export_bary_ir_json(&scene).expect("export a");
+        let json_b = export_bary_ir_json(&scene).expect("export b");
+        assert_eq!(json_a, json_b, "repeated BarySceneIR v1 exports must be byte-identical");
+        assert!(!json_a.contains("-0.0"), "signed zero must be normalized to 0.0");
+    }
+
+    #[test]
+    fn industrial_pedestal_scene_exports_ir_glb_and_web_html_under_40kb() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+
+        let mut scene = Scene::new_empty("IndustrialPedestal");
+        let mut mat = bary_scene::PbrMaterial::default_clay(
+            bary_scene::MaterialId(0),
+            "BrushedTitanium",
+        );
+        mat.base_color = [0.72, 0.75, 0.80, 1.0];
+        mat.metallic = 0.88;
+        mat.roughness = 0.26;
+        let mat_id = scene.add_material(mat);
+        scene.create_primitive_entity(
+            "PedestalPlinth",
+            PrimitiveSpec::Cylinder { radius: 1.1, height: 0.35, segments: 24 },
+            Transform::from_translation(Vec3::new(0.0, 0.175, 0.0)),
+            Some(mat_id),
+            vec!["pedestal".into()],
+        );
+        scene.create_primitive_entity(
+            "RobotColumn",
+            PrimitiveSpec::Cylinder { radius: 0.32, height: 1.4, segments: 24 },
+            Transform::from_translation(Vec3::new(0.0, 1.05, 0.0)),
+            Some(mat_id),
+            vec!["robotics".into()],
+        );
+
+        // 1. Canonical bary.scene.v1 JSON
+        let ir_json = export_bary_ir_json(&scene).expect("export ir");
+        let ir: BarySceneIR = serde_json::from_str(&ir_json).expect("parse BarySceneIR");
+        assert_eq!(ir.schema, BARY_SCENE_IR_SCHEMA);
+        assert_eq!(ir.nodes.len(), 2);
+        let ir_scene = import_bary_ir_json(&ir_json).expect("reimport scene from IR");
+        assert_eq!(ir_scene.entities.len(), 2);
+
+        // 2. Binary GLB export & re-import roundtrip
+        let glb_path = std::env::temp_dir().join("bary_studio_v1_pedestal_test.glb");
+        export_asset(&scene, &glb_path).expect("export glb");
+        let glb_bytes = std::fs::read(&glb_path).expect("read glb");
+        assert_eq!(&glb_bytes[0..4], b"glTF");
+        let mut reimported = Scene::new_empty("Reimport");
+        let imported_ids = import_asset(&mut reimported, &glb_path).expect("import glb");
+        assert_eq!(imported_ids.len(), 2);
+        let _ = std::fs::remove_file(&glb_path);
+
+        // 3. Single-file interactive Bary Web HTML (< 40 KB)
+        let html = export_scene_to_bary_web_html(&scene, "Industrial Pedestal").expect("export html");
+        assert!(html.len() < 40_960, "expected < 40 KB HTML, got {} bytes", html.len());
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("bary.scene.v1"));
+    }
 }

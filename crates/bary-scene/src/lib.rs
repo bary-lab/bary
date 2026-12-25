@@ -189,4 +189,61 @@ mod tests {
         // Bending around +Z shifts the top of the arm strongly along -X
         assert!(bent_box.min.x < rest_box.min.x - 0.35, "rest={rest_box:?}, bent={bent_box:?}");
     }
+
+    #[test]
+    fn deep_hierarchy_world_matrix_and_reparent_cycle_stress() {
+        let mut scene = Scene::new_empty("DeepChain");
+        let mut ids = Vec::new();
+        for i in 0..32usize {
+            let eid = scene.create_primitive_entity(
+                format!("Link_{i}"),
+                PrimitiveSpec::Cube { size: [0.2; 3] },
+                Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+                None,
+                vec![],
+            );
+            if let Some(&prev) = ids.last() {
+                scene.set_parent(eid, Some(prev)).unwrap();
+            }
+            ids.push(eid);
+        }
+        // Tip of 32-link chain should be at y = 32 * 0.5 = 16.0
+        let tip = *ids.last().unwrap();
+        let tip_world = scene.world_matrix(tip).transform_point3(Vec3::ZERO);
+        assert!((tip_world.y - 16.0).abs() < 1e-3, "tip_world={tip_world:?}");
+
+        // Attempting to parent root under tip (32-node cycle) must be rejected
+        assert!(matches!(
+            scene.set_parent(ids[0], Some(tip)),
+            Err(SceneError::ParentCycle(_, _))
+        ));
+    }
+
+    #[test]
+    fn scene_overlap_mtv_separates_penetrating_entities_cleanly() {
+        let mut scene = Scene::new_empty("MtvTest");
+        let a = scene.create_primitive_entity(
+            "BlockA",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            None,
+            vec!["hero".into()],
+        );
+        let _b = scene.create_primitive_entity(
+            "BlockB",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_translation(Vec3::new(0.7, 0.5, 0.0)),
+            None,
+            vec!["hero".into()],
+        );
+        let overlaps = scene.check_overlaps(0.005, true);
+        assert_eq!(overlaps.len(), 1);
+        assert!((overlaps[0].penetration_depth - 0.3).abs() < 1e-3);
+
+        // Apply MTV + small epsilon margin -> overlap disappears completely
+        let mtv = Vec3::from_array(overlaps[0].mtv);
+        let sep = mtv + mtv.normalize_or(Vec3::X) * 0.01;
+        scene.entities.get_mut(&a).unwrap().transform.translation += sep;
+        assert!(scene.check_overlaps(0.005, true).is_empty());
+    }
 }

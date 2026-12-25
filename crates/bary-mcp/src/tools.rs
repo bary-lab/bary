@@ -1019,11 +1019,34 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     ]
 }
 
+/// Distinguishes protocol-level unknown tool errors (`-32602`) from runtime tool execution errors (`isError: true`).
+#[derive(Debug, Clone)]
+pub enum ToolDispatchError {
+    UnknownTool(String),
+    Execution(String),
+}
+
 pub fn call_tool(shared: &SharedEngine, name: &str, args: Value) -> ToolCallOutput {
-    match dispatch_tool(shared, name, args) {
+    match call_tool_checked(shared, name, args) {
         Ok(out) => out,
-        Err(msg) => ToolCallOutput::error(msg),
+        Err(ToolDispatchError::UnknownTool(t)) => ToolCallOutput::error(format!("unknown tool '{t}'")),
+        Err(ToolDispatchError::Execution(msg)) => ToolCallOutput::error(msg),
     }
+}
+
+pub fn call_tool_checked(
+    shared: &SharedEngine,
+    name: &str,
+    args: Value,
+) -> Result<ToolCallOutput, ToolDispatchError> {
+    if !is_known_tool(name) {
+        return Err(ToolDispatchError::UnknownTool(name.to_string()));
+    }
+    dispatch_tool(shared, name, args).map_err(ToolDispatchError::Execution)
+}
+
+pub fn is_known_tool(name: &str) -> bool {
+    list_tools().iter().any(|t| t.name == name)
 }
 
 fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolCallOutput, String> {
@@ -1615,11 +1638,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let frame = shared.viewport.render_offscreen(&scene_snapshot, &req)?;
             let png_bytes = frame.to_png_bytes()?;
             if let Some(ref path) = save_path {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty() {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
-                }
                 std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
             }
 
@@ -1871,11 +1893,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let frame = shared.viewport.render_pathtrace(&scene_snapshot, &cfg)?;
             let png_bytes = frame.to_png_bytes()?;
             if let Some(ref path) = save_path {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty() {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
-                }
                 std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
             }
             let meta = json!({

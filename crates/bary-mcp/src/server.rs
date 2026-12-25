@@ -28,11 +28,35 @@ impl McpDispatcher {
     pub fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         let id = req.id.clone();
 
+        if req.jsonrpc != "2.0" || req.method.is_empty() {
+            return Some(JsonRpcResponse::err(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid JSON-RPC 2.0 request",
+            ));
+        }
+
         // Notifications have no id and require no JSON-RPC response
         if req.method.starts_with("notifications/") || id.is_none() {
             return None;
         }
         let id = id.unwrap_or(Value::Null);
+        if !matches!(id, Value::Null | Value::Number(_) | Value::String(_)) {
+            return Some(JsonRpcResponse::err(
+                Value::Null,
+                -32600,
+                "invalid request 'id' type",
+            ));
+        }
+        if let Some(ref p) = req.params
+            && !matches!(p, Value::Object(_) | Value::Array(_) | Value::Null)
+        {
+            return Some(JsonRpcResponse::err(
+                id,
+                -32600,
+                "invalid request 'params' type (must be object or array)",
+            ));
+        }
 
         match req.method.as_str() {
             "initialize" => Some(JsonRpcResponse::ok(
@@ -56,19 +80,47 @@ impl McpDispatcher {
                 json!({ "tools": tools::list_tools() }),
             )),
             "tools/call" => {
-                let params = req.params.unwrap_or(Value::Null);
-                let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
+                let Some(params) = req.params.as_ref().and_then(|v| v.as_object()) else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "invalid params: 'params' must be an object with tool 'name'",
+                    ));
+                };
+                let Some(tool_name) = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
                     return Some(JsonRpcResponse::err(id, -32602, "missing tool 'name'"));
                 };
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let output = tools::call_tool(&self.shared, tool_name, args);
-                Some(JsonRpcResponse::ok(
-                    id,
-                    serde_json::to_value(output).unwrap_or(Value::Null),
-                ))
+                let args = match params.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v @ Value::Object(_)) => v.clone(),
+                    Some(_) => {
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "invalid params: 'arguments' must be a JSON object",
+                        ));
+                    }
+                };
+                match tools::call_tool_checked(&self.shared, tool_name, args) {
+                    Ok(output) => Some(JsonRpcResponse::ok(
+                        id,
+                        serde_json::to_value(output).unwrap_or(Value::Null),
+                    )),
+                    Err(tools::ToolDispatchError::UnknownTool(unknown)) => Some(
+                        JsonRpcResponse::err(id, -32602, format!("unknown tool '{unknown}'")),
+                    ),
+                    Err(tools::ToolDispatchError::Execution(msg)) => {
+                        let output = crate::protocol::ToolCallOutput::error(msg);
+                        Some(JsonRpcResponse::ok(
+                            id,
+                            serde_json::to_value(output).unwrap_or(Value::Null),
+                        ))
+                    }
+                }
             }
             "resources/list" => Some(JsonRpcResponse::ok(
                 id,
@@ -90,12 +142,24 @@ impl McpDispatcher {
                 }),
             )),
             "resources/read" => {
-                let uri = req
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("uri"))
+                let Some(params) = req.params.as_ref().and_then(|v| v.as_object()) else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "invalid params: 'params' must be an object with 'uri'",
+                    ));
+                };
+                let Some(uri) = params
+                    .get("uri")
                     .and_then(|u| u.as_str())
-                    .unwrap_or("");
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "invalid params: missing string 'uri'",
+                    ));
+                };
                 match uri {
                     "bary://scene/summary" => {
                         let out = tools::call_tool(&self.shared, "scene_summary", json!({}));
@@ -155,12 +219,79 @@ impl McpDispatcher {
         if trimmed.is_empty() {
             return None;
         }
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
+        // Step 1: Parse raw JSON syntax; malformed JSON -> -32700 Parse error
+        let raw: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
             Err(e) => {
                 let err = JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {e}"));
                 return serde_json::to_string(&err).ok();
             }
+        };
+
+        // Step 2: Validate JSON-RPC 2.0 Request object structure; invalid structure -> -32600 Invalid Request
+        let Some(obj) = raw.as_object() else {
+            let err = JsonRpcResponse::err(
+                Value::Null,
+                -32600,
+                "invalid request: expected JSON object",
+            );
+            return serde_json::to_string(&err).ok();
+        };
+
+        let id = match obj.get("id") {
+            None => None,
+            Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
+            Some(_) => {
+                let err = JsonRpcResponse::err(
+                    Value::Null,
+                    -32600,
+                    "invalid request: 'id' must be string, number, or null",
+                );
+                return serde_json::to_string(&err).ok();
+            }
+        };
+        let err_id = id.clone().unwrap_or(Value::Null);
+
+        if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+            let err = JsonRpcResponse::err(
+                err_id,
+                -32600,
+                "invalid request: 'jsonrpc' must be \"2.0\"",
+            );
+            return serde_json::to_string(&err).ok();
+        }
+
+        let Some(method) = obj
+            .get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            let err = JsonRpcResponse::err(
+                err_id,
+                -32600,
+                "invalid request: missing non-empty string 'method'",
+            );
+            return serde_json::to_string(&err).ok();
+        };
+
+        let params = match obj.get("params") {
+            None => None,
+            Some(v @ (Value::Object(_) | Value::Array(_) | Value::Null)) => Some(v.clone()),
+            Some(_) => {
+                let err = JsonRpcResponse::err(
+                    err_id,
+                    -32600,
+                    "invalid request: 'params' must be object, array, or null",
+                );
+                return serde_json::to_string(&err).ok();
+            }
+        };
+
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id,
+            method: method.to_string(),
+            params,
         };
         self.handle_request(req)
             .and_then(|resp| serde_json::to_string(&resp).ok())

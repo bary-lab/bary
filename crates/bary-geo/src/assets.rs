@@ -572,7 +572,7 @@ pub fn build_jade_bowl(radius: f32, height: f32, segments: u32) -> TriMesh {
 /// Organic floor-to-ceiling pleated linen/velvet architectural curtain (base at y = 0).
 pub fn build_draped_curtain(width: f32, height: f32, folds: u32) -> TriMesh {
     let mut mesh = TriMesh::new();
-    let nx = (folds.clamp(3, 24) * 8) as u32;
+    let nx = folds.clamp(3, 24) * 8;
     let ny = 24u32;
     let freq = folds.clamp(3, 24) as f32 * PI;
 
@@ -722,7 +722,7 @@ pub fn build_cyber_facade(width: f32, height: f32, depth: f32, variant: u32) -> 
                 .transformed(Mat4::from_translation(Vec3::new(0.0, fy, d * 0.5 + 0.14))),
         );
         // Exterior HVAC box alternating left/right
-        let ac_x = if (f + variant) % 2 == 0 { -w * 0.26 } else { w * 0.24 };
+        let ac_x = if (f + variant).is_multiple_of(2) { -w * 0.26 } else { w * 0.24 };
         mesh.append(
             &build_beveled_box([0.72, 0.52, 0.44], 0.025, 2).transformed(Mat4::from_translation(
                 Vec3::new(ac_x, fy + 0.35, d * 0.5 + 0.22),
@@ -731,7 +731,7 @@ pub fn build_cyber_facade(width: f32, height: f32, depth: f32, variant: u32) -> 
     }
 
     // Vertical steel rain pipe along one side
-    let pipe_x = if variant % 2 == 0 { w * 0.38 } else { -w * 0.38 };
+    let pipe_x = if variant.is_multiple_of(2) { w * 0.38 } else { -w * 0.38 };
     let pipe_prof = [(0.055, 0.0), (0.055, h - 0.4)];
     mesh.append(
         &revolve_profile(&pipe_prof, 10)

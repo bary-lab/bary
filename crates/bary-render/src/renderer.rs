@@ -49,9 +49,13 @@ impl GpuContext {
         .map_err(|_| RenderError::NoAdapter)?;
 
         let info = adapter.get_info();
-        let mut required_limits = wgpu::Limits::default();
-        required_limits.max_storage_buffers_per_shader_stage =
-            adapter.limits().max_storage_buffers_per_shader_stage.min(16);
+        let required_limits = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: adapter
+                .limits()
+                .max_storage_buffers_per_shader_stage
+                .min(16),
+            ..wgpu::Limits::default()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Bary Studio Headless GPU"),
             required_features: wgpu::Features::empty(),
@@ -1050,9 +1054,9 @@ impl BaryRenderer {
             // Double-sided automatically for open meshes like planes or explicit double_sided materials
             let double_sided = mat.double_sided || matches!(ent.primitive, Some(bary_geo::PrimitiveSpec::Plane { .. }));
 
-            if options.shading == ShadingMode::Wireframe || options.show_wireframe_overlay {
-                if let Some(asset) = scene.meshes.get(&mesh_id) {
-                    if asset.mesh.triangle_count() <= 40_000 {
+            if (options.shading == ShadingMode::Wireframe || options.show_wireframe_overlay)
+                && let Some(asset) = scene.meshes.get(&mesh_id)
+                    && asset.mesh.triangle_count() <= 40_000 {
                         let col = if is_selected {
                             [1.0, 0.62, 0.16, 0.9]
                         } else {
@@ -1060,8 +1064,6 @@ impl BaryRenderer {
                         };
                         wire_lines.extend(build_mesh_wireframe_lines(&asset.mesh, world_mat, col));
                     }
-                }
-            }
 
             if is_selected {
                 if let Some(aabb) = scene.world_aabb(eid) {

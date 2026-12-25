@@ -826,11 +826,10 @@ impl CommandEngine {
 
     pub fn save_project(&self, path: impl AsRef<Path>) -> Result<(), CommandError> {
         let json = serde_json::to_string_pretty(&self.scene)?;
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         std::fs::write(path, json)?;
         Ok(())
     }
@@ -979,16 +978,14 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             tags,
             metadata,
         } => {
-            if let Some(mid) = material_id {
-                if !scene.materials.contains_key(&mid) {
+            if let Some(mid) = material_id
+                && !scene.materials.contains_key(&mid) {
                     return Err(SceneError::MaterialNotFound(mid));
                 }
-            }
-            if let Some(pid) = parent {
-                if !scene.entities.contains_key(&pid) {
+            if let Some(pid) = parent
+                && !scene.entities.contains_key(&pid) {
                     return Err(SceneError::EntityNotFound(pid));
                 }
-            }
             let t_vec = validate_vec3_finite("translation", translation)?;
             let r_vec = validate_vec3_finite("rotation_deg", rotation_deg)?;
             let s_vec = validate_vec3_finite("scale", scale)?;
@@ -1576,8 +1573,8 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 .entities
                 .get(&entity_id)
                 .ok_or(SceneError::EntityNotFound(entity_id))?;
-            if let Some(mid) = ent.mesh_id {
-                if let Some(asset) = scene.meshes.get_mut(&mid) {
+            if let Some(mid) = ent.mesh_id
+                && let Some(asset) = scene.meshes.get_mut(&mid) {
                     asset.mesh = mesh;
                     asset.mesh.bump_generation();
                     return Ok(CommandResult {
@@ -1586,7 +1583,6 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                         ..Default::default()
                     });
                 }
-            }
             let name = ent.name.clone();
             let mid = scene.add_mesh(format!("{name}_Mesh"), mesh);
             scene.entities.get_mut(&entity_id).unwrap().mesh_id = Some(mid);
@@ -1724,7 +1720,13 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let result = csg_boolean(&target_mesh, &cutter_in_target, boolean_op);
             let tris = result.triangle_count();
             replace_entity_mesh(scene, target_entity_id, result)?;
-            if delete_cutter {
+            if delete_cutter && cutter_entity_id != target_entity_id {
+                let cutter_parent = scene.entities.get(&cutter_entity_id).and_then(|e| e.parent);
+                for ent in scene.entities.values_mut() {
+                    if ent.parent == Some(cutter_entity_id) {
+                        ent.parent = cutter_parent;
+                    }
+                }
                 scene.entities.remove(&cutter_entity_id);
             }
             Ok(CommandResult {
@@ -1959,16 +1961,14 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             parent,
             tags,
         } => {
-            if let Some(pid) = parent {
-                if !scene.entities.contains_key(&pid) {
+            if let Some(pid) = parent
+                && !scene.entities.contains_key(&pid) {
                     return Err(SceneError::EntityNotFound(pid));
                 }
-            }
-            if let Some(mid) = material_id {
-                if !scene.materials.contains_key(&mid) {
+            if let Some(mid) = material_id
+                && !scene.materials.contains_key(&mid) {
                     return Err(SceneError::MaterialNotFound(mid));
                 }
-            }
             let mesh = asset.build();
             let mesh_id = scene.add_mesh(format!("{name}_Mesh"), mesh);
             let eid = scene.alloc_entity_id();
@@ -2271,12 +2271,11 @@ fn replace_entity_mesh(
         .get(&entity_id)
         .ok_or(SceneError::EntityNotFound(entity_id))?;
     mesh.bump_generation();
-    if let Some(mid) = ent.mesh_id {
-        if let Some(asset) = scene.meshes.get_mut(&mid) {
+    if let Some(mid) = ent.mesh_id
+        && let Some(asset) = scene.meshes.get_mut(&mid) {
             asset.mesh = mesh;
             return Ok(());
         }
-    }
     let name = ent.name.clone();
     let mid = scene.add_mesh(format!("{name}_Mesh"), mesh);
     scene.entities.get_mut(&entity_id).unwrap().mesh_id = Some(mid);
@@ -2527,5 +2526,587 @@ mod tests {
                 CommandSource::Mcp
             )
             .is_err());
+    }
+
+    fn assert_scene_invariants(scene: &Scene) {
+        for (&eid, ent) in &scene.entities {
+            assert_eq!(ent.id, eid);
+            assert!(
+                ent.transform.is_finite(),
+                "entity {eid} has non-finite transform: {:?}",
+                ent.transform
+            );
+            if let Some(pid) = ent.parent {
+                assert!(
+                    scene.entities.contains_key(&pid),
+                    "orphan entity {eid} references missing parent {pid}"
+                );
+            }
+            if let Some(mid) = ent.mesh_id {
+                assert!(
+                    scene.meshes.contains_key(&mid),
+                    "entity {eid} references missing mesh {mid}"
+                );
+            }
+            if let Some(mat_id) = ent.material_id {
+                assert!(
+                    scene.materials.contains_key(&mat_id),
+                    "entity {eid} references missing material {mat_id}"
+                );
+            }
+            // Cycle check: walking parent chain must terminate with no repeated entity ID
+            let mut visited = std::collections::HashSet::new();
+            let mut cur = Some(eid);
+            while let Some(id) = cur {
+                assert!(
+                    visited.insert(id),
+                    "parent cycle detected involving entity {id}"
+                );
+                cur = scene.entities.get(&id).and_then(|e| e.parent);
+            }
+            assert!(scene.world_matrix(eid).is_finite());
+        }
+    }
+
+    fn scene_fingerprint(scene: &Scene) -> String {
+        // Canonical deterministic fingerprint capturing entity graph, transforms, parents, materials, and mesh geometry sizes
+        let entities: Vec<serde_json::Value> = scene
+            .entities
+            .values()
+            .map(|e| {
+                let tri_count = e
+                    .mesh_id
+                    .and_then(|m| scene.meshes.get(&m))
+                    .map(|a| a.mesh.triangle_count())
+                    .unwrap_or(0);
+                let vert_count = e
+                    .mesh_id
+                    .and_then(|m| scene.meshes.get(&m))
+                    .map(|a| a.mesh.vertex_count())
+                    .unwrap_or(0);
+                serde_json::json!({
+                    "id": e.id.0,
+                    "name": e.name,
+                    "parent": e.parent.map(|p| p.0),
+                    "visible": e.visible,
+                    "tags": e.tags,
+                    "material_id": e.material_id.map(|m| m.0),
+                    "tris": tri_count,
+                    "verts": vert_count,
+                    "t": e.transform.translation.to_array(),
+                    "r": e.transform.rotation.to_array(),
+                    "s": e.transform.scale.to_array(),
+                })
+            })
+            .collect();
+        let mats: Vec<serde_json::Value> = scene
+            .materials
+            .values()
+            .map(|m| {
+                serde_json::json!({
+                    "id": m.id.0,
+                    "name": m.name,
+                    "base_color": m.base_color,
+                    "metallic": m.metallic,
+                    "roughness": m.roughness,
+                })
+            })
+            .collect();
+        serde_json::to_string(&serde_json::json!({
+            "entities": entities,
+            "materials": mats,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_redo_chaos_300_plus_mixed_commands_deterministic_no_orphans_or_cycles() {
+        let max_depth = 64usize;
+        let mut engine = CommandEngine::with_max_history_depth(Scene::new_empty("Chaos300"), max_depth);
+        let mut rng: u64 = 0xBA27_1000_0001;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng >> 16
+        };
+
+        let mut executed = 0usize;
+        let mut csg_count = 0usize;
+        let mut reparent_count = 0usize;
+        let mut delete_count = 0usize;
+        let mut material_edit_count = 0usize;
+
+        // Seed 6 initial entities and 3 materials so every op category activates immediately
+        for i in 0..3u32 {
+            engine
+                .execute(
+                    Command::CreateMaterial {
+                        name: format!("SeedMat_{i}"),
+                        base_color: [0.2 + 0.25 * i as f32, 0.5, 0.8, 1.0],
+                        metallic: 0.2 * i as f32,
+                        roughness: 0.35,
+                        emissive: [0.0; 3],
+                        emissive_strength: 0.0,
+                        ior: 1.5,
+                        transmission: 0.0,
+                        clearcoat: 0.0,
+                    },
+                    CommandSource::Mcp,
+                )
+                .unwrap();
+            executed += 1;
+        }
+        for i in 0..6u32 {
+            engine
+                .execute(
+                    Command::CreatePrimitive {
+                        name: format!("SeedBox_{i}"),
+                        primitive: PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+                        translation: [i as f32 * 0.45, 0.5, 0.0],
+                        rotation_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                        material_id: None,
+                        parent: None,
+                        tags: vec!["seed".into()],
+                        metadata: serde_json::Value::Null,
+                    },
+                    CommandSource::Mcp,
+                )
+                .unwrap();
+            executed += 1;
+        }
+
+        // Execute 320+ mixed commands (create, transform, reparent, CSG, material edit, delete)
+        for step in 0..320usize {
+            let entity_ids: Vec<EntityId> = engine.scene().entities.keys().copied().collect();
+            let mat_ids: Vec<MaterialId> = engine.scene().materials.keys().copied().collect();
+            let op_roll = (next_u64() % 100) as usize;
+
+            let cmd = if entity_ids.len() < 4 || op_roll < 24 {
+                let kind = next_u64() % 4;
+                let prim = match kind {
+                    0 => PrimitiveSpec::Cube { size: [0.8, 0.8, 0.8] },
+                    1 => PrimitiveSpec::Cylinder { radius: 0.4, height: 1.0, segments: 12 },
+                    2 => PrimitiveSpec::Cone { radius: 0.45, height: 0.9, segments: 12 },
+                    _ => PrimitiveSpec::IcoSphere { radius: 0.45, subdivisions: 1 },
+                };
+                let tx = ((next_u64() % 40) as f32 - 20.0) * 0.12;
+                let tz = ((next_u64() % 40) as f32 - 20.0) * 0.12;
+                let mat = if mat_ids.is_empty() {
+                    None
+                } else {
+                    Some(mat_ids[(next_u64() as usize) % mat_ids.len()])
+                };
+                Command::CreatePrimitive {
+                    name: format!("Chaos_{step}"),
+                    primitive: prim,
+                    translation: [tx, 0.5, tz],
+                    rotation_deg: [0.0, (next_u64() % 360) as f32, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    material_id: mat,
+                    parent: None,
+                    tags: vec!["chaos".into()],
+                    metadata: serde_json::Value::Null,
+                }
+            } else if op_roll < 46 {
+                let eid = entity_ids[(next_u64() as usize) % entity_ids.len()];
+                let dx = ((next_u64() % 20) as f32 - 10.0) * 0.08;
+                let dz = ((next_u64() % 20) as f32 - 10.0) * 0.08;
+                Command::TransformEntity {
+                    entity_id: eid,
+                    translation: Some([dx, 0.5, dz]),
+                    rotation_deg: Some([0.0, (next_u64() % 180) as f32, 0.0]),
+                    scale: Some([0.8 + ((next_u64() % 5) as f32) * 0.1; 3]),
+                    relative: (next_u64() & 1) == 0,
+                }
+            } else if op_roll < 64 && entity_ids.len() >= 2 {
+                let child = entity_ids[(next_u64() as usize) % entity_ids.len()];
+                let parent = if (next_u64() % 4) == 0 {
+                    None
+                } else {
+                    Some(entity_ids[(next_u64() as usize) % entity_ids.len()])
+                };
+                reparent_count += 1;
+                Command::SetParent { entity_id: child, parent }
+            } else if op_roll < 74 && entity_ids.len() >= 2 && csg_count < 18 {
+                let a_idx = (next_u64() as usize) % entity_ids.len();
+                let mut b_idx = (next_u64() as usize) % entity_ids.len();
+                if b_idx == a_idx {
+                    b_idx = (a_idx + 1) % entity_ids.len();
+                }
+                let a = entity_ids[a_idx];
+                let b = entity_ids[b_idx];
+                // Keep CSG triangle count bounded during chaos stress by choosing smaller meshes
+                let a_tris = engine.scene().entities[&a]
+                    .mesh_id
+                    .and_then(|m| engine.scene().meshes.get(&m))
+                    .map(|a| a.mesh.triangle_count())
+                    .unwrap_or(0);
+                let b_tris = engine.scene().entities[&b]
+                    .mesh_id
+                    .and_then(|m| engine.scene().meshes.get(&m))
+                    .map(|a| a.mesh.triangle_count())
+                    .unwrap_or(0);
+                if a_tris > 0 && a_tris < 120 && b_tris > 0 && b_tris < 120 {
+                    csg_count += 1;
+                    let boolean_op = match next_u64() % 3 {
+                        0 => BooleanOp::Union,
+                        1 => BooleanOp::Difference,
+                        _ => BooleanOp::Intersection,
+                    };
+                    Command::MeshBoolean {
+                        target_entity_id: a,
+                        cutter_entity_id: b,
+                        boolean_op,
+                        delete_cutter: (next_u64() & 1) == 1,
+                    }
+                } else {
+                    Command::RenameEntity {
+                        entity_id: a,
+                        name: format!("Renamed_{step}"),
+                    }
+                }
+            } else if op_roll < 86 && !mat_ids.is_empty() {
+                material_edit_count += 1;
+                let mid = mat_ids[(next_u64() as usize) % mat_ids.len()];
+                if (next_u64() & 1) == 0 {
+                    Command::UpdateMaterial {
+                        material_id: mid,
+                        name: None,
+                        base_color: Some([
+                            ((next_u64() % 100) as f32) / 100.0,
+                            ((next_u64() % 100) as f32) / 100.0,
+                            0.7,
+                            1.0,
+                        ]),
+                        metallic: Some(((next_u64() % 100) as f32) / 100.0),
+                        roughness: Some(0.1 + ((next_u64() % 80) as f32) / 100.0),
+                        emissive: None,
+                        emissive_strength: None,
+                        ior: None,
+                        transmission: None,
+                        clearcoat: None,
+                    }
+                } else {
+                    let eid = entity_ids[(next_u64() as usize) % entity_ids.len()];
+                    Command::AssignMaterial { entity_id: eid, material_id: mid }
+                }
+            } else {
+                delete_count += 1;
+                let eid = entity_ids[(next_u64() as usize) % entity_ids.len()];
+                Command::DeleteEntity {
+                    entity_id: eid,
+                    recursive: (next_u64() & 1) == 0,
+                }
+            };
+
+            // Cycle reparenting attempts cleanly fail; all valid commands commit
+            if engine.execute(cmd, CommandSource::Mcp).is_ok() {
+                executed += 1;
+            }
+            assert!(
+                engine.undo_depth() <= max_depth,
+                "undo_depth {} exceeded cap {max_depth}",
+                engine.undo_depth()
+            );
+            if step % 16 == 0 {
+                assert_scene_invariants(engine.scene());
+            }
+        }
+
+        assert!(executed >= 300, "expected >=300 executed commands, got {executed}");
+        assert!(csg_count >= 5, "expected CSG ops in mix, got {csg_count}");
+        assert!(reparent_count >= 15, "expected reparent ops, got {reparent_count}");
+        assert!(delete_count >= 15, "expected delete ops, got {delete_count}");
+        assert!(material_edit_count >= 15, "expected material ops, got {material_edit_count}");
+        assert_eq!(engine.undo_depth(), max_depth);
+        assert_scene_invariants(engine.scene());
+
+        // Capture full forward state, then run 2 complete undo-all -> redo-all cycles
+        // verifying 100% step-by-step determinism, 0 orphans, 0 cycles!
+        let top_fp = scene_fingerprint(engine.scene());
+        let mut undo_fps = vec![top_fp.clone()];
+        while engine.undo_depth() > 0 {
+            engine.undo(CommandSource::Ui).unwrap();
+            assert_scene_invariants(engine.scene());
+            undo_fps.push(scene_fingerprint(engine.scene()));
+        }
+        assert_eq!(engine.undo_depth(), 0);
+        assert_eq!(engine.redo_depth(), max_depth);
+
+        // Redo all steps back to top -> must match exact reverse order of undo_fps
+        let mut redo_step = undo_fps.len() - 1;
+        while engine.redo_depth() > 0 {
+            engine.redo(CommandSource::Ui).unwrap();
+            redo_step -= 1;
+            assert_scene_invariants(engine.scene());
+            assert_eq!(
+                scene_fingerprint(engine.scene()),
+                undo_fps[redo_step],
+                "non-deterministic state on redo pass #1 at index {redo_step}"
+            );
+        }
+        assert_eq!(scene_fingerprint(engine.scene()), top_fp);
+
+        // Second full undo + redo pass confirms repeatability
+        let mut idx = 0usize;
+        while engine.undo_depth() > 0 {
+            engine.undo(CommandSource::Ui).unwrap();
+            idx += 1;
+            assert_eq!(scene_fingerprint(engine.scene()), undo_fps[idx]);
+        }
+        while engine.redo_depth() > 0 {
+            engine.redo(CommandSource::Ui).unwrap();
+        }
+        assert_eq!(scene_fingerprint(engine.scene()), top_fp);
+        assert_scene_invariants(engine.scene());
+    }
+
+    #[test]
+    fn undo_redo_chaos_interleaved_batches_snapshots_and_new_branch_truncates_redo() {
+        let mut engine = CommandEngine::studio_default();
+        engine.create_snapshot("baseline");
+        let base_fp = scene_fingerprint(engine.scene());
+
+        for i in 0..10u32 {
+            engine
+                .execute_batch(
+                    vec![
+                        Command::CreatePrimitive {
+                            name: format!("BatchCube_{i}"),
+                            primitive: PrimitiveSpec::Cube { size: [0.5; 3] },
+                            translation: [i as f32, 0.25, 0.0],
+                            rotation_deg: [0.0; 3],
+                            scale: [1.0; 3],
+                            material_id: None,
+                            parent: None,
+                            tags: vec!["batch".into()],
+                            metadata: serde_json::Value::Null,
+                        },
+                        Command::RenameEntity {
+                            entity_id: EntityId(999_999), // forces atomic rollback on odd iterations
+                            name: "Never".into(),
+                        },
+                    ],
+                    "ShouldFail",
+                    CommandSource::Mcp,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(scene_fingerprint(engine.scene()), base_fp);
+        }
+
+        // Valid batches -> undo halfway -> execute new branch -> redo stack must clear to 0
+        for i in 0..8u32 {
+            engine
+                .execute_batch(
+                    vec![Command::CreatePrimitive {
+                        name: format!("GoodBatch_{i}"),
+                        primitive: PrimitiveSpec::Cube { size: [0.5; 3] },
+                        translation: [i as f32, 0.25, 1.0],
+                        rotation_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                        material_id: None,
+                        parent: None,
+                        tags: vec![],
+                        metadata: serde_json::Value::Null,
+                    }],
+                    format!("Batch_{i}"),
+                    CommandSource::Mcp,
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.undo_depth(), 8);
+        for _ in 0..4 {
+            engine.undo(CommandSource::Ui).unwrap();
+        }
+        assert_eq!(engine.redo_depth(), 4);
+
+        engine
+            .execute(
+                Command::CreatePrimitive {
+                    name: "BranchFork".into(),
+                    primitive: PrimitiveSpec::Cube { size: [0.5; 3] },
+                    translation: [0.0, 2.0, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0; 3],
+                    material_id: None,
+                    parent: None,
+                    tags: vec![],
+                    metadata: serde_json::Value::Null,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap();
+        assert_eq!(engine.redo_depth(), 0, "new command must clear redo stack");
+        assert_scene_invariants(engine.scene());
+
+        engine.restore_snapshot("baseline", CommandSource::Mcp).unwrap();
+        assert_eq!(scene_fingerprint(engine.scene()), base_fp);
+    }
+
+    #[test]
+    fn command_engine_max_history_depth_dynamic_resize_under_load() {
+        let mut engine = CommandEngine::with_max_history_depth(Scene::new_empty("ResizeLoad"), 200);
+        for i in 0..250u32 {
+            engine
+                .execute(
+                    Command::CreatePrimitive {
+                        name: format!("E_{i}"),
+                        primitive: PrimitiveSpec::Cube { size: [0.2; 3] },
+                        translation: [i as f32 * 0.25, 0.1, 0.0],
+                        rotation_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                        material_id: None,
+                        parent: None,
+                        tags: vec![],
+                        metadata: serde_json::Value::Null,
+                    },
+                    CommandSource::Script,
+                )
+                .unwrap();
+            assert!(engine.undo_depth() <= 200);
+        }
+        assert_eq!(engine.undo_depth(), 200);
+
+        engine.set_max_history_depth(50);
+        assert_eq!(engine.undo_depth(), 50);
+        engine.set_max_history_depth(10);
+        assert_eq!(engine.undo_depth(), 10);
+
+        let top_fp = scene_fingerprint(engine.scene());
+        for _ in 0..10 {
+            engine.undo(CommandSource::Ui).unwrap();
+        }
+        assert!(matches!(engine.undo(CommandSource::Ui), Err(CommandError::NothingToUndo)));
+        for _ in 0..10 {
+            engine.redo(CommandSource::Ui).unwrap();
+        }
+        assert_eq!(scene_fingerprint(engine.scene()), top_fp);
+        assert_scene_invariants(engine.scene());
+    }
+
+    #[test]
+    fn command_engine_csg_delete_cutter_with_children_leaves_zero_orphans_and_undoes_cleanly() {
+        let mut engine = CommandEngine::new(Scene::new_empty("CsgOrphanTest"));
+        let make_cube = |name: &str, pos: [f32; 3]| Command::CreatePrimitive {
+            name: name.into(),
+            primitive: PrimitiveSpec::Cube { size: [1.0; 3] },
+            translation: pos,
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            material_id: None,
+            parent: None,
+            tags: vec![],
+            metadata: serde_json::Value::Null,
+        };
+        let target = engine.execute(make_cube("Target", [0.0, 0.5, 0.0]), CommandSource::Mcp).unwrap().entity_id.unwrap();
+        let cutter = engine.execute(make_cube("Cutter", [0.4, 0.5, 0.0]), CommandSource::Mcp).unwrap().entity_id.unwrap();
+        let child = engine.execute(make_cube("CutterChild", [0.0, 1.2, 0.0]), CommandSource::Mcp).unwrap().entity_id.unwrap();
+        engine.execute(Command::SetParent { entity_id: child, parent: Some(cutter) }, CommandSource::Mcp).unwrap();
+
+        let pre_csg_fp = scene_fingerprint(engine.scene());
+        engine
+            .execute(
+                Command::MeshBoolean {
+                    target_entity_id: target,
+                    cutter_entity_id: cutter,
+                    boolean_op: BooleanOp::Difference,
+                    delete_cutter: true,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap();
+        assert!(!engine.scene().entities.contains_key(&cutter));
+        assert_eq!(engine.scene().entities[&child].parent, None, "child must be reparented cleanly, not orphaned");
+        assert_scene_invariants(engine.scene());
+
+        let post_csg_fp = scene_fingerprint(engine.scene());
+        engine.undo(CommandSource::Ui).unwrap();
+        assert_eq!(scene_fingerprint(engine.scene()), pre_csg_fp);
+        engine.redo(CommandSource::Ui).unwrap();
+        assert_eq!(scene_fingerprint(engine.scene()), post_csg_fp);
+        assert_scene_invariants(engine.scene());
+    }
+
+    #[test]
+    fn command_engine_rejects_non_finite_and_cycles_inside_batch_atomically() {
+        let mut engine = CommandEngine::new(Scene::new_empty("BatchAtomic"));
+        let a = engine
+            .execute(
+                Command::CreatePrimitive {
+                    name: "NodeA".into(),
+                    primitive: PrimitiveSpec::Cube { size: [1.0; 3] },
+                    translation: [0.0, 0.5, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0; 3],
+                    material_id: None,
+                    parent: None,
+                    tags: vec![],
+                    metadata: serde_json::Value::Null,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap()
+            .entity_id
+            .unwrap();
+        let b = engine
+            .execute(
+                Command::CreatePrimitive {
+                    name: "NodeB".into(),
+                    primitive: PrimitiveSpec::Cube { size: [1.0; 3] },
+                    translation: [2.0, 0.5, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0; 3],
+                    material_id: None,
+                    parent: Some(a),
+                    tags: vec![],
+                    metadata: serde_json::Value::Null,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap()
+            .entity_id
+            .unwrap();
+
+        let fp_before = scene_fingerprint(engine.scene());
+        let ver_before = engine.scene().version;
+        let depth_before = engine.undo_depth();
+
+        // Batch containing valid rename + illegal cycle A -> B must roll back completely
+        assert!(engine
+            .execute_batch(
+                vec![
+                    Command::RenameEntity { entity_id: a, name: "ShouldRevert".into() },
+                    Command::SetParent { entity_id: a, parent: Some(b) },
+                ],
+                "CyclicBatch",
+                CommandSource::Mcp,
+                false,
+            )
+            .is_err());
+
+        // Batch containing valid rename + NaN translation must roll back completely
+        assert!(engine
+            .execute_batch(
+                vec![
+                    Command::RenameEntity { entity_id: b, name: "ShouldRevert2".into() },
+                    Command::TransformEntity {
+                        entity_id: b,
+                        translation: Some([f32::NAN, 0.0, 0.0]),
+                        rotation_deg: None,
+                        scale: None,
+                        relative: false,
+                    },
+                ],
+                "NanBatch",
+                CommandSource::Mcp,
+                false,
+            )
+            .is_err());
+
+        assert_eq!(scene_fingerprint(engine.scene()), fp_before);
+        assert_eq!(engine.scene().version, ver_before);
+        assert_eq!(engine.undo_depth(), depth_before);
     }
 }

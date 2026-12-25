@@ -815,4 +815,257 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn high_poly_50k_uv_sphere_clean_diagnostics_bvh_and_1000_raycasts() {
+        use std::time::Instant;
+
+        // 256 segments x 102 rings => 51,712 triangles (> 50,000 tris)
+        let mut mesh = PrimitiveSpec::UvSphere {
+            radius: 2.0,
+            segments: 256,
+            rings: 102,
+        }
+        .build();
+        assert!(
+            mesh.triangle_count() >= 50_000,
+            "expected >= 50k tris, got {}",
+            mesh.triangle_count()
+        );
+
+        let t0 = Instant::now();
+        let clean = mesh.clean_mesh(1e-5, 1e-10);
+        let diag = mesh.topology_diagnostics();
+        let bvh = MeshBvh::build(&mesh);
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(clean.remaining_triangles >= 50_000);
+        assert_eq!(diag.non_finite_vertices, 0);
+        assert_eq!(diag.out_of_bounds_indices, 0);
+        assert_eq!(diag.degenerate_triangles, 0);
+        assert!(!bvh.is_empty());
+
+        let aabb = bvh.root_aabb();
+        assert!(aabb.is_valid() && aabb.min.is_finite() && aabb.max.is_finite());
+        assert!((aabb.min.x - (-2.0)).abs() < 0.05 && (aabb.max.x - 2.0).abs() < 0.05);
+        assert!((aabb.min.y - (-2.0)).abs() < 0.05 && (aabb.max.y - 2.0).abs() < 0.05);
+
+        // Cast 1,000 deterministic Fibonacci-sphere inward rays + grazing miss rays
+        let t_ray = Instant::now();
+        let golden_angle = std::f32::consts::PI * (3.0 - 5.0f32.sqrt());
+        let mut hit_count = 0usize;
+        for i in 0..1000u32 {
+            let y = 1.0 - (i as f32 / 999.0) * 2.0;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden_angle * (i as f32);
+            let dir_out = Vec3::new(theta.cos() * r, y, theta.sin() * r).normalize();
+            // Every 10th ray is offset outside the sphere to exercise fast miss traversal
+            let (origin, dir) = if i.is_multiple_of(10) {
+                (dir_out * 6.0 + Vec3::new(0.0, 3.5, 0.0), -dir_out)
+            } else {
+                (dir_out * 6.0, -dir_out)
+            };
+            let ray = Ray::new(origin, dir);
+            if let Some(hit) = bvh.intersect_ray(&mesh, &ray, 0.0, 50.0) {
+                hit_count += 1;
+                assert!(hit.t.is_finite() && hit.t > 0.0);
+                assert!(hit.point.is_finite());
+                assert!(hit.normal.is_finite() && (hit.normal.length() - 1.0).abs() < 1e-2);
+                assert!(
+                    (hit.point.length() - 2.0).abs() < 0.03,
+                    "sphere hit radius mismatch: {}",
+                    hit.point.length()
+                );
+            }
+        }
+        let ray_ms = t_ray.elapsed().as_secs_f64() * 1000.0;
+        assert!(hit_count >= 850, "expected >=850 hits, got {hit_count}");
+        assert!(build_ms < 10_000.0, "50k UV sphere build too slow: {build_ms:.1} ms");
+        assert!(ray_ms < 5_000.0, "1000 raycasts too slow: {ray_ms:.1} ms");
+    }
+
+    #[test]
+    fn high_poly_50k_procedural_terrain_clean_diagnostics_bvh_and_1000_raycasts() {
+        use std::time::Instant;
+
+        // 160 x 160 quads => 51,200 triangles (> 50,000 tris)
+        let mut terrain = PrimitiveSpec::Plane {
+            width: 40.0,
+            depth: 40.0,
+            subdivisions_x: 160,
+            subdivisions_z: 160,
+        }
+        .build();
+        assert_eq!(terrain.triangle_count(), 51_200);
+
+        let height_fn = |x: f32, z: f32| -> f32 {
+            1.8 * (x * 0.25).sin() * (z * 0.22).cos()
+                + 0.65 * (x * 0.6 + z * 0.45).sin()
+                + 0.25 * (x * 1.1 - z * 0.9).cos()
+        };
+        for v in &mut terrain.vertices {
+            v.position[1] = height_fn(v.position[0], v.position[2]);
+        }
+        terrain.bump_generation();
+
+        let t0 = Instant::now();
+        let clean = terrain.clean_mesh(1e-5, 1e-10);
+        let diag = terrain.topology_diagnostics();
+        let bvh = MeshBvh::build(&terrain);
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(clean.remaining_triangles, 51_200);
+        assert_eq!(diag.non_finite_vertices, 0);
+        assert_eq!(diag.out_of_bounds_indices, 0);
+        assert_eq!(diag.degenerate_triangles, 0);
+        assert_eq!(diag.non_manifold_edges, 0);
+
+        let aabb = bvh.root_aabb();
+        assert!(aabb.is_valid() && aabb.min.is_finite() && aabb.max.is_finite());
+        assert!(aabb.min.y > -3.5 && aabb.max.y < 3.5);
+
+        // 1,000 vertical rays over the interior [-18, 18]^2 verifying heightfield accuracy
+        let t_ray = Instant::now();
+        let mut hits = 0usize;
+        for i in 0..1000u32 {
+            let gx = (i % 32) as f32;
+            let gz = (i / 32) as f32;
+            let x = -18.0 + (gx / 31.0) * 36.0;
+            let z = -18.0 + (gz / 31.0) * 36.0;
+            let ray = Ray::new(Vec3::new(x, 20.0, z), Vec3::NEG_Y);
+            let hit = bvh
+                .intersect_ray(&terrain, &ray, 0.0, 50.0)
+                .expect("vertical terrain ray must hit");
+            hits += 1;
+            let expected_y = height_fn(x, z);
+            assert!(hit.point.is_finite() && hit.normal.is_finite());
+            assert!(
+                (hit.point.y - expected_y).abs() < 0.08,
+                "terrain height mismatch at ({x:.2},{z:.2}): hit={}, expected={}",
+                hit.point.y,
+                expected_y
+            );
+        }
+        let ray_ms = t_ray.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits, 1000);
+        assert!(build_ms < 10_000.0, "50k terrain build too slow: {build_ms:.1} ms");
+        assert!(ray_ms < 5_000.0, "1000 terrain raycasts too slow: {ray_ms:.1} ms");
+    }
+
+    #[test]
+    fn bvh_raycast_matches_brute_force_on_complex_mesh() {
+        let mut mesh = PrimitiveSpec::Torus {
+            major_radius: 1.2,
+            minor_radius: 0.35,
+            major_segments: 48,
+            minor_segments: 24,
+        }
+        .build();
+        mesh.append(
+            &build_beveled_box([1.1, 0.8, 0.9], 0.08, 2)
+                .transformed(Mat4::from_translation(Vec3::new(0.4, 0.2, -0.3))),
+        );
+        let bvh = MeshBvh::build(&mesh);
+
+        let golden = std::f32::consts::PI * (3.0 - 5.0f32.sqrt());
+        for i in 0..100u32 {
+            let y = 1.0 - (i as f32 / 99.0) * 2.0;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let th = golden * i as f32;
+            let origin = Vec3::new(th.cos() * r, y, th.sin() * r) * 5.0;
+            let ray = Ray::new(origin, -origin.normalize());
+
+            let bvh_hit = bvh.intersect_ray(&mesh, &ray, 0.0, 50.0);
+
+            let mut brute_t = f32::INFINITY;
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize].pos();
+                let v1 = mesh.vertices[tri[1] as usize].pos();
+                let v2 = mesh.vertices[tri[2] as usize].pos();
+                if let Some((t, _, _)) = ray.intersect_triangle(v0, v1, v2, 0.0, brute_t) {
+                    brute_t = t;
+                }
+            }
+            if brute_t.is_finite() {
+                let bh = bvh_hit.expect("BVH missed a brute-force hit");
+                assert!(
+                    (bh.t - brute_t).abs() < 1e-4,
+                    "ray {i}: bvh_t={} != brute_t={}",
+                    bh.t,
+                    brute_t
+                );
+            } else {
+                assert!(bvh_hit.is_none(), "ray {i}: BVH false hit");
+            }
+        }
+    }
+
+    #[test]
+    fn high_poly_geometry_nodes_and_bvh_pipeline_finite() {
+        for graph in [
+            GeoNodeGraph::preset_procedural_terrain(),
+            GeoNodeGraph::preset_radial_temple(),
+            GeoNodeGraph::preset_scattered_crystals(),
+        ] {
+            let mut mesh = graph.evaluate().expect("evaluate graph");
+            let report = mesh.clean_mesh(1e-5, 1e-9);
+            assert!(report.remaining_triangles > 0);
+            let diag = mesh.topology_diagnostics();
+            assert_eq!(diag.non_finite_vertices, 0);
+            assert_eq!(diag.out_of_bounds_indices, 0);
+            let bvh = MeshBvh::build(&mesh);
+            assert!(bvh.root_aabb().is_valid());
+            let center = bvh.root_aabb().center();
+            let ray = Ray::new(center + Vec3::new(0.0, 30.0, 0.0), Vec3::NEG_Y);
+            let _ = bvh.intersect_ray(&mesh, &ray, 0.0, 100.0);
+        }
+    }
+
+    #[test]
+    fn high_poly_rigid_and_xpbd_cloth_multi_step_stability() {
+        let mut bodies: Vec<SolverBody> = (0..24u32)
+            .map(|i| SolverBody {
+                id: i as u64 + 1,
+                pos: Vec3::new(
+                    ((i % 6) as f32 - 2.5) * 0.9,
+                    1.2 + (i / 6) as f32 * 1.1,
+                    ((i % 4) as f32 - 1.5) * 0.9,
+                ),
+                vel: Vec3::new(((i % 3) as f32 - 1.0) * 0.5, 0.0, 0.0),
+                inv_mass: 1.0,
+                restitution: 0.45,
+                friction: 0.5,
+                collider: ColliderShape::Sphere { radius: 0.35 },
+            })
+            .collect();
+        for _ in 0..120 {
+            step_rigid_bodies(&mut bodies, Vec3::new(0.0, -9.81, 0.0), 0.0, 1.0 / 60.0);
+        }
+        for b in &bodies {
+            assert!(b.pos.is_finite() && b.vel.is_finite());
+            assert!(b.pos.y >= 0.34, "sphere penetrated floor: y={}", b.pos.y);
+            assert!(b.pos.length() < 50.0, "sphere exploded: {:?}", b.pos);
+        }
+
+        let mut cloth_mesh = PrimitiveSpec::Plane {
+            width: 2.5,
+            depth: 2.5,
+            subdivisions_x: 20,
+            subdivisions_z: 20,
+        }
+        .build()
+        .transformed(Mat4::from_translation(Vec3::new(0.0, 2.2, 0.0)));
+        let mut cloth = ClothState::from_mesh(&cloth_mesh, &[0, 20], 0.94);
+        let obs = [
+            (Vec3::new(-0.4, 1.0, 0.0), 0.45),
+            (Vec3::new(0.4, 1.0, 0.0), 0.45),
+        ];
+        for _ in 0..90 {
+            cloth.step(&mut cloth_mesh, Vec3::new(0.0, -9.81, 0.0), 0.0, &obs, 1.0 / 60.0);
+        }
+        for v in &cloth_mesh.vertices {
+            assert!(v.pos().is_finite() && v.norm().is_finite());
+            assert!(v.pos().y >= -0.05 && v.pos().y < 5.0);
+        }
+    }
 }

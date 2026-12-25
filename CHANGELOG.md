@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.0.0] - 2026-12-25
+
+### Added
+- **Reproducible 30-Second Killer Demo (`crates/bary-app/examples/killer_demo_30s.rs`)**:
+  - Programmatically builds an Industrial Robotic Display Pedestal scene via `CommandEngine` with intentional penetration (`InspectionHousing`) and floating (`CalibrationBlock`) defects, verifies `ai_audit_scene` detection (`82/100`), applies transactional `ai_autofix_scene` (`82 → 100/100`), renders a live headless `1280×720` 4× MSAA PBR frame via `BaryRenderer`, and exports canonical `bary.scene.v1` JSON (`11.14 KB`), binary `.glb` (`65.58 KB`), and single-file interactive Bary Web HTML (`19.93 KB < 40 KB`) to `std::env::temp_dir()` (or `--out <DIR>`). Measured end-to-end wall time on Apple M1 Metal: **`0.981 s`**.
+- **Production Stress & Chaos Verification Suites (`81 → 103` Passing Workspace Tests)**:
+  - `bary-geo` (`+5`, 30 tests): **51,712-triangle UV sphere** and **51,200-triangle displaced procedural terrain** `clean_mesh` + `topology_diagnostics` + `MeshBvh::build` + **2,000 raycasts** (0 NaNs, finite bounds); SAH BVH vs brute-force exactness check; GeoNodeGraph BVH pipeline; 24-body rigid + 20×20 XPBD cloth multi-step stability.
+  - `bary-command` (`+5`, 10 tests): **320+ mixed-command Undo/Redo Chaos Suite** (create, transform, reparent, CSG, material edit, delete) asserting strict `max_history_depth` enforcement, 100% step-by-step deterministic undo/redo fingerprints, 0 orphans, and 0 cycles; interleaved failing batches & snapshots; dynamic history cap resizing; CSG `delete_cutter` child-reparenting; atomic batch rejection of NaNs and cycles.
+  - `bary-mcp` (`+6`, 16 tests): **55+ payload Adversarial MCP JSON-RPC 2.0 Chaos Suite** asserting 0 panics and exact `-32700` / `-32600` / `-32601` / `-32602` error codes; notification silence & ID echo; 72-tool schema completeness & uniqueness; industrial pedestal audit/autofix workflow; 4-thread concurrent dispatcher stress; JSON-RPC `scene_batch` `dry_run` & rollback.
+  - `bary-math` (`+2`, 6 tests), `bary-scene` (`+2`, 6 tests), `bary-io` (`+2`, 23 tests): `Transform::validate`/`sanitized` recovery, `wgpu` `[0,1]` orthographic NDC, 32-link deep hierarchy cycle stress, MTV separation accuracy, `BarySceneIR v1` signed-zero determinism, and pedestal IR/GLB/HTML round-trip.
+- **Cross-Platform GitHub Actions CI (`.github/workflows/ci.yml`)**:
+  - Enforces `cargo check --workspace --all-targets`, zero-warning `cargo clippy --workspace --all-targets -- -D warnings`, headless Linux core tests, full macOS Metal GPU workspace tests, `cargo build --release --bin bary-studio`, and `killer_demo_30s` smoke testing.
+- **Bilingual Public Release Documentation**:
+  - Polished English-first [`README.md`](./README.md), complete Simplified Chinese [`README.zh-CN.md`](./README.zh-CN.md), and detailed [`docs/RELEASE_NOTES_v1.0.0.md`](./docs/RELEASE_NOTES_v1.0.0.md) backed strictly by verified local metrics (`18.86 MiB` release binary, `103` passing tests, `0.981 s` killer demo).
+
+### Fixed
+- **Strict Zero-Warning Clippy Hygiene**: Eliminated all 95 Clippy warnings across all 8 workspace crates, `bary-studio` binary, examples, and tests so `cargo clippy --workspace --all-targets -- -D warnings` exits `0`.
+- **CSG `delete_cutter` Orphan & Self-Delete Guard (`crates/bary-command/src/lib.rs`)**: `Command::MeshBoolean { delete_cutter: true }` now promotes any children of the deleted cutter entity to the cutter's parent before removal and guards against deleting `target_entity_id` when `cutter_entity_id == target_entity_id`.
+- **Spec-Compliant MCP JSON-RPC 2.0 Error Handling (`crates/bary-mcp/src/server.rs`, `tools.rs`)**: Properly distinguishes malformed JSON syntax (`-32700`), invalid JSON-RPC 2.0 request objects (`-32600`), unknown methods (`-32601`), invalid `tools/call` / `resources/read` parameters and unknown tool names (`-32602`), and runtime tool execution errors (`result.isError: true`).
+
+### Changed
+- Bumped workspace package version across all 8 crates from `0.3.0` to **`1.0.0`** (with `Cargo.lock` synchronized).
+
+---
+
 ## [0.3.0] - 2026-12-25
 
 ### Fixed & Hardened

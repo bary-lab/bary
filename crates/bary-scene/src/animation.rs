@@ -89,8 +89,8 @@ impl AnimationTrack {
         };
 
         let mut out = [0.0f32; 4];
-        for c in 0..4 {
-            out[c] = k0.value[c] + (k1.value[c] - k0.value[c]) * t;
+        for (c, slot) in out.iter_mut().enumerate() {
+            *slot = k0.value[c] + (k1.value[c] - k0.value[c]) * t;
         }
         Some(out)
     }

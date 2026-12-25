@@ -241,11 +241,10 @@ impl BaryDesktopApp {
         let inst_fps = 1.0 / dt;
         self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
 
-        if self.workbench.auto_orbit {
-            if let Ok(mut eng) = self.engine.lock() {
+        if self.workbench.auto_orbit
+            && let Ok(mut eng) = self.engine.lock() {
                 eng.scene_mut().active_camera_mut().orbit(dt * 0.45, 0.0);
             }
-        }
 
         // Phase 4: Step live Animation Playback OR live Rigid Body / XPBD Cloth Physics!
         if self.workbench.timeline.playing_animation {
@@ -263,11 +262,10 @@ impl BaryDesktopApp {
                 }
                 eng.scene_mut().evaluate_animation(next_t);
             }
-        } else if self.workbench.timeline.simulating_physics {
-            if let Ok(mut eng) = self.engine.lock() {
+        } else if self.workbench.timeline.simulating_physics
+            && let Ok(mut eng) = self.engine.lock() {
                 eng.scene_mut().step_physics(dt.min(1.0 / 45.0));
             }
-        }
 
         // Resize offscreen 3D viewport texture if the dock pane size changed (guard 0x0!)
         let [raw_vp_w, raw_vp_h] = self.workbench.viewport_size_px;
@@ -461,8 +459,8 @@ impl BaryDesktopApp {
         gpu.gpu_ctx.queue.present(frame);
 
         // Optional built-in lossless full-workbench Metal framebuffer recording (`--record-dir`)
-        if let Some(rec) = gpu.recorder.as_mut() {
-            if rec.last_capture.elapsed() >= rec.interval {
+        if let Some(rec) = gpu.recorder.as_mut()
+            && rec.last_capture.elapsed() >= rec.interval {
                 rec.last_capture = Instant::now();
                 let w = gpu.surface_config.width.max(1);
                 let h = gpu.surface_config.height.max(1);
@@ -577,7 +575,6 @@ impl BaryDesktopApp {
                     staging.unmap();
                 }
             }
-        }
 
         for id in &full_output.textures_delta.free {
             gpu.egui_renderer.free_texture(id);
@@ -616,9 +613,13 @@ impl ApplicationHandler<AppEvent> for BaryDesktopApp {
         .expect("find Metal/Vulkan GPU adapter");
 
         let info = adapter.get_info();
-        let mut required_limits = wgpu::Limits::default();
-        required_limits.max_storage_buffers_per_shader_stage =
-            adapter.limits().max_storage_buffers_per_shader_stage.min(16);
+        let required_limits = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: adapter
+                .limits()
+                .max_storage_buffers_per_shader_stage
+                .min(16),
+            ..wgpu::Limits::default()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Bary Studio Desktop GPU"),
             required_features: wgpu::Features::empty(),
@@ -775,11 +776,10 @@ impl ApplicationHandler<AppEvent> for BaryDesktopApp {
                         "ai" => Some(DockTab::AiActivity),
                         _ => None,
                     };
-                    if let Some(t) = target {
-                        if let Some(loc) = self.workbench.dock_state.find_tab(&t) {
+                    if let Some(t) = target
+                        && let Some(loc) = self.workbench.dock_state.find_tab(&t) {
                             let _ = self.workbench.dock_state.set_active_tab(loc);
                         }
-                    }
                 }
                 if let Some(p) = cmd.simulating_physics {
                     self.workbench.timeline.simulating_physics = p;

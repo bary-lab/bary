@@ -12,7 +12,7 @@ use bary_math::Vec3;
 use bary_render::{GpuContext, GpuPathTracer, PathTraceConfig, RenderFrameOutput};
 use bary_scene::{LightKind, ProceduralSurface, Scene, SkyModel, ToneMapper};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn main() -> anyhow::Result<()> {
@@ -52,17 +52,29 @@ fn exec(engine: &mut CommandEngine, cmd: Command) -> bary_command::CommandResult
     engine.execute(cmd, CommandSource::Script).expect("command ok")
 }
 
-/// Export identical geometry (.glb) + complete camera/light/material/environment manifest for Blender Cycles!
-fn export_for_blender(
-    scene: &Scene,
-    out_dir: &PathBuf,
-    case_name: &str,
+struct BlenderExportOpts<'a> {
+    case_name: &'a str,
     aperture: f32,
     focus_distance: f32,
     samples: u32,
     max_bounces: u32,
     video_cameras: Option<Vec<serde_json::Value>>,
+}
+
+/// Export identical geometry (.glb) + complete camera/light/material/environment manifest for Blender Cycles!
+fn export_for_blender(
+    scene: &Scene,
+    out_dir: &Path,
+    opts: BlenderExportOpts<'_>,
 ) -> anyhow::Result<()> {
+    let BlenderExportOpts {
+        case_name,
+        aperture,
+        focus_distance,
+        samples,
+        max_bounces,
+        video_cameras,
+    } = opts;
     let glb_path = out_dir.join(format!("{case_name}.glb"));
     export_asset(scene, &glb_path)?;
 
@@ -168,7 +180,7 @@ fn export_for_blender(
     Ok(())
 }
 
-fn save_aovs(out_dir: &PathBuf, case_name: &str, aovs: &bary_render::CinemaAovOutput) -> anyhow::Result<()> {
+fn save_aovs(out_dir: &Path, case_name: &str, aovs: &bary_render::CinemaAovOutput) -> anyhow::Result<()> {
     let dir = out_dir.join(format!("{case_name}_aovs"));
     std::fs::create_dir_all(&dir)?;
     aovs.beauty
@@ -208,7 +220,7 @@ fn save_aovs(out_dir: &PathBuf, case_name: &str, aovs: &bary_render::CinemaAovOu
 // ============================================================================
 fn run_case_a_perfume_studio(
     pt: &mut GpuPathTracer,
-    out_dir: &PathBuf,
+    out_dir: &Path,
 ) -> anyhow::Result<serde_json::Value> {
     println!("\n=== CASE A: Luxury Haute-Parfumerie Studio (1280x720 @ 96 SPP) ===");
     let mut engine = CommandEngine::new(Scene::new_empty("CaseA_PerfumeStudio"));
@@ -466,7 +478,18 @@ fn run_case_a_perfume_studio(
     let samples = 96;
     let max_bounces = 7;
     let aperture = 0.026;
-    export_for_blender(engine.scene(), out_dir, "case_a_perfume", aperture, focus_dist, samples, max_bounces, None)?;
+    export_for_blender(
+        engine.scene(),
+        out_dir,
+        BlenderExportOpts {
+            case_name: "case_a_perfume",
+            aperture,
+            focus_distance: focus_dist,
+            samples,
+            max_bounces,
+            video_cameras: None,
+        },
+    )?;
 
     pt.reset_temporal_history();
     let t0 = Instant::now();
@@ -512,7 +535,7 @@ fn run_case_a_perfume_studio(
 // ============================================================================
 fn run_case_b_archviz_interior(
     pt: &mut GpuPathTracer,
-    out_dir: &PathBuf,
+    out_dir: &Path,
 ) -> anyhow::Result<serde_json::Value> {
     println!("\n=== CASE B: Sunlit Minimalist ArchViz Interior (1280x720 @ 96 SPP) ===");
     let mut engine = CommandEngine::new(Scene::new_empty("CaseB_ArchVizInterior"));
@@ -782,7 +805,18 @@ fn run_case_b_archviz_interior(
     let samples = 96;
     let max_bounces = 6;
     let aperture = 0.016;
-    export_for_blender(engine.scene(), out_dir, "case_b_archviz", aperture, focus_dist, samples, max_bounces, None)?;
+    export_for_blender(
+        engine.scene(),
+        out_dir,
+        BlenderExportOpts {
+            case_name: "case_b_archviz",
+            aperture,
+            focus_distance: focus_dist,
+            samples,
+            max_bounces,
+            video_cameras: None,
+        },
+    )?;
 
     pt.reset_temporal_history();
     let t0 = Instant::now();
@@ -829,7 +863,7 @@ fn run_case_b_archviz_interior(
 // ============================================================================
 fn run_case_c_cyberpunk_alley(
     pt: &mut GpuPathTracer,
-    out_dir: &PathBuf,
+    out_dir: &Path,
     render_video: bool,
 ) -> anyhow::Result<serde_json::Value> {
     println!("\n=== CASE C: Rainy Cyberpunk 32-Neon-Light Alley (Hero + 60f 30fps Video) ===");
@@ -1097,12 +1131,14 @@ fn run_case_c_cyberpunk_alley(
     export_for_blender(
         engine.scene(),
         out_dir,
-        "case_c_cyberpunk",
-        aperture,
-        focus_dist,
-        hero_samples,
-        max_bounces,
-        Some(video_cams.clone()),
+        BlenderExportOpts {
+            case_name: "case_c_cyberpunk",
+            aperture,
+            focus_distance: focus_dist,
+            samples: hero_samples,
+            max_bounces,
+            video_cameras: Some(video_cams.clone()),
+        },
     )?;
 
     // 1. Render Hero Still (1280x720 @ 64 SPP + Full AOVs)

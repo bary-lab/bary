@@ -4,20 +4,11 @@ use bary_geo::{BodyMotion, ColliderShape, PrimitiveSpec, RigidBodyState};
 use bary_scene::{EntityId, InterpolationMode, TrackTarget};
 use std::sync::{Arc, Mutex};
 
+#[derive(Default)]
 pub struct TimelineUiState {
     pub playing_animation: bool,
     pub simulating_physics: bool,
     pub audit_summary: String,
-}
-
-impl Default for TimelineUiState {
-    fn default() -> Self {
-        Self {
-            playing_animation: false,
-            simulating_physics: false,
-            audit_summary: String::new(),
-        }
-    }
 }
 
 /// Draws the Phase 4 Timeline / Dope Sheet, Physics Simulation controls, Skeletal Rigging quick-bind,
@@ -63,10 +54,10 @@ pub fn draw_timeline_physics_panel(
         );
 
         ui.separator();
-        if ui.small_button("+ Keyframe (I)").clicked() {
-            if let Some(eid) = selected_entity {
-                if let Ok(mut eng) = engine_arc.lock() {
-                    if let Some(ent) = eng.scene().entities.get(&eid).cloned() {
+        if ui.small_button("+ Keyframe (I)").clicked()
+            && let Some(eid) = selected_entity
+                && let Ok(mut eng) = engine_arc.lock()
+                    && let Some(ent) = eng.scene().entities.get(&eid).cloned() {
                         let t = eng.scene().animation.current_time;
                         let p = ent.transform.translation.to_array();
                         let r = ent.transform.euler_deg().to_array();
@@ -98,9 +89,6 @@ pub fn draw_timeline_physics_panel(
                         );
                         *status_message = format!("Keyframed #{eid} at {t:.2}s");
                     }
-                }
-            }
-        }
 
         ui.separator();
         let phys_lbl = if tl.simulating_physics {
@@ -115,8 +103,8 @@ pub fn draw_timeline_physics_panel(
                 *status_message = "Live Rigid-Body & XPBD Cloth simulation running (60 Hz)".into();
             }
         }
-        if ui.small_button("+ Drop Rigid Sphere").clicked() {
-            if let Ok(mut eng) = engine_arc.lock() {
+        if ui.small_button("+ Drop Rigid Sphere").clicked()
+            && let Ok(mut eng) = engine_arc.lock() {
                 let n = eng.scene().entities.len() + 1;
                 if let Ok(res) = eng.execute(
                     Command::CreatePrimitive {
@@ -135,8 +123,8 @@ pub fn draw_timeline_physics_panel(
                         metadata: serde_json::Value::Null,
                     },
                     CommandSource::Ui,
-                ) {
-                    if let Some(eid) = res.entity_id {
+                )
+                    && let Some(eid) = res.entity_id {
                         let _ = eng.execute(
                             Command::PhysicsSetRigidBody {
                                 entity_id: eid,
@@ -155,11 +143,9 @@ pub fn draw_timeline_physics_panel(
                         tl.simulating_physics = true;
                         *status_message = format!("Dropped dynamic rigid body #{eid}");
                     }
-                }
             }
-        }
-        if ui.small_button("+ Spawn XPBD Cloth").clicked() {
-            if let Ok(mut eng) = engine_arc.lock() {
+        if ui.small_button("+ Spawn XPBD Cloth").clicked()
+            && let Ok(mut eng) = engine_arc.lock() {
                 let mat_id = eng
                     .execute(
                         Command::CreateMaterial {
@@ -195,8 +181,8 @@ pub fn draw_timeline_physics_panel(
                         metadata: serde_json::Value::Null,
                     },
                     CommandSource::Ui,
-                ) {
-                    if let Some(eid) = res.entity_id {
+                )
+                    && let Some(eid) = res.entity_id {
                         let _ = eng.execute(
                             Command::PhysicsAttachCloth {
                                 entity_id: eid,
@@ -209,12 +195,10 @@ pub fn draw_timeline_physics_panel(
                         tl.simulating_physics = true;
                         *status_message = "Spawned live XPBD Cloth drape!".into();
                     }
-                }
             }
-        }
-        if ui.small_button("Bake Physics").clicked() {
-            if let Ok(mut eng) = engine_arc.lock() {
-                if let Ok(r) = eng.execute(
+        if ui.small_button("Bake Physics").clicked()
+            && let Ok(mut eng) = engine_arc.lock()
+                && let Ok(r) = eng.execute(
                     Command::PhysicsBakeToKeyframes {
                         frames: 90,
                         fps: 30.0,
@@ -224,10 +208,8 @@ pub fn draw_timeline_physics_panel(
                     tl.simulating_physics = false;
                     *status_message = r.summary;
                 }
-            }
-        }
-        if ui.small_button("AI Audit").clicked() {
-            if let Ok(eng) = engine_arc.lock() {
+        if ui.small_button("AI Audit").clicked()
+            && let Ok(eng) = engine_arc.lock() {
                 let ov = eng.scene().check_overlaps(0.005, true).len();
                 let tris = eng.scene().total_triangles();
                 let lights = eng.scene().lights.values().filter(|l| l.enabled).count();
@@ -235,7 +217,6 @@ pub fn draw_timeline_physics_panel(
                 tl.audit_summary = format!("Score: {score}/100 · {ov} overlaps · {lights} lights · {tris} tris");
                 *status_message = format!("AI Audit -> {}", tl.audit_summary);
             }
-        }
         if !tl.audit_summary.is_empty() {
             ui.label(
                 RichText::new(&tl.audit_summary)
@@ -304,13 +285,12 @@ pub fn draw_timeline_physics_panel(
         Stroke::new(2.0, Color32::from_rgb(76, 217, 123)),
     );
 
-    if resp.clicked() || resp.dragged() {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
             cur_time = frac * duration;
             if let Ok(mut eng) = engine_arc.lock() {
                 eng.scene_mut().evaluate_animation(cur_time);
             }
         }
-    }
 }

@@ -110,6 +110,7 @@ impl Light {
     }
 
     /// Physical rectangular softbox / window / neon area light oriented from `position` toward `target`.
+    #[allow(clippy::too_many_arguments)]
     pub fn rect_area(
         id: LightId,
         name: impl Into<String>,
@@ -143,6 +144,7 @@ impl Light {
     }
 
     /// Physical circular disk softbox / beauty dish oriented from `position` toward `target`.
+    #[allow(clippy::too_many_arguments)]
     pub fn disk_area(
         id: LightId,
         name: impl Into<String>,

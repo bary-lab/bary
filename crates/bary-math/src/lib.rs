@@ -614,4 +614,36 @@ mod tests {
         let ray = screen_uv_to_ray(Vec2::new(0.5, 0.5), (proj * view).inverse());
         assert!((ray.direction - Vec3::NEG_Z).length() < 1e-4);
     }
+
+    #[test]
+    fn transform_validate_and_sanitized_recover_nan_inf_zero_quat_and_degenerate_scale() {
+        let bad = Transform {
+            translation: Vec3::new(f32::NAN, f32::INFINITY, 1.0),
+            rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            scale: Vec3::new(0.0, -f32::INFINITY, 2.0),
+        };
+        assert!(!bad.is_finite());
+        assert!(bad.validate().is_err());
+
+        let fixed = bad.sanitized();
+        assert!(fixed.is_finite());
+        assert!(fixed.validate().is_ok());
+        assert!((fixed.rotation.length() - 1.0).abs() < 1e-5);
+        assert!(fixed.scale.x.abs() > 0.0 && fixed.scale.y.abs() > 0.0);
+    }
+
+    #[test]
+    fn aabb_intersection_volume_and_orthographic_projection_wgpu_ndc() {
+        let a = Aabb::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+        let b = Aabb::new(Vec3::new(1.0, 1.0, 1.0), Vec3::new(3.0, 3.0, 3.0));
+        let inter = a.intersection(&b).expect("must intersect");
+        assert!((inter.volume() - 1.0).abs() < 1e-5);
+        assert!(a.intersection(&Aabb::EMPTY).is_none());
+
+        let ortho = orthographic_rh(-2.0, 2.0, -2.0, 2.0, 0.1, 100.0);
+        let near_ndc = ortho * Vec4::new(0.0, 0.0, -0.1, 1.0);
+        let far_ndc = ortho * Vec4::new(0.0, 0.0, -100.0, 1.0);
+        assert!(near_ndc.z.abs() < 1e-4, "wgpu near plane maps to z=0");
+        assert!((far_ndc.z - 1.0).abs() < 1e-4, "wgpu far plane maps to z=1");
+    }
 }

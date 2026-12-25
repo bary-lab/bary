@@ -614,4 +614,354 @@ mod tests {
         .unwrap();
         assert!(ping["result"].is_object());
     }
+
+    #[test]
+    fn mcp_adversarial_40_plus_chaos_suite_zero_panics_and_spec_error_codes() {
+        let d = test_dispatcher();
+
+        // 1. Parse errors (-32700): malformed / truncated / garbage syntax (12 payloads)
+        let parse_err_payloads: &[&str] = &[
+            "{",
+            "}",
+            "[",
+            "not json at all",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping""#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping",}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"\uZZZZ"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"} trailing"#,
+            r#"{"jsonrpc":"2.0","id":NaN,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"params":{"a":[1,2,"#,
+            "undefined",
+            "\x00\x01\x02{broken",
+        ];
+        for p in parse_err_payloads {
+            let reply = d
+                .handle_raw_json(p)
+                .unwrap_or_else(|| panic!("expected -32700 response for {p:?}"));
+            let parsed: Value = serde_json::from_str(&reply).expect("valid JSON response");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(
+                parsed["error"]["code"], -32700,
+                "payload {p:?} expected -32700, got {parsed}"
+            );
+        }
+
+        // 2. Invalid Request (-32600): valid JSON, invalid JSON-RPC 2.0 request structure (15 payloads)
+        let invalid_req_payloads: &[&str] = &[
+            "[]",
+            "12345",
+            "\"hello\"",
+            "null",
+            "true",
+            "false",
+            "{}",
+            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":2.0,"id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":""}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":42}"#,
+            r#"{"jsonrpc":"2.0","id":[],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":"not_structured"}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"ping","params":12345}"#,
+        ];
+        for p in invalid_req_payloads {
+            let reply = d
+                .handle_raw_json(p)
+                .unwrap_or_else(|| panic!("expected -32600 response for {p:?}"));
+            let parsed: Value = serde_json::from_str(&reply).expect("valid JSON response");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(
+                parsed["error"]["code"], -32600,
+                "payload {p:?} expected -32600, got {parsed}"
+            );
+        }
+
+        // 3. Method not found (-32601) (6 payloads)
+        let method_not_found_payloads: &[&str] = &[
+            r#"{"jsonrpc":"2.0","id":10,"method":"unknown/method"}"#,
+            r#"{"jsonrpc":"2.0","id":"s1","method":"tools/delete"}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"prompts/list"}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"resources/subscribe","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"method":"scene/explode"}"#,
+            r#"{"jsonrpc":"2.0","id":14,"method":"rpc.discover"}"#,
+        ];
+        for p in method_not_found_payloads {
+            let reply = d
+                .handle_raw_json(p)
+                .unwrap_or_else(|| panic!("expected -32601 response for {p:?}"));
+            let parsed: Value = serde_json::from_str(&reply).expect("valid JSON response");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(
+                parsed["error"]["code"], -32601,
+                "payload {p:?} expected -32601, got {parsed}"
+            );
+        }
+
+        // 4. Invalid params (-32602): missing/bad-type params, bad arguments, unknown tools (16 payloads)
+        let invalid_params_payloads: &[&str] = &[
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/call"}"#,
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":""}}"#,
+            r#"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":123}}"#,
+            r#"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":null}}"#,
+            r#"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"scene_summary","arguments":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"scene_summary","arguments":[1,2,3]}}"#,
+            r#"{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"scene_summary","arguments":42}}"#,
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"__proto__","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":32,"method":"resources/read"}"#,
+            r#"{"jsonrpc":"2.0","id":33,"method":"resources/read","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":34,"method":"resources/read","params":{"uri":999}}"#,
+            r#"{"jsonrpc":"2.0","id":35,"method":"resources/read","params":{"uri":""}}"#,
+        ];
+        for p in invalid_params_payloads {
+            let reply = d
+                .handle_raw_json(p)
+                .unwrap_or_else(|| panic!("expected -32602 response for {p:?}"));
+            let parsed: Value = serde_json::from_str(&reply).expect("valid JSON response");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(
+                parsed["error"]["code"], -32602,
+                "payload {p:?} expected -32602, got {parsed}"
+            );
+        }
+
+        // 5. Runtime tool-execution errors (bad entity IDs, bad types inside arguments) -> isError: true, 0 panics (8 payloads)
+        let tool_exec_err_payloads: &[&str] = &[
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"entity_transform","arguments":{"entity_id":"wrong"}}}"#,
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"entity_delete","arguments":{"entity_id":999999}}}"#,
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"mesh_boolean","arguments":{"target_entity_id":1,"cutter_entity_id":2,"op":"xor_bogus"}}}"#,
+            r#"{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"import_bary_ir","arguments":{"json":"{broken"}}}"#,
+            r#"{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"import_bary_ir","arguments":{"json":"{\"schema\":\"wrong\"}"}}}"#,
+            r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"scene_batch","arguments":{"commands":"not_an_array"}}}"#,
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"io_import","arguments":{"path":"/does/not/exist.glb"}}}"#,
+            r#"{"jsonrpc":"2.0","id":47,"method":"tools/call","params":{"name":"viewport_render","arguments":{"shading":"bogus_shader"}}}"#,
+        ];
+        for p in tool_exec_err_payloads {
+            let reply = d.handle_raw_json(p).expect("tool execution error reply");
+            let parsed: Value = serde_json::from_str(&reply).expect("valid JSON response");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(
+                parsed["result"]["isError"], true,
+                "payload {p:?} expected tool isError=true, got {parsed}"
+            );
+        }
+
+        let total_tested = parse_err_payloads.len()
+            + invalid_req_payloads.len()
+            + method_not_found_payloads.len()
+            + invalid_params_payloads.len()
+            + tool_exec_err_payloads.len();
+        assert!(total_tested >= 55, "expected 55+ adversarial payloads, ran {total_tested}");
+    }
+
+    #[test]
+    fn mcp_notifications_produce_no_response_per_jsonrpc_spec() {
+        let d = test_dispatcher();
+        assert!(d.handle_raw_json("").is_none());
+        assert!(d.handle_raw_json("   \t\n  ").is_none());
+        assert!(d
+            .handle_raw_json(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .is_none());
+        assert!(d
+            .handle_raw_json(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#)
+            .is_none());
+        assert!(d
+            .handle_raw_json(r#"{"jsonrpc":"2.0","method":"ping"}"#)
+            .is_none());
+
+        // Requests with explicit null / numeric / string IDs echo their exact ID
+        for raw_id in ["null", "0", "\"req-alpha\""] {
+            let req = format!(r#"{{"jsonrpc":"2.0","id":{raw_id},"method":"ping"}}"#);
+            let resp: Value = serde_json::from_str(&d.handle_raw_json(&req).unwrap()).unwrap();
+            let expected_id: Value = serde_json::from_str(raw_id).unwrap();
+            assert_eq!(resp["id"], expected_id);
+        }
+    }
+
+    #[test]
+    fn mcp_72_tools_schema_completeness_and_unique_names() {
+        let tools = tools::list_tools();
+        assert_eq!(tools.len(), 72, "expected 72 MCP tools");
+        let mut names = std::collections::HashSet::new();
+        for t in &tools {
+            assert!(!t.name.is_empty());
+            assert!(!t.description.is_empty());
+            assert!(
+                names.insert(t.name),
+                "duplicate MCP tool name detected: {}",
+                t.name
+            );
+            assert_eq!(
+                t.input_schema["type"], "object",
+                "tool {} schema must be object",
+                t.name
+            );
+            assert!(tools::is_known_tool(t.name));
+        }
+        assert!(!tools::is_known_tool("definitely_not_a_real_tool"));
+    }
+
+    #[test]
+    fn mcp_audit_and_autofix_on_industrial_pedestal_scene() {
+        let d = test_dispatcher();
+        call_mcp_tool(&d, 200, "scene_clear", json!({ "reset_studio": false }));
+
+        // Build pedestal base, penetrating collar, and floating calibration block
+        call_mcp_tool(
+            &d,
+            201,
+            "entity_create_primitive",
+            json!({
+                "name": "PedestalBase",
+                "primitive": { "kind": "cube", "size": [1.6, 0.8, 1.6] },
+                "translation": [0.0, 0.4, 0.0],
+                "tags": ["pedestal", "hero"]
+            }),
+        );
+        call_mcp_tool(
+            &d,
+            202,
+            "entity_create_primitive",
+            json!({
+                "name": "PenetratingCollar",
+                "primitive": { "kind": "cube", "size": [0.9, 0.5, 0.9] },
+                "translation": [0.35, 0.45, 0.0],
+                "tags": ["robotics", "hero"]
+            }),
+        );
+        call_mcp_tool(
+            &d,
+            203,
+            "entity_create_primitive",
+            json!({
+                "name": "FloatingCalibrationBlock",
+                "primitive": { "kind": "cube", "size": [0.4, 0.4, 0.4] },
+                "translation": [-1.8, 2.4, 0.0],
+                "tags": ["calibration"]
+            }),
+        );
+
+        let before = call_mcp_tool(
+            &d,
+            204,
+            "ai_audit_scene",
+            json!({ "check_render_exposure": false }),
+        );
+        let cats_before: Vec<&str> = before["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["category"].as_str())
+            .collect();
+        assert!(cats_before.contains(&"overlap"));
+        assert!(cats_before.contains(&"floating"));
+
+        let fixed = call_mcp_tool(
+            &d,
+            205,
+            "ai_autofix_scene",
+            json!({ "check_render_exposure": false }),
+        );
+        assert!(fixed["score_after"].as_i64().unwrap() > fixed["score_before"].as_i64().unwrap());
+        let cats_after: Vec<&str> = fixed["audit_after"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["category"].as_str())
+            .collect();
+        assert!(!cats_after.contains(&"overlap"));
+        assert!(!cats_after.contains(&"floating"));
+
+        let web = call_mcp_tool(
+            &d,
+            206,
+            "export_bary_web_html",
+            json!({ "title": "Industrial Pedestal" }),
+        );
+        assert_eq!(web["within_40kb_budget"], true);
+        assert!(web["bytes"].as_u64().unwrap() < 40_960);
+    }
+
+    #[test]
+    fn mcp_concurrent_dispatcher_stress_no_deadlock_or_panic() {
+        let d = test_dispatcher();
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let disp = d.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20u64 {
+                        let req = match i % 4 {
+                            0 => json!({"jsonrpc":"2.0","id":tid*100+i,"method":"tools/call","params":{"name":"scene_summary","arguments":{}}}).to_string(),
+                            1 => json!({"jsonrpc":"2.0","id":tid*100+i,"method":"tools/call","params":{"name":"entity_create_primitive","arguments":{"name":format!("T{tid}_Box_{i}"),"primitive":{"kind":"cube","size":[0.3,0.3,0.3]},"translation":[(tid as f32)*2.0, 0.15, (i as f32)*0.5]}}}).to_string(),
+                            2 => json!({"jsonrpc":"2.0","id":tid*100+i,"method":"tools/call","params":{"name":"ai_audit_scene","arguments":{"check_render_exposure":false}}}).to_string(),
+                            _ => "{malformed_concurrent_json".to_string(),
+                        };
+                        let reply = disp.handle_raw_json(&req).expect("reply");
+                        let parsed: Value = serde_json::from_str(&reply).expect("valid json");
+                        assert_eq!(parsed["jsonrpc"], "2.0");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread must not panic");
+        }
+        let summary = call_mcp_tool(&d, 999, "scene_summary", json!({}));
+        assert!(summary["entities"].as_array().unwrap().len() >= 20);
+    }
+
+    #[test]
+    fn mcp_scene_batch_dry_run_and_atomic_rollback_via_jsonrpc() {
+        let d = test_dispatcher();
+        let initial = call_mcp_tool(&d, 300, "scene_summary", json!({}));
+        let initial_len = initial["entities"].as_array().unwrap().len();
+
+        // Dry run creates nothing
+        let _dry = call_mcp_tool(
+            &d,
+            301,
+            "scene_batch",
+            json!({
+                "label": "DryBuild",
+                "dry_run": true,
+                "commands": [
+                    { "op": "create_primitive", "name": "TempA", "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] } },
+                    { "op": "create_primitive", "name": "TempB", "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] } }
+                ]
+            }),
+        );
+        let after_dry = call_mcp_tool(&d, 302, "scene_summary", json!({}));
+        assert_eq!(after_dry["entities"].as_array().unwrap().len(), initial_len);
+
+        // Failing batch rolls back completely
+        let fail_reply: Value = serde_json::from_str(
+            &d.handle_raw_json(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 303,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "scene_batch",
+                        "arguments": {
+                            "label": "FailRollback",
+                            "commands": [
+                                { "op": "create_primitive", "name": "Ghost", "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] } },
+                                { "op": "delete_entity", "entity_id": 888888 }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fail_reply["result"]["isError"], true);
+        let after_fail = call_mcp_tool(&d, 304, "scene_summary", json!({}));
+        assert_eq!(after_fail["entities"].as_array().unwrap().len(), initial_len);
+    }
 }

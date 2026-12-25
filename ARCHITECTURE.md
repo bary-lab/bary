@@ -1,6 +1,6 @@
 # Bary Studio Architecture & Three-Layer Open-Core Governance
 
-Bary Studio (`v0.2.0`) is an **AI-native, headless-first, pure-Rust 3D creation engine and desktop workbench** designed for deterministic multi-agent collaboration, Cycles-class native GPU path tracing, and lossless 1:1 WebGPU handoff to [`bary`](https://github.com/bary-lab/bary).
+Bary Studio (`v1.0.0`) is an **AI-native, headless-first, pure-Rust 3D creation engine and desktop workbench** designed for deterministic multi-agent collaboration, Cycles-class native GPU path tracing, and lossless 1:1 WebGPU handoff to [`bary`](https://github.com/bary-lab/bary).
 
 ---
 

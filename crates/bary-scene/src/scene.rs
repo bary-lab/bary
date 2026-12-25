@@ -571,8 +571,8 @@ impl Scene {
     pub fn world_aabb(&self, id: EntityId) -> Option<Aabb> {
         let ent = self.entities.get(&id)?;
         let mat = self.world_matrix(id);
-        if let Some(mesh_id) = ent.mesh_id {
-            if let Some(asset) = self.meshes.get(&mesh_id) {
+        if let Some(mesh_id) = ent.mesh_id
+            && let Some(asset) = self.meshes.get(&mesh_id) {
                 let mut aabb = Aabb::EMPTY;
                 for v in &asset.mesh.vertices {
                     aabb.expand_point(mat.transform_point3(v.pos()));
@@ -581,7 +581,6 @@ impl Scene {
                     return Some(aabb);
                 }
             }
-        }
         Some(Aabb::from_point(mat.transform_point3(Vec3::ZERO)))
     }
 
@@ -685,8 +684,8 @@ impl Scene {
         let mut reports = Vec::new();
         for i in 0..items.len() {
             for j in (i + 1)..items.len() {
-                if items[i].2.overlaps(&items[j].2, epsilon) {
-                    if let Some(inter) = items[i].2.intersection(&items[j].2) {
+                if items[i].2.overlaps(&items[j].2, epsilon)
+                    && let Some(inter) = items[i].2.intersection(&items[j].2) {
                         let vol = inter.volume();
                         if vol > epsilon * epsilon * epsilon {
                             let sz = inter.size();
@@ -713,7 +712,6 @@ impl Scene {
                             });
                         }
                     }
-                }
             }
         }
         reports
@@ -856,14 +854,12 @@ impl Scene {
                     entity_id,
                     bone_index,
                 } => {
-                    if let Some(e) = self.entities.get_mut(&entity_id) {
-                        if let Some(ref mut rig) = e.rig {
-                            if let Some(b) = rig.bones.get_mut(bone_index) {
+                    if let Some(e) = self.entities.get_mut(&entity_id)
+                        && let Some(ref mut rig) = e.rig
+                            && let Some(b) = rig.bones.get_mut(bone_index) {
                                 b.pose_rotation_deg = Vec3::new(val[0], val[1], val[2]);
                                 dirty_rigs.insert(entity_id);
                             }
-                        }
-                    }
                 }
             }
         }
@@ -880,11 +876,10 @@ impl Scene {
             .entities
             .get(&entity_id)
             .and_then(|e| e.rig.as_ref().map(|r| (e.mesh_id, r.evaluate_skinned_mesh())));
-        if let Some((Some(mid), mesh)) = deformed {
-            if let Some(asset) = self.meshes.get_mut(&mid) {
+        if let Some((Some(mid), mesh)) = deformed
+            && let Some(asset) = self.meshes.get_mut(&mid) {
                 asset.mesh = mesh;
             }
-        }
         self.bump_version();
     }
 
@@ -929,12 +924,11 @@ impl Scene {
             if !ent.visible || ent.cloth.is_some() || ent.tags.iter().any(|t| t == "floor" || t == "environment") {
                 continue;
             }
-            if let Some(ref rb) = ent.rigid_body {
-                if let ColliderShape::Sphere { radius } = rb.collider {
+            if let Some(ref rb) = ent.rigid_body
+                && let ColliderShape::Sphere { radius } = rb.collider {
                     sphere_obstacles.push((ent.transform.translation, radius));
                     continue;
                 }
-            }
             if let Some(b) = self.world_aabb(eid) {
                 let he = b.half_extents();
                 let r = (he.x.min(he.y).min(he.z)).max(0.2);

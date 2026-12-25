@@ -494,8 +494,8 @@ impl GpuPathTracer {
             return;
         }
         self.hdri.path = scene.environment.hdri_path.clone();
-        if let Some(path_str) = &scene.environment.hdri_path {
-            if let Ok((w, h, pixels)) = load_radiance_hdr(Path::new(path_str)) {
+        if let Some(path_str) = &scene.environment.hdri_path
+            && let Ok((w, h, pixels)) = load_radiance_hdr(Path::new(path_str)) {
                 let buf = self
                     .ctx
                     .device
@@ -509,13 +509,12 @@ impl GpuPathTracer {
                 self.hdri.buf = buf;
                 return;
             }
-        }
         self.hdri.width = 0;
         self.hdri.height = 0;
     }
 
     /// Sync flat world-space SAH Linear BVH2 (maximum Metal SIMD-32 occupancy, zero nested stack spill!)
-    /// + per-entity instance metadata (for 3D Motion Vectors & object-space procedural textures).
+    /// together with per-entity instance metadata (for 3D Motion Vectors & object-space procedural textures).
     /// Cached by `scene.version` so multi-frame camera-dolly videos have 0 ms BVH rebuild!
     fn ensure_scene_accel(&mut self, scene: &Scene, is_temporal_step: bool) {
         self.ensure_hdri(scene);
@@ -753,6 +752,7 @@ impl GpuPathTracer {
 
     /// Execute one progressive interactive GPU path-tracing step in the live desktop viewport.
     /// Zero-size (`0×0`) dimensions safely no-op without panicking `wgpu`.
+    #[allow(clippy::too_many_arguments)]
     pub fn step_progressive(
         &mut self,
         scene: &Scene,
@@ -963,7 +963,7 @@ impl GpuPathTracer {
     fn commit_temporal_frame(&mut self, scene: &Scene, cam: &Camera) {
         self.prev_camera = Some(cam.clone());
         self.prev_transforms.clear();
-        for (&eid, _) in &scene.entities {
+        for &eid in scene.entities.keys() {
             if scene.is_effectively_visible(eid) {
                 self.prev_transforms.insert(eid, scene.world_matrix(eid));
             }
@@ -1778,7 +1778,7 @@ fn load_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<[f32; 4]>), String> {
                 return Err("HDR scanline width mismatch".into());
             }
             pos += 4;
-            for ch in 0..4 {
+            for ch in [0usize, 1, 2, 3] {
                 let mut x = 0;
                 while x < w && pos < data.len() {
                     let code = data[pos];
@@ -1806,9 +1806,9 @@ fn load_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<[f32; 4]>), String> {
                 }
             }
         } else {
-            for x in 0..w {
+            for pixel in scanline.iter_mut().take(w) {
                 if pos + 4 <= data.len() {
-                    scanline[x] = [data[pos], data[pos + 1], data[pos + 2], data[pos + 3]];
+                    *pixel = [data[pos], data[pos + 1], data[pos + 2], data[pos + 3]];
                     pos += 4;
                 }
             }

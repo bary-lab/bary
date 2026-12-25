@@ -115,11 +115,10 @@ impl RenderFrameOutput {
 
     pub fn save_png(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
         let bytes = self.to_png_bytes()?;
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-        }
         std::fs::write(path, bytes).map_err(|e| e.to_string())
     }
 

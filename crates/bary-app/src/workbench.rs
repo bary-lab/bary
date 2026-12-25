@@ -238,10 +238,9 @@ impl WorkbenchState {
                 self.snap_camera_view(engine_arc, Vec3::new(0.001, 1.0, 0.001), "Top View (7)");
             } else if (i.key_pressed(egui::Key::X) || i.key_pressed(egui::Key::Delete))
                 && self.selected_entity.is_some()
-            {
-                if let Some(eid) = self.selected_entity {
-                    if let Ok(mut eng) = engine_arc.lock() {
-                        if eng
+                && let Some(eid) = self.selected_entity
+                    && let Ok(mut eng) = engine_arc.lock()
+                        && eng
                             .execute(
                                 Command::DeleteEntity {
                                     entity_id: eid,
@@ -254,9 +253,6 @@ impl WorkbenchState {
                             self.selected_entity = None;
                             self.status_message = format!("Deleted entity #{eid}");
                         }
-                    }
-                }
-            }
         });
     }
 
@@ -332,22 +328,18 @@ impl WorkbenchState {
             ui.checkbox(&mut self.auto_orbit, "Orbit");
 
             ui.separator();
-            if ui.small_button("Undo").clicked() {
-                if let Ok(mut eng) = engine_arc.lock() {
-                    if let Ok(lbl) = eng.undo(CommandSource::Ui) {
+            if ui.small_button("Undo").clicked()
+                && let Ok(mut eng) = engine_arc.lock()
+                    && let Ok(lbl) = eng.undo(CommandSource::Ui) {
                         self.status_message = format!("Undo: {lbl}");
                     }
-                }
-            }
-            if ui.small_button("Redo").clicked() {
-                if let Ok(mut eng) = engine_arc.lock() {
-                    if let Ok(lbl) = eng.redo(CommandSource::Ui) {
+            if ui.small_button("Redo").clicked()
+                && let Ok(mut eng) = engine_arc.lock()
+                    && let Ok(lbl) = eng.redo(CommandSource::Ui) {
                         self.status_message = format!("Redo: {lbl}");
                     }
-                }
-            }
-            if ui.small_button("Reset").clicked() {
-                if let Ok(mut eng) = engine_arc.lock() {
+            if ui.small_button("Reset").clicked()
+                && let Ok(mut eng) = engine_arc.lock() {
                     let _ = eng.execute(
                         Command::ClearScene { reset_studio: true },
                         CommandSource::Ui,
@@ -355,7 +347,6 @@ impl WorkbenchState {
                     self.selected_entity = None;
                     self.status_message = "Reset to Bary Studio scene".into();
                 }
-            }
 
             // Right-aligned Live MCP pill
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -488,12 +479,11 @@ impl<'a> BaryTabViewer<'a> {
         // Scroll zoom
         if response.hovered() {
             let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_y.abs() > 0.01 {
-                if let Ok(mut eng) = self.engine_arc.lock() {
+            if scroll_y.abs() > 0.01
+                && let Ok(mut eng) = self.engine_arc.lock() {
                     let factor = (1.0 - scroll_y * 0.002).clamp(0.75, 1.35);
                     eng.scene_mut().active_camera_mut().zoom(factor);
                 }
-            }
         }
 
         // Orbit (middle or right drag or Alt+left drag) & Pan (Shift + middle/right drag)
@@ -515,15 +505,12 @@ impl<'a> BaryTabViewer<'a> {
         // Primary pointer: Sculpting (in Sculpt Mode) OR Gizmo drag / BVH raycast picking
         if !modifiers.alt && self.state.interaction_mode == InteractionMode::Sculpt {
             if let (Some(pos), Some(sel_id)) = (pointer_pos, self.state.selected_entity) {
-                if response.drag_started_by(egui::PointerButton::Primary) {
-                    if let Ok(eng) = self.engine_arc.lock() {
-                        if let Some(mid) = eng.scene().entities.get(&sel_id).and_then(|e| e.mesh_id) {
-                            if let Some(asset) = eng.scene().meshes.get(&mid) {
+                if response.drag_started_by(egui::PointerButton::Primary)
+                    && let Ok(eng) = self.engine_arc.lock()
+                        && let Some(mid) = eng.scene().entities.get(&sel_id).and_then(|e| e.mesh_id)
+                            && let Some(asset) = eng.scene().meshes.get(&mid) {
                                 self.state.sculpt_pre_mesh = Some((sel_id, asset.mesh.clone()));
                             }
-                        }
-                    }
-                }
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let uv = Vec2::new(
                         (pos.x - rect.left()) / rect.width().max(1.0),
@@ -531,8 +518,8 @@ impl<'a> BaryTabViewer<'a> {
                     );
                     if let Ok(mut eng) = self.engine_arc.lock() {
                         let ray = eng.scene().active_camera().ray_from_uv(uv, aspect);
-                        if let Some(hit) = eng.scene_mut().raycast(&ray, 300.0) {
-                            if hit.entity_id == sel_id {
+                        if let Some(hit) = eng.scene_mut().raycast(&ray, 300.0)
+                            && hit.entity_id == sel_id {
                                 let inv = eng.scene().world_matrix(sel_id).inverse();
                                 let local_pt = inv.transform_point3(Vec3::from_array(hit.point));
                                 let sign = if modifiers.ctrl { -1.0 } else { 1.0 };
@@ -548,24 +535,21 @@ impl<'a> BaryTabViewer<'a> {
                                 };
                                 if let Some(mid) =
                                     eng.scene().entities.get(&sel_id).and_then(|e| e.mesh_id)
-                                {
-                                    if let Some(asset) = eng.scene_mut().meshes.get_mut(&mid) {
+                                    && let Some(asset) = eng.scene_mut().meshes.get_mut(&mid) {
                                         let r = apply_sculpt_stroke(&mut asset.mesh, &stroke);
                                         self.state.status_message = format!(
                                             "Sculpt {:?}: {} verts ({:.2} ms)",
                                             stroke.brush, r.affected_vertices, r.stroke_ms
                                         );
                                     }
-                                }
                             }
-                        }
                     }
                 }
-                if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    if let Some((sid, pre_mesh)) = self.state.sculpt_pre_mesh.take() {
-                        if let Ok(mut eng) = self.engine_arc.lock() {
-                            if let Some(mid) = eng.scene().entities.get(&sid).and_then(|e| e.mesh_id) {
-                                if let Some(final_mesh) =
+                if response.drag_stopped_by(egui::PointerButton::Primary)
+                    && let Some((sid, pre_mesh)) = self.state.sculpt_pre_mesh.take()
+                        && let Ok(mut eng) = self.engine_arc.lock()
+                            && let Some(mid) = eng.scene().entities.get(&sid).and_then(|e| e.mesh_id)
+                                && let Some(final_mesh) =
                                     eng.scene().meshes.get(&mid).map(|a| a.mesh.clone())
                                 {
                                     if let Some(asset) = eng.scene_mut().meshes.get_mut(&mid) {
@@ -579,14 +563,10 @@ impl<'a> BaryTabViewer<'a> {
                                         CommandSource::Ui,
                                     );
                                 }
-                            }
-                        }
-                    }
-                }
             }
         } else if !modifiers.alt {
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                if let (Some(pos), Some(sel_id)) = (pointer_pos, self.state.selected_entity) {
+            if response.drag_started_by(egui::PointerButton::Primary)
+                && let (Some(pos), Some(sel_id)) = (pointer_pos, self.state.selected_entity) {
                     let uv = Vec2::new(
                         (pos.x - rect.left()) / rect.width().max(1.0),
                         (pos.y - rect.top()) / rect.height().max(1.0),
@@ -618,10 +598,9 @@ impl<'a> BaryTabViewer<'a> {
                         }
                     }
                 }
-            }
 
-            if response.dragged_by(egui::PointerButton::Primary) {
-                if let (Some(pos), Some(drag)) = (pointer_pos, self.state.gizmo_drag.clone()) {
+            if response.dragged_by(egui::PointerButton::Primary)
+                && let (Some(pos), Some(drag)) = (pointer_pos, self.state.gizmo_drag.clone()) {
                     let uv = Vec2::new(
                         (pos.x - rect.left()) / rect.width().max(1.0),
                         (pos.y - rect.top()) / rect.height().max(1.0),
@@ -669,13 +648,12 @@ impl<'a> BaryTabViewer<'a> {
                         }
                     }
                 }
-            }
 
-            if response.drag_stopped_by(egui::PointerButton::Primary) {
-                if let Some(drag) = self.state.gizmo_drag.take() {
+            if response.drag_stopped_by(egui::PointerButton::Primary)
+                && let Some(drag) = self.state.gizmo_drag.take() {
                     // Commit final gizmo edit through CommandEngine so it gets a clean single Undo record!
-                    if let Ok(mut eng) = self.engine_arc.lock() {
-                        if let Some(final_tf) =
+                    if let Ok(mut eng) = self.engine_arc.lock()
+                        && let Some(final_tf) =
                             eng.scene().entities.get(&drag.entity_id).map(|e| e.transform)
                         {
                             // Restore pre-drag state, then execute deterministic Command
@@ -695,12 +673,10 @@ impl<'a> BaryTabViewer<'a> {
                             self.state.status_message =
                                 format!("Transformed entity #{} (undoable)", drag.entity_id);
                         }
-                    }
                 }
-            }
 
-            if response.clicked_by(egui::PointerButton::Primary) {
-                if let Some(pos) = pointer_pos {
+            if response.clicked_by(egui::PointerButton::Primary)
+                && let Some(pos) = pointer_pos {
                     let uv = Vec2::new(
                         (pos.x - rect.left()) / rect.width().max(1.0),
                         (pos.y - rect.top()) / rect.height().max(1.0),
@@ -722,7 +698,6 @@ impl<'a> BaryTabViewer<'a> {
                         }
                     }
                 }
-            }
         }
 
         // Floating HUD overlay inside viewport (top-left quick camera pills)
@@ -857,8 +832,8 @@ impl<'a> BaryTabViewer<'a> {
                     0.6,
                 );
             }
-            if ui.small_button("+ Light").clicked() {
-                if let Ok(mut eng) = self.engine_arc.lock() {
+            if ui.small_button("+ Light").clicked()
+                && let Ok(mut eng) = self.engine_arc.lock() {
                     let light_num = eng.scene().lights.len() + 1;
                     let _ = eng.execute(
                         Command::CreateLight {
@@ -874,7 +849,6 @@ impl<'a> BaryTabViewer<'a> {
                         CommandSource::Ui,
                     );
                 }
-            }
         });
         ui.separator();
 
@@ -903,8 +877,8 @@ impl<'a> BaryTabViewer<'a> {
             for (eid, name, visible, tris) in rows {
                 ui.horizontal(|ui| {
                     let eye = if visible { "V" } else { "-" };
-                    if ui.small_button(eye).clicked() {
-                        if let Ok(mut eng) = self.engine_arc.lock() {
+                    if ui.small_button(eye).clicked()
+                        && let Ok(mut eng) = self.engine_arc.lock() {
                             let _ = eng.execute(
                                 Command::SetVisibility {
                                     entity_id: eid,
@@ -913,7 +887,6 @@ impl<'a> BaryTabViewer<'a> {
                                 CommandSource::Ui,
                             );
                         }
-                    }
                     let selected = self.state.selected_entity == Some(eid);
                     let short_name = if name.chars().count() > 15 {
                         format!("{}..", name.chars().take(13).collect::<String>())
@@ -995,8 +968,8 @@ impl<'a> BaryTabViewer<'a> {
                 ui.end_row();
             });
 
-        if changed {
-            if let Ok(mut eng) = self.engine_arc.lock() {
+        if changed
+            && let Ok(mut eng) = self.engine_arc.lock() {
                 let _ = eng.execute(
                     Command::TransformEntity {
                         entity_id: eid,
@@ -1008,7 +981,6 @@ impl<'a> BaryTabViewer<'a> {
                     CommandSource::Ui,
                 );
             }
-        }
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -1024,8 +996,7 @@ impl<'a> BaryTabViewer<'a> {
                         if ui
                             .selectable_label(ent.material_id == Some(*mid), mname)
                             .clicked()
-                        {
-                            if let Ok(mut eng) = self.engine_arc.lock() {
+                            && let Ok(mut eng) = self.engine_arc.lock() {
                                 let _ = eng.execute(
                                     Command::AssignMaterial {
                                         entity_id: eid,
@@ -1034,7 +1005,6 @@ impl<'a> BaryTabViewer<'a> {
                                     CommandSource::Ui,
                                 );
                             }
-                        }
                     }
                 });
         });
@@ -1054,8 +1024,8 @@ impl<'a> BaryTabViewer<'a> {
 
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Align Ground").clicked() {
-                if let Ok(mut eng) = self.engine_arc.lock() {
+            if ui.button("Align Ground").clicked()
+                && let Ok(mut eng) = self.engine_arc.lock() {
                     let _ = eng.execute(
                         Command::PlaceRelative {
                             entity_id: eid,
@@ -1066,10 +1036,9 @@ impl<'a> BaryTabViewer<'a> {
                         CommandSource::Ui,
                     );
                 }
-            }
-            if ui.button("Duplicate").clicked() {
-                if let Ok(mut eng) = self.engine_arc.lock() {
-                    if let Ok(res) = eng.execute(
+            if ui.button("Duplicate").clicked()
+                && let Ok(mut eng) = self.engine_arc.lock()
+                    && let Ok(res) = eng.execute(
                         Command::DuplicateEntity {
                             entity_id: eid,
                             new_name: None,
@@ -1079,10 +1048,8 @@ impl<'a> BaryTabViewer<'a> {
                     ) {
                         self.state.selected_entity = res.entity_id;
                     }
-                }
-            }
-            if ui.button("Delete").clicked() {
-                if let Ok(mut eng) = self.engine_arc.lock() {
+            if ui.button("Delete").clicked()
+                && let Ok(mut eng) = self.engine_arc.lock() {
                     let _ = eng.execute(
                         Command::DeleteEntity {
                             entity_id: eid,
@@ -1092,7 +1059,6 @@ impl<'a> BaryTabViewer<'a> {
                     );
                     self.state.selected_entity = None;
                 }
-            }
         });
 
         // Phase 2: Half-Edge Modeling, CSG Boolean & Sculpting Controls
@@ -1195,9 +1161,9 @@ impl<'a> BaryTabViewer<'a> {
                         ("Diff", BooleanOp::Difference),
                         ("Intersect", BooleanOp::Intersection),
                     ] {
-                        if ui.small_button(lbl).clicked() {
-                            if let Ok(mut eng) = self.engine_arc.lock() {
-                                if let Ok(r) = eng.execute(
+                        if ui.small_button(lbl).clicked()
+                            && let Ok(mut eng) = self.engine_arc.lock()
+                                && let Ok(r) = eng.execute(
                                     Command::MeshBoolean {
                                         target_entity_id: eid,
                                         cutter_entity_id: cutter_id,
@@ -1208,8 +1174,6 @@ impl<'a> BaryTabViewer<'a> {
                                 ) {
                                     self.state.status_message = r.summary;
                                 }
-                            }
-                        }
                     }
                 });
             }
@@ -1246,9 +1210,9 @@ impl<'a> BaryTabViewer<'a> {
 
         ui.horizontal(|ui| {
             ui.heading("Materials");
-            if ui.small_button("+ New PBR").clicked() {
-                if let Ok(mut eng) = self.engine_arc.lock() {
-                    if let Ok(res) = eng.execute(
+            if ui.small_button("+ New PBR").clicked()
+                && let Ok(mut eng) = self.engine_arc.lock()
+                    && let Ok(res) = eng.execute(
                         Command::CreateMaterial {
                             name: format!("Material_{}", mats.len() + 1),
                             base_color: [0.85, 0.35, 0.25, 1.0],
@@ -1264,8 +1228,6 @@ impl<'a> BaryTabViewer<'a> {
                     ) {
                         self.state.selected_material = res.material_id;
                     }
-                }
-            }
         });
 
         if self.state.selected_material.is_none() {
@@ -1281,8 +1243,8 @@ impl<'a> BaryTabViewer<'a> {
             }
         });
 
-        if let Some(mid) = self.state.selected_material {
-            if let Some(mut mat) = mats.into_iter().find(|m| m.id == mid) {
+        if let Some(mid) = self.state.selected_material
+            && let Some(mut mat) = mats.into_iter().find(|m| m.id == mid) {
                 ui.separator();
                 let mut changed = false;
                 let mut rgb = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
@@ -1313,8 +1275,8 @@ impl<'a> BaryTabViewer<'a> {
                 if mat.emissive_strength > 0.0 && mat.emissive == [0.0, 0.0, 0.0] {
                     mat.emissive = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
                 }
-                if changed {
-                    if let Ok(mut eng) = self.engine_arc.lock() {
+                if changed
+                    && let Ok(mut eng) = self.engine_arc.lock() {
                         let _ = eng.execute(
                             Command::UpdateMaterial {
                                 material_id: mid,
@@ -1331,7 +1293,6 @@ impl<'a> BaryTabViewer<'a> {
                             CommandSource::Ui,
                         );
                     }
-                }
 
                 // Phase 3: Procedural PBR Shader Node Graph presets
                 ui.separator();
@@ -1344,9 +1305,9 @@ impl<'a> BaryTabViewer<'a> {
                         ("Cyber", ShaderNodeGraph::preset_cyber_grid()),
                         ("Brushed", ShaderNodeGraph::preset_brushed_metal()),
                     ] {
-                        if ui.small_button(lbl).clicked() {
-                            if let Ok(mut eng) = self.engine_arc.lock() {
-                                if let Ok(r) = eng.execute(
+                        if ui.small_button(lbl).clicked()
+                            && let Ok(mut eng) = self.engine_arc.lock()
+                                && let Ok(r) = eng.execute(
                                     Command::SetShaderNodeGraph {
                                         material_id: mid,
                                         graph: preset,
@@ -1355,12 +1316,9 @@ impl<'a> BaryTabViewer<'a> {
                                 ) {
                                     self.state.status_message = r.summary;
                                 }
-                            }
-                        }
                     }
                 });
             }
-        }
 
         ui.separator();
         ui.heading("Studio World");
@@ -1384,22 +1342,20 @@ impl<'a> BaryTabViewer<'a> {
             ui.add(
                 egui::TextEdit::singleline(&mut self.state.snapshot_name).desired_width(110.0),
             );
-            if ui.small_button("Save").clicked() {
-                if let Ok(mut eng) = self.engine_arc.lock() {
+            if ui.small_button("Save").clicked()
+                && let Ok(mut eng) = self.engine_arc.lock() {
                     eng.create_snapshot(self.state.snapshot_name.clone());
                     self.state.status_message =
                         format!("Saved snapshot '{}'", self.state.snapshot_name);
                 }
-            }
-            if ui.small_button("Restore").clicked() {
-                if let Ok(mut eng) = self.engine_arc.lock() {
+            if ui.small_button("Restore").clicked()
+                && let Ok(mut eng) = self.engine_arc.lock() {
                     let _ = eng.restore_snapshot(&self.state.snapshot_name, CommandSource::Ui);
                 }
-            }
             ui.separator();
             ui.add(egui::TextEdit::singleline(&mut self.state.export_path).desired_width(130.0));
-            if ui.small_button("Export GLB/OBJ/USD").clicked() {
-                if let Ok(eng) = self.engine_arc.lock() {
+            if ui.small_button("Export GLB/OBJ/USD").clicked()
+                && let Ok(eng) = self.engine_arc.lock() {
                     match bary_io::export_asset(eng.scene(), &self.state.export_path) {
                         Ok(()) => {
                             self.state.status_message =
@@ -1410,7 +1366,6 @@ impl<'a> BaryTabViewer<'a> {
                         }
                     }
                 }
-            }
         });
         ui.separator();
 
