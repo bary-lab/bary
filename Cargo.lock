@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "bary-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "bary-command"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bary-geo",
  "bary-math",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "bary-geo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bary-math",
  "bytemuck",
@@ -313,11 +313,12 @@ dependencies = [
 
 [[package]]
 name = "bary-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bary-geo",
  "bary-math",
  "bary-scene",
+ "base64 0.22.1",
  "bytemuck",
  "gltf",
  "image",
@@ -328,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "bary-math"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -337,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "bary-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "bary-command",
@@ -356,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "bary-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bary-geo",
  "bary-math",
@@ -373,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "bary-scene"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bary-geo",
  "bary-math",

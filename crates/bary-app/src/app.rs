@@ -67,6 +67,7 @@ struct GpuWindowState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+    is_minimized: bool,
     gpu_ctx: GpuContext,
     renderer: BaryRenderer,
     pathtracer: GpuPathTracer,
@@ -223,6 +224,17 @@ impl BaryDesktopApp {
             return;
         };
 
+        // Zero-size surface guard: skip rendering cleanly while window is minimized or 0x0
+        let win_size = gpu.window.inner_size();
+        if gpu.is_minimized
+            || win_size.width == 0
+            || win_size.height == 0
+            || gpu.surface_config.width == 0
+            || gpu.surface_config.height == 0
+        {
+            return;
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(1e-4, 0.25);
         self.last_frame = now;
@@ -257,20 +269,21 @@ impl BaryDesktopApp {
             }
         }
 
-        // Resize offscreen 3D viewport texture if the dock pane size changed
-        let [vp_w, vp_h] = self.workbench.viewport_size_px;
-        let vp_w = vp_w.max(64);
-        let vp_h = vp_h.max(64);
-        if gpu.viewport_target.width != vp_w || gpu.viewport_target.height != vp_h {
-            gpu.viewport_target = ViewportTarget::new(&gpu.gpu_ctx.device, vp_w, vp_h);
-            if let Some(tex_id) = self.workbench.viewport_texture_id {
-                gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
-                    &gpu.gpu_ctx.device,
-                    &gpu.viewport_target.color_view,
-                    wgpu::FilterMode::Linear,
-                    tex_id,
-                );
-            }
+        // Resize offscreen 3D viewport texture if the dock pane size changed (guard 0x0!)
+        let [raw_vp_w, raw_vp_h] = self.workbench.viewport_size_px;
+        let viewport_visible = raw_vp_w > 0 && raw_vp_h > 0;
+        let vp_w = raw_vp_w.max(64);
+        let vp_h = raw_vp_h.max(64);
+        if viewport_visible
+            && gpu.viewport_target.resize(&gpu.gpu_ctx.device, vp_w, vp_h)
+            && let Some(tex_id) = self.workbench.viewport_texture_id
+        {
+            gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
+                &gpu.gpu_ctx.device,
+                &gpu.viewport_target.color_view,
+                wgpu::FilterMode::Linear,
+                tex_id,
+            );
         }
         if self.workbench.viewport_texture_id.is_none() {
             let tex_id = gpu.egui_renderer.register_native_texture(
@@ -282,7 +295,11 @@ impl BaryDesktopApp {
         }
 
         // 1. Render 3D scene on Metal GPU (Realtime PBR Rasterizer OR Progressive Compute Path Tracer!)
-        let scene_snapshot = self.engine.lock().ok().map(|e| e.scene().clone());
+        let scene_snapshot = if viewport_visible {
+            self.engine.lock().ok().map(|e| e.scene().clone())
+        } else {
+            None
+        };
         if let Some(scene) = scene_snapshot {
             let cam = scene.active_camera().clone();
             if self.workbench.shading == ShadingMode::PathTrace {
@@ -369,7 +386,9 @@ impl BaryDesktopApp {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                gpu.surface.configure(&gpu.gpu_ctx.device, &gpu.surface_config);
+                if gpu.surface_config.width > 0 && gpu.surface_config.height > 0 {
+                    gpu.surface.configure(&gpu.gpu_ctx.device, &gpu.surface_config);
+                }
                 for id in &full_output.textures_delta.free {
                     gpu.egui_renderer.free_texture(id);
                 }
@@ -620,6 +639,7 @@ impl ApplicationHandler<AppEvent> for BaryDesktopApp {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
+        let is_minimized = size.width == 0 || size.height == 0;
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -631,7 +651,9 @@ impl ApplicationHandler<AppEvent> for BaryDesktopApp {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &surface_config);
+        if !is_minimized {
+            surface.configure(&device, &surface_config);
+        }
 
         let gpu_ctx = GpuContext::from_parts(
             Arc::new(device),
@@ -712,6 +734,7 @@ impl ApplicationHandler<AppEvent> for BaryDesktopApp {
             window,
             surface,
             surface_config,
+            is_minimized,
             gpu_ctx,
             renderer,
             pathtracer,
@@ -780,7 +803,10 @@ impl ApplicationHandler<AppEvent> for BaryDesktopApp {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
-                    if new_size.width > 0 && new_size.height > 0 {
+                    if new_size.width == 0 || new_size.height == 0 {
+                        gpu.is_minimized = true;
+                    } else {
+                        gpu.is_minimized = false;
                         gpu.surface_config.width = new_size.width;
                         gpu.surface_config.height = new_size.height;
                         gpu.surface

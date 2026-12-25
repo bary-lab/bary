@@ -26,14 +26,27 @@ impl Default for Vertex {
     }
 }
 
+#[inline]
+fn safe_normalize_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
+    if !v.is_finite() {
+        return fallback;
+    }
+    let len2 = v.length_squared();
+    if !len2.is_finite() || len2 <= 1e-16 {
+        fallback
+    } else {
+        v / len2.sqrt()
+    }
+}
+
 impl Vertex {
     #[inline]
     pub fn new(pos: Vec3, normal: Vec3, uv: Vec2) -> Self {
         Self {
             position: pos.to_array(),
-            normal: normal.normalize_or(Vec3::Y).to_array(),
+            normal: safe_normalize_vec3(normal, Vec3::Y).to_array(),
             tangent: [1.0, 0.0, 0.0, 1.0],
-            uv: uv.to_array(),
+            uv: if uv.is_finite() { uv.to_array() } else { [0.0, 0.0] },
             color: [1.0, 1.0, 1.0, 1.0],
         }
     }
@@ -63,6 +76,40 @@ impl MeshTopologyStats {
     pub fn is_watertight_manifold(&self) -> bool {
         self.triangle_count > 0 && self.boundary_edges == 0 && self.non_manifold_edges == 0
     }
+}
+
+/// Full production mesh topology diagnostics (boundary, non-manifold, degenerate, non-finite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TopologyReport {
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub boundary_edges: usize,
+    pub non_manifold_edges: usize,
+    pub degenerate_triangles: usize,
+    pub non_finite_vertices: usize,
+    pub out_of_bounds_indices: usize,
+}
+
+impl TopologyReport {
+    pub fn is_watertight_manifold(&self) -> bool {
+        self.triangle_count > 0
+            && self.boundary_edges == 0
+            && self.non_manifold_edges == 0
+            && self.degenerate_triangles == 0
+            && self.non_finite_vertices == 0
+            && self.out_of_bounds_indices == 0
+    }
+}
+
+/// Summary returned by [`TriMesh::clean_mesh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MeshCleanReport {
+    pub welded_vertices: usize,
+    pub removed_degenerate_triangles: usize,
+    pub removed_unused_or_non_finite_vertices: usize,
+    pub flipped_inward_winding: bool,
+    pub remaining_vertices: usize,
+    pub remaining_triangles: usize,
 }
 
 /// Indexed triangle mesh with cached local AABB and generation counter for incremental GPU sync.
@@ -115,10 +162,16 @@ impl TriMesh {
     }
 
     pub fn compute_aabb(&self) -> Aabb {
-        Aabb::from_points(self.vertices.iter().map(|v| v.pos()))
+        Aabb::from_points(
+            self.vertices
+                .iter()
+                .map(|v| v.pos())
+                .filter(|p| p.is_finite()),
+        )
     }
 
     /// Recompute smooth area-weighted vertex normals from triangle geometry.
+    /// Finite-safe: never divides by zero or produces NaN normals.
     pub fn recompute_normals(&mut self) {
         let mut accum = vec![Vec3::ZERO; self.vertices.len()];
         for tri in self.indices.chunks_exact(3) {
@@ -130,16 +183,253 @@ impl TriMesh {
             let p0 = self.vertices[i0].pos();
             let p1 = self.vertices[i1].pos();
             let p2 = self.vertices[i2].pos();
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
             let n = (p1 - p0).cross(p2 - p0);
+            if !n.is_finite() || n.length_squared() <= 1e-20 {
+                continue;
+            }
             accum[i0] += n;
             accum[i1] += n;
             accum[i2] += n;
         }
-        for (v, n) in self.vertices.iter_mut().zip(accum.into_iter()) {
-            v.normal = n.normalize_or(Vec3::Y).to_array();
+        for (v, n) in self.vertices.iter_mut().zip(accum) {
+            v.normal = safe_normalize_vec3(n, Vec3::Y).to_array();
         }
         self.recompute_tangents();
         self.bump_generation();
+    }
+
+    /// Compute the signed enclosed volume of the triangle mesh (`> 0` for closed outward CCW solids).
+    pub fn signed_volume(&self) -> f64 {
+        let mut vol6 = 0.0f64;
+        for tri in self.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= self.vertices.len() || i1 >= self.vertices.len() || i2 >= self.vertices.len()
+            {
+                continue;
+            }
+            let p0 = self.vertices[i0].pos();
+            let p1 = self.vertices[i1].pos();
+            let p2 = self.vertices[i2].pos();
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
+            let a = [p0.x as f64, p0.y as f64, p0.z as f64];
+            let b = [p1.x as f64, p1.y as f64, p1.z as f64];
+            let c = [p2.x as f64, p2.y as f64, p2.z as f64];
+            let cx = b[1] * c[2] - b[2] * c[1];
+            let cy = b[2] * c[0] - b[0] * c[2];
+            let cz = b[0] * c[1] - b[1] * c[0];
+            vol6 += a[0] * cx + a[1] * cy + a[2] * cz;
+        }
+        vol6 / 6.0
+    }
+
+    /// Recalculate outward vertex normals safely (flips global winding if a closed mesh is inside-out,
+    /// and never divides by zero or produces NaN normals).
+    pub fn recalculate_normals_outward(&mut self) -> bool {
+        let diag = self.topology_diagnostics();
+        let mut flipped = false;
+        if diag.triangle_count >= 4
+            && diag.boundary_edges == 0
+            && diag.non_manifold_edges == 0
+            && self.signed_volume() < -1e-9
+        {
+            for tri in self.indices.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+            flipped = true;
+        }
+        self.recompute_normals();
+        flipped
+    }
+
+    /// Weld duplicate vertices within Euclidean radius `eps` using a 27-neighbor spatial hash grid.
+    /// Returns the number of merged (removed) vertices. Safe against NaN/Inf positions.
+    pub fn weld_vertices(&mut self, eps: f32) -> usize {
+        if self.vertices.is_empty() || !eps.is_finite() || eps <= 0.0 {
+            return 0;
+        }
+        let cell = eps.max(1e-7) as f64;
+        let inv_cell = 1.0 / cell;
+        let eps2 = (eps as f64) * (eps as f64);
+
+        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> =
+            HashMap::with_capacity(self.vertices.len());
+        let mut new_verts: Vec<Vertex> = Vec::with_capacity(self.vertices.len());
+        let mut remap = vec![0u32; self.vertices.len()];
+
+        for (old_idx, &v) in self.vertices.iter().enumerate() {
+            let p = v.pos();
+            if !p.is_finite() {
+                let nid = new_verts.len() as u32;
+                new_verts.push(v);
+                remap[old_idx] = nid;
+                continue;
+            }
+            let cx = (p.x as f64 * inv_cell).floor() as i64;
+            let cy = (p.y as f64 * inv_cell).floor() as i64;
+            let cz = (p.z as f64 * inv_cell).floor() as i64;
+
+            let mut found: Option<usize> = None;
+            'search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            for &cand_idx in bucket {
+                                let cp = new_verts[cand_idx].pos();
+                                let ddx = p.x as f64 - cp.x as f64;
+                                let ddy = p.y as f64 - cp.y as f64;
+                                let ddz = p.z as f64 - cp.z as f64;
+                                if ddx * ddx + ddy * ddy + ddz * ddz <= eps2 {
+                                    found = Some(cand_idx);
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(target_idx) = found {
+                remap[old_idx] = target_idx as u32;
+            } else {
+                let nid = new_verts.len();
+                new_verts.push(v);
+                grid.entry((cx, cy, cz)).or_default().push(nid);
+                remap[old_idx] = nid as u32;
+            }
+        }
+
+        let welded = self.vertices.len().saturating_sub(new_verts.len());
+        if welded > 0 {
+            let old_len = self.vertices.len();
+            self.vertices = new_verts;
+            for idx in &mut self.indices {
+                let i = *idx as usize;
+                if i < old_len {
+                    *idx = remap[i];
+                }
+            }
+            self.bump_generation();
+        }
+        welded
+    }
+
+    /// Filter out triangles with out-of-bounds indices, duplicate indices, non-finite vertices,
+    /// or area `<= area_eps` (collinear / zero-area slivers). Returns removed triangle count.
+    pub fn remove_degenerate_triangles(&mut self, area_eps: f32) -> usize {
+        let eps = if area_eps.is_finite() && area_eps >= 0.0 {
+            area_eps as f64
+        } else {
+            1e-10
+        };
+        let min_cross_sq = (2.0 * eps) * (2.0 * eps);
+        let orig_tris = self.indices.len() / 3;
+        let v_len = self.vertices.len();
+        let mut clean_indices = Vec::with_capacity(self.indices.len());
+        let mut removed = 0usize;
+
+        for tri in self.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= v_len || i1 >= v_len || i2 >= v_len || i0 == i1 || i1 == i2 || i2 == i0 {
+                removed += 1;
+                continue;
+            }
+            let p0 = self.vertices[i0].pos();
+            let p1 = self.vertices[i1].pos();
+            let p2 = self.vertices[i2].pos();
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                removed += 1;
+                continue;
+            }
+            let e1 = [
+                p1.x as f64 - p0.x as f64,
+                p1.y as f64 - p0.y as f64,
+                p1.z as f64 - p0.z as f64,
+            ];
+            let e2 = [
+                p2.x as f64 - p0.x as f64,
+                p2.y as f64 - p0.y as f64,
+                p2.z as f64 - p0.z as f64,
+            ];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            let cross_sq = cx * cx + cy * cy + cz * cz;
+            if !cross_sq.is_finite() || cross_sq <= min_cross_sq {
+                removed += 1;
+                continue;
+            }
+            clean_indices.extend_from_slice(tri);
+        }
+
+        let had_trailing = !self.indices.len().is_multiple_of(3);
+        if removed > 0 || had_trailing {
+            self.indices = clean_indices;
+            self.bump_generation();
+        }
+        debug_assert_eq!(orig_tris - removed, self.indices.len() / 3);
+        removed
+    }
+
+    /// Remove unreferenced and non-finite vertices, compacting vertex indices tightly.
+    pub fn compact_vertices(&mut self) -> usize {
+        if self.vertices.is_empty() {
+            return 0;
+        }
+        let mut used = vec![false; self.vertices.len()];
+        for &idx in &self.indices {
+            if let Some(flag) = used.get_mut(idx as usize) {
+                *flag = true;
+            }
+        }
+        let mut new_verts = Vec::with_capacity(self.vertices.len());
+        let mut remap = vec![u32::MAX; self.vertices.len()];
+        for (i, &v) in self.vertices.iter().enumerate() {
+            if used[i] && v.pos().is_finite() {
+                remap[i] = new_verts.len() as u32;
+                new_verts.push(v);
+            }
+        }
+        let removed = self.vertices.len().saturating_sub(new_verts.len());
+        if removed > 0 {
+            let mut valid_indices = Vec::with_capacity(self.indices.len());
+            for tri in self.indices.chunks_exact(3) {
+                let r0 = remap.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
+                let r1 = remap.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
+                let r2 = remap.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
+                if r0 != u32::MAX && r1 != u32::MAX && r2 != u32::MAX {
+                    valid_indices.extend_from_slice(&[r0, r1, r2]);
+                }
+            }
+            self.vertices = new_verts;
+            self.indices = valid_indices;
+            self.bump_generation();
+        }
+        removed
+    }
+
+    /// Production mesh hygiene pipeline:
+    /// strip degenerate/non-finite triangles -> weld vertices -> strip newly collapsed slivers ->
+    /// compact unused/non-finite vertices -> verify outward winding & finite normals.
+    pub fn clean_mesh(&mut self, weld_eps: f32, area_eps: f32) -> MeshCleanReport {
+        let mut removed_degen = self.remove_degenerate_triangles(area_eps);
+        let welded = self.weld_vertices(weld_eps);
+        removed_degen += self.remove_degenerate_triangles(area_eps);
+        let removed_unused = self.compact_vertices();
+        let flipped = self.recalculate_normals_outward();
+
+        MeshCleanReport {
+            welded_vertices: welded,
+            removed_degenerate_triangles: removed_degen,
+            removed_unused_or_non_finite_vertices: removed_unused,
+            flipped_inward_winding: flipped,
+            remaining_vertices: self.vertices.len(),
+            remaining_triangles: self.triangle_count(),
+        }
     }
 
     /// Recompute flat faceted normals (splits shared vertices per triangle).
@@ -155,9 +445,7 @@ impl TriMesh {
             let mut v0 = self.vertices[i0];
             let mut v1 = self.vertices[i1];
             let mut v2 = self.vertices[i2];
-            let n = (v1.pos() - v0.pos())
-                .cross(v2.pos() - v0.pos())
-                .normalize_or(Vec3::Y)
+            let n = safe_normalize_vec3((v1.pos() - v0.pos()).cross(v2.pos() - v0.pos()), Vec3::Y)
                 .to_array();
             v0.normal = n;
             v1.normal = n;
@@ -191,6 +479,15 @@ impl TriMesh {
             let w0 = Vec2::from_array(self.vertices[i0].uv);
             let w1 = Vec2::from_array(self.vertices[i1].uv);
             let w2 = Vec2::from_array(self.vertices[i2].uv);
+            if !v0.is_finite()
+                || !v1.is_finite()
+                || !v2.is_finite()
+                || !w0.is_finite()
+                || !w1.is_finite()
+                || !w2.is_finite()
+            {
+                continue;
+            }
 
             let e1 = v1 - v0;
             let e2 = v2 - v0;
@@ -198,12 +495,15 @@ impl TriMesh {
             let d2 = w2 - w0;
 
             let det = d1.x * d2.y - d2.x * d1.y;
-            if det.abs() < 1e-8 {
+            if !det.is_finite() || det.abs() < 1e-8 {
                 continue;
             }
             let r = 1.0 / det;
             let sdir = (e1 * d2.y - e2 * d1.y) * r;
             let tdir = (e2 * d1.x - e1 * d2.x) * r;
+            if !sdir.is_finite() || !tdir.is_finite() {
+                continue;
+            }
 
             tan1[i0] += sdir;
             tan1[i1] += sdir;
@@ -214,12 +514,12 @@ impl TriMesh {
         }
 
         for i in 0..n_verts {
-            let n = self.vertices[i].norm().normalize_or(Vec3::Y);
+            let n = safe_normalize_vec3(self.vertices[i].norm(), Vec3::Y);
             let t = tan1[i];
-            let ortho = (t - n * n.dot(t)).normalize_or_zero();
+            let ortho = safe_normalize_vec3(t - n * n.dot(t), Vec3::ZERO);
             if ortho.length_squared() < 1e-6 {
                 let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
-                let fallback = up.cross(n).normalize_or(Vec3::X);
+                let fallback = safe_normalize_vec3(up.cross(n), Vec3::X);
                 self.vertices[i].tangent = [fallback.x, fallback.y, fallback.z, 1.0];
             } else {
                 let handedness = if n.cross(t).dot(tan2[i]) < 0.0 {
@@ -238,7 +538,8 @@ impl TriMesh {
             tri.swap(1, 2);
         }
         for v in &mut self.vertices {
-            v.normal = [-v.normal[0], -v.normal[1], -v.normal[2]];
+            let n = safe_normalize_vec3(v.norm(), Vec3::Y);
+            v.normal = [-n.x, -n.y, -n.z];
         }
         self.recompute_tangents();
         self.bump_generation();
@@ -246,12 +547,18 @@ impl TriMesh {
 
     /// Apply an affine matrix to all vertices & normals in place.
     pub fn transform_in_place(&mut self, mat: Mat4) {
-        let normal_mat = mat.inverse().transpose();
         let det = mat.determinant();
+        let normal_mat = if det.is_finite() && det.abs() > 1e-10 {
+            mat.inverse().transpose()
+        } else {
+            Mat4::IDENTITY
+        };
         for v in &mut self.vertices {
             let p = mat.transform_point3(v.pos());
-            let n = normal_mat.transform_vector3(v.norm()).normalize_or(Vec3::Y);
-            v.position = p.to_array();
+            let n = safe_normalize_vec3(normal_mat.transform_vector3(v.norm()), Vec3::Y);
+            if p.is_finite() {
+                v.position = p.to_array();
+            }
             v.normal = n.to_array();
         }
         if det < 0.0 {
@@ -288,38 +595,56 @@ impl TriMesh {
         out
     }
 
-    /// Inspect mesh edge topology by quantized spatial vertex keys so split UV seams
-    /// still count cleanly as shared geometric edges.
-    pub fn topology_stats(&self) -> MeshTopologyStats {
-        let quantize = |p: [f32; 3]| -> (i64, i64, i64) {
+    /// Detailed mesh topology diagnostics: counts boundary edges, non-manifold edges (>=3 faces),
+    /// degenerate triangles, non-finite vertices, and out-of-bounds indices without panicking.
+    pub fn topology_diagnostics(&self) -> TopologyReport {
+        let non_finite_vertices = self
+            .vertices
+            .iter()
+            .filter(|v| !v.pos().is_finite())
+            .count();
+
+        let quantize = |p: Vec3| -> (i64, i64, i64) {
             (
-                (p[0] * 1e4).round() as i64,
-                (p[1] * 1e4).round() as i64,
-                (p[2] * 1e4).round() as i64,
+                (p.x as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+                (p.y as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+                (p.z as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
             )
         };
-        let mut edge_counts: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
+        type QuantizedEdge = ((i64, i64, i64), (i64, i64, i64));
+        let mut edge_counts: HashMap<QuantizedEdge, usize> = HashMap::new();
         let mut degenerate_triangles = 0usize;
+        let mut out_of_bounds_indices = 0usize;
 
         for tri in self.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if i0 >= self.vertices.len() || i1 >= self.vertices.len() || i2 >= self.vertices.len()
             {
+                out_of_bounds_indices += 1;
+                degenerate_triangles += 1;
+                continue;
+            }
+            if i0 == i1 || i1 == i2 || i2 == i0 {
                 degenerate_triangles += 1;
                 continue;
             }
             let p0 = self.vertices[i0].pos();
             let p1 = self.vertices[i1].pos();
             let p2 = self.vertices[i2].pos();
-            if (p1 - p0).cross(p2 - p0).length_squared() < 1e-12 {
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
                 degenerate_triangles += 1;
                 continue;
             }
-            let q = [
-                quantize(self.vertices[i0].position),
-                quantize(self.vertices[i1].position),
-                quantize(self.vertices[i2].position),
-            ];
+            let cross_sq = (p1 - p0).cross(p2 - p0).length_squared();
+            if !cross_sq.is_finite() || cross_sq < 1e-12 {
+                degenerate_triangles += 1;
+                continue;
+            }
+            let q = [quantize(p0), quantize(p1), quantize(p2)];
+            if q[0] == q[1] || q[1] == q[2] || q[2] == q[0] {
+                degenerate_triangles += 1;
+                continue;
+            }
             for (a, b) in [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])] {
                 let key = if a < b { (a, b) } else { (b, a) };
                 *edge_counts.entry(key).or_insert(0) += 1;
@@ -336,12 +661,27 @@ impl TriMesh {
             }
         }
 
-        MeshTopologyStats {
+        TopologyReport {
             vertex_count: self.vertices.len(),
             triangle_count: self.triangle_count(),
             boundary_edges,
             non_manifold_edges,
             degenerate_triangles,
+            non_finite_vertices,
+            out_of_bounds_indices,
+        }
+    }
+
+    /// Inspect mesh edge topology by quantized spatial vertex keys so split UV seams
+    /// still count cleanly as shared geometric edges.
+    pub fn topology_stats(&self) -> MeshTopologyStats {
+        let diag = self.topology_diagnostics();
+        MeshTopologyStats {
+            vertex_count: diag.vertex_count,
+            triangle_count: diag.triangle_count,
+            boundary_edges: diag.boundary_edges,
+            non_manifold_edges: diag.non_manifold_edges,
+            degenerate_triangles: diag.degenerate_triangles,
         }
     }
 }

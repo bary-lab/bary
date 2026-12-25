@@ -100,6 +100,53 @@ const PI: f32 = 3.14159265359;
 const TWO_PI: f32 = 6.28318530718;
 const INV_PI: f32 = 0.31830988618;
 const INF: f32 = 1e30;
+const MAX_BVH_ITERS: u32 = 2048u;
+const INDIRECT_FIREFLY_CLAMP: f32 = 12.0;
+
+// ============================================================================
+// IEEE-754 NaN / Inf Sanitization & Safe Vector Utilities (Fast-Math Immune)
+// ============================================================================
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    return select(fallback, x, is_finite_f32(x));
+}
+
+fn sanitize_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        sanitize_f32(v.x, 0.0),
+        sanitize_f32(v.y, 0.0),
+        sanitize_f32(v.z, 0.0),
+    );
+}
+
+fn sanitize_radiance(c: vec3<f32>) -> vec3<f32> {
+    return max(sanitize_vec3(c), vec3<f32>(0.0));
+}
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let sv = sanitize_vec3(v);
+    let len2 = dot(sv, sv);
+    if (!is_finite_f32(len2) || len2 <= 1e-12) {
+        return fallback;
+    }
+    return sv * inverseSqrt(len2);
+}
+
+fn clamp_fireflies(c: vec3<f32>, max_luma: f32) -> vec3<f32> {
+    let clean = sanitize_radiance(c);
+    let lum = dot(clean, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if (!is_finite_f32(lum) || lum <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    if (lum > max_luma) {
+        return clean * (max_luma / lum);
+    }
+    return clean;
+}
 
 // ============================================================================
 // PCG32 PRNG & Math Helpers
@@ -121,19 +168,21 @@ fn luma(c: vec3<f32>) -> f32 {
 }
 
 fn make_onb(n: vec3<f32>) -> mat3x3<f32> {
-    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.99);
-    let t = normalize(cross(up, n));
-    let b = cross(n, t);
-    return mat3x3<f32>(t, b, n);
+    let nn = safe_normalize(n, vec3<f32>(0.0, 1.0, 0.0));
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(nn.y) < 0.99);
+    let t = safe_normalize(cross(up, nn), vec3<f32>(1.0, 0.0, 0.0));
+    let b = safe_normalize(cross(nn, t), vec3<f32>(0.0, 0.0, 1.0));
+    return mat3x3<f32>(t, b, nn);
 }
 
 fn sample_cosine_hemisphere(n: vec3<f32>, seed: ptr<function, u32>) -> vec3<f32> {
     let r1 = rand_f32(seed);
     let r2 = rand_f32(seed);
     let phi = TWO_PI * r1;
-    let r = sqrt(r2);
+    let r = sqrt(max(r2, 0.0));
     let local_d = vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - r2)));
-    return normalize(make_onb(n) * local_d);
+    let nn = safe_normalize(n, vec3<f32>(0.0, 1.0, 0.0));
+    return safe_normalize(make_onb(nn) * local_d, nn);
 }
 
 fn sample_cone(dir: vec3<f32>, angular_radius: f32, seed: ptr<function, u32>) -> vec3<f32> {
@@ -144,7 +193,8 @@ fn sample_cone(dir: vec3<f32>, angular_radius: f32, seed: ptr<function, u32>) ->
     let sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
     let phi = TWO_PI * u2;
     let local_d = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
-    return normalize(make_onb(dir) * local_d);
+    let dd = safe_normalize(dir, vec3<f32>(0.0, 1.0, 0.0));
+    return safe_normalize(make_onb(dd) * local_d, dd);
 }
 
 fn sample_polygonal_aperture(blades: u32, seed: ptr<function, u32>) -> vec2<f32> {
@@ -494,22 +544,32 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit: bool) -> HitInfo
     var best_u = 0.0;
     var best_v = 0.0;
     var best_tri = 0u;
+    let node_count = pt.counts.x;
+    let tri_count = pt.counts.y;
+    var iter = 0u;
 
-    while (sp > 0u) {
+    while (sp > 0u && iter < MAX_BVH_ITERS) {
+        iter += 1u;
         sp -= 1u;
         let idx = stack[sp];
+        if (idx >= node_count) {
+            continue;
+        }
         let node = bvh_nodes[idx];
         if (intersect_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, best_t) >= INF) {
             continue;
         }
         if (node.tri_count > 0u) {
             let start = node.left_or_first;
-            let end = start + node.tri_count;
+            if (start >= tri_count) {
+                continue;
+            }
+            let end = min(start + node.tri_count, tri_count);
             for (var ti = start; ti < end; ti++) {
                 let tri = triangles[ti];
                 let h = cross(rd, tri.e2.xyz);
                 let a = dot(tri.e1.xyz, h);
-                if (abs(a) < 1e-8) {
+                if (!is_finite_f32(a) || abs(a) < 1e-8) {
                     continue;
                 }
                 let f = 1.0 / a;
@@ -524,7 +584,7 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit: bool) -> HitInfo
                     continue;
                 }
                 let t = f * dot(tri.e2.xyz, q);
-                if (t > 0.00025 && t < best_t) {
+                if (is_finite_f32(t) && t > 0.00025 && t < best_t) {
                     out.hit = true;
                     best_t = t;
                     best_u = u;
@@ -539,8 +599,8 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit: bool) -> HitInfo
         } else {
             let left = idx + 1u;
             let right = node.left_or_first;
-            let dl = intersect_aabb(ro, inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t);
-            let dr = intersect_aabb(ro, inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t);
+            let dl = select(INF, intersect_aabb(ro, inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < node_count);
+            let dr = select(INF, intersect_aabb(ro, inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < node_count && right != idx);
             if (dl < INF && dr < INF) {
                 if (dl < dr) {
                     if (sp + 2u <= 28u) {
@@ -570,13 +630,13 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit: bool) -> HitInfo
         out.t = best_t;
         out.pos = ro + rd * best_t;
         let w = 1.0 - best_u - best_v;
-        let gn = normalize(cross(tri.e1.xyz, tri.e2.xyz));
-        let sn = normalize(tri.n0.xyz * w + tri.n1.xyz * best_u + tri.n2.xyz * best_v);
+        let gn = safe_normalize(cross(tri.e1.xyz, tri.e2.xyz), vec3<f32>(0.0, 1.0, 0.0));
+        let sn = safe_normalize(tri.n0.xyz * w + tri.n1.xyz * best_u + tri.n2.xyz * best_v, gn);
         out.front_face = dot(rd, gn) < 0.0;
         out.geom_normal = select(-gn, gn, out.front_face);
         out.normal = select(-sn, sn, dot(sn, out.geom_normal) >= 0.0);
-        out.inst_idx = u32(tri.n1.w + 0.5);
-        out.mat_idx = u32(tri.n2.w + 0.5);
+        out.inst_idx = u32(max(tri.n1.w, 0.0) + 0.5);
+        out.mat_idx = u32(max(tri.n2.w, 0.0) + 0.5);
     }
     return out;
 }
@@ -699,12 +759,12 @@ fn ggx_g2_aniso(v_local: vec3<f32>, l_local: vec3<f32>, ax: f32, ay: f32) -> f32
 }
 
 fn sample_ggx_vndf(v_local: vec3<f32>, ax: f32, ay: f32, seed: ptr<function, u32>) -> vec3<f32> {
-    let vh = normalize(vec3<f32>(ax * v_local.x, ay * v_local.y, max(v_local.z, 1e-4)));
+    let vh = safe_normalize(vec3<f32>(ax * v_local.x, ay * v_local.y, max(v_local.z, 1e-4)), vec3<f32>(0.0, 0.0, 1.0));
     let lensq = vh.x * vh.x + vh.y * vh.y;
-    let t1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(lensq), lensq > 1e-7);
+    let t1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(max(lensq, 1e-12)), lensq > 1e-7);
     let t2 = cross(vh, t1);
 
-    let r = sqrt(rand_f32(seed));
+    let r = sqrt(max(rand_f32(seed), 0.0));
     let phi = TWO_PI * rand_f32(seed);
     let p1 = r * cos(phi);
     var p2 = r * sin(phi);
@@ -712,7 +772,7 @@ fn sample_ggx_vndf(v_local: vec3<f32>, ax: f32, ay: f32, seed: ptr<function, u32
     p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
 
     let nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
-    return normalize(vec3<f32>(ax * nh.x, ay * nh.y, max(nh.z, 0.001)));
+    return safe_normalize(vec3<f32>(ax * nh.x, ay * nh.y, max(nh.z, 0.001)), vec3<f32>(0.0, 0.0, 1.0));
 }
 
 fn get_aniso_alpha(roughness: f32, anisotropy: f32) -> vec2<f32> {
@@ -756,7 +816,7 @@ fn eval_principled_bsdf(
     let onb_t = transpose(onb);
     let v_l = onb_t * wo;
     let l_l = onb_t * wi;
-    let h_w = normalize(wo + wi);
+    let h_w = safe_normalize(wo + wi, n);
     let h_l = onb_t * h_w;
     let vdoth = max(dot(wo, h_w), 1e-4);
 
@@ -790,9 +850,9 @@ fn eval_principled_bsdf(
     let cc_prob = clearcoat * 0.28;
     let pdf_spec = ggx_g1_aniso(v_l, aa.x, aa.y) * d_ggx / max(4.0 * ndotv, 1e-4);
     let pdf_diff = ndotl * INV_PI;
-    let pdf = mix(mix(pdf_diff, pdf_spec, spec_prob), pdf_cc, cc_prob);
+    let pdf = sanitize_f32(mix(mix(pdf_diff, pdf_spec, spec_prob), pdf_cc, cc_prob), 1e-6);
 
-    return BsdfEval(diff + min(spec + cc, vec3<f32>(30.0)), max(pdf, 1e-6));
+    return BsdfEval(sanitize_radiance(diff + min(spec + cc, vec3<f32>(30.0))), max(pdf, 1e-6));
 }
 
 // ============================================================================
@@ -1055,7 +1115,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             if (light_hit.hit) {
                 if (is_primary) {
-                    sample_emit += throughput * light_hit.radiance;
+                    sample_emit += sanitize_radiance(throughput * light_hit.radiance);
                     if (s == 0u) {
                         first_albedo = vec3<f32>(1.0);
                         first_rough = 0.0;
@@ -1067,16 +1127,16 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     break;
                 } else {
                     let mis_w = select(mis_power_heuristic(prev_bsdf_pdf, light_hit.pdf_solid_angle), 1.0, prev_was_specular);
-                    radiance += throughput * light_hit.radiance * mis_w;
+                    radiance += clamp_fireflies(throughput * light_hit.radiance * mis_w, INDIRECT_FIREFLY_CLAMP);
                     break;
                 }
             }
 
             if (!hit.hit) {
                 let include_sun = is_primary || prev_was_specular;
-                let sky = eval_sky(rd, include_sun);
+                let sky = sanitize_radiance(eval_sky(rd, include_sun));
                 if (is_primary) {
-                    sample_emit += throughput * sky;
+                    sample_emit += sanitize_radiance(throughput * sky);
                     if (s == 0u) {
                         first_albedo = vec3<f32>(1.0);
                         first_rough = 1.0;
@@ -1086,14 +1146,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         first_flags = 1.0;
                     }
                 } else {
-                    radiance += throughput * sky;
+                    radiance += clamp_fireflies(throughput * sky, INDIRECT_FIREFLY_CLAMP);
                 }
                 break;
             }
 
             let inst = instances[min(hit.inst_idx, max(pt.extra.z, 1u) - 1u)];
             let local_pos = (inst.world_to_local * vec4<f32>(hit.pos, 1.0)).xyz;
-            let mat = materials[min(hit.mat_idx, pt.counts.z - 1u)];
+            let mat = materials[min(hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
             let surf = eval_procedural_surface(mat, hit.pos, local_pos, hit.normal, is_primary);
 
             let albedo = surf.albedo;
@@ -1151,9 +1211,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             if (luma(mat.emissive.rgb) > 1e-4) {
                 if (is_primary) {
-                    sample_emit += throughput * mat.emissive.rgb;
+                    sample_emit += sanitize_radiance(throughput * mat.emissive.rgb);
                 } else {
-                    radiance += throughput * mat.emissive.rgb;
+                    radiance += clamp_fireflies(throughput * mat.emissive.rgb, INDIRECT_FIREFLY_CLAMP);
                 }
             }
 
@@ -1180,7 +1240,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                     let sh = trace_ray(hit.pos + sh_off * 0.0015, ls.wi, ls.dist, true);
                                     if (!sh.hit) {
                                         let mis_w = select(mis_power_heuristic(ls.pdf_solid_angle, bsdf.pdf), 1.0, ls.is_delta);
-                                        radiance += throughput * opaque_weight * bsdf.f * ls.radiance_div_pdf * ndotl * mis_w;
+                                        let contrib = sanitize_radiance(throughput * opaque_weight * bsdf.f * ls.radiance_div_pdf * ndotl * mis_w);
+                                        radiance += select(clamp_fireflies(contrib, INDIRECT_FIREFLY_CLAMP), contrib, is_primary);
                                     }
                                 }
                             }
@@ -1209,13 +1270,16 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                             continue;
                         }
                         // Cheap specular-aware target proxy (avoids calling full VNDF GGX per rejected candidate!)
-                        let h_approx = normalize(wo + ls.wi);
+                        let h_approx = safe_normalize(wo + ls.wi, shade_n);
                         let spec_boost = pow(max(dot(shade_n, h_approx), 0.0), mix(48.0, 2.0, roughness)) * (0.3 + metallic * 2.5);
                         let p_hat = luma(ls.radiance_div_pdf) * eff_ndotl * (luma(albedo) * (1.0 - metallic) * INV_PI + spec_boost + 0.04);
-                        if (p_hat <= 1e-7) {
+                        if (!is_finite_f32(p_hat) || p_hat <= 1e-7) {
                             continue;
                         }
                         let w_cand = p_hat / p_pick;
+                        if (!is_finite_f32(w_cand)) {
+                            continue;
+                        }
                         r_wsum += w_cand;
                         if (rand_f32(&seed) * r_wsum < w_cand) {
                             r_ls = ls;
@@ -1238,7 +1302,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 let res_weight = (r_wsum / f32(m_cands)) / r_phat;
                                 let eff_light_pdf = r_ppick * r_ls.pdf_solid_angle;
                                 let mis_w = select(mis_power_heuristic(eff_light_pdf, bsdf.pdf), 1.0, r_ls.is_delta);
-                                radiance += throughput * opaque_weight * bsdf.f * r_ls.radiance_div_pdf * r_ndotl * res_weight * mis_w;
+                                let contrib = sanitize_radiance(throughput * opaque_weight * bsdf.f * r_ls.radiance_div_pdf * r_ndotl * res_weight * mis_w);
+                                radiance += select(clamp_fireflies(contrib, INDIRECT_FIREFLY_CLAMP), contrib, is_primary);
                             }
                         }
                     }
@@ -1249,13 +1314,13 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             // BSDF Sampling for Next Bounce
             // ----------------------------------------------------------------
             if (transmission > 0.01 && rand_f32(&seed) < transmission) {
-                var eff_ior = ior;
+                var eff_ior = max(ior, 1.01);
                 if (dispersion > 0.001 && spectral_channel < 0) {
                     let ch = min(u32(rand_f32(&seed) * 3.0), 2u);
                     spectral_channel = i32(ch);
                     if (ch == 0u) {
                         throughput *= vec3<f32>(3.0, 0.0, 0.0);
-                        eff_ior = ior - dispersion;
+                        eff_ior = max(ior - dispersion, 1.01);
                     } else if (ch == 1u) {
                         throughput *= vec3<f32>(0.0, 3.0, 0.0);
                     } else {
@@ -1264,32 +1329,32 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 } else if (dispersion > 0.001) {
                     if (spectral_channel == 0) {
-                        eff_ior = ior - dispersion;
+                        eff_ior = max(ior - dispersion, 1.01);
                     } else if (spectral_channel == 2) {
                         eff_ior = ior + dispersion;
                     }
                 }
 
+                // Dielectric interface ratio: air->glass (1/ior) on front face, glass->air (ior) on back face
                 let eta = select(eff_ior, 1.0 / eff_ior, hit.front_face);
                 let v_l = transpose(onb) * wo;
                 let g_alpha = max(roughness * roughness * 0.65, 0.0015);
                 let h_l = sample_ggx_vndf(v_l, g_alpha, g_alpha, &seed);
-                let micro_n = normalize(onb * h_l);
-                let fr = fresnel_dielectric_exact(max(dot(wo, micro_n), 0.0), eta);
+                let micro_n = safe_normalize(onb * h_l, shade_n);
+                let cos_i = clamp(dot(wo, micro_n), 0.0, 1.0);
+                let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
+                let is_tir = sin2_t >= 1.0;
+                let fr = select(fresnel_dielectric_exact(cos_i, eta), 1.0, is_tir);
 
-                if (rand_f32(&seed) < fr) {
-                    rd = normalize(reflect(-wo, micro_n));
+                if (is_tir || rand_f32(&seed) < fr) {
+                    rd = safe_normalize(reflect(-wo, micro_n), shade_n);
                     ro = hit.pos + hit.geom_normal * 0.0012;
                 } else {
-                    let refr = refract(-wo, micro_n, eta);
-                    if (dot(refr, refr) < 1e-5) {
-                        rd = normalize(reflect(-wo, micro_n));
-                        ro = hit.pos + hit.geom_normal * 0.0012;
-                    } else {
-                        rd = normalize(refr);
-                        ro = hit.pos - hit.geom_normal * 0.0012;
-                        throughput *= mix(vec3<f32>(1.0), albedo, 0.25);
-                    }
+                    let cos_t = sqrt(max(0.0, 1.0 - sin2_t));
+                    let refr = -eta * wo + (eta * cos_i - cos_t) * micro_n;
+                    rd = safe_normalize(refr, -hit.geom_normal);
+                    ro = hit.pos - hit.geom_normal * 0.0012;
+                    throughput *= mix(vec3<f32>(1.0), albedo, 0.25);
                 }
                 prev_was_specular = roughness < 0.14;
                 prev_bsdf_pdf = 1.0 / max(g_alpha * g_alpha, 0.005);
@@ -1304,15 +1369,15 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (u_lobe < cc_prob) {
                     let ca = max(cc_rough * cc_rough, 0.002);
                     let h_l = sample_ggx_vndf(v_l, ca, ca, &seed);
-                    let h_w = normalize(onb * h_l);
-                    let wi = normalize(reflect(-wo, h_w));
+                    let h_w = safe_normalize(onb * h_l, shade_n);
+                    let wi = safe_normalize(reflect(-wo, h_w), shade_n);
                     if (dot(wi, hit.geom_normal) <= 0.001) {
                         break;
                     }
                     let l_l = transpose(onb) * wi;
                     let f_cc = fresnel_schlick(max(dot(wo, h_w), 0.0), vec3<f32>(0.04));
                     let g_ratio = ggx_g2_aniso(v_l, l_l, ca, ca) / max(ggx_g1_aniso(v_l, ca, ca), 1e-4);
-                    throughput *= min(clearcoat * f_cc * g_ratio / max(cc_prob, 0.05), vec3<f32>(3.0));
+                    throughput *= min(sanitize_radiance(clearcoat * f_cc * g_ratio / max(cc_prob, 0.05)), vec3<f32>(3.0));
                     prev_was_specular = cc_rough < 0.10;
                     prev_bsdf_pdf = ggx_g1_aniso(v_l, ca, ca) * ggx_d_aniso(h_l, ca, ca) / max(4.0 * ndotv, 1e-4) * cc_prob;
                     rd = wi;
@@ -1320,8 +1385,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else if ((u_lobe - cc_prob) / max(1.0 - cc_prob, 1e-4) < spec_prob) {
                     let aa = get_aniso_alpha(roughness, anisotropy);
                     let h_l = sample_ggx_vndf(v_l, aa.x, aa.y, &seed);
-                    let h_w = normalize(onb * h_l);
-                    let wi = normalize(reflect(-wo, h_w));
+                    let h_w = safe_normalize(onb * h_l, shade_n);
+                    let wi = safe_normalize(reflect(-wo, h_w), shade_n);
                     if (dot(wi, hit.geom_normal) <= 0.001) {
                         break;
                     }
@@ -1329,7 +1394,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let f_h = fresnel_schlick(max(dot(wo, h_w), 0.0), f0);
                     let g_ratio = ggx_g2_aniso(v_l, l_l, aa.x, aa.y) / max(ggx_g1_aniso(v_l, aa.x, aa.y), 1e-4);
                     let eff_p = (1.0 - cc_prob) * spec_prob;
-                    throughput *= min(f_h * g_ratio / max(eff_p, 0.05), vec3<f32>(3.0));
+                    throughput *= min(sanitize_radiance(f_h * g_ratio / max(eff_p, 0.05)), vec3<f32>(3.0));
                     prev_was_specular = roughness < 0.09;
                     prev_bsdf_pdf = ggx_g1_aniso(v_l, aa.x, aa.y) * ggx_d_aniso(h_l, aa.x, aa.y) / max(4.0 * ndotv, 1e-4) * eff_p;
                     rd = wi;
@@ -1339,19 +1404,19 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (subsurface > 0.1 && rand_f32(&seed) < subsurface * 0.45) {
                         rd = sample_cosine_hemisphere(-shade_n, &seed);
                         ro = hit.pos - hit.geom_normal * 0.004;
-                        throughput *= mix(albedo, sss_color, 0.65) * (1.0 - metallic) / eff_p;
+                        throughput *= sanitize_radiance(mix(albedo, sss_color, 0.65) * (1.0 - metallic) / eff_p);
                     } else {
                         rd = sample_cosine_hemisphere(shade_n, &seed);
                         ro = hit.pos + hit.geom_normal * 0.0015;
                         let diff_col = mix(albedo, mix(albedo, sss_color, 0.35), subsurface);
-                        throughput *= diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v) / eff_p;
+                        throughput *= sanitize_radiance(diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v) / eff_p);
                     }
                     prev_was_specular = false;
                     prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;
                 }
             }
 
-            throughput = min(throughput, vec3<f32>(5.0));
+            throughput = min(sanitize_radiance(throughput), vec3<f32>(5.0));
 
             if (bounce >= 1u) {
                 let p_rr = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.08, 0.95);
@@ -1362,24 +1427,30 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        let rad_l = luma(radiance);
-        if (rad_l > 24.0) {
-            radiance *= 24.0 / rad_l;
-        }
-        sum_demod += radiance / max(sample_demod_alb, vec3<f32>(0.04));
+        radiance = clamp_fireflies(radiance, 24.0);
+        sample_emit = sanitize_radiance(sample_emit);
+        let safe_demod = max(sanitize_radiance(sample_demod_alb), vec3<f32>(0.04));
+        sum_demod += sanitize_radiance(radiance / safe_demod);
         sum_emit += sample_emit;
     }
 
+    sum_demod = sanitize_radiance(sum_demod);
+    sum_emit = sanitize_radiance(sum_emit);
+    first_albedo = sanitize_radiance(first_albedo);
+    first_normal = safe_normalize(first_normal, vec3<f32>(0.0, 1.0, 0.0));
+    first_depth = sanitize_f32(first_depth, 500.0);
+    first_motion = vec2<f32>(sanitize_f32(first_motion.x, 0.0), sanitize_f32(first_motion.y, 0.0));
+
     if (base_sample == 0u) {
         accum_buf[pixel_idx] = vec4<f32>(sum_demod, f32(spp_dispatch));
-        gbuf_albedo[pixel_idx] = vec4<f32>(first_albedo, first_rough);
+        gbuf_albedo[pixel_idx] = vec4<f32>(first_albedo, clamp(sanitize_f32(first_rough, 0.5), 0.01, 1.0));
         gbuf_normal[pixel_idx] = vec4<f32>(first_normal, first_depth);
         gbuf_motion[pixel_idx] = vec4<f32>(first_motion.x, first_motion.y, first_entity, first_flags);
         gbuf_emission[pixel_idx] = vec4<f32>(sum_emit, f32(spp_dispatch));
     } else {
         let prev_a = accum_buf[pixel_idx];
-        accum_buf[pixel_idx] = vec4<f32>(prev_a.rgb + sum_demod, prev_a.w + f32(spp_dispatch));
+        accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(prev_a.rgb) + sum_demod, sanitize_f32(prev_a.w, 0.0) + f32(spp_dispatch));
         let prev_e = gbuf_emission[pixel_idx];
-        gbuf_emission[pixel_idx] = vec4<f32>(prev_e.rgb + sum_emit, prev_e.w + f32(spp_dispatch));
+        gbuf_emission[pixel_idx] = vec4<f32>(sanitize_radiance(prev_e.rgb) + sum_emit, sanitize_f32(prev_e.w, 0.0) + f32(spp_dispatch));
     }
 }

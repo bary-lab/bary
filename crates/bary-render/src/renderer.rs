@@ -169,6 +169,22 @@ impl ViewportTarget {
             depth_view,
         }
     }
+
+    /// Safely resize the render target. Returns `false` as a no-op if `width == 0 || height == 0`
+    /// (e.g. minimized window) or dimensions are unchanged, preventing zero-sized `wgpu` texture panics.
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let w = width.min(max_dim);
+        let h = height.min(max_dim);
+        if self.width == w && self.height == h {
+            return false;
+        }
+        *self = Self::new(device, w, h);
+        true
+    }
 }
 
 /// Interactive viewport pass options passed per frame from `bary-app`.
@@ -794,7 +810,8 @@ impl BaryRenderer {
                 Some(gpu) => gpu.generation != asset.mesh.generation,
                 None => true,
             };
-            if needs_upload && !asset.mesh.vertices.is_empty() && !asset.mesh.indices.is_empty() {
+            if needs_upload && !asset.mesh.vertices.is_empty() && asset.mesh.indices.len() >= 3 {
+                let tri_idx_len = (asset.mesh.indices.len() / 3) * 3;
                 let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&asset.name),
                     contents: bytemuck::cast_slice(&asset.mesh.vertices),
@@ -802,7 +819,7 @@ impl BaryRenderer {
                 });
                 let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&asset.name),
-                    contents: bytemuck::cast_slice(&asset.mesh.indices),
+                    contents: bytemuck::cast_slice(&asset.mesh.indices[..tri_idx_len]),
                     usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 });
                 self.mesh_cache.insert(
@@ -811,7 +828,7 @@ impl BaryRenderer {
                         generation: asset.mesh.generation,
                         vertex_buffer: vb,
                         index_buffer: ib,
-                        index_count: asset.mesh.indices.len() as u32,
+                        index_count: tri_idx_len as u32,
                     },
                 );
             }
@@ -831,6 +848,26 @@ impl BaryRenderer {
         }
     }
 
+    /// Safely pre-resize the internal offscreen render target.
+    /// Returns `false` cleanly if `width == 0 || height == 0` (minimized window guard).
+    pub fn resize_offscreen(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        match self.offscreen_target.as_mut() {
+            Some(target) => target.resize(&self.ctx.device, width, height),
+            None => {
+                let max_dim = self.ctx.device.limits().max_texture_dimension_2d.max(1);
+                self.offscreen_target = Some(ViewportTarget::new(
+                    &self.ctx.device,
+                    width.min(max_dim),
+                    height.min(max_dim),
+                ));
+                true
+            }
+        }
+    }
+
     /// Render the scene into an existing `ViewportTarget` (used both by the live `egui_dock` viewport and offscreen renders).
     pub fn render_into_target(
         &mut self,
@@ -839,6 +876,9 @@ impl BaryRenderer {
         target: &ViewportTarget,
         options: &ViewportDrawOptions,
     ) -> (u32, usize) {
+        if target.width == 0 || target.height == 0 {
+            return (0, 0);
+        }
         self.sync_resources(scene);
 
         let aspect = target.width as f32 / target.height.max(1) as f32;
@@ -1195,11 +1235,22 @@ impl BaryRenderer {
     }
 
     /// Render to CPU RGBA8 pixels (supports both single-camera and 2x2 quad-view contact sheets).
+    /// Zero-size (`0×0`) requests return an empty frame safely without creating zero-sized `wgpu` textures.
     pub fn render_offscreen(
         &mut self,
         scene: &Scene,
         req: &OffscreenRenderRequest,
     ) -> Result<RenderFrameOutput, RenderError> {
+        if req.width == 0 || req.height == 0 {
+            return Ok(RenderFrameOutput {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+                render_ms: 0.0,
+                draw_calls: 0,
+                triangles: 0,
+            });
+        }
         let start = Instant::now();
         if req.quad_view {
             return self.render_quad_view(scene, req, start);

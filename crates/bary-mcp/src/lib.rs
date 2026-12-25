@@ -381,4 +381,237 @@ mod tests {
         let _ = std::fs::remove_file(&ir_path);
         let _ = std::fs::remove_file(&html_path);
     }
+
+    #[test]
+    fn mcp_adversarial_35_plus_malformed_json_rpc_payloads_never_panic() {
+        let d = test_dispatcher();
+        let payloads: &[&str] = &[
+            "",
+            "   \n\t  ",
+            "{",
+            "not json at all",
+            "[]",
+            "12345",
+            "\"hello\"",
+            "null",
+            "{}",
+            r#"{"jsonrpc":"2.0"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":"str-id","method":"unknown/method"}"#,
+            r#"{"jsonrpc":"2.0","id":999999999999999,"method":"tools/call"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":123}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"entity_transform","arguments":{"entity_id":"wrong_type"}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"entity_transform","arguments":{"entity_id":999999,"translation":[1,2,3]}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"entity_delete","arguments":{"entity_id":999999}}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mesh_boolean","arguments":{"target_entity_id":1,"cutter_entity_id":999999,"op":"union"}}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mesh_boolean","arguments":{"target_entity_id":1,"cutter_entity_id":2,"op":"invalid_op"}}}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sculpt_stroke","arguments":{"entity_id":1,"stroke":"bad"}}}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"viewport_render","arguments":{"shading":"invalid_mode"}}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"import_bary_ir","arguments":{"json":"{bad json"}}}"#,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"import_bary_ir","arguments":{"json":"{\"schema\":\"bad\"}"}}}"#,
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"scene_batch","arguments":{"commands":"not_an_array"}}}"#,
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"scene_batch","arguments":{"commands":[{"op":"delete_entity","entity_id":999999}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":17,"method":"resources/read","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":18,"method":"resources/read","params":{"uri":"bary://does/not/exist"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"material_create","arguments":{"name":"BadMat","base_color":[1,2]}}}"#,
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"asset_import","arguments":{"path":"/nonexistent/file.glb"}}}"#,
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"asset_import","arguments":{"path":"/nonexistent/file.xyz"}}}"#,
+        ];
+
+        assert!(payloads.len() >= 35);
+        for p in payloads {
+            // Must NEVER panic; any returned string must be valid JSON-RPC 2.0
+            if let Some(reply) = d.handle_raw_json(p) {
+                let parsed: Value = serde_json::from_str(&reply)
+                    .expect("MCP reply must always be valid JSON");
+                assert_eq!(parsed["jsonrpc"], "2.0");
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_csg_boolean_coplanar_cubes_via_tool_is_undoable() {
+        let d = test_dispatcher();
+        call_mcp_tool(&d, 100, "scene_clear", json!({ "reset_studio": false }));
+        let a = call_mcp_tool(
+            &d,
+            101,
+            "entity_create_primitive",
+            json!({
+                "name": "CubeA",
+                "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] },
+                "translation": [0.0, 0.5, 0.0]
+            }),
+        );
+        let b = call_mcp_tool(
+            &d,
+            102,
+            "entity_create_primitive",
+            json!({
+                "name": "CubeB",
+                "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] },
+                "translation": [0.5, 0.5, 0.0]
+            }),
+        );
+        let id_a = a["created_entity"].as_u64().or_else(|| a["entity_id"].as_u64()).unwrap();
+        let id_b = b["created_entity"].as_u64().or_else(|| b["entity_id"].as_u64()).unwrap();
+
+        let _res = call_mcp_tool(
+            &d,
+            103,
+            "mesh_boolean",
+            json!({
+                "target_entity_id": id_a,
+                "cutter_entity_id": id_b,
+                "op": "difference",
+                "delete_cutter": true
+            }),
+        );
+        let sum_after = call_mcp_tool(&d, 104, "scene_summary", json!({}));
+        assert_eq!(sum_after["entities"].as_array().unwrap().len(), 1);
+
+        // Undo restores both cubes cleanly
+        call_mcp_tool(&d, 105, "scene_undo", json!({}));
+        let sum_undone = call_mcp_tool(&d, 106, "scene_summary", json!({}));
+        assert_eq!(sum_undone["entities"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mcp_mesh_edit_on_non_manifold_entity_handled_gracefully() {
+        use bary_geo::{TriMesh, Vertex};
+        use bary_math::{Transform, Vec2, Vec3};
+        use bary_scene::Scene;
+
+        let mut scene = Scene::new_empty("NonManifoldMcp");
+        let eid = scene.create_primitive_entity(
+            "FinMesh",
+            bary_geo::PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::IDENTITY,
+            None,
+            vec![],
+        );
+        let mid = scene.entities[&eid].mesh_id.unwrap();
+        scene.meshes.get_mut(&mid).unwrap().mesh = TriMesh::from_parts(
+            vec![
+                Vertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(0.5, 1.0, 0.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(0.5, 0.0, 1.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(0.5, 0.0, -1.0), Vec3::Y, Vec2::ZERO),
+            ],
+            vec![0, 1, 2, 1, 0, 3, 0, 1, 4],
+        );
+
+        let engine = Arc::new(Mutex::new(CommandEngine::new(scene)));
+        let shared = SharedEngine::new(engine, Arc::new(NullViewportBackend), None);
+        let d = McpDispatcher::new(shared);
+
+        // Subdivide / smooth on non-manifold mesh must NOT panic!
+        let _ = call_mcp_tool(&d, 110, "mesh_smooth", json!({ "entity_id": eid.0, "iterations": 2 }));
+        let _ = call_mcp_tool(&d, 111, "mesh_subdivide", json!({ "entity_id": eid.0, "iterations": 1 }));
+    }
+
+    #[test]
+    fn mcp_sculpt_invalid_radius_and_empty_points_safe() {
+        let d = test_dispatcher();
+        let sum = call_mcp_tool(&d, 120, "scene_summary", json!({}));
+        let eid = sum["entities"][0]["entity_id"].as_u64().unwrap();
+
+        let _ = call_mcp_tool(
+            &d,
+            121,
+            "sculpt_stroke",
+            json!({
+                "entity_id": eid,
+                "stroke": {
+                    "brush": "draw",
+                    "points": [],
+                    "radius": -5.0,
+                    "strength": 0.1
+                }
+            }),
+        );
+    }
+
+    #[test]
+    fn mcp_viewport_render_zero_size_and_empty_scene_safe() {
+        let d = test_dispatcher();
+        call_mcp_tool(&d, 130, "scene_clear", json!({ "reset_studio": false }));
+
+        // Width/height 0 clamped safely to >= 64 by MCP tool handler without panicking
+        let resp: Value = serde_json::from_str(
+            &d.handle_raw_json(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 131,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "viewport_render",
+                        "arguments": { "width": 0, "height": 0, "shading": "pbr" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(resp["result"]["isError"].is_null(), "resp={resp}");
+    }
+
+    #[test]
+    fn mcp_resources_list_and_read_summary_history_and_unknown_uri() {
+        let d = test_dispatcher();
+        let list: Value = serde_json::from_str(
+            &d.handle_raw_json(&json!({"jsonrpc":"2.0","id":140,"method":"resources/list"}).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list["result"]["resources"].as_array().unwrap().len(), 2);
+
+        for uri in ["bary://scene/summary", "bary://scene/history"] {
+            let r: Value = serde_json::from_str(
+                &d.handle_raw_json(
+                    &json!({"jsonrpc":"2.0","id":141,"method":"resources/read","params":{"uri":uri}})
+                        .to_string(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(!r["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
+        }
+
+        let bad: Value = serde_json::from_str(
+            &d.handle_raw_json(
+                &json!({"jsonrpc":"2.0","id":142,"method":"resources/read","params":{"uri":"bary://nope"}})
+                    .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad["error"]["code"], -32002);
+    }
+
+    #[test]
+    fn mcp_initialize_reports_version_and_ping_succeeds() {
+        let d = test_dispatcher();
+        let init: Value = serde_json::from_str(
+            &d.handle_raw_json(&json!({"jsonrpc":"2.0","id":150,"method":"initialize","params":{}}).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+
+        let ping: Value = serde_json::from_str(
+            &d.handle_raw_json(&json!({"jsonrpc":"2.0","id":151,"method":"ping"}).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(ping["result"].is_object());
+    }
 }

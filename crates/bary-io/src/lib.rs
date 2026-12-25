@@ -5,6 +5,7 @@
 pub mod bary_ir;
 pub mod gltf_io;
 pub mod obj;
+pub(crate) mod triangulate;
 pub mod usd;
 pub mod web_export;
 
@@ -318,5 +319,791 @@ mod tests {
         // Re-export and verify meshInline survived cleanly
         let ir2 = export_scene_to_bary_ir(&scene);
         assert!(ir2.nodes.iter().any(|n| n.name == "Pyramid" && n.geometry.kind == BaryGeometryKind::MeshInline));
+    }
+
+    // ---- Helper to pack minimal GLB bytes for Khronos glTF 2.0 & adversarial fuzz tests ----
+    fn build_glb(doc: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(doc).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let mut bin_padded = bin.to_vec();
+        while !bin_padded.len().is_multiple_of(4) {
+            bin_padded.push(0);
+        }
+        let total = 12 + 8 + json_bytes.len() + if bin_padded.is_empty() { 0 } else { 8 + bin_padded.len() };
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        if !bin_padded.is_empty() {
+            out.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            out.extend_from_slice(&bin_padded);
+        }
+        out
+    }
+
+    #[test]
+    fn gltf_negative_scale_single_nested_and_double_mirror_preserve_winding_and_normals() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::Vec3;
+
+        // Build a valid unit cube GLB and mutate node scales to test:
+        // 1) single negative scale [-1, 1, 1]
+        // 2) nested parent [-1, 1, 1] -> child [1, 1, 1]
+        // 3) double mirror parent [-1, 1, 1] -> child [1, -1, 1]
+        let cube = PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }.build();
+        let mut bin = Vec::new();
+        for v in &cube.vertices {
+            bin.extend_from_slice(bytemuck::bytes_of(&v.position));
+        }
+        let norm_off = bin.len();
+        for v in &cube.vertices {
+            bin.extend_from_slice(bytemuck::bytes_of(&v.normal));
+        }
+        let idx_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&cube.indices));
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 3] }],
+            "nodes": [
+                { "name": "SingleNeg", "mesh": 0, "translation": [2.0, 0.0, 0.0], "scale": [-1.0, 1.0, 1.0] },
+                { "name": "ParentNeg", "scale": [-1.0, 1.0, 1.0], "children": [2] },
+                { "name": "ChildOfNeg", "mesh": 0, "translation": [3.0, 0.0, 0.0] },
+                { "name": "DoubleParentNeg", "scale": [-1.0, 1.0, 1.0], "children": [4] },
+                { "name": "DoubleChildNeg", "mesh": 0, "translation": [1.0, 0.0, 0.0], "scale": [1.0, -1.0, 1.0] }
+            ],
+            "meshes": [{
+                "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2 }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": cube.vertices.len(), "type": "VEC3", "min": [-0.5,-0.5,-0.5], "max": [0.5,0.5,0.5] },
+                { "bufferView": 1, "componentType": 5126, "count": cube.vertices.len(), "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5125, "count": cube.indices.len(), "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": cube.vertices.len() * 12 },
+                { "buffer": 0, "byteOffset": norm_off, "byteLength": cube.vertices.len() * 12 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": cube.indices.len() * 4 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+
+        let mut imported = Scene::new_empty("NegScaleTest");
+        gltf_io::import_gltf_bytes(&mut imported, &glb, None).expect("import neg-scale glb");
+
+        for name in ["SingleNeg", "ChildOfNeg", "DoubleChildNeg"] {
+            let eid = imported.find_entity_by_name(name).expect(name);
+            let world_mat = imported.world_matrix(eid);
+            assert!(
+                world_mat.determinant() > 0.0,
+                "{name} must have positive world determinant, got {}",
+                world_mat.determinant()
+            );
+            let mid = imported.entities[&eid].mesh_id.unwrap();
+            let mesh = &imported.meshes[&mid].mesh;
+            assert!(
+                mesh.signed_volume() > 0.95,
+                "{name} must keep outward CCW winding (vol={})",
+                mesh.signed_volume()
+            );
+            // Verify world-space centroid matches expected mirrored placement
+            let aabb = imported.world_aabb(eid).unwrap();
+            let expected_x = match name {
+                "SingleNeg" => 2.0,
+                "ChildOfNeg" => -3.0,
+                _ => -1.0,
+            };
+            assert!(
+                (aabb.center() - Vec3::new(expected_x, 0.0, 0.0)).length() < 1e-3,
+                "{name} world center mismatch: {:?}",
+                aabb.center()
+            );
+        }
+    }
+
+    #[test]
+    fn gltf_negative_scale_export_and_reimport_roundtrip_stays_outward() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+
+        let mut scene = Scene::new_empty("ExportNeg");
+        let eid = scene.create_primitive_entity(
+            "MirroredCube",
+            PrimitiveSpec::Cube { size: [1.0, 2.0, 1.0] },
+            Transform::from_euler_deg(Vec3::new(1.5, 0.0, 0.0), Vec3::ZERO, Vec3::new(-1.0, 1.0, 1.0)),
+            None,
+            vec![],
+        );
+        let orig_aabb = scene.world_aabb(eid).unwrap();
+
+        let glb = gltf_io::export_glb_bytes(&scene).expect("export neg scale glb");
+        let mut restored = Scene::new_empty("RestoredNeg");
+        gltf_io::import_gltf_bytes(&mut restored, &glb, None).expect("reimport");
+        let re_eid = restored.find_entity_by_name("MirroredCube").unwrap();
+        assert!(restored.world_matrix(re_eid).determinant() > 0.0);
+        let re_mesh = &restored.meshes[&restored.entities[&re_eid].mesh_id.unwrap()].mesh;
+        assert!(re_mesh.signed_volume() > 1.9, "vol={}", re_mesh.signed_volume());
+        let re_aabb = restored.world_aabb(re_eid).unwrap();
+        assert!((re_aabb.min - orig_aabb.min).length() < 1e-3);
+        assert!((re_aabb.max - orig_aabb.max).length() < 1e-3);
+    }
+
+    #[test]
+    fn gltf_accessor_sparse_with_base_buffer_view_patches_positions_and_indices() {
+        use bary_math::Vec3;
+
+        // Base 3 vertices: (0,0,0), (1,0,0), (0,0,0) [v2 patched via sparse -> (0,2,0)]
+        // Base indices: [0, 1, 0] [idx 2 patched via sparse -> 2]
+        let base_pos: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let sparse_pos_idx: [u16; 1] = [2];
+        let sparse_pos_val: [[f32; 3]; 1] = [[0.0, 2.0, 0.0]];
+        let base_idx: [u16; 3] = [0, 1, 0];
+        let sparse_idx_idx: [u8; 1] = [2];
+        let sparse_idx_val: [u16; 1] = [2];
+
+        let mut bin = Vec::new();
+        let bv0_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&base_pos));
+        let bv1_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&sparse_pos_idx));
+        while !bin.len().is_multiple_of(4) { bin.push(0); }
+        let bv2_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&sparse_pos_val));
+        let bv3_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&base_idx));
+        while !bin.len().is_multiple_of(4) { bin.push(0); }
+        let bv4_off = bin.len();
+        bin.extend_from_slice(&sparse_idx_idx);
+        while !bin.len().is_multiple_of(4) { bin.push(0); }
+        let bv5_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&sparse_idx_val));
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "SparseWithBase", "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+            "accessors": [
+                {
+                    "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0], "max": [1.0, 2.0, 0.0],
+                    "sparse": {
+                        "count": 1,
+                        "indices": { "bufferView": 1, "componentType": 5123 },
+                        "values": { "bufferView": 2 }
+                    }
+                },
+                {
+                    "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR",
+                    "sparse": {
+                        "count": 1,
+                        "indices": { "bufferView": 4, "componentType": 5121 },
+                        "values": { "bufferView": 5 }
+                    }
+                }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": bv0_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": bv1_off, "byteLength": 2 },
+                { "buffer": 0, "byteOffset": bv2_off, "byteLength": 12 },
+                { "buffer": 0, "byteOffset": bv3_off, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": bv4_off, "byteLength": 1 },
+                { "buffer": 0, "byteOffset": bv5_off, "byteLength": 2 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+        let mut scene = Scene::new_empty("SparseBase");
+        gltf_io::import_gltf_bytes(&mut scene, &glb, None).expect("sparse with base");
+        let eid = scene.find_entity_by_name("SparseWithBase").unwrap();
+        let mesh = &scene.meshes[&scene.entities[&eid].mesh_id.unwrap()].mesh;
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert!((mesh.vertices[2].pos() - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn gltf_accessor_sparse_without_base_buffer_view_zero_initializes_and_patches() {
+        use bary_math::Vec3;
+
+        // No base bufferView on POSITION! Vertex 0 stays [0,0,0]; vertices 1 and 2 patched via sparse!
+        let sparse_idx: [u16; 2] = [1, 2];
+        let sparse_val: [[f32; 3]; 2] = [[3.0, 0.0, 0.0], [0.0, 4.0, 0.0]];
+        let mut bin = Vec::new();
+        let bv0_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&sparse_idx));
+        let bv1_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&sparse_val));
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "SparseNoBase", "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "accessors": [{
+                "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [3.0, 4.0, 0.0],
+                "sparse": {
+                    "count": 2,
+                    "indices": { "bufferView": 0, "componentType": 5123 },
+                    "values": { "bufferView": 1 }
+                }
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": bv0_off, "byteLength": 4 },
+                { "buffer": 0, "byteOffset": bv1_off, "byteLength": 24 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+        let mut scene = Scene::new_empty("SparseNoBase");
+        gltf_io::import_gltf_bytes(&mut scene, &glb, None).expect("sparse without base bufferView");
+        let eid = scene.find_entity_by_name("SparseNoBase").unwrap();
+        let mesh = &scene.meshes[&scene.entities[&eid].mesh_id.unwrap()].mesh;
+        assert_eq!(mesh.vertices[0].pos(), Vec3::ZERO);
+        assert_eq!(mesh.vertices[1].pos(), Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(mesh.vertices[2].pos(), Vec3::new(0.0, 4.0, 0.0));
+    }
+
+    #[test]
+    fn gltf_accessor_sparse_rejects_out_of_bounds_index_and_oversized_count() {
+        // Sparse index = 99 while accessor count = 3 -> MUST return Err without panicking!
+        let sparse_idx: [u16; 1] = [99];
+        let sparse_val: [[f32; 3]; 1] = [[1.0, 2.0, 3.0]];
+        let mut bin = Vec::new();
+        bin.extend_from_slice(bytemuck::cast_slice(&sparse_idx));
+        while !bin.len().is_multiple_of(4) { bin.push(0); }
+        let val_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&sparse_val));
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "BadSparse", "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "accessors": [{
+                "componentType": 5126, "count": 3, "type": "VEC3",
+                "sparse": {
+                    "count": 1,
+                    "indices": { "bufferView": 0, "componentType": 5123 },
+                    "values": { "bufferView": 1 }
+                }
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 2 },
+                { "buffer": 0, "byteOffset": val_off, "byteLength": 12 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+        let mut scene = Scene::new_empty("BadSparse");
+        assert!(gltf_io::import_gltf_bytes(&mut scene, &glb, None).is_err());
+    }
+
+    #[test]
+    fn gltf_materials_roundtrip_double_sided_alpha_modes_and_khr_extensions() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::Transform;
+        use bary_scene::{AlphaMode, MaterialId, PbrMaterial};
+
+        let mut scene = Scene::new_empty("MatRoundtrip");
+        let m_mask = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "FoliageMask".into(),
+            base_color: [0.2, 0.7, 0.3, 0.9],
+            metallic: 0.0,
+            roughness: 0.65,
+            emissive: [0.1, 0.8, 0.2],
+            emissive_strength: 6.5,
+            ior: 1.33,
+            transmission: 0.0,
+            alpha_mode: AlphaMode::Mask,
+            alpha_cutoff: 0.37,
+            double_sided: true,
+            ..PbrMaterial::default_clay(MaterialId(0), "")
+        });
+        let m_glass = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "CrystalBlend".into(),
+            base_color: [0.95, 0.98, 1.0, 0.45],
+            metallic: 0.0,
+            roughness: 0.05,
+            emissive: [0.0, 0.0, 0.0],
+            emissive_strength: 0.0,
+            ior: 1.62,
+            transmission: 0.94,
+            alpha_mode: AlphaMode::Blend,
+            alpha_cutoff: 0.5,
+            double_sided: true,
+            ..PbrMaterial::default_clay(MaterialId(0), "")
+        });
+        let m_opaque = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "MetalOpaque".into(),
+            base_color: [0.85, 0.7, 0.3, 1.0],
+            metallic: 1.0,
+            roughness: 0.2,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            ..PbrMaterial::default_clay(MaterialId(0), "")
+        });
+
+        scene.create_primitive_entity("Leaf", PrimitiveSpec::Plane { width: 1.0, depth: 1.0, subdivisions_x: 1, subdivisions_z: 1 }, Transform::IDENTITY, Some(m_mask), vec![]);
+        scene.create_primitive_entity("Prism", PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }, Transform::IDENTITY, Some(m_glass), vec![]);
+        scene.create_primitive_entity("Ingot", PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }, Transform::IDENTITY, Some(m_opaque), vec![]);
+
+        let glb = gltf_io::export_glb_bytes(&scene).expect("export glb with KHR extensions");
+        let mut restored = Scene::new_empty("MatRestored");
+        gltf_io::import_gltf_bytes(&mut restored, &glb, None).expect("import glb with KHR extensions");
+
+        let find_mat = |name: &str| {
+            restored
+                .materials
+                .values()
+                .find(|m| m.name == name)
+                .expect(name)
+        };
+        let r_mask = find_mat("FoliageMask");
+        assert_eq!(r_mask.alpha_mode, AlphaMode::Mask);
+        assert!((r_mask.alpha_cutoff - 0.37).abs() < 1e-4);
+        assert!(r_mask.double_sided);
+        assert!((r_mask.emissive_strength - 6.5).abs() < 1e-3);
+        assert!((r_mask.ior - 1.33).abs() < 1e-3);
+
+        let r_glass = find_mat("CrystalBlend");
+        assert_eq!(r_glass.alpha_mode, AlphaMode::Blend);
+        assert!(r_glass.double_sided);
+        assert!((r_glass.transmission - 0.94).abs() < 1e-3);
+        assert!((r_glass.ior - 1.62).abs() < 1e-3);
+
+        let r_opaque = find_mat("MetalOpaque");
+        assert_eq!(r_opaque.alpha_mode, AlphaMode::Opaque);
+        assert!(!r_opaque.double_sided);
+    }
+
+    #[test]
+    fn gltf_adversarial_45_plus_malformed_glb_and_json_mutations_never_panic() {
+        let valid_glb = gltf_io::export_glb_bytes(&Scene::new_studio_default()).unwrap();
+        let mut corpus: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", vec![]),
+            ("1_byte", vec![0x67]),
+            ("11_bytes", valid_glb[..11].to_vec()),
+            ("12_bytes_hdr_only", valid_glb[..12].to_vec()),
+            ("19_bytes_trunc_chunk_hdr", valid_glb[..19].to_vec()),
+            ("bad_magic", b"NOT_A_GLB_FILE_AT_ALL_0123456789".to_vec()),
+            ("wrong_version_1", {
+                let mut b = valid_glb.clone();
+                b[4..8].copy_from_slice(&1u32.to_le_bytes());
+                b
+            }),
+            ("wrong_version_99", {
+                let mut b = valid_glb.clone();
+                b[4..8].copy_from_slice(&99u32.to_le_bytes());
+                b
+            }),
+            ("declared_len_u32_max", {
+                let mut b = valid_glb.clone();
+                b[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+                b
+            }),
+            ("declared_len_zero", {
+                let mut b = valid_glb.clone();
+                b[8..12].copy_from_slice(&0u32.to_le_bytes());
+                b
+            }),
+            ("json_chunk_len_u32_max", {
+                let mut b = valid_glb.clone();
+                b[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+                b
+            }),
+            ("bad_first_chunk_type", {
+                let mut b = valid_glb.clone();
+                b[16..20].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+                b
+            }),
+            ("invalid_utf8_in_json", {
+                let mut b = valid_glb.clone();
+                b[20] = 0xFF;
+                b[21] = 0xFE;
+                b
+            }),
+            ("trunc_mid_json", valid_glb[..40].to_vec()),
+            ("trunc_mid_bin", valid_glb[..valid_glb.len() - 17].to_vec()),
+            ("trunc_half", valid_glb[..valid_glb.len() / 2].to_vec()),
+            ("json_not_object_array", b"[1, 2, 3]".to_vec()),
+            ("json_null", b"null".to_vec()),
+            ("json_empty_object", b"{}".to_vec()),
+            ("json_huge_accessor_count", serde_json::to_vec(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "accessors": [{ "componentType": 5126, "count": 999_999_999u64, "type": "VEC3" }]
+            })).unwrap()),
+            ("json_huge_buffer_length", serde_json::to_vec(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 2_000_000_000u64 }]
+            })).unwrap()),
+            ("json_sparse_count_gt_count", serde_json::to_vec(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "accessors": [{
+                    "componentType": 5126, "count": 2, "type": "VEC3",
+                    "sparse": { "count": 10, "indices": { "bufferView": 0, "componentType": 5123 }, "values": { "bufferView": 0 } }
+                }]
+            })).unwrap()),
+            ("json_oob_buffer_view", build_glb(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "scene": 0, "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0 }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 10, "type": "VEC3" }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 99999 }],
+                "buffers": [{ "byteLength": 16 }]
+            }), &[0u8; 16])),
+            ("json_huge_byte_offset_overflow", build_glb(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "scene": 0, "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0 }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "accessors": [{ "bufferView": 0, "byteOffset": 4_000_000_000u64, "componentType": 5126, "count": 3, "type": "VEC3" }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+                "buffers": [{ "byteLength": 36 }]
+            }), &[0u8; 36])),
+            ("json_stride_smaller_than_elem", build_glb(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "scene": 0, "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0 }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36, "byteStride": 4 }],
+                "buffers": [{ "byteLength": 36 }]
+            }), &[0u8; 36])),
+            ("json_external_path_traversal", serde_json::to_vec(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "../../../etc/passwd", "byteLength": 16 }]
+            })).unwrap()),
+            ("json_corrupt_base64_uri", serde_json::to_vec(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "data:application/octet-stream;base64,!!!NOT_BASE64!!!", "byteLength": 16 }]
+            })).unwrap()),
+            ("json_corrupt_png_image", build_glb(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "images": [{ "mimeType": "image/png", "bufferView": 0 }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 16 }],
+                "buffers": [{ "byteLength": 16 }]
+            }), &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])),
+            ("json_cyclic_nodes", build_glb(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "scene": 0, "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "children": [1] }, { "children": [0] }]
+            }), &[])),
+            ("json_missing_bin_chunk", build_glb(&serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 16 }]
+            }), &[])),
+        ];
+
+        // Add 18 systematic byte-flip / truncation mutations across the valid GLB container
+        for step in 0..18usize {
+            let mut mutated = valid_glb.clone();
+            let idx = (step * 37) % mutated.len();
+            mutated[idx] ^= 0xFF;
+            if step % 3 == 0 {
+                mutated.truncate(idx.max(1));
+            }
+            corpus.push(("byte_mutation", mutated));
+        }
+
+        assert!(corpus.len() >= 45, "corpus size={}", corpus.len());
+        for (label, payload) in &corpus {
+            let mut scene = Scene::new_empty("FuzzTarget");
+            // Must NEVER panic; either Ok or clean Err
+            let _ = gltf_io::import_gltf_bytes(&mut scene, payload, None);
+            let _ = label;
+        }
+    }
+
+    #[test]
+    fn usd_concave_l_shape_ngon_ear_clipping_exact_area_and_empty_notch() {
+        use bary_math::Vec3;
+        // 6-vertex concave L-shape in XY plane:
+        // (0,0)-(2,0)-(2,1)-(1,1)-(1,2)-(0,2), area = 2*2 - 1*1 = 3.0
+        // Concave notch sits at [1..2] x [1..2]; center of notch is (1.5, 1.5, 0)
+        let usda = r#"#usda 1.0
+def Xform "World" {
+    def Mesh "ConcaveL" {
+        int[] faceVertexCounts = [6]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5]
+        point3f[] points = [(0, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0), (1, 2, 0), (0, 2, 0)]
+    }
+}
+"#;
+        let mut scene = Scene::new_empty("UsdL");
+        usd::import_usda_str(&mut scene, usda).expect("import concave L");
+        let eid = scene.find_entity_by_name("ConcaveL").unwrap();
+        let mesh = &scene.meshes[&scene.entities[&eid].mesh_id.unwrap()].mesh;
+        assert_eq!(mesh.triangle_count(), 4);
+
+        let mut total_area = 0.0f32;
+        let notch_pt = Vec3::new(1.5, 1.5, 0.0);
+        for tri in mesh.indices.chunks_exact(3) {
+            let a = mesh.vertices[tri[0] as usize].pos();
+            let b = mesh.vertices[tri[1] as usize].pos();
+            let c = mesh.vertices[tri[2] as usize].pos();
+            let cross = (b - a).cross(c - a);
+            assert!(cross.z > 0.0, "every triangle must face +Z (CCW), got {cross:?}");
+            total_area += 0.5 * cross.length();
+
+            // Verify notch point (1.5, 1.5) is NOT inside any emitted triangle
+            let c1 = (b - a).cross(notch_pt - a).z;
+            let c2 = (c - b).cross(notch_pt - b).z;
+            let c3 = (a - c).cross(notch_pt - c).z;
+            let inside = c1 > 1e-4 && c2 > 1e-4 && c3 > 1e-4;
+            assert!(!inside, "triangle ({a:?}, {b:?}, {c:?}) leaked into concave notch!");
+        }
+        assert!((total_area - 3.0).abs() < 1e-4, "exact L area=3.0, got {total_area}");
+    }
+
+    #[test]
+    fn usd_concave_c_shape_and_arrowhead_ngons_preserve_outward_normals() {
+        // 4-vertex concave arrowhead (dart) where vertex 0 is the reflex tip!
+        // Naive fan from vertex 0 completely fails or creates negative area; ear-clipping handles it cleanly!
+        let usda = r#"#usda 1.0
+def Xform "World" {
+    def Mesh "Dart" {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0, 1, 0), (-1, 0, 0), (0, 3, 0), (1, 0, 0)]
+    }
+    def Mesh "ConcaveC" {
+        int[] faceVertexCounts = [8]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [
+            (0, 0, 0), (3, 0, 0), (3, 1, 0), (1, 1, 0),
+            (1, 2, 0), (3, 2, 0), (3, 3, 0), (0, 3, 0)
+        ]
+    }
+}
+"#;
+        let mut scene = Scene::new_empty("UsdConcave");
+        usd::import_usda_str(&mut scene, usda).expect("import dart & C");
+
+        // Dart area: big triangle (base 2, height 3 => 3.0) minus notch (base 2, height 1 => 1.0) = 2.0
+        let dart = &scene.meshes[&scene.entities[&scene.find_entity_by_name("Dart").unwrap()].mesh_id.unwrap()].mesh;
+        assert_eq!(dart.triangle_count(), 2);
+        let dart_area: f32 = dart.indices.chunks_exact(3).map(|t| {
+            let a = dart.vertices[t[0] as usize].pos();
+            let b = dart.vertices[t[1] as usize].pos();
+            let c = dart.vertices[t[2] as usize].pos();
+            let cr = (b - a).cross(c - a);
+            // Notice dart winding (-1,0)->(0,3)->(1,0) is clockwise in +Z (normal -Z)
+            assert!(cr.z < 0.0, "consistent dart winding: {cr:?}");
+            0.5 * cr.length()
+        }).sum();
+        assert!((dart_area - 2.0).abs() < 1e-4, "dart area={dart_area}");
+
+        // C-shape area: 3*3 - 2*1 = 7.0
+        let cshape = &scene.meshes[&scene.entities[&scene.find_entity_by_name("ConcaveC").unwrap()].mesh_id.unwrap()].mesh;
+        assert_eq!(cshape.triangle_count(), 6);
+        let c_area: f32 = cshape.indices.chunks_exact(3).map(|t| {
+            let a = cshape.vertices[t[0] as usize].pos();
+            let b = cshape.vertices[t[1] as usize].pos();
+            let c = cshape.vertices[t[2] as usize].pos();
+            let cr = (b - a).cross(c - a);
+            assert!(cr.z > 0.0, "C-shape triangle must face +Z: {cr:?}");
+            0.5 * cr.length()
+        }).sum();
+        assert!((c_area - 7.0).abs() < 1e-4, "C-shape area={c_area}");
+    }
+
+    #[test]
+    fn usd_utf8_cjk_identifier_sanitization_never_collides_and_roundtrips() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::Transform;
+
+        let id_cup = usd::sanitize_usd_ident("茶杯");
+        let id_vase = usd::sanitize_usd_ident("花瓶");
+        let id_digit = usd::sanitize_usd_ident("123 Box!");
+        let id_empty = usd::sanitize_usd_ident("");
+        assert_ne!(id_cup, id_vase, "distinct CJK names must never collide!");
+        for id in [&id_cup, &id_vase, &id_digit, &id_empty] {
+            let bytes = id.as_bytes();
+            assert!(!bytes.is_empty());
+            assert!(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_', "invalid USD start char in {id}");
+            assert!(bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_'), "invalid USD char in {id}");
+        }
+
+        let mut scene = Scene::new_empty("CjkUsd");
+        scene.create_primitive_entity("茶杯", PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }, Transform::IDENTITY, None, vec![]);
+        scene.create_primitive_entity("花瓶", PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }, Transform::IDENTITY, None, vec![]);
+        let usda = usd::export_usda_string(&scene);
+
+        let mut restored = Scene::new_empty("CjkRestored");
+        let ids = usd::import_usda_str(&mut restored, &usda).expect("roundtrip CJK usda");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(restored.total_triangles(), 24);
+    }
+
+    #[test]
+    fn usd_materials_emissive_and_opacity_roundtrip_parity() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::Transform;
+        use bary_scene::{MaterialId, PbrMaterial};
+
+        let mut scene = Scene::new_empty("UsdMatParity");
+        let mat_id = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "GlowGlass".into(),
+            base_color: [0.3, 0.6, 0.9, 1.0],
+            metallic: 0.25,
+            roughness: 0.15,
+            emissive: [1.0, 0.5, 0.0],
+            emissive_strength: 4.0,
+            ior: 1.52,
+            transmission: 0.8,
+            ..PbrMaterial::default_clay(MaterialId(0), "")
+        });
+        scene.create_primitive_entity("Orb", PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }, Transform::IDENTITY, Some(mat_id), vec![]);
+
+        let text = usd::export_usda_string(&scene);
+        let mut restored = Scene::new_empty("UsdMatRestored");
+        usd::import_usda_str(&mut restored, &text).expect("import usda");
+        let m = restored
+            .materials
+            .values()
+            .find(|m| m.name.contains("GlowGlass"))
+            .expect("GlowGlass material imported");
+        assert!((m.metallic - 0.25).abs() < 1e-3);
+        assert!((m.roughness - 0.15).abs() < 1e-3);
+        assert!((m.ior - 1.52).abs() < 1e-3);
+        assert!((m.transmission - 0.8).abs() < 0.02);
+        assert!((m.emissive_strength - 4.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn usd_malformed_negative_counts_oob_nan_and_non_manifold_never_panic() {
+        let cases = [
+            "",
+            "#usda 1.0\ndef Mesh \"Unclosed",
+            "def Mesh \"NoBrace\" (",
+            "def Mesh \"NegCounts\" { int[] faceVertexCounts = [-1, -999, 0, 2, 99999] int[] faceVertexIndices = [0, 1, 2] point3f[] points = [(0,0,0), (1,0,0), (0,1,0)] }",
+            "def Mesh \"OobIndices\" { int[] faceVertexCounts = [3, 3] int[] faceVertexIndices = [-5, 1, 2, 0, 999, 1] point3f[] points = [(0,0,0), (1,0,0), (0,1,0)] }",
+            "def Mesh \"NanPoints\" { int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] point3f[] points = [(NaN, inf, -inf), (1, 0, 0), (0, 1, 0)] }",
+            "def Mesh \"NonManifoldFin\" { int[] faceVertexCounts = [3, 3, 3] int[] faceVertexIndices = [0, 1, 2, 0, 1, 3, 0, 1, 4] point3f[] points = [(0,0,0),(1,0,0),(0,1,0),(0,0,1),(0,0,-1)] }",
+            "def Material \"BrokenMat\" { color3f inputs:diffuseColor = (NaN, inf, bad) float inputs:roughness = NaN }",
+        ];
+        for text in cases {
+            let mut scene = Scene::new_empty("BadUsd");
+            let res = usd::import_usda_str(&mut scene, text);
+            assert!(res.is_ok(), "malformed usda must degrade gracefully without error/panic");
+        }
+    }
+
+    #[test]
+    fn obj_negative_relative_indices_and_mixed_slash_forms() {
+        let obj_text = r#"
+# Negative relative indices + mixed v / v//vn / v/vt/vn
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 1
+o NegQuad
+f -4/-4/-1 -3/-3/-1 -2/-2/-1 -1/-1/-1
+o NegDoubleSlash
+f -4//-1 -3//-1 -2//-1
+o NegBare
+f -4 -2 -1
+"#;
+        let mut scene = Scene::new_empty("ObjNeg");
+        let ids = obj::import_obj_str(&mut scene, obj_text, "Fallback").expect("import neg obj");
+        assert_eq!(ids.len(), 3);
+        assert_eq!(scene.total_triangles(), 2 + 1 + 1);
+    }
+
+    #[test]
+    fn obj_missing_normals_recomputes_real_geometry_normals_not_hardcoded_y() {
+        // Vertical quad facing +X (x = 0, spans y & z) with NO `vn` lines!
+        let obj_text = r#"
+v 0 0 0
+v 0 0 1
+v 0 1 1
+v 0 1 0
+f 1 2 3 4
+"#;
+        let mut scene = Scene::new_empty("ObjNoNormals");
+        let ids = obj::import_obj_str(&mut scene, obj_text, "VerticalWall").expect("import obj");
+        assert_eq!(ids.len(), 1);
+        let mesh = &scene.meshes[&scene.entities[&ids[0]].mesh_id.unwrap()].mesh;
+        // Normal of (0,0,0)->(0,0,1)->(0,1,1) is (0,0,1) x (0,1,1) = (-1, 0, 0), NOT hardcoded +Y!
+        for v in &mesh.vertices {
+            let n = v.norm();
+            assert!(n.x.abs() > 0.95 && n.y.abs() < 0.05, "expected ±X normal, got {n:?}");
+        }
+    }
+
+    #[test]
+    fn obj_concave_ngon_ear_clipping_and_missing_uvs() {
+        let obj_text = r#"
+v 0 0 0
+v 2 0 0
+v 2 1 0
+v 1 1 0
+v 1 2 0
+v 0 2 0
+f 1 2 3 4 5 6
+"#;
+        let mut scene = Scene::new_empty("ObjConcave");
+        let ids = obj::import_obj_str(&mut scene, obj_text, "ConcaveL").expect("import concave obj");
+        let mesh = &scene.meshes[&scene.entities[&ids[0]].mesh_id.unwrap()].mesh;
+        assert_eq!(mesh.triangle_count(), 4);
+        let area: f32 = mesh.indices.chunks_exact(3).map(|t| {
+            let a = mesh.vertices[t[0] as usize].pos();
+            let b = mesh.vertices[t[1] as usize].pos();
+            let c = mesh.vertices[t[2] as usize].pos();
+            let cr = (b - a).cross(c - a);
+            assert!(cr.z > 0.0);
+            0.5 * cr.length()
+        }).sum();
+        assert!((area - 3.0).abs() < 1e-4, "area={area}");
+    }
+
+    #[test]
+    fn obj_adversarial_malformed_lines_min_i64_and_nan_never_panic() {
+        let obj_text = r#"
+v NaN inf -inf
+v 1.0
+v abc def ghi
+vn 0 0 0
+vt NaN NaN
+f
+f / // ///
+f 0 0 0
+f -9223372036854775808 9223372036854775807 -999999
+f 1/999/999 2/-999/-999 3/0/0
+f 1 2
+o ValidAfterTrash
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f -3 -2 -1
+"#;
+        let mut scene = Scene::new_empty("ObjAdversarial");
+        let ids = obj::import_obj_str(&mut scene, obj_text, "BadObj").expect("must not panic");
+        assert!(!ids.is_empty());
+        for asset in scene.meshes.values() {
+            assert_eq!(asset.mesh.topology_diagnostics().non_finite_vertices, 0);
+        }
     }
 }

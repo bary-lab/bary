@@ -1,6 +1,9 @@
 //! High-poly parallel Sculpting Engine (Draw, Clay, Smooth, Grab, Inflate, Pinch, Crease)
 //! engineered with Rayon parallelism and localized dirty-vertex normal updates so 500k+ vertex
 //! meshes sculpt interactively in <16ms on Apple Silicon!
+//!
+//! Hardened against zero/negative/NaN brush radius, empty meshes, non-finite hit points,
+//! and out-of-bounds mesh indices.
 
 use crate::mesh::TriMesh;
 use bary_math::Vec3;
@@ -31,6 +34,9 @@ pub enum BrushFalloff {
 impl BrushFalloff {
     #[inline]
     pub fn eval(self, normalized_dist: f32) -> f32 {
+        if !normalized_dist.is_finite() {
+            return 0.0;
+        }
         let t = (1.0 - normalized_dist).clamp(0.0, 1.0);
         match self {
             BrushFalloff::Smooth => t * t * (3.0 - 2.0 * t),
@@ -73,9 +79,37 @@ pub struct SculptResult {
 /// Only recomputes normals for triangles touching dirty vertices — ultra-fast even at 500k+ verts!
 pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptResult {
     let start = std::time::Instant::now();
-    let radius = stroke.radius.max(1e-4);
+    // Guard against invalid radius, non-finite strength, empty stroke, or empty mesh
+    if !stroke.radius.is_finite()
+        || stroke.radius <= 0.0
+        || !stroke.strength.is_finite()
+        || stroke.strength == 0.0
+        || stroke.points.is_empty()
+        || mesh.vertices.is_empty()
+    {
+        return SculptResult {
+            affected_vertices: 0,
+            stroke_ms: 0.0,
+        };
+    }
+
+    let radius = stroke.radius;
     let r2 = radius * radius;
-    if stroke.points.is_empty() || mesh.vertices.is_empty() {
+    if !r2.is_finite() || r2 <= 0.0 {
+        return SculptResult {
+            affected_vertices: 0,
+            stroke_ms: 0.0,
+        };
+    }
+
+    // Filter out non-finite hit points cleanly
+    let finite_points: Vec<Vec3> = stroke
+        .points
+        .iter()
+        .map(|&p| Vec3::from_array(p))
+        .filter(|p| p.is_finite())
+        .collect();
+    if finite_points.is_empty() {
         return SculptResult {
             affected_vertices: 0,
             stroke_ms: 0.0,
@@ -103,14 +137,15 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
         }
     }
 
-    let mut dirty_flags = vec![false; mesh.vertices.len()];
+    let n_verts = mesh.vertices.len();
+    let mut dirty_flags = vec![false; n_verts];
 
-    for win_idx in 0..stroke.points.len() {
-        let center_raw = Vec3::from_array(stroke.points[win_idx]);
-        let grab_delta_raw = if win_idx + 1 < stroke.points.len() {
-            Vec3::from_array(stroke.points[win_idx + 1]) - center_raw
+    for win_idx in 0..finite_points.len() {
+        let center_raw = finite_points[win_idx];
+        let grab_delta_raw = if win_idx + 1 < finite_points.len() {
+            finite_points[win_idx + 1] - center_raw
         } else if win_idx > 0 {
-            center_raw - Vec3::from_array(stroke.points[win_idx - 1])
+            center_raw - finite_points[win_idx - 1]
         } else {
             Vec3::ZERO
         };
@@ -124,9 +159,14 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                 .vertices
                 .par_iter()
                 .filter_map(|v| {
-                    let d2 = v.pos().distance_squared(center);
+                    let p = v.pos();
+                    if !p.is_finite() {
+                        return None;
+                    }
+                    let d2 = p.distance_squared(center);
                     if d2 <= r2 {
-                        Some((v.norm(), 1usize))
+                        let vn = v.norm();
+                        Some((if vn.is_finite() { vn } else { Vec3::Y }, 1usize))
                     } else {
                         None
                     }
@@ -139,18 +179,23 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
             let avg_normal = norm_sum.normalize_or(Vec3::Y);
 
             if stroke.brush == SculptBrushKind::Smooth {
-                // Local smooth over affected vertices only
                 let affected: Vec<usize> = mesh
                     .vertices
                     .par_iter()
                     .enumerate()
-                    .filter_map(|(i, v)| (v.pos().distance_squared(center) <= r2).then_some(i))
+                    .filter_map(|(i, v)| {
+                        let p = v.pos();
+                        (p.is_finite() && p.distance_squared(center) <= r2).then_some(i)
+                    })
                     .collect();
                 let aff_set: HashSet<usize> = affected.iter().copied().collect();
                 let mut adj: std::collections::HashMap<usize, Vec<usize>> =
                     std::collections::HashMap::with_capacity(affected.len());
                 for tri in mesh.indices.chunks_exact(3) {
                     let t = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                    if t[0] >= n_verts || t[1] >= n_verts || t[2] >= n_verts {
+                        continue;
+                    }
                     for k in 0..3 {
                         if aff_set.contains(&t[k]) {
                             let entry = adj.entry(t[k]).or_default();
@@ -166,18 +211,30 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                         let w = stroke.falloff.eval(p.distance(center) / radius)
                             * stroke.strength.abs().clamp(0.0, 1.0);
                         if let Some(nbs) = adj.get(&vi) {
-                            let avg: Vec3 =
-                                nbs.iter().map(|&j| mesh.vertices[j].pos()).sum::<Vec3>()
-                                    / nbs.len().max(1) as f32;
-                            p.lerp(avg, w)
+                            let mut sum = Vec3::ZERO;
+                            let mut cnt = 0usize;
+                            for &j in nbs {
+                                let jp = mesh.vertices[j].pos();
+                                if jp.is_finite() {
+                                    sum += jp;
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                p.lerp(sum / cnt as f32, w)
+                            } else {
+                                p
+                            }
                         } else {
                             p
                         }
                     })
                     .collect();
                 for (&vi, new_p) in affected.iter().zip(snapshot) {
-                    mesh.vertices[vi].position = new_p.to_array();
-                    dirty_flags[vi] = true;
+                    if new_p.is_finite() {
+                        mesh.vertices[vi].position = new_p.to_array();
+                        dirty_flags[vi] = true;
+                    }
                 }
                 continue;
             }
@@ -192,8 +249,11 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                 .zip(dirty_flags.par_iter_mut())
                 .for_each(|(v, dirty)| {
                     let p = v.pos();
+                    if !p.is_finite() {
+                        return;
+                    }
                     let d2 = p.distance_squared(center);
-                    if d2 > r2 {
+                    if !d2.is_finite() || d2 > r2 {
                         return;
                     }
                     let dist = d2.sqrt();
@@ -201,17 +261,18 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                     if w <= 1e-5 {
                         return;
                     }
+                    let vnorm = v.norm();
+                    let safe_vnorm = if vnorm.is_finite() { vnorm } else { avg_normal };
                     let delta = match brush {
                         SculptBrushKind::Draw => avg_normal * (strength * w),
                         SculptBrushKind::Clay => {
-                            // Flatten toward elevated clay plane along average normal
                             let target_plane = center + avg_normal * (strength * 0.6);
                             let signed_h = (p - target_plane).dot(avg_normal);
                             let push = (-signed_h).max(0.0) * w;
                             avg_normal * push.copysign(strength) * strength.abs().min(1.0)
                                 + avg_normal * (strength * 0.25 * w)
                         }
-                        SculptBrushKind::Inflate => v.norm() * (strength * w),
+                        SculptBrushKind::Inflate => safe_vnorm * (strength * w),
                         SculptBrushKind::Grab => grab_delta * (w * strength.abs().clamp(0.1, 2.0)),
                         SculptBrushKind::Pinch => (center - p) * (strength * 0.5 * w),
                         SculptBrushKind::Crease => {
@@ -221,8 +282,11 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                         }
                         SculptBrushKind::Smooth => Vec3::ZERO,
                     };
-                    v.position = (p + delta).to_array();
-                    *dirty = true;
+                    let next = p + delta;
+                    if next.is_finite() {
+                        v.position = next.to_array();
+                        *dirty = true;
+                    }
                 });
         }
     }
@@ -247,6 +311,9 @@ fn recompute_dirty_normals(mesh: &mut TriMesh, dirty_flags: &[bool]) {
 
     for (ti, tri) in mesh.indices.chunks_exact(3).enumerate() {
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= n_verts || b >= n_verts || c >= n_verts {
+            continue;
+        }
         if dirty_flags[a] || dirty_flags[b] || dirty_flags[c] {
             touch_verts[a] = true;
             touch_verts[b] = true;
@@ -260,11 +327,20 @@ fn recompute_dirty_normals(mesh: &mut TriMesh, dirty_flags: &[bool]) {
         std::collections::HashMap::with_capacity(dirty_tris.len() * 2);
     for tri in mesh.indices.chunks_exact(3) {
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= n_verts || b >= n_verts || c >= n_verts {
+            continue;
+        }
         if touch_verts[a] || touch_verts[b] || touch_verts[c] {
             let p0 = mesh.vertices[a].pos();
             let p1 = mesh.vertices[b].pos();
             let p2 = mesh.vertices[c].pos();
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
             let n = (p1 - p0).cross(p2 - p0);
+            if !n.is_finite() {
+                continue;
+            }
             for v in [a, b, c] {
                 if touch_verts[v] {
                     *accum.entry(v).or_insert(Vec3::ZERO) += n;

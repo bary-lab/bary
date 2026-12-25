@@ -207,6 +207,13 @@ pub struct LineVertex {
     pub color: [f32; 4],
 }
 
+// Compile-time 16-byte GPU uniform & storage layout assertions (matching WGSL structs 1:1)
+const _: () = assert!(std::mem::size_of::<CameraUniform>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<ShadowUniform>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuLight>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<ModelUniform>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<MaterialUniform>().is_multiple_of(16));
+
 impl MaterialUniform {
     pub fn from_pbr(mat: &PbrMaterial) -> Self {
         Self {

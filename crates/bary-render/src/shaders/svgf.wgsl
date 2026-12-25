@@ -6,6 +6,7 @@
 // 2. cs_svgf_atrous:   Variance-guided 4-pass Edge-Avoiding À-Trous Wavelet filter
 //    on Albedo-Demodulated Irradiance, followed by crisp Albedo Re-Modulation +
 //    unblurred Direct Emission recombination into linear HDR buffer!
+// Hardened with IEEE-754 NaN/Inf guards so a single bad sample can never poison a tile.
 
 struct SvgpParams {
     width: u32,
@@ -19,23 +20,6 @@ struct SvgpParams {
 };
 
 @group(0) @binding(0) var<uniform> sp: SvgpParams;
-// For cs_svgf_temporal:
-//   src_a = accum_buf (demodulated irradiance sum, .w = spp)
-//   src_b = prev_temporal_irrad (.rgb = irrad, .w = history_len)
-//   src_c = prev_moments (.xy = (m1, m2), .zw = (prev_depth, prev_entity))
-//   g_alb = gbuf_albedo (.rgb = demod_albedo, .w = roughness)
-//   g_nrm = gbuf_normal (.xyz = normal, .w = depth)
-//   g_mot = gbuf_motion (.xy = motion_px, .z = entity_id, .w = flags)
-//   g_emi = gbuf_emission (.rgb = emit sum, .w = spp)
-//   dst_a = curr_temporal_irrad (.rgb = irrad, .w = history_len)
-//   dst_b = curr_moments (.xy = (m1, m2), .z = variance, .w = entity_id)
-// For cs_svgf_atrous:
-//   src_a = ping (.rgb = irrad, .w = variance)
-//   src_b = curr_moments (unused/read)
-//   src_c = prev_gbuf_normal (unused in atrous)
-//   dst_a = pong (.rgb = filtered_irrad, .w = filtered_var)
-//   dst_b = hdr_buf (written on final_remodulate pass: linear HDR RGBA!)
-
 @group(0) @binding(1) var<storage, read> src_a: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> src_b: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> src_c: array<vec4<f32>>;
@@ -47,8 +31,37 @@ struct SvgpParams {
 @group(0) @binding(9) var<storage, read_write> dst_a: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> dst_b: array<vec4<f32>>;
 
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    return select(fallback, x, is_finite_f32(x));
+}
+
+fn sanitize_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        sanitize_f32(v.x, 0.0),
+        sanitize_f32(v.y, 0.0),
+        sanitize_f32(v.z, 0.0),
+    );
+}
+
+fn sanitize_radiance(c: vec3<f32>) -> vec3<f32> {
+    return max(sanitize_vec3(c), vec3<f32>(0.0));
+}
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let sv = sanitize_vec3(v);
+    let len2 = dot(sv, sv);
+    if (!is_finite_f32(len2) || len2 <= 1e-12) {
+        return fallback;
+    }
+    return sv * inverseSqrt(len2);
+}
+
 fn luma(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return sanitize_f32(dot(sanitize_radiance(c), vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -60,11 +73,13 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let idx = gid.y * w + gid.x;
     let acc = src_a[idx];
-    var curr_irrad = acc.rgb / max(acc.w, 1.0);
-    let c_nd = gbuf_normal[idx];
+    let spp = max(sanitize_f32(acc.w, 1.0), 1.0);
+    var curr_irrad = sanitize_radiance(acc.rgb / spp);
+    let c_nd_raw = gbuf_normal[idx];
+    let c_nd = vec4<f32>(safe_normalize(c_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(c_nd_raw.w, 500.0), 0.0));
     let c_mot = gbuf_motion[idx];
-    let c_entity = c_mot.z;
-    let is_sky_or_mirror = c_mot.w > 0.5;
+    let c_entity = sanitize_f32(c_mot.z, 0.0);
+    let is_sky_or_mirror = sanitize_f32(c_mot.w, 0.0) > 0.5;
 
     // Lightweight 3x3 same-entity outlier firefly clamp (eliminates glass dispersion speckles without blurring reflections!)
     if (c_entity > 0.5) {
@@ -78,9 +93,9 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let nx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
                 let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
                 let n_idx = u32(ny) * w + u32(nx);
-                if (abs(gbuf_motion[n_idx].z - c_entity) < 0.5) {
+                if (abs(sanitize_f32(gbuf_motion[n_idx].z, -1.0) - c_entity) < 0.5) {
                     let na = src_a[n_idx];
-                    n_sum += na.rgb / max(na.w, 1.0);
+                    n_sum += sanitize_radiance(na.rgb / max(sanitize_f32(na.w, 1.0), 1.0));
                     n_cnt += 1.0;
                 }
             }
@@ -102,14 +117,16 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     var m2 = curr_lum * curr_lum;
 
     if (enable_temporal && has_prev && !is_sky_or_mirror && c_entity > 0.5) {
-        let prev_f = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) - c_mot.xy;
+        let mot_xy = vec2<f32>(sanitize_f32(c_mot.x, 0.0), sanitize_f32(c_mot.y, 0.0));
+        let prev_f = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) - mot_xy;
         let px = i32(floor(prev_f.x));
         let py = i32(floor(prev_f.y));
         if (px >= 0 && px < i32(w) && py >= 0 && py < i32(h)) {
             let p_idx = u32(py) * w + u32(px);
-            let p_nd = prev_gbuf_normal[p_idx];
+            let p_nd_raw = prev_gbuf_normal[p_idx];
+            let p_nd = vec4<f32>(safe_normalize(p_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(p_nd_raw.w, 500.0), 0.0));
             let p_mom = src_c[p_idx];
-            let p_entity = p_mom.w;
+            let p_entity = sanitize_f32(p_mom.w, -1.0);
 
             let same_ent = abs(p_entity - c_entity) < 0.5;
             let same_norm = dot(c_nd.xyz, p_nd.xyz) > 0.90;
@@ -117,33 +134,36 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             if (same_ent && same_norm && same_depth) {
                 let prev_ir = src_b[p_idx];
-                history = min(prev_ir.w + 1.0, 14.0);
-                let alpha = max(sp.temporal_alpha, 1.0 / history);
-                // Neighborhood color clamp (prevents ghosting during lighting/shadow changes)
-                var n_min = curr_irrad;
-                var n_max = curr_irrad;
-                for (var dy = -1; dy <= 1; dy++) {
-                    for (var dx = -1; dx <= 1; dx++) {
-                        let nx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
-                        let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
-                        let na = src_a[u32(ny) * w + u32(nx)];
-                        let nc = na.rgb / max(na.w, 1.0);
-                        n_min = min(n_min, nc);
-                        n_max = max(n_max, nc);
+                let prev_rgb_ok = is_finite_f32(prev_ir.r) && is_finite_f32(prev_ir.g) && is_finite_f32(prev_ir.b);
+                if (prev_rgb_ok) {
+                    let prev_hist = clamp(sanitize_f32(prev_ir.w, 0.0), 0.0, 14.0);
+                    history = min(prev_hist + 1.0, 14.0);
+                    let alpha = clamp(max(sanitize_f32(sp.temporal_alpha, 0.2), 1.0 / max(history, 1.0)), 0.05, 1.0);
+                    var n_min = curr_irrad;
+                    var n_max = curr_irrad;
+                    for (var dy = -1; dy <= 1; dy++) {
+                        for (var dx = -1; dx <= 1; dx++) {
+                            let nx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
+                            let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
+                            let na = src_a[u32(ny) * w + u32(nx)];
+                            let nc = sanitize_radiance(na.rgb / max(sanitize_f32(na.w, 1.0), 1.0));
+                            n_min = min(n_min, nc);
+                            n_max = max(n_max, nc);
+                        }
                     }
-                }
-                let margin = (n_max - n_min) * 0.45 + vec3<f32>(0.08);
-                let clamped_prev = clamp(prev_ir.rgb, max(n_min - margin, vec3<f32>(0.0)), n_max + margin);
+                    let margin = (n_max - n_min) * 0.45 + vec3<f32>(0.08);
+                    let clamped_prev = clamp(sanitize_radiance(prev_ir.rgb), max(n_min - margin, vec3<f32>(0.0)), n_max + margin);
 
-                out_irrad = mix(clamped_prev, curr_irrad, alpha);
-                m1 = mix(p_mom.x, curr_lum, alpha);
-                m2 = mix(p_mom.y, curr_lum * curr_lum, alpha);
+                    out_irrad = sanitize_radiance(mix(clamped_prev, curr_irrad, alpha));
+                    m1 = sanitize_f32(mix(sanitize_f32(p_mom.x, curr_lum), curr_lum, alpha), curr_lum);
+                    m2 = sanitize_f32(mix(sanitize_f32(p_mom.y, curr_lum * curr_lum), curr_lum * curr_lum, alpha), curr_lum * curr_lum);
+                }
             }
         }
     }
 
     // Spatial variance estimation fallback when history is short
-    var variance = max(0.0, m2 - m1 * m1);
+    var variance = max(0.0, sanitize_f32(m2 - m1 * m1, 0.0));
     if (history < 3.5) {
         var s_m1 = 0.0;
         var s_m2 = 0.0;
@@ -153,10 +173,11 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let nx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
                 let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
                 let n_idx = u32(ny) * w + u32(nx);
-                let n_nd = gbuf_normal[n_idx];
+                let n_nd_raw = gbuf_normal[n_idx];
+                let n_nd = vec4<f32>(safe_normalize(n_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(n_nd_raw.w, 500.0), 0.0));
                 if (dot(c_nd.xyz, n_nd.xyz) > 0.85 && abs(c_nd.w - n_nd.w) / max(c_nd.w, 0.1) < 0.08) {
                     let na = src_a[n_idx];
-                    let nl = luma(na.rgb / max(na.w, 1.0));
+                    let nl = luma(na.rgb / max(sanitize_f32(na.w, 1.0), 1.0));
                     s_m1 += nl;
                     s_m2 += nl * nl;
                     w_tot += 1.0;
@@ -166,14 +187,12 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (w_tot > 1.5) {
             let mu = s_m1 / w_tot;
             let sp_var = max(0.0, s_m2 / w_tot - mu * mu);
-            variance = max(variance, sp_var * sp.variance_boost);
+            variance = max(variance, sanitize_f32(sp_var * sp.variance_boost, 0.0));
         }
     }
 
-    // dst_a: temporal history buffer (.rgb = irrad, .w = history_len)
-    dst_a[idx] = vec4<f32>(out_irrad, history);
-    // dst_b: moments & variance (.x = m1, .y = m2, .z = variance, .w = entity_id)
-    dst_b[idx] = vec4<f32>(m1, m2, variance, c_entity);
+    dst_a[idx] = vec4<f32>(sanitize_radiance(out_irrad), history);
+    dst_b[idx] = vec4<f32>(max(m1, 0.0), max(m2, 0.0), max(sanitize_f32(variance, 0.0), 0.0), c_entity);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -188,13 +207,15 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let final_remod = (sp.pass_flags & 1u) != 0u;
 
     let center = src_a[idx];
-    let c_col = center.rgb;
-    let c_var = select(center.w, src_b[idx].z, sp.step_size == 1u);
-    let c_alb_r = gbuf_albedo[idx];
-    let c_nd = gbuf_normal[idx];
+    let c_col = sanitize_radiance(center.rgb);
+    let c_var = max(sanitize_f32(select(center.w, src_b[idx].z, sp.step_size == 1u), 0.0), 0.0);
+    let c_alb_raw = gbuf_albedo[idx];
+    let c_alb_r = vec4<f32>(sanitize_radiance(c_alb_raw.rgb), clamp(sanitize_f32(c_alb_raw.w, 0.5), 0.01, 1.0));
+    let c_nd_raw = gbuf_normal[idx];
+    let c_nd = vec4<f32>(safe_normalize(c_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(c_nd_raw.w, 500.0), 0.0));
     let c_mot = gbuf_motion[idx];
-    let c_entity = c_mot.z;
-    let is_sky_or_mirror = c_mot.w > 0.5;
+    let c_entity = sanitize_f32(c_mot.z, 0.0);
+    let is_sky_or_mirror = sanitize_f32(c_mot.w, 0.0) > 0.5;
 
     var filtered = c_col;
     var filtered_var = c_var;
@@ -205,10 +226,9 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         let step = i32(sp.step_size);
         let c_lum = luma(c_col);
 
-        // Tighter luminance sigma on glossy/mirror/glass surfaces (smooth 1px glass dispersion at step=1, razor-sharp reflections on wider passes!)
         let glass_s = select(0.15, 0.48, sp.step_size == 1u);
         let rough_scale = select(mix(0.35, 1.0, smoothstep(0.04, 0.35, c_alb_r.w)), glass_s, is_sky_or_mirror);
-        let phi_l = (sqrt(max(c_var, 1e-4)) * 3.2 + 0.12) * rough_scale;
+        let phi_l = max((sqrt(max(c_var, 1e-4)) * 3.2 + 0.12) * rough_scale, 0.02);
 
         var sum = vec3<f32>(0.0);
         var var_sum = 0.0;
@@ -221,52 +241,51 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let s_idx = u32(sy) * w + u32(sx);
 
                 let s_mot = gbuf_motion[s_idx];
-                // Hard silhouette protection across distinct Entity IDs (ZERO halo/bleed!)
-                if (abs(s_mot.z - c_entity) > 0.5) {
+                if (abs(sanitize_f32(s_mot.z, -1.0) - c_entity) > 0.5) {
                     continue;
                 }
 
                 let s_dat = src_a[s_idx];
-                let s_col = s_dat.rgb;
-                let s_var = select(s_dat.w, src_b[s_idx].z, sp.step_size == 1u);
-                let s_nd = gbuf_normal[s_idx];
-                let s_alb_r = gbuf_albedo[s_idx];
+                let s_col = sanitize_radiance(s_dat.rgb);
+                let s_var = max(sanitize_f32(select(s_dat.w, src_b[s_idx].z, sp.step_size == 1u), 0.0), 0.0);
+                let s_nd_raw = gbuf_normal[s_idx];
+                let s_nd = vec4<f32>(safe_normalize(s_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(s_nd_raw.w, 500.0), 0.0));
+                let s_alb_w = clamp(sanitize_f32(gbuf_albedo[s_idx].w, 0.5), 0.01, 1.0);
 
                 let k_w = kernel[dx + 1] * kernel[dy + 1];
 
-                // Normal edge-stopping (strict on glossy surfaces)
                 let n_pow = select(64.0, 128.0, c_alb_r.w < 0.2);
                 let w_norm = pow(max(dot(c_nd.xyz, s_nd.xyz), 0.0), n_pow);
 
-                // Depth edge-stopping
                 let d_dep = abs(c_nd.w - s_nd.w) / max(c_nd.w * 0.045, 0.02);
-                let w_dep = exp(-d_dep * d_dep);
+                let w_dep = exp(-min(d_dep * d_dep, 40.0));
 
-                // Roughness edge-stopping (preserves sharp puddle borders on WetAsphalt!)
-                let d_r = abs(c_alb_r.w - s_alb_r.w) * 8.0;
-                let w_rough = exp(-d_r * d_r);
+                let d_r = abs(c_alb_r.w - s_alb_w) * 8.0;
+                let w_rough = exp(-min(d_r * d_r, 40.0));
 
-                // Variance-guided luminance edge-stopping
-                let d_l = abs(c_lum - luma(s_col)) / max(phi_l, 0.02);
-                let w_lum = exp(-d_l);
+                let d_l = abs(c_lum - luma(s_col)) / phi_l;
+                let w_lum = exp(-min(d_l, 40.0));
 
-                let weight = k_w * w_norm * w_dep * w_rough * w_lum;
-                sum += s_col * weight;
-                var_sum += s_var * weight * weight;
-                w_sum += weight;
+                let weight = sanitize_f32(k_w * w_norm * w_dep * w_rough * w_lum, 0.0);
+                if (weight > 0.0) {
+                    sum += s_col * weight;
+                    var_sum += s_var * weight * weight;
+                    w_sum += weight;
+                }
             }
         }
-        filtered = sum / max(w_sum, 1e-5);
-        filtered_var = var_sum / max(w_sum * w_sum, 1e-5);
+        if (is_finite_f32(w_sum) && w_sum > 1e-5) {
+            filtered = sanitize_radiance(sum / w_sum);
+            filtered_var = max(sanitize_f32(var_sum / (w_sum * w_sum), c_var), 0.0);
+        }
     }
 
     dst_a[idx] = vec4<f32>(filtered, filtered_var);
 
     if (final_remod) {
-        // Re-modulate denoised irradiance with crisp Albedo + unblurred Direct Emission!
         let emi_raw = gbuf_emission[idx];
-        let direct_emit = emi_raw.rgb / max(emi_raw.w, 1.0);
-        let hdr = max(filtered * c_alb_r.rgb + direct_emit, vec3<f32>(0.0));
+        let direct_emit = sanitize_radiance(emi_raw.rgb / max(sanitize_f32(emi_raw.w, 1.0), 1.0));
+        let hdr = sanitize_radiance(filtered * c_alb_r.rgb + direct_emit);
         dst_b[idx] = vec4<f32>(hdr, 1.0);
     }
 }

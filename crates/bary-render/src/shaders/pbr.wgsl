@@ -63,15 +63,44 @@ struct VertexOutput {
 
 const PI: f32 = 3.14159265359;
 
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    return select(fallback, x, is_finite_f32(x));
+}
+
+fn sanitize_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        sanitize_f32(v.x, 0.0),
+        sanitize_f32(v.y, 0.0),
+        sanitize_f32(v.z, 0.0),
+    );
+}
+
+fn sanitize_radiance(c: vec3<f32>) -> vec3<f32> {
+    return max(sanitize_vec3(c), vec3<f32>(0.0));
+}
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let sv = sanitize_vec3(v);
+    let len2 = dot(sv, sv);
+    if (!is_finite_f32(len2) || len2 <= 1e-12) {
+        return fallback;
+    }
+    return sv * inverseSqrt(len2);
+}
+
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     let world_p = model.model * vec4<f32>(in.position, 1.0);
     out.world_pos = world_p.xyz;
     out.clip_pos = cam.view_proj * world_p;
-    out.world_normal = normalize((model.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
-    let wt = normalize((model.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz);
-    out.world_tangent = vec4<f32>(wt, in.tangent.w);
+    out.world_normal = safe_normalize((model.normal_mat * vec4<f32>(in.normal, 0.0)).xyz, vec3<f32>(0.0, 1.0, 0.0));
+    let wt = safe_normalize((model.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz, vec3<f32>(1.0, 0.0, 0.0));
+    out.world_tangent = vec4<f32>(wt, select(1.0, in.tangent.w, is_finite_f32(in.tangent.w)));
     out.uv = in.uv;
     out.vert_color = in.color;
     out.shadow_pos = cam.light_view_proj * vec4<f32>(world_p.xyz + out.world_normal * 0.015, 1.0);
@@ -108,21 +137,21 @@ fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> v
 }
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
-    let y = clamp(dir.y, -1.0, 1.0);
+    let d = safe_normalize(dir, vec3<f32>(0.0, 1.0, 0.0));
+    let y = clamp(d.y, -1.0, 1.0);
     let sky_t = pow(max(y, 0.0), 0.55);
     let upper = mix(cam.sky_horizon.rgb, cam.sky_zenith.rgb, sky_t);
     let lower = mix(cam.sky_horizon.rgb * 0.55, cam.ground_color.rgb, clamp(-y * 2.0, 0.0, 1.0));
     var col = select(lower, upper, y >= 0.0);
-    // Broad studio sun highlight for glossy reflections
-    let sun_dir = normalize(cam.sun_dir_color.xyz);
-    let sun_dot = max(dot(dir, sun_dir), 0.0);
+    let sun_dir = safe_normalize(cam.sun_dir_color.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    let sun_dot = max(dot(d, sun_dir), 0.0);
     let spec_pow = mix(128.0, 4.0, roughness * roughness);
     col += vec3<f32>(1.0, 0.96, 0.90) * pow(sun_dot, spec_pow) * mix(1.4, 0.15, roughness);
-    return col;
+    return sanitize_radiance(col);
 }
 
 fn sample_shadow_pcf(shadow_pos: vec4<f32>) -> f32 {
-    let proj = shadow_pos.xyz / max(shadow_pos.w, 1e-6);
+    let proj = shadow_pos.xyz / max(abs(shadow_pos.w), 1e-6);
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
         return 1.0;
@@ -138,7 +167,8 @@ fn sample_shadow_pcf(shadow_pos: vec4<f32>) -> f32 {
     return vis / 9.0;
 }
 
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+fn aces_tonemap(x_in: vec3<f32>) -> vec3<f32> {
+    let x = sanitize_radiance(x_in);
     let a = 2.51;
     let b = 0.03;
     let c = 2.43;
@@ -151,17 +181,20 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let mode = u32(cam.params.x + 0.5);
 
-    var n = normalize(in.world_normal);
+    // Flip interpolated normal accurately for double-sided backfaces
+    var n = safe_normalize(in.world_normal, vec3<f32>(0.0, 1.0, 0.0));
     if (!front_facing) {
         n = -n;
     }
 
-    // Normal mapping if bound
+    // Normal mapping if bound (safe Gram-Schmidt tangent frame immune to parallel tangent)
     if (mat.extra.z > 0.5) {
-        let t = normalize(in.world_tangent.xyz - n * dot(n, in.world_tangent.xyz));
-        let b = cross(n, t) * in.world_tangent.w;
+        let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.99);
+        let fallback_t = safe_normalize(cross(up, n), vec3<f32>(1.0, 0.0, 0.0));
+        let t = safe_normalize(in.world_tangent.xyz - n * dot(n, in.world_tangent.xyz), fallback_t);
+        let b = safe_normalize(cross(n, t), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
         let map_n = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - 1.0;
-        n = normalize(t * map_n.x + b * map_n.y + n * map_n.z);
+        n = safe_normalize(t * map_n.x + b * map_n.y + n * map_n.z, n);
     }
 
     // Mode 4: Exact EntityId channel (no lighting / no tonemap)
@@ -182,31 +215,30 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
 
     var albedo_sample = mat.base_color * in.vert_color;
-    // Convert author-friendly sRGB base_color to linear space for physically accurate PBR lighting
-    var albedo = pow(max(albedo_sample.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+    var albedo = pow(max(sanitize_vec3(albedo_sample.rgb), vec3<f32>(0.0)), vec3<f32>(2.2));
     if (mat.extra.y > 0.5) {
-        // albedo_tex is uploaded as Rgba8UnormSrgb so hardware already decodes it to linear
-        albedo *= textureSample(albedo_tex, mat_sampler, in.uv).rgb;
+        albedo *= sanitize_radiance(textureSample(albedo_tex, mat_sampler, in.uv).rgb);
     }
 
     // Mode 5: Unlit
     if (mode == 5u) {
-        return vec4<f32>(albedo_sample.rgb + mat.emissive.rgb, 1.0);
+        return vec4<f32>(sanitize_radiance(albedo_sample.rgb + mat.emissive.rgb), 1.0);
     }
 
-    var metallic = mat.pbr_params.x;
-    var roughness = clamp(mat.pbr_params.y, 0.04, 1.0);
+    var metallic = clamp(sanitize_f32(mat.pbr_params.x, 0.0), 0.0, 1.0);
+    var roughness = clamp(sanitize_f32(mat.pbr_params.y, 0.5), 0.04, 1.0);
     if (mat.extra.w > 0.5) {
         let mr = textureSample(mr_tex, mat_sampler, in.uv);
-        roughness = clamp(roughness * mr.g, 0.04, 1.0);
-        metallic = clamp(metallic * mr.b, 0.0, 1.0);
+        roughness = clamp(roughness * sanitize_f32(mr.g, 1.0), 0.04, 1.0);
+        metallic = clamp(metallic * sanitize_f32(mr.b, 1.0), 0.0, 1.0);
     }
 
-    let v = normalize(cam.camera_pos.xyz - in.world_pos);
+    let v = safe_normalize(cam.camera_pos.xyz - in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
     let ndotv = max(dot(n, v), 0.001);
-    let r_vec = reflect(-v, n);
+    let r_vec = safe_normalize(reflect(-v, n), n);
 
-    let f0_dielectric = pow((mat.extra.x - 1.0) / (mat.extra.x + 1.0), 2.0);
+    let ior = max(sanitize_f32(mat.extra.x, 1.5), 1.01);
+    let f0_dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
     let f0 = mix(vec3<f32>(f0_dielectric), albedo, metallic);
 
     let shadow_vis = sample_shadow_pcf(in.shadow_pos);
@@ -220,11 +252,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         }
         let kind = u32(light.pos_kind.w + 0.5);
         var l_dir = vec3<f32>(0.0, 1.0, 0.0);
-        var radiance = light.color_int.rgb * light.color_int.w;
+        var radiance = sanitize_radiance(light.color_int.rgb * light.color_int.w);
         var vis = 1.0;
 
         if (kind == 0u) {
-            l_dir = normalize(-light.dir_range.xyz);
+            l_dir = safe_normalize(-light.dir_range.xyz, vec3<f32>(0.0, 1.0, 0.0));
             if (light.spot_params.z > 0.5) {
                 vis = shadow_vis;
             }
@@ -238,7 +270,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             radiance *= smooth_atten;
 
             if (kind == 2u) {
-                let spot_dir = normalize(light.dir_range.xyz);
+                let spot_dir = safe_normalize(light.dir_range.xyz, vec3<f32>(0.0, -1.0, 0.0));
                 let theta = dot(-l_dir, spot_dir);
                 let eps = max(light.spot_params.x - light.spot_params.y, 1e-4);
                 let cone = clamp((theta - light.spot_params.y) / eps, 0.0, 1.0);
@@ -251,7 +283,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             continue;
         }
 
-        let h = normalize(v + l_dir);
+        let h = safe_normalize(v + l_dir, n);
         let ndf = distribution_ggx(n, h, roughness);
         let g = geometry_smith(n, v, l_dir, roughness);
         let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
@@ -262,9 +294,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         var contrib = (kd * albedo / PI + spec) * radiance * ndotl * vis;
 
         // Clearcoat specular layer
-        let clearcoat = mat.pbr_params.z;
+        let clearcoat = clamp(sanitize_f32(mat.pbr_params.z, 0.0), 0.0, 1.0);
         if (clearcoat > 0.01) {
-            let cc_rough = clamp(mat.pbr_params.w, 0.04, 1.0);
+            let cc_rough = clamp(sanitize_f32(mat.pbr_params.w, 0.1), 0.04, 1.0);
             let cc_d = distribution_ggx(n, h, cc_rough);
             let cc_g = geometry_smith(n, v, l_dir, cc_rough);
             let cc_f = fresnel_schlick(max(dot(h, v), 0.0), vec3<f32>(0.04));
@@ -272,7 +304,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             contrib += cc_spec * clearcoat * radiance * ndotl * vis;
         }
 
-        lo += contrib;
+        lo += sanitize_radiance(contrib);
     }
 
     // Procedural Studio / Sky IBL
@@ -282,17 +314,27 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let prefiltered = sample_sky_ibl(r_vec, roughness);
     let env_diffuse = kd_ibl * albedo * irradiance;
     let env_spec = prefiltered * (f_ibl * (1.0 - roughness * 0.55) + vec3<f32>(0.02));
-    var ambient = (env_diffuse + env_spec) * cam.params.y;
+    var ambient = sanitize_radiance((env_diffuse + env_spec) * cam.params.y);
 
-    // Glass / transmission subtle refraction look in realtime viewport
-    let transmission = mat.emissive.w;
+    // Glass / transmission refraction with exact front/back eta switching & Total Internal Reflection (TIR)
+    let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0);
     if (transmission > 0.01) {
-        let refr_dir = refract(-v, n, 1.0 / max(mat.extra.x, 1.01));
+        let eta = select(ior, 1.0 / ior, front_facing);
+        let cos_i = clamp(dot(n, v), 0.0, 1.0);
+        let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
+        var refr_dir: vec3<f32>;
+        if (sin2_t >= 1.0) {
+            // Total Internal Reflection (TIR): reflect cleanly without sqrt NaN
+            refr_dir = r_vec;
+        } else {
+            let cos_t = sqrt(max(0.0, 1.0 - sin2_t));
+            refr_dir = safe_normalize(-eta * v + (eta * cos_i - cos_t) * n, r_vec);
+        }
         let refr_col = sample_sky_ibl(refr_dir, roughness * 0.4) * albedo;
         ambient = mix(ambient, refr_col * 0.9 + env_spec * 1.4, transmission * 0.8);
     }
 
-    var color = lo + ambient + mat.emissive.rgb;
+    var color = sanitize_radiance(lo + ambient + sanitize_radiance(mat.emissive.rgb));
 
     // Subtle orange selection Fresnel rim (Blender-inspired selection feedback)
     if (model.entity_meta.w > 0.5) {
@@ -305,8 +347,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         color = mix(color, vec3<f32>(0.32, 0.35, 0.40) * (0.4 + 0.6 * max(dot(n, normalize(vec3<f32>(0.4, 0.8, 0.5))), 0.0)), 0.55);
     }
 
-    color = aces_tonemap(color * cam.camera_pos.w);
-    // Encode linear HDR-tonemapped output to sRGB for Rgba8Unorm target (matches egui & PNG)
+    let exposure = max(sanitize_f32(cam.camera_pos.w, 1.0), 0.0);
+    color = aces_tonemap(color * exposure);
     color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(color, albedo_sample.a);
+    return vec4<f32>(sanitize_radiance(color), clamp(sanitize_f32(albedo_sample.a, 1.0), 0.0, 1.0));
 }

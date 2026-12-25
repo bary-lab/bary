@@ -167,6 +167,15 @@ struct PostParams {
     _pad1: f32,
 }
 
+// Compile-time 16-byte GPU uniform & storage layout assertions (matching pathtrace/svgf/postprocess WGSL 1:1)
+const _: () = assert!(std::mem::size_of::<PtParams>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuInstance>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuTri>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuPtMaterial>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuPtLight>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<SvgpParams>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<PostParams>().is_multiple_of(16));
+
 struct GpuSceneAccel {
     scene_version: u64,
     bvh_buf: wgpu::Buffer,
@@ -471,6 +480,15 @@ impl GpuPathTracer {
         self.accum.as_ref().map(|a| (a.width, a.height))
     }
 
+    /// Safely resize accumulation buffers. Returns `false` as a no-op if `width == 0 || height == 0`
+    /// (minimized window guard), preventing zero-sized `wgpu` storage texture validation panics.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        self.ensure_accum_buffers(width, height)
+    }
+
     fn ensure_hdri(&mut self, scene: &Scene) {
         if self.hdri.path == scene.environment.hdri_path {
             return;
@@ -734,6 +752,7 @@ impl GpuPathTracer {
     }
 
     /// Execute one progressive interactive GPU path-tracing step in the live desktop viewport.
+    /// Zero-size (`0×0`) dimensions safely no-op without panicking `wgpu`.
     pub fn step_progressive(
         &mut self,
         scene: &Scene,
@@ -744,6 +763,9 @@ impl GpuPathTracer {
         max_bounces: u32,
         denoise: bool,
     ) -> (bool, u32) {
+        if width == 0 || height == 0 {
+            return (false, self.accumulated_samples);
+        }
         self.ensure_scene_accel(scene, false);
         let resized = self.ensure_accum_buffers(width, height);
         let cam_h = hash_camera(camera);
@@ -767,11 +789,22 @@ impl GpuPathTracer {
     }
 
     /// Render a high-quality converged Cinema Path-Traced frame (supports SVGF temporal reuse for videos!).
+    /// Zero-size (`0×0`) dimensions return an empty frame cleanly without panicking `wgpu`.
     pub fn render_offline(
         &mut self,
         scene: &Scene,
         cfg: &PathTraceConfig,
     ) -> Result<RenderFrameOutput, RenderError> {
+        if cfg.width == 0 || cfg.height == 0 {
+            return Ok(RenderFrameOutput {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+                render_ms: 0.0,
+                draw_calls: 0,
+                triangles: 0,
+            });
+        }
         let start = Instant::now();
         let w = cfg.width.max(32);
         let h = cfg.height.max(32);
@@ -837,6 +870,19 @@ impl GpuPathTracer {
         let beauty = self.render_offline(scene, cfg)?;
         let w = beauty.width;
         let h = beauty.height;
+        if w == 0 || h == 0 {
+            return Ok(CinemaAovOutput {
+                beauty,
+                albedo_rgba: Vec::new(),
+                normal_rgba: Vec::new(),
+                depth_rgba: Vec::new(),
+                motion_rgba: Vec::new(),
+                entity_id_rgba: Vec::new(),
+                mean_luminance: 0.0,
+                clipped_highlight_ratio: 0.0,
+                crushed_shadow_ratio: 0.0,
+            });
+        }
         let acc = self.accum.as_ref().unwrap();
 
         let alb_f = readback_vec4_buffer(&self.ctx, &acc.gbuf_albedo, w, h)?;

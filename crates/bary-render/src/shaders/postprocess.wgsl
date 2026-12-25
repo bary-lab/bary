@@ -6,6 +6,7 @@
 //  * cs_tonemap_resolve: Physical Bloom + Chromatic Aberration + Vignette +
 //    Exact Blender 4.x/5.x AgX (Base / Punchy) / ACES Filmic / Neutral +
 //    Optional Film Grain + Exact IEC sRGB Transfer Function!
+// Hardened with IEEE-754 NaN/Inf guards across bloom, AgX log2, and resolve passes.
 
 struct PostParams {
     width: u32,
@@ -28,8 +29,28 @@ struct PostParams {
 @group(0) @binding(3) var<storage, read_write> dst_buf: array<vec4<f32>>;
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba8unorm, write>;
 
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    return select(fallback, x, is_finite_f32(x));
+}
+
+fn sanitize_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        sanitize_f32(v.x, 0.0),
+        sanitize_f32(v.y, 0.0),
+        sanitize_f32(v.z, 0.0),
+    );
+}
+
+fn sanitize_radiance(c: vec3<f32>) -> vec3<f32> {
+    return max(sanitize_vec3(c), vec3<f32>(0.0));
+}
+
 fn luma(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return sanitize_f32(dot(sanitize_radiance(c), vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
 }
 
 fn hash12(p: vec2<f32>) -> f32 {
@@ -69,29 +90,29 @@ fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
     let min_ev = -12.47393;
     let max_ev = 4.026069;
 
-    var v = max(val_in, vec3<f32>(1e-6));
+    var v = max(sanitize_radiance(val_in), vec3<f32>(1e-6));
     v = agx_mat * v;
     v = clamp(log2(max(v, vec3<f32>(1e-6))), vec3<f32>(min_ev), vec3<f32>(max_ev));
     v = (v - min_ev) / (max_ev - min_ev);
     v = agx_default_contrast_approx(v);
 
     if (punchy) {
-        // Blender AgX "Punchy" look (rich shadow depth + clean filmic saturation)
         let l = luma(v);
         v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.32));
         v = vec3<f32>(l) + 1.32 * (v - vec3<f32>(l));
     }
 
     v = agx_mat_inv * v;
-    // AgX output is already gamma-encoded ~2.2; convert back to linear for exact IEC sRGB encode
-    return pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    return pow(clamp(sanitize_vec3(v), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
 }
 
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+fn aces_tonemap(x_in: vec3<f32>) -> vec3<f32> {
+    let x = sanitize_radiance(x_in);
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn linear_to_srgb_channel(c: f32) -> f32 {
+fn linear_to_srgb_channel(c_in: f32) -> f32 {
+    let c = clamp(sanitize_f32(c_in, 0.0), 0.0, 1.0);
     if (c <= 0.0031308) {
         return 12.92 * c;
     }
@@ -100,9 +121,9 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
-        linear_to_srgb_channel(clamp(c.r, 0.0, 1.0)),
-        linear_to_srgb_channel(clamp(c.g, 0.0, 1.0)),
-        linear_to_srgb_channel(clamp(c.b, 0.0, 1.0)),
+        linear_to_srgb_channel(c.r),
+        linear_to_srgb_channel(c.g),
+        linear_to_srgb_channel(c.b),
     );
 }
 
@@ -112,13 +133,14 @@ fn cs_bloom_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let idx = gid.y * pp.width + gid.x;
-    let hdr = src_hdr[idx].rgb * pp.exposure;
+    let exposure = max(sanitize_f32(pp.exposure, 1.0), 0.0);
+    let hdr = sanitize_radiance(src_hdr[idx].rgb) * exposure;
     let br = max(hdr.r, max(hdr.g, hdr.b));
-    let knee = pp.bloom_threshold * 0.5;
+    let knee = max(pp.bloom_threshold, 0.0) * 0.5;
     let soft = clamp(br - pp.bloom_threshold + knee, 0.0, 2.0 * knee);
     let contrib = max(br - pp.bloom_threshold, (soft * soft) / max(4.0 * knee, 1e-4));
-    let scale = contrib / max(br, 1e-4);
-    dst_buf[idx] = vec4<f32>(min(hdr * scale, vec3<f32>(12.0)), 1.0);
+    let scale = sanitize_f32(contrib / max(br, 1e-4), 0.0);
+    dst_buf[idx] = vec4<f32>(min(sanitize_radiance(hdr * scale), vec3<f32>(12.0)), 1.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -130,26 +152,27 @@ fn cs_bloom_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = i32(pp.height);
     let idx = gid.y * pp.width + gid.x;
 
-    // 17-tap wide separable Gaussian blur (stride 2px -> silky ~32px cinema lens bloom halo!)
     let weights = array<f32, 9>(0.155, 0.145, 0.125, 0.098, 0.072, 0.048, 0.029, 0.016, 0.008);
     let step_px = select(vec2<i32>(2, 0), vec2<i32>(0, 2), pp.mode == 1u);
 
-    var acc = src_bloom[idx].rgb * weights[0];
+    var acc = sanitize_radiance(src_bloom[idx].rgb) * weights[0];
     var wsum = weights[0];
     for (var i = 1; i < 9; i++) {
         let off = step_px * i;
         let p1 = vec2<i32>(clamp(i32(gid.x) + off.x, 0, w - 1), clamp(i32(gid.y) + off.y, 0, h - 1));
         let p2 = vec2<i32>(clamp(i32(gid.x) - off.x, 0, w - 1), clamp(i32(gid.y) - off.y, 0, h - 1));
-        acc += (src_bloom[u32(p1.y) * pp.width + u32(p1.x)].rgb + src_bloom[u32(p2.y) * pp.width + u32(p2.x)].rgb) * weights[i];
+        let s1 = sanitize_radiance(src_bloom[u32(p1.y) * pp.width + u32(p1.x)].rgb);
+        let s2 = sanitize_radiance(src_bloom[u32(p2.y) * pp.width + u32(p2.x)].rgb);
+        acc += (s1 + s2) * weights[i];
         wsum += 2.0 * weights[i];
     }
-    dst_buf[idx] = vec4<f32>(acc / wsum, 1.0);
+    dst_buf[idx] = vec4<f32>(sanitize_radiance(acc / max(wsum, 1e-5)), 1.0);
 }
 
 fn sample_hdr_clamped(uv: vec2<f32>) -> vec3<f32> {
     let x = clamp(i32(uv.x * f32(pp.width)), 0, i32(pp.width) - 1);
     let y = clamp(i32(uv.y * f32(pp.height)), 0, i32(pp.height) - 1);
-    return src_hdr[u32(y) * pp.width + u32(x)].rgb;
+    return sanitize_radiance(src_hdr[u32(y) * pp.width + u32(x)].rgb);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -162,32 +185,29 @@ fn cs_tonemap_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let centered = uv - vec2<f32>(0.5);
     let r2 = dot(centered, centered);
 
-    // Subtle physical lens chromatic aberration
     var hdr: vec3<f32>;
     if (pp.chromatic_aberration > 0.00005) {
         let shift = centered * pp.chromatic_aberration * (1.0 + r2 * 2.5);
         hdr = vec3<f32>(
             sample_hdr_clamped(uv + shift).r,
-            src_hdr[idx].g,
+            sanitize_f32(src_hdr[idx].g, 0.0),
             sample_hdr_clamped(uv - shift).b,
         );
     } else {
-        hdr = src_hdr[idx].rgb;
+        hdr = sanitize_radiance(src_hdr[idx].rgb);
     }
 
-    // Apply exposure + physical HDR lens bloom
-    hdr = hdr * pp.exposure;
+    let exposure = max(sanitize_f32(pp.exposure, 1.0), 0.0);
+    hdr = sanitize_radiance(hdr * exposure);
     if (pp.bloom_intensity > 0.0005) {
-        hdr += src_bloom[idx].rgb * pp.bloom_intensity;
+        hdr += sanitize_radiance(src_bloom[idx].rgb) * max(sanitize_f32(pp.bloom_intensity, 0.0), 0.0);
     }
 
-    // Subtle physical cos^4 lens vignette
     if (pp.vignette > 0.0005) {
         let vig = clamp(1.0 - r2 * pp.vignette * 1.85, 0.25, 1.0);
         hdr *= vig * vig;
     }
 
-    // Cinema Display Color Management
     var mapped: vec3<f32>;
     if (pp.mode == 0u) {
         mapped = agx_tonemap(hdr, true);
@@ -201,11 +221,10 @@ fn cs_tonemap_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var srgb = linear_to_srgb(mapped);
 
-    // Optional organic film grain
     if (pp.film_grain > 0.0005) {
         let g = (hash12(vec2<f32>(f32(gid.x), f32(gid.y)) + f32(pp.frame_idx) * 17.3) - 0.5) * pp.film_grain;
         srgb = clamp(srgb + vec3<f32>(g), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(srgb, 1.0));
+    textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(sanitize_radiance(srgb), 1.0));
 }

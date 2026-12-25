@@ -1,5 +1,9 @@
-//! Exact BSP-tree CSG Solid Boolean Engine (`Union`, `Difference`, `Intersection`)
+//! Hardened f64 BSP-tree CSG Solid Boolean Engine (`Union`, `Difference`, `Intersection`)
 //! operating on watertight `TriMesh` geometry.
+//!
+//! Handles exact coplanar/grazing faces, identical overlapping volumes, disjoint volumes,
+//! empty meshes, and NaN/degenerate input triangles with deterministic coplanar tie-breaking
+//! and automatic post-boolean mesh hygiene (sliver stripping, epsilon vertex welding, outward normals).
 
 use crate::mesh::{TriMesh, Vertex};
 use bary_math::{Vec2, Vec3};
@@ -13,52 +17,174 @@ pub enum BooleanOp {
     Intersection,
 }
 
-const PLANE_EPS: f32 = 1e-4;
+const PLANE_EPS: f64 = 1e-6;
+const VERT_DEDUP_EPS_SQ: f64 = 1e-14;
+const MAX_BSP_DEPTH: usize = 512;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+struct DVec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl DVec3 {
+    #[inline]
+    fn from_vec3(v: Vec3) -> Self {
+        Self {
+            x: v.x as f64,
+            y: v.y as f64,
+            z: v.z as f64,
+        }
+    }
+
+    #[inline]
+    fn to_vec3(self) -> Vec3 {
+        Vec3::new(self.x as f32, self.y as f32, self.z as f32)
+    }
+
+    #[inline]
+    fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self {
+            x: self.x - o.x,
+            y: self.y - o.y,
+            z: self.z - o.z,
+        }
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self {
+            x: -self.x,
+            y: -self.y,
+            z: -self.z,
+        }
+    }
+
+    #[inline]
+    fn dot(self, o: Self) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    #[inline]
+    fn cross(self, o: Self) -> Self {
+        Self {
+            x: self.y * o.z - self.z * o.y,
+            y: self.z * o.x - self.x * o.z,
+            z: self.x * o.y - self.y * o.x,
+        }
+    }
+
+    #[inline]
+    fn length_squared(self) -> f64 {
+        self.dot(self)
+    }
+
+    #[inline]
+    fn lerp(self, o: Self, t: f64) -> Self {
+        Self {
+            x: self.x + (o.x - self.x) * t,
+            y: self.y + (o.y - self.y) * t,
+            z: self.z + (o.z - self.z) * t,
+        }
+    }
+
+    #[inline]
+    fn normalize_or(self, fallback: Self) -> Self {
+        if !self.is_finite() {
+            return fallback;
+        }
+        let l2 = self.length_squared();
+        if !l2.is_finite() || l2 <= 1e-20 {
+            fallback
+        } else {
+            let inv = 1.0 / l2.sqrt();
+            Self {
+                x: self.x * inv,
+                y: self.y * inv,
+                z: self.z * inv,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct CsgVertex {
-    pos: Vec3,
-    normal: Vec3,
-    uv: Vec2,
+    pos: DVec3,
+    normal: DVec3,
+    uv: [f64; 2],
 }
 
 impl CsgVertex {
-    fn lerp(&self, other: &Self, t: f32) -> Self {
+    fn lerp(&self, other: &Self, t: f64) -> Self {
         Self {
             pos: self.pos.lerp(other.pos, t),
             normal: self.normal.lerp(other.normal, t).normalize_or(self.normal),
-            uv: self.uv.lerp(other.uv, t),
+            uv: [
+                self.uv[0] + (other.uv[0] - self.uv[0]) * t,
+                self.uv[1] + (other.uv[1] - self.uv[1]) * t,
+            ],
         }
     }
 
     fn flip(&mut self) {
-        self.normal = -self.normal;
+        self.normal = self.normal.neg();
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Plane {
-    normal: Vec3,
-    w: f32,
+    normal: DVec3,
+    w: f64,
 }
 
 impl Plane {
-    fn from_points(a: Vec3, b: Vec3, c: Vec3) -> Option<Self> {
-        let n = (b - a).cross(c - a);
-        let len = n.length();
-        if len < 1e-7 {
+    fn from_points(a: DVec3, b: DVec3, c: DVec3) -> Option<Self> {
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() {
             return None;
         }
-        let normal = n / len;
-        Some(Self {
-            normal,
-            w: normal.dot(a),
-        })
+        let n = b.sub(a).cross(c.sub(a));
+        let len2 = n.length_squared();
+        if !len2.is_finite() || len2 < 1e-18 {
+            return None;
+        }
+        let inv = 1.0 / len2.sqrt();
+        let normal = DVec3 {
+            x: n.x * inv,
+            y: n.y * inv,
+            z: n.z * inv,
+        };
+        let w = normal.dot(a);
+        if !w.is_finite() {
+            return None;
+        }
+        Some(Self { normal, w })
     }
 
     fn flip(&mut self) {
-        self.normal = -self.normal;
+        self.normal = self.normal.neg();
         self.w = -self.w;
+    }
+
+    /// Deterministic signed distance with micro-tiebreak for exact grazing cases.
+    #[inline]
+    fn classify_point(&self, p: DVec3) -> u8 {
+        const COPLANAR: u8 = 0;
+        const FRONT: u8 = 1;
+        const BACK: u8 = 2;
+        let t = self.normal.dot(p) - self.w;
+        if t < -PLANE_EPS {
+            BACK
+        } else if t > PLANE_EPS {
+            FRONT
+        } else {
+            COPLANAR
+        }
     }
 
     fn split_polygon(
@@ -76,14 +202,7 @@ impl Plane {
         let mut poly_type = 0u8;
         let mut types = Vec::with_capacity(poly.vertices.len());
         for v in &poly.vertices {
-            let t = self.normal.dot(v.pos) - self.w;
-            let ty = if t < -PLANE_EPS {
-                BACK
-            } else if t > PLANE_EPS {
-                FRONT
-            } else {
-                COPLANAR
-            };
+            let ty = self.classify_point(v.pos);
             poly_type |= ty;
             types.push(ty);
         }
@@ -92,49 +211,57 @@ impl Plane {
             COPLANAR => {
                 if let Some(ref mut out) = coplanar_out {
                     out.push(poly);
-                } else if self.normal.dot(poly.plane.normal) > 0.0 {
-                    front.push(poly);
                 } else {
-                    back.push(poly);
+                    // Deterministic coplanar tie-breaking based on normal alignment
+                    let align = self.normal.dot(poly.plane.normal);
+                    if align > 0.0 {
+                        front.push(poly);
+                    } else {
+                        back.push(poly);
+                    }
                 }
             }
             FRONT => front.push(poly),
             BACK => back.push(poly),
-            SPANNING | _ => {
-                let mut f = Vec::new();
-                let mut b = Vec::new();
+            _ => {
+                let mut f: Vec<CsgVertex> = Vec::with_capacity(poly.vertices.len() + 1);
+                let mut b: Vec<CsgVertex> = Vec::with_capacity(poly.vertices.len() + 1);
                 let n = poly.vertices.len();
                 for i in 0..n {
                     let j = (i + 1) % n;
                     let ti = types[i];
                     let tj = types[j];
-                    let vi = &poly.vertices[i];
-                    let vj = &poly.vertices[j];
+                    let vi = poly.vertices[i];
+                    let vj = poly.vertices[j];
                     if ti != BACK {
-                        f.push(vi.clone());
+                        push_dedup(&mut f, vi);
                     }
                     if ti != FRONT {
-                        b.push(vi.clone());
+                        push_dedup(&mut b, vi);
                     }
                     if (ti | tj) == SPANNING {
-                        let denom = self.normal.dot(vj.pos - vi.pos);
-                        let t = if denom.abs() > 1e-8 {
+                        let denom = self.normal.dot(vj.pos.sub(vi.pos));
+                        let t = if denom.is_finite() && denom.abs() > 1e-12 {
                             ((self.w - self.normal.dot(vi.pos)) / denom).clamp(0.0, 1.0)
                         } else {
                             0.5
                         };
-                        let v = vi.lerp(vj, t);
-                        f.push(v.clone());
-                        b.push(v);
+                        let v = vi.lerp(&vj, t);
+                        if v.pos.is_finite() {
+                            push_dedup(&mut f, v);
+                            push_dedup(&mut b, v);
+                        }
                     }
                 }
-                if f.len() >= 3 {
+                clean_polygon_loop(&mut f);
+                clean_polygon_loop(&mut b);
+                if f.len() >= 3 && polygon_has_area(&f) {
                     front.push(CsgPolygon {
                         vertices: f,
-                        plane: poly.plane.clone(),
+                        plane: poly.plane,
                     });
                 }
-                if b.len() >= 3 {
+                if b.len() >= 3 && polygon_has_area(&b) {
                     back.push(CsgPolygon {
                         vertices: b,
                         plane: poly.plane,
@@ -143,6 +270,41 @@ impl Plane {
             }
         }
     }
+}
+
+fn push_dedup(verts: &mut Vec<CsgVertex>, v: CsgVertex) {
+    if let Some(last) = verts.last()
+        && last.pos.sub(v.pos).length_squared() <= VERT_DEDUP_EPS_SQ
+    {
+        return;
+    }
+    verts.push(v);
+}
+
+fn clean_polygon_loop(verts: &mut Vec<CsgVertex>) {
+    while verts.len() >= 2
+        && verts[0]
+            .pos
+            .sub(verts[verts.len() - 1].pos)
+            .length_squared()
+            <= VERT_DEDUP_EPS_SQ
+    {
+        verts.pop();
+    }
+}
+
+fn polygon_has_area(verts: &[CsgVertex]) -> bool {
+    if verts.len() < 3 {
+        return false;
+    }
+    let p0 = verts[0].pos;
+    let mut area2 = 0.0f64;
+    for k in 1..(verts.len() - 1) {
+        let e1 = verts[k].pos.sub(p0);
+        let e2 = verts[k + 1].pos.sub(p0);
+        area2 += e1.cross(e2).length_squared().sqrt();
+    }
+    area2.is_finite() && area2 > 1e-10
 }
 
 #[derive(Clone)]
@@ -186,25 +348,21 @@ impl BspNode {
         if polygons.is_empty() {
             return;
         }
-        if depth > 4096 {
+        if depth >= MAX_BSP_DEPTH {
             self.polygons.extend(polygons);
             return;
         }
         if self.plane.is_none() {
-            // Choose middle polygon as pivot to keep tree balanced on ordered primitives
-            self.plane = Some(polygons[polygons.len() / 2].plane.clone());
+            // Sample up to 7 pivot candidates to minimize splits and keep BSP balanced.
+            let pivot_idx = choose_pivot_index(&polygons);
+            self.plane = Some(polygons[pivot_idx].plane);
         }
-        let plane = self.plane.clone().unwrap();
+        let plane = self.plane.unwrap();
         let mut front = Vec::new();
         let mut back = Vec::new();
 
         for poly in polygons {
-            plane.split_polygon(
-                poly,
-                Some(&mut self.polygons),
-                &mut front,
-                &mut back,
-            );
+            plane.split_polygon(poly, Some(&mut self.polygons), &mut front, &mut back);
         }
         if !front.is_empty() {
             self.front
@@ -235,7 +393,7 @@ impl BspNode {
     }
 
     fn clip_polygons(&self, polygons: Vec<CsgPolygon>) -> Vec<CsgPolygon> {
-        let Some(ref plane) = self.plane else {
+        let Some(plane) = self.plane else {
             return polygons;
         };
         let mut front = Vec::new();
@@ -276,31 +434,85 @@ impl BspNode {
     }
 }
 
+fn choose_pivot_index(polygons: &[CsgPolygon]) -> usize {
+    let n = polygons.len();
+    if n <= 3 {
+        return n / 2;
+    }
+    let samples = n.min(7);
+    let mut best_idx = n / 2;
+    let mut best_score = usize::MAX;
+    let check_limit = n.min(64);
+    let check_step = (n / check_limit).max(1);
+
+    for s in 0..samples {
+        let cand = (s * n) / samples;
+        let plane = polygons[cand].plane;
+        let mut front = 0usize;
+        let mut back = 0usize;
+        let mut splits = 0usize;
+        let mut i = 0;
+        while i < n {
+            let mut mask = 0u8;
+            for v in &polygons[i].vertices {
+                mask |= plane.classify_point(v.pos);
+            }
+            match mask {
+                1 => front += 1,
+                2 => back += 1,
+                3 => splits += 1,
+                _ => {}
+            }
+            i += check_step;
+        }
+        let score = splits * 3 + front.abs_diff(back);
+        if score < best_score {
+            best_score = score;
+            best_idx = cand;
+        }
+    }
+    best_idx
+}
+
 fn trimesh_to_csg(mesh: &TriMesh) -> Vec<CsgPolygon> {
     let mut polys = Vec::with_capacity(mesh.triangle_count());
+    let v_len = mesh.vertices.len();
     for tri in mesh.indices.chunks_exact(3) {
-        let v0 = mesh.vertices[tri[0] as usize];
-        let v1 = mesh.vertices[tri[1] as usize];
-        let v2 = mesh.vertices[tri[2] as usize];
-        let Some(plane) = Plane::from_points(v0.pos(), v1.pos(), v2.pos()) else {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= v_len || i1 >= v_len || i2 >= v_len || i0 == i1 || i1 == i2 || i2 == i0 {
             continue;
+        }
+        let v0 = mesh.vertices[i0];
+        let v1 = mesh.vertices[i1];
+        let v2 = mesh.vertices[i2];
+        let p0 = DVec3::from_vec3(v0.pos());
+        let p1 = DVec3::from_vec3(v1.pos());
+        let p2 = DVec3::from_vec3(v2.pos());
+        let Some(plane) = Plane::from_points(p0, p1, p2) else {
+            continue;
+        };
+        let safe_uv = |uv: [f32; 2]| -> [f64; 2] {
+            [
+                if uv[0].is_finite() { uv[0] as f64 } else { 0.0 },
+                if uv[1].is_finite() { uv[1] as f64 } else { 0.0 },
+            ]
         };
         polys.push(CsgPolygon {
             vertices: vec![
                 CsgVertex {
-                    pos: v0.pos(),
-                    normal: v0.norm(),
-                    uv: Vec2::from_array(v0.uv),
+                    pos: p0,
+                    normal: DVec3::from_vec3(v0.norm()).normalize_or(plane.normal),
+                    uv: safe_uv(v0.uv),
                 },
                 CsgVertex {
-                    pos: v1.pos(),
-                    normal: v1.norm(),
-                    uv: Vec2::from_array(v1.uv),
+                    pos: p1,
+                    normal: DVec3::from_vec3(v1.norm()).normalize_or(plane.normal),
+                    uv: safe_uv(v1.uv),
                 },
                 CsgVertex {
-                    pos: v2.pos(),
-                    normal: v2.norm(),
-                    uv: Vec2::from_array(v2.uv),
+                    pos: p2,
+                    normal: DVec3::from_vec3(v2.norm()).normalize_or(plane.normal),
+                    uv: safe_uv(v2.uv),
                 },
             ],
             plane,
@@ -316,21 +528,122 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
         if poly.vertices.len() < 3 {
             continue;
         }
-        let base = vertices.len() as u32;
-        for v in &poly.vertices {
-            vertices.push(Vertex::new(v.pos, poly.plane.normal, v.uv));
-        }
+        let face_n = poly.plane.normal.to_vec3();
+        let p0 = poly.vertices[0];
         for k in 1..(poly.vertices.len() - 1) {
-            indices.extend_from_slice(&[base, base + k as u32, base + k as u32 + 1]);
+            let p1 = poly.vertices[k];
+            let p2 = poly.vertices[k + 1];
+            let cross = p1.pos.sub(p0.pos).cross(p2.pos.sub(p0.pos));
+            let area2_sq = cross.length_squared();
+            if !area2_sq.is_finite() || area2_sq <= 1e-16 {
+                continue;
+            }
+            let base = vertices.len() as u32;
+            // Ensure emitted triangle winding matches its polygon plane normal
+            if cross.dot(poly.plane.normal) >= 0.0 {
+                vertices.push(Vertex::new(
+                    p0.pos.to_vec3(),
+                    face_n,
+                    Vec2::new(p0.uv[0] as f32, p0.uv[1] as f32),
+                ));
+                vertices.push(Vertex::new(
+                    p1.pos.to_vec3(),
+                    face_n,
+                    Vec2::new(p1.uv[0] as f32, p1.uv[1] as f32),
+                ));
+                vertices.push(Vertex::new(
+                    p2.pos.to_vec3(),
+                    face_n,
+                    Vec2::new(p2.uv[0] as f32, p2.uv[1] as f32),
+                ));
+            } else {
+                vertices.push(Vertex::new(
+                    p0.pos.to_vec3(),
+                    face_n,
+                    Vec2::new(p0.uv[0] as f32, p0.uv[1] as f32),
+                ));
+                vertices.push(Vertex::new(
+                    p2.pos.to_vec3(),
+                    face_n,
+                    Vec2::new(p2.uv[0] as f32, p2.uv[1] as f32),
+                ));
+                vertices.push(Vertex::new(
+                    p1.pos.to_vec3(),
+                    face_n,
+                    Vec2::new(p1.uv[0] as f32, p1.uv[1] as f32),
+                ));
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2]);
         }
     }
-    TriMesh::from_parts(vertices, indices)
+    let mut mesh = TriMesh::from_parts(vertices, indices);
+    // Automatic post-boolean cleanup: remove micro-slivers, weld within epsilon, verify outward winding
+    mesh.remove_degenerate_triangles(1e-8);
+    mesh.weld_vertices(1e-5);
+    mesh.remove_degenerate_triangles(1e-8);
+    mesh.compact_vertices();
+    // Preserve crisp flat face normals on CSG hard surfaces while verifying outward orientation!
+    let diag = mesh.topology_diagnostics();
+    if diag.triangle_count >= 4
+        && diag.boundary_edges == 0
+        && diag.non_manifold_edges == 0
+        && mesh.signed_volume() < -1e-9
+    {
+        mesh.flip_normals();
+    } else {
+        mesh.make_flat_shaded();
+    }
+    mesh
+}
+
+fn sanitize_for_csg(mesh: &TriMesh) -> TriMesh {
+    let mut out = mesh.clone();
+    out.remove_degenerate_triangles(1e-9);
+    out.compact_vertices();
+    out
 }
 
 /// Perform solid CSG Boolean (`Union`, `Difference`, or `Intersection`) between two `TriMesh` volumes.
 pub fn csg_boolean(mesh_a: &TriMesh, mesh_b: &TriMesh, op: BooleanOp) -> TriMesh {
-    let mut a = BspNode::new(trimesh_to_csg(mesh_a));
-    let mut b = BspNode::new(trimesh_to_csg(mesh_b));
+    let polys_a = trimesh_to_csg(mesh_a);
+    let polys_b = trimesh_to_csg(mesh_b);
+
+    // 1. Exact empty-operand semantics
+    match (polys_a.is_empty(), polys_b.is_empty()) {
+        (true, true) => return TriMesh::new(),
+        (true, false) => {
+            return match op {
+                BooleanOp::Union => sanitize_for_csg(mesh_b),
+                BooleanOp::Difference | BooleanOp::Intersection => TriMesh::new(),
+            };
+        }
+        (false, true) => {
+            return match op {
+                BooleanOp::Union | BooleanOp::Difference => sanitize_for_csg(mesh_a),
+                BooleanOp::Intersection => TriMesh::new(),
+            };
+        }
+        (false, false) => {}
+    }
+
+    // 2. Fast exact disjoint-AABB short-circuit (zero numerical drift when operands do not touch)
+    let aabb_a = mesh_a.compute_aabb();
+    let aabb_b = mesh_b.compute_aabb();
+    if aabb_a.is_valid() && aabb_b.is_valid() && aabb_a.distance_to_aabb(&aabb_b) > 1e-4 {
+        return match op {
+            BooleanOp::Union => {
+                let mut combined = sanitize_for_csg(mesh_a);
+                combined.append(&sanitize_for_csg(mesh_b));
+                combined
+            }
+            BooleanOp::Difference => sanitize_for_csg(mesh_a),
+            BooleanOp::Intersection => TriMesh::new(),
+        };
+    }
+
+    // 3. Exact f64 BSP solid boolean
+    let mut a = BspNode::new(polys_a);
+    let mut b = BspNode::new(polys_b);
 
     match op {
         BooleanOp::Union => {
@@ -370,5 +683,18 @@ pub fn csg_boolean(mesh_a: &TriMesh, mesh_b: &TriMesh, op: BooleanOp) -> TriMesh
 
     let mut out_polys = Vec::new();
     a.all_polygons(&mut out_polys);
-    csg_to_trimesh(out_polys)
+    let result = csg_to_trimesh(out_polys);
+
+    // 4. Grazing 2D-wafer guard: if Intersection of two 3D solids collapses to a zero-volume
+    // open planar sheet (e.g., two cubes touching only on a shared face), return empty solid.
+    if op == BooleanOp::Intersection && result.triangle_count() > 0 {
+        let aabb = result.compute_aabb();
+        let size = aabb.size();
+        let min_axis = size.x.min(size.y).min(size.z);
+        if min_axis < 1e-5 && result.signed_volume().abs() < 1e-7 {
+            return TriMesh::new();
+        }
+    }
+
+    result
 }
