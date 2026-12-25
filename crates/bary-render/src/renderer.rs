@@ -40,38 +40,66 @@ pub struct GpuContext {
 impl GpuContext {
     pub fn new_headless() -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|_| RenderError::NoAdapter)?;
+        let candidates = [
+            wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            },
+            wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            },
+            wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            },
+        ];
 
-        let info = adapter.get_info();
-        let required_limits = wgpu::Limits {
-            max_storage_buffers_per_shader_stage: adapter
-                .limits()
-                .max_storage_buffers_per_shader_stage
-                .min(16),
-            ..wgpu::Limits::default()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("Bary Studio Headless GPU"),
-            required_features: wgpu::Features::empty(),
-            required_limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        }))
-        .map_err(|e| RenderError::DeviceRequest(e.to_string()))?;
+        let mut last_device_err: Option<String> = None;
+        for opts in &candidates {
+            let Ok(adapter) = pollster::block_on(instance.request_adapter(opts)) else {
+                continue;
+            };
+            let info = adapter.get_info();
+            let required_limits = wgpu::Limits {
+                max_storage_buffers_per_shader_stage: adapter
+                    .limits()
+                    .max_storage_buffers_per_shader_stage
+                    .min(16),
+                ..wgpu::Limits::default()
+            };
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("Bary Studio Headless GPU"),
+                required_features: wgpu::Features::empty(),
+                required_limits,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+            })) {
+                Ok((device, queue)) => {
+                    return Ok(Self {
+                        device: Arc::new(device),
+                        queue: Arc::new(queue),
+                        adapter_name: info.name,
+                        backend_name: format!("{:?}", info.backend),
+                    });
+                }
+                Err(e) => {
+                    last_device_err = Some(e.to_string());
+                }
+            }
+        }
 
-        Ok(Self {
-            device: Arc::new(device),
-            queue: Arc::new(queue),
-            adapter_name: info.name,
-            backend_name: format!("{:?}", info.backend),
-        })
+        match last_device_err {
+            Some(err) => Err(RenderError::DeviceRequest(err)),
+            None => Err(RenderError::NoAdapter),
+        }
     }
 
     pub fn from_parts(

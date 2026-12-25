@@ -8,7 +8,8 @@ use bytemuck::{Pod, Zeroable};
 use bary_geo::{BvhNode, MeshBvh, TriMesh};
 use bary_math::{Mat4, Vec3};
 use bary_scene::{
-    Camera, EntityId, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel, ToneMapper,
+    AlphaMode, Camera, EntityId, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel,
+    TextureId, ToneMapper,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -103,12 +104,22 @@ struct GpuInstance {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuTri {
-    v0: [f32; 4],
-    e1: [f32; 4],
-    e2: [f32; 4],
-    n0: [f32; 4],
-    n1: [f32; 4],
-    n2: [f32; 4],
+    v0: [f32; 4],  // xyz = world p0, w = u0
+    e1: [f32; 4],  // xyz = world (p1 - p0), w = v0
+    e2: [f32; 4],  // xyz = world (p2 - p0), w = u1
+    n0: [f32; 4],  // xyz = world n0, w = v1
+    n1: [f32; 4],  // xyz = world n1, w = inst_idx (as f32)
+    n2: [f32; 4],  // xyz = world n2, w = mat_idx (as f32)
+    uv2: [f32; 4], // x = u2, y = v2, z = 0, w = 0
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuPtTexture {
+    offset: u32,
+    width: u32,
+    height: u32,
+    flags: u32, // bit 0: sRGB -> Linear decode
 }
 
 #[repr(C)]
@@ -123,7 +134,9 @@ struct GpuPtMaterial {
     optics: [f32; 4],
     proc_meta: [f32; 4],
     proc_extra: [f32; 4],
-    proc_extra2: [f32; 4],
+    proc_extra2: [f32; 4], // x = dispersion, y = puddle_roughness_or_angle, z = base_alpha, w = alpha_cutoff
+    tex_ids: [u32; 4],     // x = albedo, y = normal, z = metallic_roughness, w = emissive (0xFFFFFFFF = none)
+    alpha_meta: [u32; 4],  // x = alpha_mode (0=Opaque, 1=Mask, 2=Blend), yzw = pad
 }
 
 #[repr(C)]
@@ -171,18 +184,24 @@ struct PostParams {
 const _: () = assert!(std::mem::size_of::<PtParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuInstance>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuTri>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuPtTexture>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuPtMaterial>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuPtLight>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<SvgpParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<PostParams>().is_multiple_of(16));
 
+const INVALID_TEX_ID: u32 = u32::MAX;
+
 struct GpuSceneAccel {
     scene_version: u64,
+    tex_hash: u64,
     bvh_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
     tri_buf: wgpu::Buffer,
     mat_buf: wgpu::Buffer,
     light_buf: wgpu::Buffer,
+    tex_buf: wgpu::Buffer,
+    texel_buf: wgpu::Buffer,
     bvh_node_count: u32,
     inst_count: u32,
     tri_count: u32,
@@ -267,7 +286,7 @@ impl GpuPathTracer {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/postprocess.wgsl").into()),
         });
 
-        // PathTrace bind group 0 (Scene: Uniform + Flat SAH BVH + Instances + Tris + Mats + Lights + HDRI)
+        // PathTrace bind group 0 (Scene: Uniform + Flat SAH BVH + Instances + Tris + Mats + Lights + HDRI + 2D PBR Textures)
         let pt_scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PT Scene BGL"),
             entries: &[
@@ -278,6 +297,8 @@ impl GpuPathTracer {
                 bgl_storage(4, true),
                 bgl_storage(5, true),
                 bgl_storage(6, true),
+                bgl_storage(7, true),
+                bgl_storage(8, true),
             ],
         });
         let pt_fb_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -527,23 +548,27 @@ impl GpuPathTracer {
     fn ensure_scene_accel(&mut self, scene: &Scene, is_temporal_step: bool) {
         self.ensure_hdri(scene);
 
+        let tex_hash = hash_scene_textures(scene);
         let rebuild = match &self.scene_accel {
-            Some(a) => a.scene_version != scene.version,
+            Some(a) => a.scene_version != scene.version || a.tex_hash != tex_hash,
             None => true,
         };
         if !rebuild {
             return;
         }
 
+        // 0. Deduplicate & pack all referenced 2D PBR textures into GPU storage buffers
+        let (tex_map, gpu_textures, gpu_texels) = pack_pt_textures(scene);
+
         // 1. Pack Principled BSDF v2 materials
         let mut mat_map = HashMap::new();
         let mut gpu_mats = Vec::new();
         let default_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Default");
-        gpu_mats.push(pack_pt_material(&default_mat));
+        gpu_mats.push(pack_pt_material(&default_mat, &tex_map));
         for (&mid, m) in &scene.materials {
             let idx = gpu_mats.len() as u32;
             mat_map.insert(mid, idx);
-            gpu_mats.push(pack_pt_material(m));
+            gpu_mats.push(pack_pt_material(m, &tex_map));
         }
 
         // 2. Flatten visible meshes into world space while recording per-triangle (inst_idx, mat_idx)
@@ -589,6 +614,12 @@ impl GpuPathTracer {
         // 3. Build single flat SAH Linear BVH2 in leaf triangle order!
         let bvh = MeshBvh::build(&combined);
         let mut gpu_tris = Vec::with_capacity(bvh.tri_indices.len().max(1));
+        let clean_uv = |uv: [f32; 2]| -> [f32; 2] {
+            [
+                if uv[0].is_finite() { uv[0] } else { 0.0 },
+                if uv[1].is_finite() { uv[1] } else { 0.0 },
+            ]
+        };
         for &ti in &bvh.tri_indices {
             let base = ti as usize * 3;
             let v0 = combined.vertices[combined.indices[base] as usize];
@@ -597,14 +628,18 @@ impl GpuPathTracer {
             let p0 = v0.pos();
             let e1 = v1.pos() - p0;
             let e2 = v2.pos() - p0;
+            let uv0 = clean_uv(v0.uv);
+            let uv1 = clean_uv(v1.uv);
+            let uv2 = clean_uv(v2.uv);
             let (inst_idx, mat_idx) = tri_meta.get(ti as usize).copied().unwrap_or((0, 0));
             gpu_tris.push(GpuTri {
-                v0: [p0.x, p0.y, p0.z, v0.uv[0]],
-                e1: [e1.x, e1.y, e1.z, v0.uv[1]],
-                e2: [e2.x, e2.y, e2.z, v1.uv[0]],
-                n0: [v0.normal[0], v0.normal[1], v0.normal[2], v1.uv[1]],
+                v0: [p0.x, p0.y, p0.z, uv0[0]],
+                e1: [e1.x, e1.y, e1.z, uv0[1]],
+                e2: [e2.x, e2.y, e2.z, uv1[0]],
+                n0: [v0.normal[0], v0.normal[1], v0.normal[2], uv1[1]],
                 n1: [v1.normal[0], v1.normal[1], v1.normal[2], inst_idx as f32],
                 n2: [v2.normal[0], v2.normal[1], v2.normal[2], mat_idx as f32],
+                uv2: [uv2[0], uv2[1], 0.0, 0.0],
             });
         }
         let bvh_node_count = bvh.nodes.len() as u32;
@@ -671,14 +706,33 @@ impl GpuPathTracer {
                 contents: bytemuck::cast_slice(&gpu_lights),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let tex_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("PT 2D Texture Metadata"),
+                contents: bytemuck::cast_slice(&gpu_textures),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let texel_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("PT 2D Texture Texels"),
+                contents: bytemuck::cast_slice(&gpu_texels),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
 
         self.scene_accel = Some(GpuSceneAccel {
             scene_version: scene.version,
+            tex_hash,
             bvh_buf,
             inst_buf,
             tri_buf,
             mat_buf,
             light_buf,
+            tex_buf,
+            texel_buf,
             bvh_node_count,
             inst_count,
             tri_count,
@@ -1149,6 +1203,8 @@ impl GpuPathTracer {
                 wgpu::BindGroupEntry { binding: 4, resource: accel.mat_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: accel.light_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: self.hdri.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: accel.tex_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: accel.texel_buf.as_entire_binding() },
             ],
         });
         let pt_fb_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1671,7 +1727,116 @@ fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
     (out, count, total_power.max(1e-6))
 }
 
-fn pack_pt_material(m: &PbrMaterial) -> GpuPtMaterial {
+fn hash_scene_textures(scene: &Scene) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for (&tid, tex) in &scene.textures {
+        for v in [
+            tid.0,
+            tex.generation,
+            tex.width as u64,
+            tex.height as u64,
+            u64::from(tex.srgb),
+            tex.pixels.len() as u64,
+        ] {
+            h ^= v;
+            h = h.wrapping_mul(1099511628211);
+        }
+        // Sample up to 64 pixel bytes (all bytes for small textures) so in-place pixel edits or
+        // distinct scenes with identical metadata/version never collide in the GPU texture cache.
+        if !tex.pixels.is_empty() {
+            let stride = (tex.pixels.len() / 64).max(1);
+            let mut idx = 0usize;
+            while idx < tex.pixels.len() {
+                h ^= tex.pixels[idx] as u64;
+                h = h.wrapping_mul(1099511628211);
+                idx += stride;
+            }
+        }
+    }
+    h
+}
+
+/// Deduplicate & pack all material-referenced 2D PBR textures into two flat GPU storage buffers:
+/// - `pt_textures`: per-texture `(offset, width, height, flags)` metadata (`flags & 1` = sRGB decode)
+/// - `pt_texels`: packed RGBA8 pixels (`1 u32` per texel; guaranteed non-empty with 1 dummy element)
+fn pack_pt_textures(scene: &Scene) -> (HashMap<TextureId, u32>, Vec<GpuPtTexture>, Vec<u32>) {
+    let mut tex_map: HashMap<TextureId, u32> = HashMap::new();
+    let mut gpu_textures: Vec<GpuPtTexture> = Vec::new();
+    let mut gpu_texels: Vec<u32> = Vec::new();
+
+    let mut register = |tid_opt: Option<TextureId>| {
+        let Some(tid) = tid_opt else { return };
+        if tex_map.contains_key(&tid) {
+            return;
+        }
+        let Some(tex) = scene.textures.get(&tid) else {
+            return;
+        };
+        if tex.width == 0 || tex.height == 0 {
+            return;
+        }
+        let Some(texel_count) = (tex.width as usize).checked_mul(tex.height as usize) else {
+            return;
+        };
+        if texel_count == 0 {
+            return;
+        }
+        let Ok(offset) = u32::try_from(gpu_texels.len()) else {
+            return;
+        };
+        if gpu_texels
+            .len()
+            .checked_add(texel_count)
+            .is_none_or(|end| u32::try_from(end).is_err())
+        {
+            return;
+        }
+
+        gpu_texels.reserve(texel_count);
+        for i in 0..texel_count {
+            let base = i * 4;
+            let (r, g, b, a) = if base + 3 < tex.pixels.len() {
+                (
+                    tex.pixels[base],
+                    tex.pixels[base + 1],
+                    tex.pixels[base + 2],
+                    tex.pixels[base + 3],
+                )
+            } else {
+                (255u8, 255u8, 255u8, 255u8)
+            };
+            let packed =
+                (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24);
+            gpu_texels.push(packed);
+        }
+
+        let idx = gpu_textures.len() as u32;
+        gpu_textures.push(GpuPtTexture {
+            offset,
+            width: tex.width,
+            height: tex.height,
+            flags: if tex.srgb { 1u32 } else { 0u32 },
+        });
+        tex_map.insert(tid, idx);
+    };
+
+    for m in scene.materials.values() {
+        register(m.albedo_texture);
+        register(m.normal_texture);
+        register(m.metallic_roughness_texture);
+        register(m.emissive_texture);
+    }
+
+    if gpu_textures.is_empty() {
+        gpu_textures.push(GpuPtTexture::zeroed());
+    }
+    if gpu_texels.is_empty() {
+        gpu_texels.push(0u32);
+    }
+    (tex_map, gpu_textures, gpu_texels)
+}
+
+fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPtMaterial {
     let (proc_kind, scale, detail, bump, sec_col, r_var, extra2) = match &m.procedural_surface {
         ProceduralSurface::None => (0.0, 1.0, 1.0, 0.0, [0.5; 3], 0.0, 0.0),
         ProceduralSurface::MarbleVeins {
@@ -1766,6 +1931,16 @@ fn pack_pt_material(m: &PbrMaterial) -> GpuPtMaterial {
         } => (10.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
     };
 
+    let resolve_tex = |tid: Option<TextureId>| -> u32 {
+        tid.and_then(|id| tex_map.get(&id).copied())
+            .unwrap_or(INVALID_TEX_ID)
+    };
+    let alpha_mode = match m.alpha_mode {
+        AlphaMode::Opaque => 0u32,
+        AlphaMode::Mask => 1u32,
+        AlphaMode::Blend => 2u32,
+    };
+
     GpuPtMaterial {
         base_color: [
             srgb_to_linear(m.base_color[0]),
@@ -1816,7 +1991,19 @@ fn pack_pt_material(m: &PbrMaterial) -> GpuPtMaterial {
             srgb_to_linear(sec_col[2]),
             r_var,
         ],
-        proc_extra2: [m.dispersion.clamp(0.0, 0.2), extra2, 0.0, 0.0],
+        proc_extra2: [
+            m.dispersion.clamp(0.0, 0.2),
+            extra2,
+            m.base_color[3].clamp(0.0, 1.0),
+            m.alpha_cutoff.clamp(0.0, 1.0),
+        ],
+        tex_ids: [
+            resolve_tex(m.albedo_texture),
+            resolve_tex(m.normal_texture),
+            resolve_tex(m.metallic_roughness_texture),
+            resolve_tex(m.emissive_texture),
+        ],
+        alpha_meta: [alpha_mode, 0, 0, 0],
     }
 }
 

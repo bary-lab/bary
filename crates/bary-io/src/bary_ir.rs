@@ -5,11 +5,12 @@
 //! so exported `.bary.json` files produce clean, minimal Git diffs.
 
 use crate::IoError;
+use base64::Engine as _;
 use bary_geo::{BodyMotion, ColliderShape, PrimitiveSpec, RigidBodyState, TriMesh, Vertex};
 use bary_math::{Quat, Transform, Vec2, Vec3};
 use bary_scene::{
     AlphaMode, Camera, CameraId, Entity, EntityId, EnvironmentSettings, Light, LightId, LightKind,
-    MaterialId, PbrMaterial, Scene, SkyModel,
+    MaterialId, PbrMaterial, Scene, SkyModel, TextureData, TextureId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,8 +30,22 @@ pub struct BarySceneIR {
     pub environment: BaryEnvironment,
     pub cameras: Vec<BaryCamera>,
     pub lights: Vec<BaryLight>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<BaryTexture>,
     pub materials: Vec<BaryMaterial>,
     pub nodes: Vec<BaryNode>,
+}
+
+/// Embedded RGBA8 PNG texture asset inside `BarySceneIR v1` (optional for backward compatibility).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryTexture {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub srgb: bool,
+    pub data_uri: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +137,11 @@ impl From<BaryAlphaMode> for AlphaMode {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BaryMaterial {
@@ -134,9 +154,21 @@ pub struct BaryMaterial {
     pub emissive_strength: f32,
     pub ior: f32,
     pub transmission: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub clearcoat: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearcoat_roughness: Option<f32>,
     pub alpha_mode: BaryAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo_texture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_texture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_texture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_texture_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +228,7 @@ impl BarySceneIR {
     pub fn sort_deterministically(&mut self) {
         self.cameras.sort_by(|a, b| a.id.cmp(&b.id));
         self.lights.sort_by(|a, b| a.id.cmp(&b.id));
+        self.textures.sort_by(|a, b| a.id.cmp(&b.id));
         self.materials.sort_by(|a, b| a.id.cmp(&b.id));
         self.nodes.sort_by(|a, b| a.id.cmp(&b.id));
     }
@@ -245,6 +278,10 @@ fn fmt_light_id(id: LightId) -> String {
 
 fn fmt_material_id(id: MaterialId) -> String {
     format!("mat_{}", id.0)
+}
+
+fn fmt_texture_id(id: TextureId) -> String {
+    format!("tex_{}", id.0)
 }
 
 fn fmt_node_id(id: EntityId) -> String {
@@ -525,22 +562,55 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         })
         .collect();
 
+    let textures: Vec<BaryTexture> = scene
+        .textures
+        .values()
+        .filter_map(|t| {
+            let img_buf = image::RgbaImage::from_raw(t.width, t.height, t.pixels.clone())?;
+            let mut png_bytes = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            img_buf.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+            Some(BaryTexture {
+                id: fmt_texture_id(t.id),
+                name: t.name.clone(),
+                width: t.width,
+                height: t.height,
+                srgb: t.srgb,
+                data_uri: format!("data:image/png;base64,{encoded}"),
+            })
+        })
+        .collect();
+
     let materials: Vec<BaryMaterial> = scene
         .materials
         .values()
-        .map(|m| BaryMaterial {
-            id: fmt_material_id(m.id),
-            name: m.name.clone(),
-            base_color: clean_arr4(m.base_color),
-            metallic: clean_f32(m.metallic),
-            roughness: clean_f32(m.roughness),
-            emissive: clean_arr3(m.emissive),
-            emissive_strength: clean_f32(m.emissive_strength),
-            ior: clean_f32(m.ior),
-            transmission: clean_f32(m.transmission),
-            alpha_mode: m.alpha_mode.into(),
-            alpha_cutoff: clean_f32(m.alpha_cutoff),
-            double_sided: m.double_sided,
+        .map(|m| {
+            let clearcoat = clean_f32(m.clearcoat);
+            BaryMaterial {
+                id: fmt_material_id(m.id),
+                name: m.name.clone(),
+                base_color: clean_arr4(m.base_color),
+                metallic: clean_f32(m.metallic),
+                roughness: clean_f32(m.roughness),
+                emissive: clean_arr3(m.emissive),
+                emissive_strength: clean_f32(m.emissive_strength),
+                ior: clean_f32(m.ior),
+                transmission: clean_f32(m.transmission),
+                clearcoat,
+                clearcoat_roughness: if clearcoat > 0.0 {
+                    Some(clean_f32(m.clearcoat_roughness))
+                } else {
+                    None
+                },
+                alpha_mode: m.alpha_mode.into(),
+                alpha_cutoff: clean_f32(m.alpha_cutoff),
+                double_sided: m.double_sided,
+                albedo_texture_id: m.albedo_texture.map(fmt_texture_id),
+                normal_texture_id: m.normal_texture.map(fmt_texture_id),
+                metallic_roughness_texture_id: m.metallic_roughness_texture.map(fmt_texture_id),
+                emissive_texture_id: m.emissive_texture.map(fmt_texture_id),
+            }
         })
         .collect();
 
@@ -626,6 +696,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         },
         cameras,
         lights,
+        textures,
         materials,
         nodes,
     };
@@ -787,20 +858,41 @@ fn reconstruct_geometry(geom: &BaryGeometry) -> Result<(Option<PrimitiveSpec>, O
             let mut vertices = Vec::with_capacity(vcount);
             let has_normals = normals.len() >= vcount * 3;
             for i in 0..vcount {
-                let pos = Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+                let px = clean_f32(positions[i * 3]);
+                let py = clean_f32(positions[i * 3 + 1]);
+                let pz = clean_f32(positions[i * 3 + 2]);
+                let pos = Vec3::new(px, py, pz);
                 let norm = if has_normals {
-                    Vec3::new(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2])
+                    Vec3::new(
+                        clean_f32(normals[i * 3]),
+                        clean_f32(normals[i * 3 + 1]),
+                        clean_f32(normals[i * 3 + 2]),
+                    )
                 } else {
                     Vec3::Y
                 };
                 let uv = if uvs.len() >= (i + 1) * 2 {
-                    Vec2::new(uvs[i * 2], uvs[i * 2 + 1])
+                    Vec2::new(clean_f32(uvs[i * 2]), clean_f32(uvs[i * 2 + 1]))
                 } else {
                     Vec2::ZERO
                 };
                 vertices.push(Vertex::new(pos, norm, uv));
             }
-            let mut mesh = TriMesh::from_parts(vertices, indices);
+            let vc_u32 = vcount as u32;
+            let safe_indices: Vec<u32> = indices
+                .chunks_exact(3)
+                .filter(|t| {
+                    t[0] < vc_u32
+                        && t[1] < vc_u32
+                        && t[2] < vc_u32
+                        && t[0] != t[1]
+                        && t[1] != t[2]
+                        && t[2] != t[0]
+                })
+                .flatten()
+                .copied()
+                .collect();
+            let mut mesh = TriMesh::from_parts(vertices, safe_indices);
             if !has_normals && mesh.triangle_count() > 0 {
                 mesh.recompute_normals();
             }
@@ -812,14 +904,17 @@ fn reconstruct_geometry(geom: &BaryGeometry) -> Result<(Option<PrimitiveSpec>, O
                 if p.exists() {
                     let mut tmp = Scene::new_empty("GltfRefTmp");
                     if let Ok(ids) = crate::gltf_io::import_gltf(&mut tmp, p) {
-                        let meshes: Vec<&TriMesh> = ids
+                        let transformed_meshes: Vec<TriMesh> = ids
                             .iter()
-                            .filter_map(|id| tmp.entities.get(id)?.mesh_id)
-                            .filter_map(|mid| tmp.meshes.get(&mid))
-                            .map(|a| &a.mesh)
+                            .filter_map(|&id| {
+                                let mid = tmp.entities.get(&id)?.mesh_id?;
+                                let asset = tmp.meshes.get(&mid)?;
+                                Some(asset.mesh.transformed(tmp.world_matrix(id)))
+                            })
                             .collect();
-                        if !meshes.is_empty() {
-                            return Ok((None, Some(TriMesh::merge_all(meshes))));
+                        if !transformed_meshes.is_empty() {
+                            let refs: Vec<&TriMesh> = transformed_meshes.iter().collect();
+                            return Ok((None, Some(TriMesh::merge_all(refs))));
                         }
                     }
                 }
@@ -948,6 +1043,54 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         );
     }
 
+    // 3b. Embedded Textures (optional for backward compatibility)
+    let mut tex_map: HashMap<String, TextureId> = HashMap::new();
+    for t in &ir.textures {
+        let tid = match parse_prefixed_id(&t.id, "tex_") {
+            Some(n) if n > 0 && !scene.textures.contains_key(&TextureId(n)) => {
+                scene.reserve_id_above(n);
+                TextureId(n)
+            }
+            _ => scene.alloc_texture_id(),
+        };
+        let b64 = t
+            .data_uri
+            .split_once(',')
+            .map(|(_, payload)| payload)
+            .ok_or_else(|| {
+                IoError::InvalidSceneIr(format!("texture '{}' has invalid dataUri", t.id))
+            })?;
+        let raw_bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| {
+                IoError::InvalidSceneIr(format!("texture '{}' base64 decode failed: {e}", t.id))
+            })?;
+        let dyn_img = image::load_from_memory(&raw_bytes).map_err(|e| {
+            IoError::InvalidSceneIr(format!("texture '{}' image decode failed: {e}", t.id))
+        })?;
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return Err(IoError::InvalidSceneIr(format!(
+                "texture '{}' has invalid dimensions {w}x{h}",
+                t.id
+            )));
+        }
+        scene.textures.insert(
+            tid,
+            TextureData {
+                id: tid,
+                name: t.name.clone(),
+                width: w,
+                height: h,
+                srgb: t.srgb,
+                pixels: rgba.into_raw(),
+                generation: 1,
+            },
+        );
+        tex_map.insert(t.id.clone(), tid);
+    }
+
     // 4. Materials
     let mut mat_map: HashMap<String, MaterialId> = HashMap::new();
     for m in &ir.materials {
@@ -958,21 +1101,43 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             }
             _ => scene.alloc_material_id(),
         };
-        let pbr = PbrMaterial {
+        let resolve_opt_tex = |slot: &Option<String>, field: &str| -> Result<Option<TextureId>, IoError> {
+            match slot {
+                Some(s) => tex_map.get(s).copied().map(Some).ok_or_else(|| {
+                    IoError::InvalidSceneIr(format!(
+                        "material '{}' references unknown {} '{}'",
+                        m.id, field, s
+                    ))
+                }),
+                None => Ok(None),
+            }
+        };
+        let mut pbr = PbrMaterial {
             id: mid,
             name: m.name.clone(),
             base_color: m.base_color,
             metallic: m.metallic.clamp(0.0, 1.0),
-            roughness: m.roughness.clamp(0.01, 1.0),
+            roughness: m.roughness.clamp(0.0, 1.0),
             emissive: m.emissive,
             emissive_strength: m.emissive_strength.max(0.0),
-            ior: m.ior.clamp(1.0, 3.0),
+            ior: m.ior.clamp(1.0, 4.0),
             transmission: m.transmission.clamp(0.0, 1.0),
+            clearcoat: m.clearcoat.clamp(0.0, 1.0),
             alpha_mode: m.alpha_mode.into(),
             alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
             double_sided: m.double_sided,
+            albedo_texture: resolve_opt_tex(&m.albedo_texture_id, "albedoTextureId")?,
+            normal_texture: resolve_opt_tex(&m.normal_texture_id, "normalTextureId")?,
+            metallic_roughness_texture: resolve_opt_tex(
+                &m.metallic_roughness_texture_id,
+                "metallicRoughnessTextureId",
+            )?,
+            emissive_texture: resolve_opt_tex(&m.emissive_texture_id, "emissiveTextureId")?,
             ..PbrMaterial::default_clay(mid, &m.name)
         };
+        if let Some(ccr) = m.clearcoat_roughness {
+            pbr.clearcoat_roughness = ccr.clamp(0.0, 1.0);
+        }
         scene.materials.insert(mid, pbr);
         mat_map.insert(m.id.clone(), mid);
     }

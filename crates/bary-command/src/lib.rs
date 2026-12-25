@@ -4,6 +4,12 @@
 //! Both the interactive desktop UI and the native MCP AI server mutate scene state
 //! exclusively through `CommandEngine`.
 
+mod batch_alias;
+mod snapshot_pool;
+
+pub use batch_alias::BatchJsonOutcome;
+pub use snapshot_pool::HistoryPoolStats;
+
 use bary_geo::{
     BooleanOp, CinemaAssetSpec, ClothState, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec,
     RigidBodyState, SculptStroke, TriMesh, apply_sculpt_stroke, csg_boolean,
@@ -11,10 +17,15 @@ use bary_geo::{
 use bary_math::{Aabb, Transform, Vec3};
 use bary_scene::{
     Camera, CameraId, Entity, EntityId, InterpolationMode, Keyframe, Light, LightId, LightKind,
-    MaterialId, PbrMaterial, ProceduralSurface, Scene, SceneError, ShaderNodeGraph, SkeletonRig,
-    SkyModel, SpatialRelation, ToneMapper, TrackTarget,
+    MaterialId, MeshId, PbrMaterial, ProceduralSurface, Scene, SceneError, ShaderNodeGraph,
+    SkeletonRig, SkyModel, SpatialRelation, ToneMapper, TrackTarget,
 };
+use batch_alias::{AliasBinding, parse_and_resolve_batch_item};
 use serde::{Deserialize, Serialize};
+use snapshot_pool::{
+    AssetPool, CompactSceneSnapshot, compute_pool_stats, deserialize_barys,
+    serialize_compact_barys,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use thiserror::Error;
@@ -589,6 +600,8 @@ pub struct CommandResult {
     pub light_id: Option<LightId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_id: Option<CameraId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_id: Option<MeshId>,
     pub summary: String,
 }
 
@@ -612,8 +625,8 @@ pub struct CommandLogEntry {
 
 struct HistoryEntry {
     label: String,
-    before: Scene,
-    after: Scene,
+    before: CompactSceneSnapshot,
+    after: CompactSceneSnapshot,
 }
 
 /// Default maximum undo/redo history entries to bound memory during long AI sessions.
@@ -624,7 +637,8 @@ pub struct CommandEngine {
     scene: Scene,
     undo_stack: VecDeque<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
-    snapshots: BTreeMap<String, Scene>,
+    snapshots: BTreeMap<String, CompactSceneSnapshot>,
+    pool: AssetPool,
     log: VecDeque<CommandLogEntry>,
     max_history_depth: usize,
     next_log_seq: u64,
@@ -641,6 +655,7 @@ impl CommandEngine {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             snapshots: BTreeMap::new(),
+            pool: AssetPool::default(),
             log: VecDeque::new(),
             max_history_depth,
             next_log_seq: 1,
@@ -659,12 +674,18 @@ impl CommandEngine {
     /// Update the maximum Undo/Redo stack depth, immediately evicting oldest history if reduced.
     pub fn set_max_history_depth(&mut self, max_depth: usize) {
         self.max_history_depth = max_depth;
+        let mut evicted = false;
         while self.undo_stack.len() > self.max_history_depth {
             self.undo_stack.pop_front();
+            evicted = true;
         }
         if self.redo_stack.len() > self.max_history_depth {
             let excess = self.redo_stack.len() - self.max_history_depth;
             self.redo_stack.drain(0..excess);
+            evicted = true;
+        }
+        if evicted {
+            self.pool.sweep_dead();
         }
     }
 
@@ -695,6 +716,22 @@ impl CommandEngine {
         self.snapshots.keys().cloned().collect()
     }
 
+    /// Inspect deduplication statistics across the Undo stack, Redo stack, and named checkpoints.
+    pub fn history_pool_stats(&self) -> HistoryPoolStats {
+        let all_snaps = self
+            .undo_stack
+            .iter()
+            .flat_map(|e| [&e.before, &e.after])
+            .chain(self.redo_stack.iter().flat_map(|e| [&e.before, &e.after]))
+            .chain(self.snapshots.values());
+        compute_pool_stats(
+            self.undo_stack.len(),
+            self.redo_stack.len(),
+            self.snapshots.len(),
+            all_snaps,
+        )
+    }
+
     /// Replace the scene wholesale while pushing an undo record (e.g. after asset import or physics bake).
     pub fn commit_external_mutation(
         &mut self,
@@ -703,12 +740,13 @@ impl CommandEngine {
         mutator: impl FnOnce(&mut Scene) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         let label = label.into();
-        let before = self.scene.clone();
-        let mut staged = self.scene.clone();
-        mutator(&mut staged)?;
-        staged.bump_version();
-        let after = staged.clone();
-        self.scene = staged;
+        let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
+        if let Err(err) = mutator(&mut self.scene) {
+            self.scene = before.restore();
+            return Err(err);
+        }
+        self.scene.bump_version();
+        let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         self.push_history(label.clone(), before, after);
         self.push_log(source, label, 1);
         Ok(())
@@ -735,14 +773,14 @@ impl CommandEngine {
         dry_run: bool,
     ) -> Result<BatchResult, CommandError> {
         let label = label.into();
-        let before = self.scene.clone();
-        let mut staged = self.scene.clone();
+        let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         let mut results = Vec::with_capacity(commands.len());
 
         for (step, cmd) in commands.into_iter().enumerate() {
-            match apply_command(&mut staged, cmd) {
+            match apply_command(&mut self.scene, cmd) {
                 Ok(res) => results.push(res),
                 Err(err) => {
+                    self.scene = before.restore();
                     return Err(CommandError::BatchFailed {
                         step,
                         message: err.to_string(),
@@ -751,16 +789,19 @@ impl CommandEngine {
             }
         }
 
-        staged.bump_version();
         let steps_executed = results.len();
-        let scene_version = staged.version;
-
-        if !dry_run {
-            let after = staged.clone();
-            self.scene = staged;
+        let scene_version = if dry_run {
+            let projected_ver = self.scene.version.wrapping_add(1).max(1);
+            self.scene = before.restore();
+            projected_ver
+        } else {
+            self.scene.bump_version();
+            let ver = self.scene.version;
+            let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
             self.push_history(label.clone(), before, after);
             self.push_log(source, label.clone(), steps_executed);
-        }
+            ver
+        };
 
         Ok(BatchResult {
             dry_run,
@@ -771,13 +812,108 @@ impl CommandEngine {
         })
     }
 
+    /// Execute an ordered list of raw JSON command objects as a single atomic transaction
+    /// with native intra-batch symbolic `"as"` / `"$alias"` ID binding and substitution.
+    ///
+    /// - Any item may include `"as": "alias_name"` to bind IDs created by that step
+    ///   (`entity_id`, `material_id`, `light_id`, `camera_id`, `mesh_id`).
+    /// - Subsequent items may reference `"$alias_name"` (context-aware or primary ID)
+    ///   or `"$alias_name.entity_id"` / `"$alias_name.material_id"` / `"$alias_name.mesh_id"` /
+    ///   `"$alias_name.light_id"` / `"$alias_name.camera_id"` inside any JSON field.
+    /// - Supports full atomic rollback on error (including unresolved `$alias` names with exact
+    ///   step index) and non-mutating `dry_run` validation.
+    pub fn execute_batch_json(
+        &mut self,
+        items: &[serde_json::Value],
+        source: CommandSource,
+        dry_run: bool,
+    ) -> Result<BatchJsonOutcome, CommandError> {
+        self.execute_batch_json_with_label(items, "JSON Batch", source, dry_run)
+    }
+
+    /// Execute a labeled JSON command batch with native intra-batch `"as"` / `"$alias"` bindings.
+    pub fn execute_batch_json_with_label(
+        &mut self,
+        items: &[serde_json::Value],
+        label: impl Into<String>,
+        source: CommandSource,
+        dry_run: bool,
+    ) -> Result<BatchJsonOutcome, CommandError> {
+        let label = label.into();
+        let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
+        let mut results = Vec::with_capacity(items.len());
+        let mut bindings: BTreeMap<String, AliasBinding> = BTreeMap::new();
+        let mut aliases_out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+
+        for (step, raw_item) in items.iter().enumerate() {
+            let (alias_name, cmd) = match parse_and_resolve_batch_item(raw_item, &bindings) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    self.scene = before.restore();
+                    return Err(CommandError::BatchFailed { step, message });
+                }
+            };
+
+            let res = match apply_command(&mut self.scene, cmd) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.scene = before.restore();
+                    return Err(CommandError::BatchFailed {
+                        step,
+                        message: err.to_string(),
+                    });
+                }
+            };
+
+            if let Some(alias) = alias_name {
+                let binding = AliasBinding::from_result(&res);
+                if binding.primary_id().is_none() {
+                    self.scene = before.restore();
+                    return Err(CommandError::BatchFailed {
+                        step,
+                        message: format!(
+                            "command with alias '{alias}' produced no bindable ID (entity/material/light/camera/mesh)"
+                        ),
+                    });
+                }
+                aliases_out.insert(alias.clone(), binding.to_json_value());
+                bindings.insert(alias, binding);
+            }
+
+            results.push(res);
+        }
+
+        let steps_executed = results.len();
+        let scene_version = if dry_run {
+            let projected_ver = self.scene.version.wrapping_add(1).max(1);
+            self.scene = before.restore();
+            projected_ver
+        } else {
+            self.scene.bump_version();
+            let ver = self.scene.version;
+            let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
+            self.push_history(label.clone(), before, after);
+            self.push_log(source, label.clone(), steps_executed);
+            ver
+        };
+
+        Ok(BatchJsonOutcome {
+            dry_run,
+            label,
+            steps_executed,
+            results,
+            aliases: aliases_out,
+            scene_version,
+        })
+    }
+
     pub fn undo(&mut self, source: CommandSource) -> Result<String, CommandError> {
         let entry = self
             .undo_stack
             .pop_back()
             .ok_or(CommandError::NothingToUndo)?;
         let label = entry.label.clone();
-        self.scene = entry.before.clone();
+        self.scene = entry.before.restore();
         self.scene.bump_version();
         self.redo_stack.push(entry);
         self.push_log(source, format!("Undo: {label}"), 1);
@@ -787,13 +923,20 @@ impl CommandEngine {
     pub fn redo(&mut self, source: CommandSource) -> Result<String, CommandError> {
         let entry = self.redo_stack.pop().ok_or(CommandError::NothingToRedo)?;
         let label = entry.label.clone();
-        self.scene = entry.after.clone();
+        self.scene = entry.after.restore();
         self.scene.bump_version();
         if self.max_history_depth > 0 {
+            let mut evicted = false;
             while self.undo_stack.len() >= self.max_history_depth {
                 self.undo_stack.pop_front();
+                evicted = true;
             }
             self.undo_stack.push_back(entry);
+            if evicted {
+                self.pool.sweep_dead();
+            }
+        } else {
+            self.pool.sweep_dead();
         }
         self.push_log(source, format!("Redo: {label}"), 1);
         Ok(label)
@@ -801,7 +944,8 @@ impl CommandEngine {
 
     pub fn create_snapshot(&mut self, name: impl Into<String>) -> String {
         let name = name.into();
-        self.snapshots.insert(name.clone(), self.scene.clone());
+        let snap = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
+        self.snapshots.insert(name.clone(), snap);
         name
     }
 
@@ -815,29 +959,24 @@ impl CommandEngine {
             .get(name)
             .cloned()
             .ok_or_else(|| CommandError::SnapshotNotFound(name.to_string()))?;
-        let before = self.scene.clone();
-        self.scene = target;
+        let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
+        self.scene = target.restore();
         self.scene.bump_version();
-        let after = self.scene.clone();
+        let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         self.push_history(format!("Restore snapshot '{name}'"), before, after);
         self.push_log(source, format!("Restore snapshot '{name}'"), 1);
         Ok(())
     }
 
-    /// Save scene to a compact gzip-compressed `.barys` project file (~20-35x smaller than plain JSON!).
+    /// Save scene to a compact, shared-mesh deduplicated gzip-compressed `.barys` project file.
+    /// Fully compatible with legacy plain-JSON and gzip v2 `.barys` loaders.
     pub fn save_project(&self, path: impl AsRef<Path>) -> Result<(), CommandError> {
-        use flate2::{Compression, write::GzEncoder};
-        use std::io::Write;
-
-        let json_bytes = serde_json::to_vec(&self.scene)?;
+        let compressed = serialize_compact_barys(&self.scene)?;
         if let Some(parent) = path.as_ref().parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut encoder = GzEncoder::new(Vec::with_capacity(json_bytes.len() / 8), Compression::fast());
-        encoder.write_all(&json_bytes)?;
-        let compressed = encoder.finish()?;
         std::fs::write(path, compressed)?;
         Ok(())
     }
@@ -849,36 +988,34 @@ impl CommandEngine {
         path: impl AsRef<Path>,
         source: CommandSource,
     ) -> Result<(), CommandError> {
-        use flate2::read::GzDecoder;
-        use std::io::Read;
-
         let raw = std::fs::read(path.as_ref())?;
-        let loaded: Scene = if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
-            let mut decoder = GzDecoder::new(raw.as_slice());
-            let mut decoded = Vec::new();
-            decoder.read_to_end(&mut decoded)?;
-            serde_json::from_slice(&decoded)?
-        } else {
-            serde_json::from_slice(&raw)?
-        };
-        let before = self.scene.clone();
+        let loaded = deserialize_barys(&raw)?;
+        let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         self.scene = loaded;
         self.scene.bump_version();
-        let after = self.scene.clone();
+        let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         let label = format!("Load project {}", path.as_ref().display());
         self.push_history(label.clone(), before, after);
         self.push_log(source, label, 1);
         Ok(())
     }
 
-    fn push_history(&mut self, label: String, before: Scene, after: Scene) {
+    fn push_history(
+        &mut self,
+        label: String,
+        before: CompactSceneSnapshot,
+        after: CompactSceneSnapshot,
+    ) {
         if self.max_history_depth == 0 {
             self.undo_stack.clear();
             self.redo_stack.clear();
+            self.pool.sweep_dead();
             return;
         }
+        let mut evicted = !self.redo_stack.is_empty();
         while self.undo_stack.len() >= self.max_history_depth {
             self.undo_stack.pop_front();
+            evicted = true;
         }
         self.undo_stack.push_back(HistoryEntry {
             label,
@@ -886,6 +1023,9 @@ impl CommandEngine {
             after,
         });
         self.redo_stack.clear();
+        if evicted {
+            self.pool.sweep_dead();
+        }
     }
 
     fn push_log(&mut self, source: CommandSource, label: String, steps: usize) {
@@ -1018,12 +1158,16 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 material_id,
                 tags,
             );
-            if let Some(ent) = scene.entities.get_mut(&id) {
+            let created_mesh_id = if let Some(ent) = scene.entities.get_mut(&id) {
                 ent.parent = parent;
                 ent.metadata = metadata;
-            }
+                ent.mesh_id
+            } else {
+                None
+            };
             Ok(CommandResult {
                 entity_id: Some(id),
+                mesh_id: created_mesh_id,
                 summary: format!("Created entity '{name}' (id={id})"),
                 ..Default::default()
             })
@@ -1091,13 +1235,13 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 .get(&entity_id)
                 .cloned()
                 .ok_or(SceneError::EntityNotFound(entity_id))?;
-            let new_mesh_id = if let Some(mid) = src.mesh_id {
-                let asset = scene
-                    .meshes
-                    .get(&mid)
-                    .cloned()
-                    .ok_or(SceneError::MeshNotFound(mid))?;
-                Some(scene.add_mesh(format!("{}_Copy", asset.name), asset.mesh))
+            // Share `src.mesh_id` by default (zero mesh deep-copy!); destructive mesh edits
+            // automatically perform Copy-on-Write if a MeshId is referenced by > 1 entity.
+            let shared_mesh_id = if let Some(mid) = src.mesh_id {
+                if !scene.meshes.contains_key(&mid) {
+                    return Err(SceneError::MeshNotFound(mid));
+                }
+                Some(mid)
             } else {
                 None
             };
@@ -1113,7 +1257,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     name: name.clone(),
                     parent: src.parent,
                     transform,
-                    mesh_id: new_mesh_id,
+                    mesh_id: shared_mesh_id,
                     material_id: src.material_id,
                     primitive: src.primitive,
                     geo_node_graph: src.geo_node_graph,
@@ -1128,6 +1272,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             );
             Ok(CommandResult {
                 entity_id: Some(id),
+                mesh_id: shared_mesh_id,
                 summary: format!("Duplicated #{entity_id} as '{name}' (id={id})"),
                 ..Default::default()
             })
@@ -1589,26 +1734,21 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             })
         }
         Command::ReplaceMesh { entity_id, mesh } => {
-            let ent = scene
+            let had_mesh = scene
                 .entities
                 .get(&entity_id)
-                .ok_or(SceneError::EntityNotFound(entity_id))?;
-            if let Some(mid) = ent.mesh_id
-                && let Some(asset) = scene.meshes.get_mut(&mid) {
-                    asset.mesh = mesh;
-                    asset.mesh.bump_generation();
-                    return Ok(CommandResult {
-                        entity_id: Some(entity_id),
-                        summary: format!("Updated mesh of entity #{entity_id}"),
-                        ..Default::default()
-                    });
-                }
-            let name = ent.name.clone();
-            let mid = scene.add_mesh(format!("{name}_Mesh"), mesh);
-            scene.entities.get_mut(&entity_id).unwrap().mesh_id = Some(mid);
+                .ok_or(SceneError::EntityNotFound(entity_id))?
+                .mesh_id
+                .is_some();
+            let mid = replace_entity_mesh(scene, entity_id, mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
-                summary: format!("Replaced mesh on entity #{entity_id}"),
+                mesh_id: Some(mid),
+                summary: if had_mesh {
+                    format!("Updated mesh of entity #{entity_id}")
+                } else {
+                    format!("Replaced mesh on entity #{entity_id}")
+                },
                 ..Default::default()
             })
         }
@@ -1626,9 +1766,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let out_he = he.extrude_faces(&faces, distance, direction.map(Vec3::from_array));
             let new_mesh = out_he.to_trimesh(true);
             let tris = new_mesh.triangle_count();
-            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            let mid = replace_entity_mesh(scene, entity_id, new_mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!("Extruded {} face(s) on #{entity_id} -> {tris} tris", faces.len()),
                 ..Default::default()
             })
@@ -1647,9 +1788,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let out_he = he.inset_faces(&faces, thickness, depth);
             let new_mesh = out_he.to_trimesh(true);
             let tris = new_mesh.triangle_count();
-            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            let mid = replace_entity_mesh(scene, entity_id, new_mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!("Inset {} face(s) on #{entity_id} -> {tris} tris", faces.len()),
                 ..Default::default()
             })
@@ -1664,9 +1806,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let out_he = he.bevel(width, segments);
             let new_mesh = out_he.to_trimesh(segments <= 1);
             let tris = new_mesh.triangle_count();
-            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            let mid = replace_entity_mesh(scene, entity_id, new_mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!("Beveled #{entity_id} (w={width:.3}, seg={segments}) -> {tris} tris"),
                 ..Default::default()
             })
@@ -1680,9 +1823,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let out_he = he.catmull_clark_subdivide(iterations);
             let new_mesh = out_he.to_trimesh(false);
             let tris = new_mesh.triangle_count();
-            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            let mid = replace_entity_mesh(scene, entity_id, new_mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!("Catmull-Clark subdivided #{entity_id} x{iterations} -> {tris} tris"),
                 ..Default::default()
             })
@@ -1696,9 +1840,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let mut he = HalfEdgeMesh::from_trimesh(&mesh, false);
             he.taubin_smooth(iterations, factor);
             let new_mesh = he.to_trimesh(false);
-            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            let mid = replace_entity_mesh(scene, entity_id, new_mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!("Smoothed #{entity_id} ({iterations} iterations)"),
                 ..Default::default()
             })
@@ -1713,9 +1858,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let mirrored = he.mirror(axis, keep_original);
             let new_mesh = mirrored.to_trimesh(true);
             let tris = new_mesh.triangle_count();
-            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            let mid = replace_entity_mesh(scene, entity_id, new_mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!("Mirrored #{entity_id} across axis {axis} -> {tris} tris"),
                 ..Default::default()
             })
@@ -1739,7 +1885,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let cutter_in_target = cutter_mesh.transformed(target_inv * cutter_world);
             let result = csg_boolean(&target_mesh, &cutter_in_target, boolean_op);
             let tris = result.triangle_count();
-            replace_entity_mesh(scene, target_entity_id, result)?;
+            let mid = replace_entity_mesh(scene, target_entity_id, result)?;
             if delete_cutter && cutter_entity_id != target_entity_id {
                 let cutter_parent = scene.entities.get(&cutter_entity_id).and_then(|e| e.parent);
                 for ent in scene.entities.values_mut() {
@@ -1751,6 +1897,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             }
             Ok(CommandResult {
                 entity_id: Some(target_entity_id),
+                mesh_id: Some(mid),
                 summary: format!("CSG {boolean_op:?} on #{target_entity_id} with #{cutter_entity_id} -> {tris} tris"),
                 ..Default::default()
             })
@@ -1758,9 +1905,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
         Command::SculptMesh { entity_id, stroke } => {
             let mut mesh = get_entity_mesh_clone(scene, entity_id)?;
             let res = apply_sculpt_stroke(&mut mesh, &stroke);
-            replace_entity_mesh(scene, entity_id, mesh)?;
+            let mid = replace_entity_mesh(scene, entity_id, mesh)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!(
                     "Sculpt {:?} on #{entity_id}: {} verts in {:.2} ms",
                     stroke.brush, res.affected_vertices, res.stroke_ms
@@ -1781,9 +1929,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ent.geo_node_graph = Some(graph);
                 ent.primitive = None;
             }
-            replace_entity_mesh(scene, entity_id, evaluated)?;
+            let mid = replace_entity_mesh(scene, entity_id, evaluated)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!("Evaluated Geometry Node Graph '{graph_name}' on #{entity_id} -> {tris} tris"),
                 ..Default::default()
             })
@@ -1818,6 +1967,16 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             })
         }
         Command::AnimSetTime { time } => {
+            // Ensure rigged entities do not mutate a shared MeshId during skinning evaluation.
+            let rigged_ids: Vec<EntityId> = scene
+                .entities
+                .values()
+                .filter(|e| e.rig.is_some() && e.mesh_id.is_some())
+                .map(|e| e.id)
+                .collect();
+            for eid in rigged_ids {
+                let _ = ensure_unique_entity_mesh(scene, eid);
+            }
             scene.evaluate_animation(time.max(0.0));
             Ok(CommandResult {
                 summary: format!("Evaluated animation at t={time:.2}s"),
@@ -1867,25 +2026,37 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             rotation_deg,
             translation,
         } => {
-            let ent = scene
-                .entities
-                .get_mut(&entity_id)
-                .ok_or(SceneError::EntityNotFound(entity_id))?;
-            let rig = ent.rig.as_mut().ok_or_else(|| {
-                SceneError::InvalidArgument(format!("entity {entity_id} has no rig"))
-            })?;
-            let bone = rig.bones.get_mut(bone_index).ok_or_else(|| {
-                SceneError::InvalidArgument(format!("bone index {bone_index} out of bounds"))
-            })?;
-            if let Some(r) = rotation_deg {
-                bone.pose_rotation_deg = Vec3::from_array(r);
+            {
+                let ent = scene
+                    .entities
+                    .get_mut(&entity_id)
+                    .ok_or(SceneError::EntityNotFound(entity_id))?;
+                let rig = ent.rig.as_mut().ok_or_else(|| {
+                    SceneError::InvalidArgument(format!("entity {entity_id} has no rig"))
+                })?;
+                let bone = rig.bones.get_mut(bone_index).ok_or_else(|| {
+                    SceneError::InvalidArgument(format!("bone index {bone_index} out of bounds"))
+                })?;
+                if let Some(r) = rotation_deg {
+                    bone.pose_rotation_deg = Vec3::from_array(r);
+                }
+                if let Some(t) = translation {
+                    bone.pose_translation = Vec3::from_array(t);
+                }
             }
-            if let Some(t) = translation {
-                bone.pose_translation = Vec3::from_array(t);
+            if scene
+                .entities
+                .get(&entity_id)
+                .and_then(|e| e.mesh_id)
+                .is_some()
+            {
+                ensure_unique_entity_mesh(scene, entity_id)?;
             }
             scene.update_skinned_mesh(entity_id);
+            let mesh_id = scene.entities.get(&entity_id).and_then(|e| e.mesh_id);
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id,
                 summary: format!("Posed bone [{bone_index}] on entity #{entity_id}"),
                 ..Default::default()
             })
@@ -1908,6 +2079,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             stiffness,
             wind,
         } => {
+            let mid = ensure_unique_entity_mesh(scene, entity_id)?;
             let mesh = get_entity_mesh_clone(scene, entity_id)?;
             let mut cloth = ClothState::from_mesh(&mesh, &pinned_vertices, stiffness);
             cloth.wind = wind;
@@ -1915,6 +2087,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             scene.entities.get_mut(&entity_id).unwrap().cloth = Some(cloth);
             Ok(CommandResult {
                 entity_id: Some(entity_id),
+                mesh_id: Some(mid),
                 summary: format!(
                     "Attached XPBD Cloth ({n_constraints} constraints) to entity #{entity_id}"
                 ),
@@ -1922,6 +2095,15 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             })
         }
         Command::PhysicsStep { steps, dt } => {
+            let cloth_ids: Vec<EntityId> = scene
+                .entities
+                .values()
+                .filter(|e| e.cloth.is_some() && e.mesh_id.is_some())
+                .map(|e| e.id)
+                .collect();
+            for cid in cloth_ids {
+                let _ = ensure_unique_entity_mesh(scene, cid);
+            }
             let n = steps.clamp(1, 600);
             for _ in 0..n {
                 scene.step_physics(dt);
@@ -1932,6 +2114,15 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             })
         }
         Command::PhysicsBakeToKeyframes { frames, fps } => {
+            let cloth_ids: Vec<EntityId> = scene
+                .entities
+                .values()
+                .filter(|e| e.cloth.is_some() && e.mesh_id.is_some())
+                .map(|e| e.id)
+                .collect();
+            for cid in cloth_ids {
+                let _ = ensure_unique_entity_mesh(scene, cid);
+            }
             let n = frames.clamp(1, 600);
             let dt = 1.0 / fps.clamp(1.0, 120.0);
             scene.animation.fps = fps;
@@ -2019,6 +2210,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             );
             Ok(CommandResult {
                 entity_id: Some(eid),
+                mesh_id: Some(mesh_id),
                 summary: format!("Created cinema asset '{name}' (id={eid})"),
                 ..Default::default()
             })
@@ -2266,6 +2458,41 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
     }
 }
 
+fn mesh_ref_count(scene: &Scene, mesh_id: MeshId) -> usize {
+    scene
+        .entities
+        .values()
+        .filter(|e| e.mesh_id == Some(mesh_id))
+        .count()
+}
+
+/// Ensure `entity_id` exclusively owns its `MeshId` before in-place mesh mutation.
+/// If the mesh is currently shared with sibling entities, performs Copy-on-Write by cloning
+/// into a fresh `MeshId` and rebinding `entity_id`.
+fn ensure_unique_entity_mesh(scene: &mut Scene, entity_id: EntityId) -> Result<MeshId, SceneError> {
+    let (ent_name, mid) = {
+        let ent = scene
+            .entities
+            .get(&entity_id)
+            .ok_or(SceneError::EntityNotFound(entity_id))?;
+        let mid = ent.mesh_id.ok_or_else(|| {
+            SceneError::InvalidArgument(format!("entity {entity_id} has no mesh"))
+        })?;
+        (ent.name.clone(), mid)
+    };
+    if !scene.meshes.contains_key(&mid) {
+        return Err(SceneError::MeshNotFound(mid));
+    }
+    if mesh_ref_count(scene, mid) > 1 {
+        let cloned_mesh = scene.meshes[&mid].mesh.clone();
+        let new_mid = scene.add_mesh(format!("{ent_name}_Mesh"), cloned_mesh);
+        scene.entities.get_mut(&entity_id).unwrap().mesh_id = Some(new_mid);
+        Ok(new_mid)
+    } else {
+        Ok(mid)
+    }
+}
+
 fn get_entity_mesh_clone(scene: &Scene, entity_id: EntityId) -> Result<TriMesh, SceneError> {
     let ent = scene
         .entities
@@ -2281,25 +2508,32 @@ fn get_entity_mesh_clone(scene: &Scene, entity_id: EntityId) -> Result<TriMesh, 
     Ok(asset.mesh.clone())
 }
 
+/// Replace an entity's mesh with automatic Copy-on-Write protection:
+/// if the entity's current `MeshId` is shared by sibling entities, allocates a fresh `MeshId`
+/// so sibling meshes remain untouched; otherwise updates the owned `MeshAsset` in place.
 fn replace_entity_mesh(
     scene: &mut Scene,
     entity_id: EntityId,
     mut mesh: TriMesh,
-) -> Result<(), SceneError> {
-    let ent = scene
-        .entities
-        .get(&entity_id)
-        .ok_or(SceneError::EntityNotFound(entity_id))?;
+) -> Result<MeshId, SceneError> {
+    let (ent_name, existing_mid) = {
+        let ent = scene
+            .entities
+            .get(&entity_id)
+            .ok_or(SceneError::EntityNotFound(entity_id))?;
+        (ent.name.clone(), ent.mesh_id)
+    };
     mesh.bump_generation();
-    if let Some(mid) = ent.mesh_id
-        && let Some(asset) = scene.meshes.get_mut(&mid) {
-            asset.mesh = mesh;
-            return Ok(());
-        }
-    let name = ent.name.clone();
-    let mid = scene.add_mesh(format!("{name}_Mesh"), mesh);
+    if let Some(mid) = existing_mid
+        && scene.meshes.contains_key(&mid)
+        && mesh_ref_count(scene, mid) <= 1
+    {
+        scene.meshes.get_mut(&mid).unwrap().mesh = mesh;
+        return Ok(mid);
+    }
+    let mid = scene.add_mesh(format!("{ent_name}_Mesh"), mesh);
     scene.entities.get_mut(&entity_id).unwrap().mesh_id = Some(mid);
-    Ok(())
+    Ok(mid)
 }
 
 fn resolve_face_selection(
@@ -3140,5 +3374,657 @@ mod tests {
         assert_eq!(scene_fingerprint(engine.scene()), fp_before);
         assert_eq!(engine.scene().version, ver_before);
         assert_eq!(engine.undo_depth(), depth_before);
+    }
+
+    #[test]
+    fn duplicate_entity_shares_mesh_and_cow_isolates_destructive_edits() {
+        use bary_geo::{BrushFalloff, SculptBrushKind, SculptStroke};
+
+        let mut engine = CommandEngine::new(Scene::new_empty("CowDupTest"));
+        let chair = engine
+            .execute(
+                Command::CreatePrimitive {
+                    name: "Chair".into(),
+                    primitive: PrimitiveSpec::UvSphere {
+                        radius: 0.6,
+                        segments: 24,
+                        rings: 12,
+                    },
+                    translation: [0.0, 0.6, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0; 3],
+                    material_id: None,
+                    parent: None,
+                    tags: vec!["furniture".into()],
+                    metadata: serde_json::Value::Null,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap();
+        let chair_id = chair.entity_id.unwrap();
+        let orig_mesh_id = chair.mesh_id.unwrap();
+        let orig_mesh_snapshot = engine.scene().meshes[&orig_mesh_id].mesh.clone();
+
+        // Duplicate 100 times -> all 101 entities MUST share the single original MeshId!
+        let mut dup_ids = Vec::with_capacity(100);
+        for i in 0..100u32 {
+            let dup = engine
+                .execute(
+                    Command::DuplicateEntity {
+                        entity_id: chair_id,
+                        new_name: Some(format!("Chair_{i}")),
+                        offset: [(i as f32 + 1.0) * 1.5, 0.0, 0.0],
+                    },
+                    CommandSource::Mcp,
+                )
+                .unwrap();
+            assert_eq!(dup.mesh_id, Some(orig_mesh_id));
+            dup_ids.push(dup.entity_id.unwrap());
+        }
+        assert_eq!(engine.scene().entities.len(), 101);
+        assert_eq!(
+            engine.scene().meshes.len(),
+            1,
+            "100 duplicates must share 1 MeshAsset instead of deep-copying 100x"
+        );
+
+        // 1) Destructive Sculpt on dup[0] -> CoW forks new MeshId; siblings remain untouched!
+        let sculpt_res = engine
+            .execute(
+                Command::SculptMesh {
+                    entity_id: dup_ids[0],
+                    stroke: SculptStroke {
+                        brush: SculptBrushKind::Inflate,
+                        points: vec![[0.0, 0.6, 0.0]],
+                        radius: 1.5,
+                        strength: 0.25,
+                        falloff: BrushFalloff::Smooth,
+                        symmetry_x: false,
+                        symmetry_y: false,
+                        symmetry_z: false,
+                    },
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap();
+        let cow_sculpt_mid = engine.scene().entities[&dup_ids[0]].mesh_id.unwrap();
+        assert_ne!(cow_sculpt_mid, orig_mesh_id, "CoW must allocate dedicated MeshId on sculpt");
+        assert_eq!(sculpt_res.mesh_id, Some(cow_sculpt_mid));
+        assert_eq!(engine.scene().entities[&chair_id].mesh_id, Some(orig_mesh_id));
+        assert_eq!(engine.scene().entities[&dup_ids[1]].mesh_id, Some(orig_mesh_id));
+        assert!(
+            snapshot_pool::tri_mesh_geometry_eq(
+                &engine.scene().meshes[&orig_mesh_id].mesh,
+                &orig_mesh_snapshot
+            ),
+            "original shared mesh must be bit-identical after sibling sculpt"
+        );
+
+        // 2) Destructive CSG Boolean on dup[1] -> CoW forks new MeshId; siblings remain untouched!
+        let cutter = engine
+            .execute(
+                Command::CreatePrimitive {
+                    name: "Cutter".into(),
+                    primitive: PrimitiveSpec::Cube { size: [0.7, 0.7, 0.7] },
+                    translation: [3.2, 0.6, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0; 3],
+                    material_id: None,
+                    parent: None,
+                    tags: vec![],
+                    metadata: serde_json::Value::Null,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap()
+            .entity_id
+            .unwrap();
+        let csg_res = engine
+            .execute(
+                Command::MeshBoolean {
+                    target_entity_id: dup_ids[1],
+                    cutter_entity_id: cutter,
+                    boolean_op: BooleanOp::Difference,
+                    delete_cutter: true,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap();
+        let cow_csg_mid = engine.scene().entities[&dup_ids[1]].mesh_id.unwrap();
+        assert_ne!(cow_csg_mid, orig_mesh_id, "CoW must allocate dedicated MeshId on CSG");
+        assert_eq!(csg_res.mesh_id, Some(cow_csg_mid));
+        assert!(snapshot_pool::tri_mesh_geometry_eq(
+            &engine.scene().meshes[&orig_mesh_id].mesh,
+            &orig_mesh_snapshot
+        ));
+
+        // 3) ReplaceMesh on dup[2] -> CoW forks new MeshId; original + dup[3..100] untouched!
+        let custom_box = PrimitiveSpec::Cube { size: [0.3, 0.3, 0.3] }.build();
+        let rep_res = engine
+            .execute(
+                Command::ReplaceMesh {
+                    entity_id: dup_ids[2],
+                    mesh: custom_box,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap();
+        let cow_rep_mid = engine.scene().entities[&dup_ids[2]].mesh_id.unwrap();
+        assert_ne!(cow_rep_mid, orig_mesh_id);
+        assert_eq!(rep_res.mesh_id, Some(cow_rep_mid));
+        assert_eq!(engine.scene().meshes[&cow_rep_mid].mesh.triangle_count(), 12);
+        assert!(snapshot_pool::tri_mesh_geometry_eq(
+            &engine.scene().meshes[&orig_mesh_id].mesh,
+            &orig_mesh_snapshot
+        ));
+        for &sib in &dup_ids[3..] {
+            assert_eq!(engine.scene().entities[&sib].mesh_id, Some(orig_mesh_id));
+        }
+
+        // Undo the 4 operations (ReplaceMesh, CSG, CreateCutter, Sculpt) -> back to 1 shared mesh!
+        for _ in 0..4 {
+            engine.undo(CommandSource::Ui).unwrap();
+        }
+        assert_eq!(engine.scene().meshes.len(), 1);
+        for &sib in &dup_ids {
+            assert_eq!(engine.scene().entities[&sib].mesh_id, Some(orig_mesh_id));
+        }
+        assert!(snapshot_pool::tri_mesh_geometry_eq(
+            &engine.scene().meshes[&orig_mesh_id].mesh,
+            &orig_mesh_snapshot
+        ));
+    }
+
+    #[test]
+    fn undo_pool_deduplicates_50k_triangle_mesh_and_texture_across_150_edits() {
+        use bary_scene::{TextureData, TextureId};
+
+        let mut scene = Scene::new_empty("Heavy50kStress");
+        // Add a real 256x256 RGBA8 texture (256 KB)
+        let tex_pixels: Vec<u8> = (0..(256 * 256 * 4))
+            .map(|i| ((i * 31 + 17) % 256) as u8)
+            .collect();
+        let tex_id = scene.add_texture(TextureData {
+            id: TextureId(0),
+            name: "HeavyAlbedo256".into(),
+            width: 256,
+            height: 256,
+            srgb: true,
+            pixels: tex_pixels.clone(),
+            generation: 1,
+        });
+        let mat_id = *scene.materials.keys().next().unwrap();
+        scene.materials.get_mut(&mat_id).unwrap().albedo_texture = Some(tex_id);
+
+        // Polar caps use 1 tri/segment and interior bands use 2 tris/segment: 250 * (101 - 1) * 2 = 50,000 tris!
+        let hero = scene.create_primitive_entity(
+            "Hero50k",
+            PrimitiveSpec::UvSphere {
+                radius: 1.5,
+                segments: 250,
+                rings: 101,
+            },
+            Transform::IDENTITY,
+            Some(mat_id),
+            vec!["hero".into()],
+        );
+        let hero_mesh_id = scene.entities[&hero].mesh_id.unwrap();
+        let tri_count = scene.meshes[&hero_mesh_id].mesh.triangle_count();
+        assert_eq!(tri_count, 50_000, "expected exact 50,000 triangles");
+        let initial_mesh = scene.meshes[&hero_mesh_id].mesh.clone();
+        let initial_fp = scene_fingerprint(&scene);
+
+        let mut engine = CommandEngine::new(scene);
+
+        // Execute 150 alternating transform & material edits (zero mesh/texture mutations!)
+        for step in 0..150u32 {
+            let cmd = if step.is_multiple_of(2) {
+                Command::TransformEntity {
+                    entity_id: hero,
+                    translation: Some([step as f32 * 0.05, 0.5, -(step as f32) * 0.02]),
+                    rotation_deg: Some([0.0, (step as f32) * 2.0, 0.0]),
+                    scale: None,
+                    relative: false,
+                }
+            } else {
+                Command::UpdateMaterial {
+                    material_id: mat_id,
+                    name: None,
+                    base_color: Some([(step as f32) / 150.0, 0.4, 0.8, 1.0]),
+                    metallic: Some((step as f32) / 150.0),
+                    roughness: Some(0.15 + 0.5 * ((step as f32) / 150.0)),
+                    emissive: None,
+                    emissive_strength: None,
+                    ior: None,
+                    transmission: None,
+                    clearcoat: None,
+                }
+            };
+            engine.execute(cmd, CommandSource::Mcp).unwrap();
+        }
+
+        let stats = engine.history_pool_stats();
+        assert_eq!(stats.undo_entries, 150);
+        assert_eq!(
+            stats.unique_meshes, 1,
+            "undo pool MUST store only 1 shared 50k mesh copy across 150 edits, got {}",
+            stats.unique_meshes
+        );
+        assert_eq!(stats.total_mesh_refs, 300);
+        assert_eq!(
+            stats.unique_textures, 1,
+            "undo pool MUST store only 1 shared 256x256 texture across 150 edits, got {}",
+            stats.unique_textures
+        );
+        assert_eq!(stats.total_texture_refs, 300);
+        assert_eq!(
+            stats.unshared_mesh_bytes_estimate,
+            stats.unique_mesh_bytes * 300
+        );
+        assert_eq!(
+            stats.unshared_texture_bytes_estimate,
+            stats.unique_texture_bytes * 300
+        );
+        println!(
+            "[METRIC] 50k-tri x 150 undo steps: unique_mesh_bytes={} vs unshared_estimate={} ({}x reduction), unique_tex_bytes={} vs unshared_tex={}",
+            stats.unique_mesh_bytes,
+            stats.unshared_mesh_bytes_estimate,
+            stats.unshared_mesh_bytes_estimate / stats.unique_mesh_bytes.max(1),
+            stats.unique_texture_bytes,
+            stats.unshared_texture_bytes_estimate,
+        );
+
+        let final_fp = scene_fingerprint(engine.scene());
+
+        // Full 150-step Undo -> exact initial state, exact mesh & texture bytes!
+        for _ in 0..150 {
+            engine.undo(CommandSource::Ui).unwrap();
+        }
+        assert_eq!(engine.undo_depth(), 0);
+        assert_eq!(engine.redo_depth(), 150);
+        assert_eq!(scene_fingerprint(engine.scene()), initial_fp);
+        assert!(snapshot_pool::tri_mesh_geometry_eq(
+            &engine.scene().meshes[&hero_mesh_id].mesh,
+            &initial_mesh
+        ));
+        assert_eq!(engine.scene().textures[&tex_id].pixels, tex_pixels);
+
+        // Full 150-step Redo -> exact final state!
+        for _ in 0..150 {
+            engine.redo(CommandSource::Ui).unwrap();
+        }
+        assert_eq!(engine.undo_depth(), 150);
+        assert_eq!(engine.redo_depth(), 0);
+        assert_eq!(scene_fingerprint(engine.scene()), final_fp);
+        assert!(snapshot_pool::tri_mesh_geometry_eq(
+            &engine.scene().meshes[&hero_mesh_id].mesh,
+            &initial_mesh
+        ));
+    }
+
+    #[test]
+    fn compact_barys_deduplicates_identical_meshes_and_preserves_backward_compat() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let mut engine = CommandEngine::new(Scene::new_empty("CompactBarysTest"));
+        // Create 40 separate entities with identical high-poly sphere meshes (40 distinct MeshIds!)
+        let mut eids = Vec::with_capacity(40);
+        for i in 0..40u32 {
+            let res = engine
+                .execute(
+                    Command::CreatePrimitive {
+                        name: format!("Sphere_{i}"),
+                        primitive: PrimitiveSpec::UvSphere {
+                            radius: 0.5,
+                            segments: 40,
+                            rings: 20,
+                        },
+                        translation: [i as f32 * 1.2, 0.5, 0.0],
+                        rotation_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                        material_id: None,
+                        parent: None,
+                        tags: vec!["instanced".into()],
+                        metadata: serde_json::Value::Null,
+                    },
+                    CommandSource::Mcp,
+                )
+                .unwrap();
+            eids.push(res.entity_id.unwrap());
+        }
+        assert_eq!(engine.scene().meshes.len(), 40);
+        let orig_tris = engine.scene().total_triangles();
+        let orig_fp = scene_fingerprint(engine.scene());
+
+        // Compare plain JSON vs legacy un-deduplicated gzip(fast) vs new compact dedup gzip(default)
+        let legacy_plain_json = serde_json::to_vec(engine.scene()).unwrap();
+        let legacy_gzip_fast = {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&legacy_plain_json).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let tmp = std::env::temp_dir().join("bary_studio_compact_dedup_test.barys");
+        engine.save_project(&tmp).unwrap();
+        let compact_bytes = std::fs::read(&tmp).unwrap();
+        assert!(compact_bytes.len() >= 2 && compact_bytes[0] == 0x1F && compact_bytes[1] == 0x8B);
+        println!(
+            "[METRIC] .barys 40x identical spheres: plain_json={} B, legacy_gz_fast={} B, compact_dedup_gz={} B ({:.1}x smaller than legacy gz, {:.1}x smaller than plain JSON)",
+            legacy_plain_json.len(),
+            legacy_gzip_fast.len(),
+            compact_bytes.len(),
+            legacy_gzip_fast.len() as f64 / compact_bytes.len() as f64,
+            legacy_plain_json.len() as f64 / compact_bytes.len() as f64,
+        );
+        assert!(
+            compact_bytes.len() * 5 < legacy_gzip_fast.len(),
+            "compact dedup .barys ({}) must be >5x smaller than legacy un-dedup gzip ({})",
+            compact_bytes.len(),
+            legacy_gzip_fast.len()
+        );
+
+        // Load compact .barys -> all 40 entities restored identically, merged to 1 canonical MeshId!
+        let mut loaded_compact = CommandEngine::new(Scene::new_empty("Blank"));
+        loaded_compact.load_project(&tmp, CommandSource::System).unwrap();
+        assert_eq!(loaded_compact.scene().entities.len(), 40);
+        assert_eq!(loaded_compact.scene().meshes.len(), 1);
+        assert_eq!(loaded_compact.scene().total_triangles(), orig_tris);
+        assert_eq!(scene_fingerprint(loaded_compact.scene()), orig_fp);
+
+        // CoW still isolates edits on entities loaded from a deduplicated .barys!
+        let shared_mid = loaded_compact.scene().entities[&eids[0]].mesh_id.unwrap();
+        loaded_compact
+            .execute(
+                Command::MeshSubdivide {
+                    entity_id: eids[0],
+                    iterations: 1,
+                },
+                CommandSource::Mcp,
+            )
+            .unwrap();
+        assert_ne!(loaded_compact.scene().entities[&eids[0]].mesh_id, Some(shared_mid));
+        assert_eq!(loaded_compact.scene().entities[&eids[1]].mesh_id, Some(shared_mid));
+
+        // Backward compatibility: load legacy gzip(fast) .barys
+        std::fs::write(&tmp, &legacy_gzip_fast).unwrap();
+        let mut loaded_legacy_gz = CommandEngine::new(Scene::new_empty("BlankGz"));
+        loaded_legacy_gz.load_project(&tmp, CommandSource::System).unwrap();
+        assert_eq!(scene_fingerprint(loaded_legacy_gz.scene()), orig_fp);
+
+        // Backward compatibility: load legacy plain-JSON .barys
+        std::fs::write(&tmp, &legacy_plain_json).unwrap();
+        let mut loaded_legacy_json = CommandEngine::new(Scene::new_empty("BlankJson"));
+        loaded_legacy_json.load_project(&tmp, CommandSource::System).unwrap();
+        assert_eq!(scene_fingerprint(loaded_legacy_json.scene()), orig_fp);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn execute_batch_json_symbolic_aliases_commit_undo_redo_dry_run_and_rollback() {
+        use serde_json::json;
+
+        let mut engine = CommandEngine::new(Scene::new_empty("AliasBatchTest"));
+        let initial_fp = scene_fingerprint(engine.scene());
+        let initial_ver = engine.scene().version;
+
+        let batch_items = vec![
+            json!({
+                "op": "create_material",
+                "name": "PolishedGold",
+                "base_color": [0.98, 0.80, 0.32, 1.0],
+                "metallic": 1.0,
+                "roughness": 0.14,
+                "as": "gold"
+            }),
+            json!({
+                "op": "create_primitive",
+                "name": "PedestalBase $99",
+                "primitive": { "kind": "cube", "size": [2.0, 1.0, 2.0] },
+                "translation": [0.0, 0.5, 0.0],
+                "material_id": "$gold",
+                "tags": ["$$literal_tag"],
+                "as": "base"
+            }),
+            json!({
+                "op": "create_primitive",
+                "name": "GoldOrb",
+                "primitive": { "kind": "uv_sphere", "radius": 0.4, "segments": 16, "rings": 8 },
+                "translation": [0.0, 1.0, 0.0],
+                "parent": "$base",
+                "material_id": "$gold.material_id",
+                "as": "orb"
+            }),
+            json!({
+                "op": "transform_entity",
+                "entity_id": "$base.entity_id",
+                "translation": [4.0, 0.5, -2.0]
+            }),
+            json!({
+                "op": "frame_targets",
+                "entity_ids": ["$base", "$orb"]
+            }),
+        ];
+
+        // 1. dry_run validates & resolves all aliases with ZERO scene mutation
+        let dry = engine
+            .execute_batch_json(&batch_items, CommandSource::Mcp, true)
+            .expect("dry_run alias batch");
+        assert!(dry.dry_run);
+        assert_eq!(dry.steps_executed, 5);
+        assert!(dry.aliases.contains_key("gold"));
+        assert!(dry.aliases.contains_key("base"));
+        assert!(dry.aliases.contains_key("orb"));
+        assert!(dry.aliases["base"]["mesh_id"].as_u64().is_some());
+        assert_eq!(scene_fingerprint(engine.scene()), initial_fp);
+        assert_eq!(engine.scene().version, initial_ver);
+        assert_eq!(engine.undo_depth(), 0);
+
+        // 2. Real atomic commit
+        let committed = engine
+            .execute_batch_json_with_label(&batch_items, "Build Gold Pedestal", CommandSource::Mcp, false)
+            .expect("commit alias batch");
+        assert!(!committed.dry_run);
+        assert_eq!(committed.steps_executed, 5);
+        assert_eq!(engine.undo_depth(), 1, "entire batch must be 1 Undo step");
+
+        let gold_id = MaterialId(committed.aliases["gold"]["material_id"].as_u64().unwrap());
+        let base_id = EntityId(committed.aliases["base"]["entity_id"].as_u64().unwrap());
+        let base_mesh_id = MeshId(committed.aliases["base"]["mesh_id"].as_u64().unwrap());
+        let orb_id = EntityId(committed.aliases["orb"]["entity_id"].as_u64().unwrap());
+
+        assert_eq!(engine.scene().entities[&base_id].name, "PedestalBase $99");
+        assert_eq!(engine.scene().entities[&base_id].tags, vec!["$literal_tag"]);
+        assert_eq!(engine.scene().entities[&base_id].material_id, Some(gold_id));
+        assert_eq!(engine.scene().entities[&base_id].mesh_id, Some(base_mesh_id));
+        assert_eq!(
+            engine.scene().entities[&base_id].transform.translation,
+            Vec3::new(4.0, 0.5, -2.0)
+        );
+        assert_eq!(engine.scene().entities[&orb_id].parent, Some(base_id));
+        assert_eq!(engine.scene().entities[&orb_id].material_id, Some(gold_id));
+        let orb_world = engine.scene().world_matrix(orb_id).transform_point3(Vec3::ZERO);
+        assert!((orb_world - Vec3::new(4.0, 1.5, -2.0)).length() < 1e-4);
+
+        // 3. Single-step Undo rolls back all 5 steps; Redo restores them identically
+        let committed_fp = scene_fingerprint(engine.scene());
+        engine.undo(CommandSource::Ui).unwrap();
+        assert_eq!(scene_fingerprint(engine.scene()), initial_fp);
+        assert_eq!(engine.scene().entities.len(), 0);
+        engine.redo(CommandSource::Ui).unwrap();
+        assert_eq!(scene_fingerprint(engine.scene()), committed_fp);
+
+        // 4. Error rollback: unresolved `$missing_alias` at step 1 rolls back step 0 completely
+        let ver_before_err = engine.scene().version;
+        let depth_before_err = engine.undo_depth();
+        let bad_batch = vec![
+            json!({
+                "op": "create_material",
+                "name": "TempMatShouldRollback",
+                "as": "temp_mat"
+            }),
+            json!({
+                "op": "create_primitive",
+                "name": "BadRefCube",
+                "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] },
+                "material_id": "$missing_alias"
+            }),
+        ];
+        let err = engine
+            .execute_batch_json(&bad_batch, CommandSource::Mcp, false)
+            .unwrap_err();
+        match err {
+            CommandError::BatchFailed { step, message } => {
+                assert_eq!(step, 1);
+                assert!(
+                    message.contains("$missing_alias"),
+                    "error message must name missing alias: {message}"
+                );
+            }
+            other => panic!("expected BatchFailed at step 1, got {other:?}"),
+        }
+        assert_eq!(scene_fingerprint(engine.scene()), committed_fp);
+        assert_eq!(engine.scene().version, ver_before_err);
+        assert_eq!(engine.undo_depth(), depth_before_err);
+
+        // 5. Error rollback: invalid typed field `$base.material_id` on entity alias
+        let bad_field_batch = vec![
+            json!({
+                "op": "create_primitive",
+                "name": "BoxA",
+                "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] },
+                "as": "box_a"
+            }),
+            json!({
+                "op": "assign_material",
+                "entity_id": "$box_a",
+                "material_id": "$box_a.material_id"
+            }),
+        ];
+        let err2 = engine
+            .execute_batch_json(&bad_field_batch, CommandSource::Mcp, false)
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            CommandError::BatchFailed { step: 1, ref message } if message.contains("material_id")
+        ));
+        assert_eq!(scene_fingerprint(engine.scene()), committed_fp);
+        assert_eq!(engine.scene().version, ver_before_err);
+    }
+
+    #[test]
+    fn execute_batch_json_all_id_types_nested_anim_tracks_and_pool_eviction() {
+        use serde_json::json;
+
+        let mut engine = CommandEngine::new(Scene::new_empty("AllAliasTypes"));
+        let items = vec![
+            json!({
+                "op": "create_light",
+                "name": "KeySun",
+                "kind": "directional",
+                "intensity": 4.0,
+                "as": "sun"
+            }),
+            json!({
+                "op": "update_light",
+                "light_id": "$sun",
+                "intensity": 6.5
+            }),
+            json!({
+                "op": "create_camera",
+                "name": "HeroCam",
+                "position": [0.0, 2.0, 5.0],
+                "target": [0.0, 0.5, 0.0],
+                "set_active": true,
+                "as": "cam"
+            }),
+            json!({
+                "op": "update_camera",
+                "camera_id": "$cam.camera_id",
+                "fov_y_deg": 38.0
+            }),
+            json!({
+                "op": "create_primitive",
+                "name": "Actor",
+                "primitive": { "kind": "cube", "size": [1.0, 1.0, 1.0] },
+                "as": "actor"
+            }),
+            json!({
+                "op": "duplicate_entity",
+                "entity_id": "$actor",
+                "new_name": "ActorClone",
+                "offset": [2.0, 0.0, 0.0],
+                "as": "actor_copy"
+            }),
+            json!({
+                "op": "anim_add_keyframe",
+                "target": { "kind": "entity_translation", "entity_id": "$actor" },
+                "time": 1.0,
+                "value": [1.0, 2.0, 3.0, 0.0]
+            }),
+            json!({
+                "op": "anim_add_keyframe",
+                "target": { "kind": "light_intensity", "light_id": "$sun.light_id" },
+                "time": 1.0,
+                "value": [9.0, 0.0, 0.0, 0.0]
+            }),
+            json!({
+                "op": "anim_add_keyframe",
+                "target": { "kind": "camera_position", "camera_id": "$cam" },
+                "time": 1.0,
+                "value": [1.0, 3.0, 6.0, 0.0]
+            }),
+        ];
+
+        let out = engine
+            .execute_batch_json(&items, CommandSource::Mcp, false)
+            .expect("all alias types batch");
+        assert_eq!(out.steps_executed, 9);
+
+        let sun_id = LightId(out.aliases["sun"]["light_id"].as_u64().unwrap());
+        let cam_id = CameraId(out.aliases["cam"]["camera_id"].as_u64().unwrap());
+        let actor_id = EntityId(out.aliases["actor"]["entity_id"].as_u64().unwrap());
+        let copy_id = EntityId(out.aliases["actor_copy"]["entity_id"].as_u64().unwrap());
+
+        assert!((engine.scene().lights[&sun_id].intensity - 6.5).abs() < 1e-4);
+        assert!((engine.scene().cameras[&cam_id].fov_y_deg - 38.0).abs() < 1e-4);
+        assert_eq!(
+            out.aliases["actor"]["mesh_id"],
+            out.aliases["actor_copy"]["mesh_id"],
+            "duplicated entity must share mesh_id"
+        );
+        assert_eq!(
+            engine.scene().entities[&actor_id].mesh_id,
+            engine.scene().entities[&copy_id].mesh_id
+        );
+        assert_eq!(engine.scene().animation.tracks.len(), 3);
+
+        // Command with `"as"` that yields no bindable ID fails cleanly & rolls back atomically
+        let fp_ok = scene_fingerprint(engine.scene());
+        let bad = vec![
+            json!({
+                "op": "rename_entity",
+                "entity_id": actor_id.0,
+                "name": "ShouldRevert"
+            }),
+            json!({
+                "op": "update_environment",
+                "exposure": 2.0,
+                "as": "bad_env"
+            }),
+        ];
+        let err = engine
+            .execute_batch_json(&bad, CommandSource::Mcp, false)
+            .unwrap_err();
+        assert!(matches!(err, CommandError::BatchFailed { step: 1, .. }));
+        assert_eq!(scene_fingerprint(engine.scene()), fp_ok);
+
+        // Evicting history drops weak pool references cleanly (zero memory leak!)
+        assert!(engine.history_pool_stats().unique_meshes >= 1);
+        engine.set_max_history_depth(0);
+        assert_eq!(engine.undo_depth(), 0);
+        assert_eq!(engine.history_pool_stats().unique_meshes, 0);
+        assert_eq!(engine.history_pool_stats().unique_mesh_bytes, 0);
     }
 }

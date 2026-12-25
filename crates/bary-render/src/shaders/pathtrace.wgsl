@@ -57,6 +57,14 @@ struct GpuTri {
     n0: vec4<f32>,              // xyz = world n0, w = v1
     n1: vec4<f32>,              // xyz = world n1, w = inst_idx (as f32)
     n2: vec4<f32>,              // xyz = world n2, w = mat_idx (as f32)
+    uv2: vec4<f32>,             // x = u2, y = v2, z = pad, w = pad
+};
+
+struct GpuPtTexture {
+    offset: u32,
+    width: u32,
+    height: u32,
+    flags: u32,                 // bit 0: sRGB -> Linear decode
 };
 
 struct GpuPtMaterial {
@@ -67,9 +75,11 @@ struct GpuPtMaterial {
     sss_radius: vec4<f32>,      // rgb = sss_radius, w = anisotropy
     sheen_abs: vec4<f32>,       // rgb = linear absorption_color, w = absorption_distance
     optics: vec4<f32>,          // rgb = linear sheen_tint, w = sheen
-    proc_meta: vec4<f32>,       // x = proc_kind (0..7), y = scale, z = detail_or_stretch, w = bump_strength
+    proc_meta: vec4<f32>,       // x = proc_kind (0..10), y = scale, z = detail_or_stretch, w = bump_strength
     proc_extra: vec4<f32>,      // rgb = linear secondary_color, w = rough_var_or_puddle_thresh
-    proc_extra2: vec4<f32>,     // x = dispersion, y = puddle_roughness_or_angle, z = pad, w = pad
+    proc_extra2: vec4<f32>,     // x = dispersion, y = puddle_roughness_or_angle, z = base_alpha, w = alpha_cutoff
+    tex_ids: vec4<u32>,         // x = albedo_tex, y = normal_tex, z = mr_tex, w = emissive_tex (0xFFFFFFFF = none)
+    alpha_meta: vec4<u32>,      // x = alpha_mode (0=Opaque, 1=Mask, 2=Blend), yzw = pad
 };
 
 // Light kinds: 0 = Directional, 1 = Point, 2 = Spot, 3 = RectArea, 4 = DiskArea
@@ -89,6 +99,8 @@ struct GpuPtLight {
 @group(0) @binding(4) var<storage, read> materials: array<GpuPtMaterial>;
 @group(0) @binding(5) var<storage, read> lights: array<GpuPtLight>;
 @group(0) @binding(6) var<storage, read> hdri_data: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> pt_textures: array<GpuPtTexture>;
+@group(0) @binding(8) var<storage, read> pt_texels: array<u32>;
 
 @group(1) @binding(0) var<storage, read_write> accum_buf: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read_write> gbuf_albedo: array<vec4<f32>>;
@@ -102,6 +114,7 @@ const INV_PI: f32 = 0.31830988618;
 const INF: f32 = 1e30;
 const MAX_BVH_ITERS: u32 = 2048u;
 const INDIRECT_FIREFLY_CLAMP: f32 = 18.0;
+const INVALID_TEX_ID: u32 = 0xFFFFFFFFu;
 
 // ============================================================================
 // IEEE-754 NaN / Inf Sanitization & Safe Vector Utilities (Fast-Math Immune)
@@ -243,6 +256,125 @@ fn mis_power_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
     let a2 = pdf_a * pdf_a;
     let b2 = pdf_b * pdf_b;
     return a2 / max(a2 + b2, 1e-8);
+}
+
+// ============================================================================
+// Bindless Storage-Buffer 2D PBR Texture Sampler & Analytical World-Space TBN
+// ============================================================================
+
+fn srgb_to_linear_f32(c_in: f32) -> f32 {
+    let x = clamp(sanitize_f32(c_in, 0.0), 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn unpack_pt_texel(packed: u32, decode_srgb: bool) -> vec4<f32> {
+    let r = f32(packed & 0xFFu) * (1.0 / 255.0);
+    let g = f32((packed >> 8u) & 0xFFu) * (1.0 / 255.0);
+    let b = f32((packed >> 16u) & 0xFFu) * (1.0 / 255.0);
+    let a = f32((packed >> 24u) & 0xFFu) * (1.0 / 255.0);
+    if (decode_srgb) {
+        return vec4<f32>(
+            srgb_to_linear_f32(r),
+            srgb_to_linear_f32(g),
+            srgb_to_linear_f32(b),
+            a,
+        );
+    }
+    return vec4<f32>(r, g, b, a);
+}
+
+/// Bilinear filtered + Repeat-wrapped 2D RGBA8 texture lookup with per-texel sRGB->Linear decode.
+fn sample_pt_texture(tex_id: u32, uv: vec2<f32>, is_srgb: bool) -> vec4<f32> {
+    let tex_count = arrayLength(&pt_textures);
+    if (tex_id == INVALID_TEX_ID || tex_id >= tex_count) {
+        return vec4<f32>(1.0);
+    }
+    let tinfo = pt_textures[tex_id];
+    let tw = tinfo.width;
+    let th = tinfo.height;
+    let texel_len = arrayLength(&pt_texels);
+    if (tw == 0u || th == 0u || texel_len == 0u) {
+        return vec4<f32>(1.0);
+    }
+
+    let u_wrap = fract(sanitize_f32(uv.x, 0.0));
+    let v_wrap = fract(sanitize_f32(uv.y, 0.0));
+    let fx = u_wrap * f32(tw) - 0.5;
+    let fy = v_wrap * f32(th) - 0.5;
+    let x0i = i32(floor(fx));
+    let y0i = i32(floor(fy));
+    let tx = fx - floor(fx);
+    let ty = fy - floor(fy);
+
+    let tw_i = i32(tw);
+    let th_i = i32(th);
+    let x0 = u32(((x0i % tw_i) + tw_i) % tw_i);
+    let y0 = u32(((y0i % th_i) + th_i) % th_i);
+    let x1 = (x0 + 1u) % tw;
+    let y1 = (y0 + 1u) % th;
+
+    let max_idx = texel_len - 1u;
+    let decode_srgb = is_srgb && ((tinfo.flags & 1u) != 0u);
+    let c00 = unpack_pt_texel(pt_texels[min(tinfo.offset + y0 * tw + x0, max_idx)], decode_srgb);
+    let c10 = unpack_pt_texel(pt_texels[min(tinfo.offset + y0 * tw + x1, max_idx)], decode_srgb);
+    let c01 = unpack_pt_texel(pt_texels[min(tinfo.offset + y1 * tw + x0, max_idx)], decode_srgb);
+    let c11 = unpack_pt_texel(pt_texels[min(tinfo.offset + y1 * tw + x1, max_idx)], decode_srgb);
+
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+/// Perturb shading normal using tangent-space normal map and analytical world-space TBN
+/// derived from triangle edge & UV differentials (falls back to ONB on degenerate UVs).
+fn apply_normal_map(
+    tri_idx: u32,
+    uv: vec2<f32>,
+    tex_id: u32,
+    base_n: vec3<f32>,
+    geom_n: vec3<f32>,
+) -> vec3<f32> {
+    if (tex_id == INVALID_TEX_ID || tri_idx >= arrayLength(&triangles)) {
+        return base_n;
+    }
+    let tri = triangles[tri_idx];
+    let e1 = tri.e1.xyz;
+    let e2 = tri.e2.xyz;
+    let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
+    let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
+    let uv2 = tri.uv2.xy;
+    let duv1 = uv1 - uv0;
+    let duv2 = uv2 - uv0;
+
+    let onb_fb = make_onb(base_n);
+    var t_vec = onb_fb[0];
+    var b_vec = onb_fb[1];
+
+    let det = duv1.x * duv2.y - duv2.x * duv1.y;
+    if (is_finite_f32(det) && abs(det) > 1e-8) {
+        let inv_det = 1.0 / det;
+        let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
+        let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
+        let t_proj = t_raw - base_n * dot(base_n, t_raw);
+        let t_len2 = dot(t_proj, t_proj);
+        if (is_finite_f32(t_len2) && t_len2 > 1e-10) {
+            t_vec = t_proj * inverseSqrt(t_len2);
+            let hand = select(1.0, -1.0, dot(cross(base_n, t_vec), b_raw) < 0.0);
+            b_vec = safe_normalize(cross(base_n, t_vec), onb_fb[1]) * hand;
+        }
+    }
+
+    let nm = sample_pt_texture(tex_id, uv, false).xyz;
+    var map_n = nm * 2.0 - vec3<f32>(1.0);
+    map_n.z = max(map_n.z, 0.05);
+    map_n = safe_normalize(map_n, vec3<f32>(0.0, 0.0, 1.0));
+    let perturbed = safe_normalize(t_vec * map_n.x + b_vec * map_n.y + base_n * map_n.z, base_n);
+
+    if (dot(perturbed, geom_n) < 0.05) {
+        return safe_normalize(mix(geom_n, perturbed, 0.25), geom_n);
+    }
+    return perturbed;
 }
 
 // ============================================================================
@@ -601,6 +733,8 @@ struct HitInfo {
     front_face: bool,
     mat_idx: u32,
     inst_idx: u32,
+    uv: vec2<f32>,
+    tri_idx: u32,
 };
 
 fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> HitInfo {
@@ -611,6 +745,8 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     out.shadow_pos = ro;
     out.mat_idx = 0u;
     out.inst_idx = 0u;
+    out.uv = vec2<f32>(0.0);
+    out.tri_idx = 0u;
 
     let node_count = pt.counts.x;
     let tri_count = pt.counts.y;
@@ -674,14 +810,30 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                     }
                     let t = f * dot(e2, q);
                     if (t > 0.00025 && t < best_t) {
+                        let mid = min(u32(max(triangles[ti].n2.w, 0.0) + 0.5), max_mat_idx);
+                        let alpha_mode = materials[mid].alpha_meta.x;
+                        if (alpha_mode == 1u) {
+                            // AlphaMode::Mask cutout: transparent pixels are invisible to primary, GI & shadow rays
+                            let t_uv0 = vec2<f32>(triangles[ti].v0.w, triangles[ti].e1.w);
+                            let t_uv1 = vec2<f32>(triangles[ti].e2.w, triangles[ti].n0.w);
+                            let t_uv2 = triangles[ti].uv2.xy;
+                            let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
+                            var eff_alpha = materials[mid].proc_extra2.z;
+                            let alb_tid = materials[mid].tex_ids.x;
+                            if (alb_tid != INVALID_TEX_ID) {
+                                eff_alpha *= sample_pt_texture(alb_tid, hit_uv, false).a;
+                            }
+                            if (eff_alpha < materials[mid].proc_extra2.w) {
+                                continue;
+                            }
+                        }
                         out.hit = true;
                         best_t = t;
                         best_u = u;
                         best_v = v;
                         best_tri = ti;
                         if (any_hit_opaque) {
-                            let mid = min(u32(max(triangles[ti].n2.w, 0.0) + 0.5), max_mat_idx);
-                            if (materials[mid].params.z < 0.15) {
+                            if (materials[mid].params.z < 0.10 && alpha_mode != 2u) {
                                 out.t = best_t;
                                 out.mat_idx = mid;
                                 return out;
@@ -740,6 +892,11 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
         out.normal = select(-sn, sn, dot(sn, out.geom_normal) >= 0.0);
         out.inst_idx = u32(max(tri.n1.w, 0.0) + 0.5);
         out.mat_idx = u32(max(tri.n2.w, 0.0) + 0.5);
+        let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
+        let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
+        let uv2 = tri.uv2.xy;
+        out.uv = uv0 * w + uv1 * best_u + uv2 * best_v;
+        out.tri_idx = best_tri;
 
         // Chiang, Li & Burley (2019) Shadow Terminator Geometry Offset:
         // smoothly projects shadow ray origin onto vertex tangent planes on convex curved meshes!
@@ -760,7 +917,9 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
 
 /// Physical transparent shadow transmittance:
 /// Fast early-exit (`vec3(0.0)`) on opaque geometry; transmits direct lighting cleanly through
-/// up to 4 dielectric glass / sapphire / crystal / window layers with Fresnel + Beer-Lambert tint!
+/// AlphaMode::Blend veils and up to 6 dielectric glass / sapphire / crystal / window layers
+/// using air-side Fresnel reciprocity (avoiding fake straight-ray TIR blackout on exit faces!)
+/// plus Beer-Lambert volume absorption!
 fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) -> vec3<f32> {
     var ro = ro_in;
     var rem_t = max_t_in;
@@ -768,33 +927,60 @@ fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) ->
     var in_medium = false;
     let max_mat_idx = max(pt.counts.z, 1u) - 1u;
 
-    for (var layer = 0u; layer < 4u; layer++) {
+    for (var layer = 0u; layer < 6u; layer++) {
         let sh = trace_ray(ro, rd, rem_t, true);
         if (!sh.hit) {
             return vis;
         }
         let mat = materials[min(sh.mat_idx, max_mat_idx)];
         let trans = mat.params.z;
-        if (trans < 0.15) {
-            return vec3<f32>(0.0);
-        }
-        let cos_i = clamp(abs(dot(rd, sh.geom_normal)), 0.0, 1.0);
-        let ior = max(mat.params.y, 1.01);
-        let eta = select(ior, 1.0 / ior, sh.front_face);
-        let fr = fresnel_dielectric_exact(cos_i, eta);
-        let surf_tint = mix(vec3<f32>(1.0), mat.base_color.rgb, 0.25);
-        vis *= trans * (1.0 - fr) * surf_tint;
+        let alpha_mode = mat.alpha_meta.x;
 
-        // Beer-Lambert volume absorption ONLY when exiting a dielectric medium we entered
-        // (never over an air gap before hitting an open/inverted glass back face!)
-        if (sh.front_face) {
-            in_medium = true;
-        } else if (in_medium) {
-            let abs_col = max(mat.sheen_abs.rgb, vec3<f32>(0.005));
-            let abs_dist = max(mat.sheen_abs.w, 0.005);
-            let sigma_a = -log(abs_col) / abs_dist;
-            vis *= exp(-sigma_a * sh.t);
-            in_medium = false;
+        if (alpha_mode == 2u) {
+            var eff_alpha = mat.proc_extra2.z;
+            if (mat.tex_ids.x != INVALID_TEX_ID) {
+                eff_alpha *= sample_pt_texture(mat.tex_ids.x, sh.uv, false).a;
+            }
+            let alpha_pass = clamp(1.0 - eff_alpha, 0.0, 1.0);
+            if (trans < 0.10) {
+                if (alpha_pass < 0.01) {
+                    return vec3<f32>(0.0);
+                }
+                vis *= alpha_pass;
+            } else {
+                // Blend transparent pass-through + dielectric glass transmission
+                let cos_i = clamp(abs(dot(rd, sh.geom_normal)), 0.0, 1.0);
+                let ior = max(mat.params.y, 1.01);
+                let fr = fresnel_dielectric_exact(cos_i, 1.0 / ior);
+                let surf_tint = mix(vec3<f32>(1.0), mat.base_color.rgb, 0.25);
+                let glass_pass = vec3<f32>(trans * (1.0 - fr)) * surf_tint;
+                vis *= mix(glass_pass, vec3<f32>(1.0), alpha_pass);
+            }
+        } else {
+            if (trans < 0.10) {
+                return vec3<f32>(0.0);
+            }
+            // Air-side Fresnel reciprocity: for a ray entering air->glass at angle theta_i,
+            // Snell's law gives internal angle theta_t where F_glass->air(theta_t) == F_air->glass(theta_i).
+            // Evaluating with eta = 1/ior on both entry and exit faces matches Cycles transparent shadows
+            // and prevents unphysical straight-ray TIR blackout on sapphire domes at >34 deg!
+            let cos_i = clamp(abs(dot(rd, sh.geom_normal)), 0.0, 1.0);
+            let ior = max(mat.params.y, 1.01);
+            let fr = fresnel_dielectric_exact(cos_i, 1.0 / ior);
+            let surf_tint = mix(vec3<f32>(1.0), mat.base_color.rgb, 0.25);
+            vis *= trans * (1.0 - fr) * surf_tint;
+
+            // Beer-Lambert volume absorption ONLY when exiting a dielectric medium we entered
+            // (never over an air gap before hitting an open/inverted glass back face!)
+            if (sh.front_face) {
+                in_medium = true;
+            } else if (in_medium) {
+                let abs_col = max(mat.sheen_abs.rgb, vec3<f32>(0.005));
+                let abs_dist = max(mat.sheen_abs.w, 0.005);
+                let sigma_a = -log(abs_col) / abs_dist;
+                vis *= exp(-sigma_a * sh.t);
+                in_medium = false;
+            }
         }
 
         if (max(vis.r, max(vis.g, vis.b)) < 0.01) {
@@ -898,6 +1084,13 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+/// Roughness-attenuated grazing Fresnel (Lagarde / Principled BSDF v2 directional energy balance):
+/// prevents matte & rough dielectric floors/walls from losing 40-50% diffuse GI at grazing angles!
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let r = clamp(roughness, 0.012, 1.0);
+    return f0 + (max(vec3<f32>(1.0 - r), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
 fn fresnel_dielectric_exact(cos_i_in: f32, eta: f32) -> f32 {
     let cos_i = clamp(cos_i_in, 0.0, 1.0);
     let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
@@ -961,8 +1154,10 @@ fn ggx_ess_approx(ndotv: f32, roughness: f32) -> f32 {
 
 fn ggx_multiscatter_comp(ndotv: f32, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
     let ess = ggx_ess_approx(ndotv, roughness);
-    let f_avg = f0 + (vec3<f32>(1.0) - f0) * (1.0 / 21.0);
-    return vec3<f32>(1.0) + f_avg * ((1.0 - ess) / ess);
+    let f0_clamped = clamp(sanitize_radiance(f0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let f_avg = f0_clamped + (vec3<f32>(1.0) - f0_clamped) * (1.0 / 21.0);
+    let comp = vec3<f32>(1.0) + f_avg * ((1.0 - ess) / max(ess, 0.25));
+    return clamp(sanitize_radiance(comp), vec3<f32>(1.0), vec3<f32>(4.0));
 }
 
 fn get_aniso_alpha(roughness: f32, anisotropy: f32) -> vec2<f32> {
@@ -1033,11 +1228,13 @@ fn eval_principled_bsdf(
         let d_cc = ggx_d_aniso(h_l, ca, ca);
         let g_cc = ggx_g2_aniso(v_l, l_l, ca, ca);
         let f_cc = fresnel_schlick(vdoth, vec3<f32>(0.04));
-        cc = clearcoat * (d_cc * g_cc * f_cc) / max(4.0 * ndotv * ndotl, 1e-4);
+        let cc_ms = ggx_multiscatter_comp(ndotv, cc_rough, vec3<f32>(0.04));
+        cc = clearcoat * ((d_cc * g_cc * f_cc) / max(4.0 * ndotv * ndotl, 1e-4)) * cc_ms;
         pdf_cc = ggx_g1_aniso(v_l, ca, ca) * d_cc / max(4.0 * ndotv, 1e-4);
     }
 
-    let spec_prob = clamp(max(luma(f0), metallic * 0.85 + 0.12), 0.12, 0.94);
+    let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness);
+    let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.12), 0.12, 0.94);
     let cc_prob = clearcoat * 0.28;
     let pdf_spec = ggx_g1_aniso(v_l, aa.x, aa.y) * d_ggx / max(4.0 * ndotv, 1e-4);
     let pdf_diff = ndotl * INV_PI;
@@ -1308,22 +1505,25 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var prev_was_specular = true;
         var spectral_channel = -1;
         var opaque_bounces = 0u;
-        var glass_bonus = 0u;
+        var glass_passes = 0u;
+        var trans_passes = 0u;
+        var has_hit_surface = false;
 
         var bounce = 0u;
-        for (bounce = 0u; bounce < max_bounces + 4u; bounce++) {
-            if (bounce >= max_bounces + glass_bonus) {
+        for (bounce = 0u; bounce < max_bounces + 12u; bounce++) {
+            if (bounce >= max_bounces + glass_passes + trans_passes) {
                 break;
             }
-            let is_primary = (bounce == 0u);
+            let is_camera_ray = (bounce == 0u);
+            let is_primary = !has_hit_surface;
             let hit = trace_ray(ro, rd, INF, false);
             let light_hit = intersect_area_lights(ro, rd, select(INF, hit.t, hit.hit), is_primary);
             let travel_t = select(select(INF, hit.t, hit.hit), light_hit.t, light_hit.hit);
 
             // QMC 4-step volumetric God Rays & neon mist on primary ray + 1-step mist in glossy reflections!
             // Routed into `radiance` (SVGF denoised!) on surface/fog hits instead of undenoised `sample_emit`!
-            if (pt.fog_params.x > 0.00005 && (is_primary || (bounce == 1u && prev_was_specular))) {
-                let vol_steps = select(1u, 4u, is_primary);
+            if (pt.fog_params.x > 0.00005 && (is_camera_ray || (bounce == 1u && prev_was_specular && has_hit_surface))) {
+                let vol_steps = select(1u, 4u, is_camera_ray);
                 let vol_off = qmc_r1(sample_idx, cp_vol);
                 let vr = eval_volumetric_fog(ro, rd, travel_t, vol_steps, vol_off, &seed);
                 if (is_primary && light_hit.hit) {
@@ -1377,9 +1577,32 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let mat = materials[min(hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
             let surf = eval_procedural_surface(mat, hit.pos, local_pos, hit.normal, is_primary);
 
-            let albedo = surf.albedo;
-            let metallic = mat.base_color.w;
-            let roughness = surf.roughness;
+            var albedo = surf.albedo;
+            var eff_alpha = mat.proc_extra2.z;
+            if (mat.tex_ids.x != INVALID_TEX_ID) {
+                let alb_s = sample_pt_texture(mat.tex_ids.x, hit.uv, true);
+                albedo *= alb_s.rgb;
+                eff_alpha *= alb_s.a;
+            }
+
+            // AlphaMode::Blend stochastic transparency passthrough (preserves primary G-buffer & bounce budget)
+            if (mat.alpha_meta.x == 2u && eff_alpha < 0.999) {
+                if (rand_f32(&seed) >= eff_alpha && trans_passes < 8u) {
+                    ro = hit.pos + rd * 0.0012;
+                    trans_passes += 1u;
+                    continue;
+                }
+            }
+            has_hit_surface = true;
+
+            var metallic = mat.base_color.w;
+            var roughness = surf.roughness;
+            if (mat.tex_ids.z != INVALID_TEX_ID) {
+                let mr_s = sample_pt_texture(mat.tex_ids.z, hit.uv, false);
+                roughness = clamp(roughness * mr_s.g, 0.012, 1.0);
+                metallic = clamp(metallic * mr_s.b, 0.0, 1.0);
+            }
+
             let ior = max(mat.params.y, 1.01);
             let transmission = mat.params.z;
             let clearcoat = surf.clearcoat;
@@ -1392,10 +1615,18 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dispersion = mat.proc_extra2.x;
 
             var shade_n = surf.normal;
+            if (mat.tex_ids.y != INVALID_TEX_ID) {
+                shade_n = apply_normal_map(hit.tri_idx, hit.uv, mat.tex_ids.y, shade_n, hit.geom_normal);
+            }
             if (dot(shade_n, hit.geom_normal) < 0.05) {
-                shade_n = normalize(mix(hit.geom_normal, shade_n, 0.25));
+                shade_n = safe_normalize(mix(hit.geom_normal, shade_n, 0.25), hit.geom_normal);
             }
             let onb = make_onb(shade_n);
+
+            var emit_rgb = mat.emissive.rgb;
+            if (mat.tex_ids.w != INVALID_TEX_ID) {
+                emit_rgb *= sample_pt_texture(mat.tex_ids.w, hit.uv, true).rgb;
+            }
 
             // Beer-Lambert Volume Absorption inside colored glass / perfume liquid
             if (!hit.front_face && transmission > 0.1) {
@@ -1408,7 +1639,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (is_primary) {
                 let is_mirror_or_glass = (transmission > 0.4 && roughness < 0.16)
                     || (metallic > 0.8 && roughness < 0.10);
-                sample_demod_alb = select(max(albedo, vec3<f32>(0.05)), vec3<f32>(1.0), is_mirror_or_glass);
+                // Raise demodulation floor on dark clearcoated surfaces (WetAsphalt / CarbonFiber / Obsidian)
+                // where achromatic specular dominates: prevents 20x SVGF irradiance variance blow-up while
+                // preserving exact (radiance / alb) * alb == radiance!
+                let spec_floor = max(0.05, clearcoat * 0.25);
+                sample_demod_alb = select(max(albedo, vec3<f32>(spec_floor)), vec3<f32>(1.0), is_mirror_or_glass);
                 if (s == 0u) {
                     first_albedo = sample_demod_alb;
                     first_rough = roughness;
@@ -1430,11 +1665,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
 
-            if (luma(mat.emissive.rgb) > 1e-4) {
+            if (luma(emit_rgb) > 1e-4) {
                 if (is_primary) {
-                    sample_emit += sanitize_radiance(throughput * mat.emissive.rgb);
+                    sample_emit += sanitize_radiance(throughput * emit_rgb);
                 } else {
-                    radiance += clamp_fireflies_spectral(throughput * mat.emissive.rgb, INDIRECT_FIREFLY_CLAMP, spectral_channel);
+                    radiance += clamp_fireflies_spectral(throughput * emit_rgb, INDIRECT_FIREFLY_CLAMP, spectral_channel);
                 }
             }
 
@@ -1576,8 +1811,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Separate glass transmission bounce credit (up to +4 free glass surface crossings,
                 // matching Blender Cycles' separate transmission_bounces budget so rays entering and
                 // exiting double-walled sapphire domes or glazing still reach studio softboxes!)
-                if (glass_bonus < 4u) {
-                    glass_bonus += 1u;
+                if (glass_passes < 4u) {
+                    glass_passes += 1u;
                 }
                 var base_eff_ior = max(ior, 1.01);
                 if (dispersion > 0.001 && spectral_channel >= 0) {
@@ -1619,7 +1854,22 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let r_lpos = (r_inst.world_to_local * vec4<f32>(r_hit.pos, 1.0)).xyz;
                         let r_mat = materials[min(r_hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
                         let r_surf = eval_procedural_surface(r_mat, r_hit.pos, r_lpos, r_hit.normal, false);
-                        refl_col = r_mat.emissive.rgb;
+                        var r_albedo = r_surf.albedo;
+                        if (r_mat.tex_ids.x != INVALID_TEX_ID) {
+                            r_albedo *= sample_pt_texture(r_mat.tex_ids.x, r_hit.uv, true).rgb;
+                        }
+                        var r_metal = r_mat.base_color.w;
+                        var r_rough = r_surf.roughness;
+                        if (r_mat.tex_ids.z != INVALID_TEX_ID) {
+                            let r_mr = sample_pt_texture(r_mat.tex_ids.z, r_hit.uv, false);
+                            r_rough = clamp(r_rough * r_mr.g, 0.012, 1.0);
+                            r_metal = clamp(r_metal * r_mr.b, 0.0, 1.0);
+                        }
+                        var r_emit = r_mat.emissive.rgb;
+                        if (r_mat.tex_ids.w != INVALID_TEX_ID) {
+                            r_emit *= sample_pt_texture(r_mat.tex_ids.w, r_hit.uv, true).rgb;
+                        }
+                        refl_col = r_emit;
                         if (n_lights > 0u) {
                             let l_idx = pick_light_by_cdf(rand_f32(&seed));
                             let p_pick = max(lights[l_idx].color_int.w / total_power, 1e-6);
@@ -1631,7 +1881,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                     if (max(r_vis.r, max(r_vis.g, r_vis.b)) > 0.005) {
                                         let r_onb = make_onb(r_surf.normal);
                                         let r_bsdf = eval_principled_bsdf(
-                                            r_onb, -r_rd, r_ls.wi, r_surf.albedo, r_mat.base_color.w, r_surf.roughness,
+                                            r_onb, -r_rd, r_ls.wi, r_albedo, r_metal, r_rough,
                                             r_surf.clearcoat, clamp(r_mat.emissive.w, 0.01, 0.8), r_mat.sss_radius.w,
                                             r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb
                                         );
@@ -1641,11 +1891,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                             }
                         }
                         // Fast ambient sky & metallic reflection fill on reflected surface
-                        let r_metal = r_mat.base_color.w;
-                        refl_col += r_surf.albedo * (1.0 - r_metal) * eval_sky(r_surf.normal, false) * 0.45;
+                        refl_col += r_albedo * (1.0 - r_metal) * eval_sky(r_surf.normal, false) * 0.45;
                         if (r_metal > 0.15) {
                             let r_mrefl = safe_normalize(reflect(r_rd, r_surf.normal), r_surf.normal);
-                            refl_col += r_surf.albedo * r_metal * eval_sky(r_mrefl, false) * 0.55;
+                            refl_col += r_albedo * r_metal * eval_sky(r_mrefl, false) * 0.55;
                         }
                     }
                     radiance += clamp_fireflies(throughput * fr * sanitize_radiance(refl_col), 28.0);
@@ -1693,9 +1942,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else {
                 opaque_bounces += 1u;
                 let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-                let f_v = fresnel_schlick(ndotv, f0);
+                let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness);
                 let cc_prob = clearcoat * 0.28;
-                let spec_prob = clamp(max(luma(f_v), metallic * 0.85 + 0.12), 0.12, 0.94);
+                let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.12), 0.12, 0.94);
                 let u_lobe = rand_f32(&seed);
                 let v_l = transpose(onb) * wo;
 
@@ -1710,7 +1959,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let l_l = transpose(onb) * wi;
                     let f_cc = fresnel_schlick(max(dot(wo, h_w), 0.0), vec3<f32>(0.04));
                     let g_ratio = ggx_g2_aniso(v_l, l_l, ca, ca) / max(ggx_g1_aniso(v_l, ca, ca), 1e-4);
-                    throughput *= min(sanitize_radiance(clearcoat * f_cc * g_ratio / max(cc_prob, 0.05)), vec3<f32>(3.0));
+                    let cc_ms = ggx_multiscatter_comp(ndotv, cc_rough, vec3<f32>(0.04));
+                    throughput *= min(sanitize_radiance(clearcoat * f_cc * g_ratio * cc_ms / max(cc_prob, 0.005)), vec3<f32>(4.0));
                     prev_was_specular = cc_rough < 0.10;
                     prev_bsdf_pdf = ggx_g1_aniso(v_l, ca, ca) * ggx_d_aniso(h_l, ca, ca) / max(4.0 * ndotv, 1e-4) * cc_prob;
                     rd = wi;
@@ -1743,7 +1993,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         rd = sample_cosine_hemisphere(shade_n, &seed);
                         ro = hit.pos + hit.geom_normal * 0.0015;
                         let diff_col = mix(albedo, mix(albedo, sss_color, 0.35), subsurface);
-                        throughput *= sanitize_radiance(diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v) / eff_p);
+                        throughput *= sanitize_radiance(diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p);
                     }
                     prev_was_specular = false;
                     prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;

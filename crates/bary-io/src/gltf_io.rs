@@ -1,10 +1,20 @@
 //! Hardened glTF 2.0 (`.glb` & `.gltf`) Importer and Exporter.
 //!
 //! Production conformance features:
-//! - Exact negative-scale determinant handling (`M = (M * F) * F`), preserving outward CCW winding & normals across nested hierarchies on both import and export.
+//! - Full 4-map PBR texture round-trip with exact colorspace fidelity:
+//!   `baseColorTexture` (sRGB), `normalTexture` (linear), `metallicRoughnessTexture` (linear),
+//!   and `emissiveTexture` (sRGB).
+//! - Full `KHR_texture_transform` (`offset`, `scale`, `rotation`, `texCoord`) support with
+//!   isolated per-material UV baking (never contaminates shared meshes).
+//! - Exact hierarchical negative-scale determinant factoring (`M = (M * F) * F`), preserving
+//!   parent-child graphs, outward CCW winding, and normals on both import and export.
+//! - Dirty real-world mesh resilience (Meshy / Tripo3D / Blender / Sketchfab): non-indexed meshes,
+//!   triangle strips & fans, missing/degenerate normals, missing UVs, vertex colors, and
+//!   degenerate/collinear sliver triangle stripping with zero panics.
 //! - Full bounds-checked `accessor.sparse` patching (both WITH and WITHOUT base `bufferView`).
-//! - Round-trip PBR material conformance: `doubleSided`, `alphaMode` (`OPAQUE`/`MASK`/`BLEND`), `alphaCutoff`,
-//!   `KHR_materials_emissive_strength`, `KHR_materials_transmission`, and `KHR_materials_ior`.
+//! - Round-trip PBR material conformance: `doubleSided`, `alphaMode` (`OPAQUE`/`MASK`/`BLEND`),
+//!   `alphaCutoff`, `KHR_materials_emissive_strength`, `KHR_materials_transmission`,
+//!   `KHR_materials_ior`, and `KHR_materials_clearcoat`.
 //! - Zero-panic defensive GLB/glTF framing, offset/overflow, and allocation-cap validation.
 
 use crate::IoError;
@@ -12,10 +22,10 @@ use base64::Engine as _;
 use bary_geo::{TriMesh, Vertex};
 use bary_math::{Mat4, Transform, Vec2, Vec3};
 use bary_scene::{
-    AlphaMode, Entity, EntityId, MaterialId, PbrMaterial, Scene, TextureData, TextureId,
+    AlphaMode, Entity, EntityId, MaterialId, MeshId, PbrMaterial, Scene, TextureData, TextureId,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 const MAX_ACCESSOR_ELEMENTS: usize = 10_000_000;
@@ -23,6 +33,66 @@ const MAX_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
+
+struct DecodedImage {
+    name: String,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+/// Parsed `KHR_texture_transform` UV transformation (`M = T(offset) * R(rotation) * S(scale)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GltfUvTransform {
+    offset: [f32; 2],
+    scale: [f32; 2],
+    rotation: f32,
+    tex_coord: u32,
+}
+
+impl Default for GltfUvTransform {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+            tex_coord: 0,
+        }
+    }
+}
+
+impl GltfUvTransform {
+    fn is_identity(&self) -> bool {
+        self.offset == [0.0, 0.0] && self.scale == [1.0, 1.0] && self.rotation == 0.0
+    }
+
+    fn bits_key(&self) -> [u32; 6] {
+        [
+            self.offset[0].to_bits(),
+            self.offset[1].to_bits(),
+            self.scale[0].to_bits(),
+            self.scale[1].to_bits(),
+            self.rotation.to_bits(),
+            self.tex_coord,
+        ]
+    }
+
+    /// Official Khronos `KHR_texture_transform` transform:
+    /// `matrix = translation(offset) * rotation(rotation) * scale(scale)`
+    /// where `rotation = [[cos r, sin r, 0], [-sin r, cos r, 0], [0, 0, 1]]`.
+    #[inline]
+    fn apply(&self, uv: [f32; 2]) -> [f32; 2] {
+        let su = uv[0] * self.scale[0];
+        let sv = uv[1] * self.scale[1];
+        let (s, c) = self.rotation.sin_cos();
+        let u = su * c + sv * s + self.offset[0];
+        let v = -su * s + sv * c + self.offset[1];
+        [
+            if u.is_finite() { u } else { 0.0 },
+            if v.is_finite() { v } else { 0.0 },
+        ]
+    }
+}
 
 /// Import a glTF 2.0 (`.glb` or `.gltf`) asset from disk into `scene`.
 pub fn import_gltf(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
@@ -51,69 +121,143 @@ pub fn import_gltf_bytes(
     // 3. Load buffer payloads safely
     let buffers = load_buffers(&gltf_doc, base_dir)?;
 
-    // 4. Load images safely (embedded bufferViews, data URIs, or external relative files)
-    let mut img_map: HashMap<usize, TextureId> = HashMap::new();
+    // 4. Decode images safely (embedded bufferViews, data URIs, or external relative files).
+    //    We lazily register textures into `scene.textures` keyed by `(img_idx, srgb)` so that
+    //    albedo/emissive maps are tagged sRGB while normal/metallic-roughness maps stay linear!
+    let mut decoded_images: HashMap<usize, DecodedImage> = HashMap::new();
     for img in gltf_doc.images() {
-        if let Ok(rgba_tex) = load_image_safe(&img, &buffers, base_dir) {
-            let tex_id = scene.add_texture(rgba_tex);
-            img_map.insert(img.index(), tex_id);
+        if let Ok(decoded) = load_image_safe(&img, &buffers, base_dir) {
+            decoded_images.insert(img.index(), decoded);
         }
     }
+    let mut tex_cache: HashMap<(usize, bool), TextureId> = HashMap::new();
+    let mut resolve_tex = |scene: &mut Scene, img_idx: usize, srgb: bool| -> Option<TextureId> {
+        if let Some(&tid) = tex_cache.get(&(img_idx, srgb)) {
+            return Some(tid);
+        }
+        let decoded = decoded_images.get(&img_idx)?;
+        let tid = scene.add_texture(TextureData {
+            id: TextureId(0),
+            name: decoded.name.clone(),
+            width: decoded.width,
+            height: decoded.height,
+            srgb,
+            pixels: decoded.pixels.clone(),
+            generation: 1,
+        });
+        tex_cache.insert((img_idx, srgb), tid);
+        Some(tid)
+    };
 
-    // 5. Import materials including alphaMode, alphaCutoff, doubleSided & KHR_* extensions
+    // 5. Import materials including all 4 PBR maps, alphaMode, alphaCutoff, doubleSided,
+    //    KHR_texture_transform, and KHR_materials_* extensions.
     let raw_materials = root_json.get("materials").and_then(|v| v.as_array());
     let mut mat_map: HashMap<usize, MaterialId> = HashMap::new();
+    let mut mat_uv_transforms: HashMap<usize, GltfUvTransform> = HashMap::new();
+
     for mat in gltf_doc.materials() {
         let pbr = mat.pbr_metallic_roughness();
         let albedo_texture = pbr
             .base_color_texture()
-            .and_then(|info| img_map.get(&info.texture().source().index()).copied());
+            .and_then(|info| resolve_tex(scene, info.texture().source().index(), true));
         let normal_texture = mat
             .normal_texture()
-            .and_then(|info| img_map.get(&info.texture().source().index()).copied());
+            .and_then(|info| resolve_tex(scene, info.texture().source().index(), false));
         let mr_texture = pbr
             .metallic_roughness_texture()
-            .and_then(|info| img_map.get(&info.texture().source().index()).copied());
+            .and_then(|info| resolve_tex(scene, info.texture().source().index(), false));
+        let emissive_texture = mat
+            .emissive_texture()
+            .and_then(|info| resolve_tex(scene, info.texture().source().index(), true));
 
         let emissive = mat.emissive_factor();
-        let mut emissive_strength = if emissive[0] > 0.0 || emissive[1] > 0.0 || emissive[2] > 0.0 {
-            1.0
-        } else {
-            0.0
-        };
+        let has_emissive_factor = emissive[0] > 0.0 || emissive[1] > 0.0 || emissive[2] > 0.0;
+        let mut emissive_strength = if has_emissive_factor { 1.0 } else { 0.0 };
         let mut ior = 1.5f32;
         let mut transmission = 0.0f32;
+        let mut clearcoat = 0.0f32;
+        let mut clearcoat_roughness = 0.1f32;
+        let mut anisotropy = 0.0f32;
+        let mut sheen = 0.0f32;
+        let mut sheen_tint = [1.0f32; 3];
 
-        // Parse KHR_materials_emissive_strength, KHR_materials_transmission, KHR_materials_ior
+        // Parse KHR_materials_* and KHR_texture_transform from raw JSON
         if let Some(mat_idx) = mat.index()
             && let Some(raw_mat) = raw_materials.and_then(|arr| arr.get(mat_idx))
-            && let Some(exts) = raw_mat.get("extensions").and_then(|v| v.as_object())
         {
-            if let Some(es) = exts
-                .get("KHR_materials_emissive_strength")
-                .and_then(|e| e.get("emissiveStrength"))
-                .and_then(|v| v.as_f64())
-                && es.is_finite()
-                && es >= 0.0
-            {
-                emissive_strength = es as f32;
+            if let Some(uv_tf) = extract_material_uv_transform(raw_mat) {
+                mat_uv_transforms.insert(mat_idx, uv_tf);
             }
-            if let Some(tf) = exts
-                .get("KHR_materials_transmission")
-                .and_then(|e| e.get("transmissionFactor"))
-                .and_then(|v| v.as_f64())
-                && tf.is_finite()
-            {
-                transmission = (tf as f32).clamp(0.0, 1.0);
-            }
-            if let Some(v_ior) = exts
-                .get("KHR_materials_ior")
-                .and_then(|e| e.get("ior"))
-                .and_then(|v| v.as_f64())
-                && v_ior.is_finite()
-                && v_ior >= 1.0
-            {
-                ior = (v_ior as f32).clamp(1.0, 4.0);
+            if let Some(exts) = raw_mat.get("extensions").and_then(|v| v.as_object()) {
+                if let Some(es) = exts
+                    .get("KHR_materials_emissive_strength")
+                    .and_then(|e| e.get("emissiveStrength"))
+                    .and_then(|v| v.as_f64())
+                    && es.is_finite()
+                    && es >= 0.0
+                {
+                    emissive_strength = es as f32;
+                }
+                if let Some(tf) = exts
+                    .get("KHR_materials_transmission")
+                    .and_then(|e| e.get("transmissionFactor"))
+                    .and_then(|v| v.as_f64())
+                    && tf.is_finite()
+                {
+                    transmission = (tf as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v_ior) = exts
+                    .get("KHR_materials_ior")
+                    .and_then(|e| e.get("ior"))
+                    .and_then(|v| v.as_f64())
+                    && v_ior.is_finite()
+                    && v_ior >= 1.0
+                {
+                    ior = (v_ior as f32).clamp(1.0, 4.0);
+                }
+                if let Some(cc_ext) = exts.get("KHR_materials_clearcoat").and_then(|v| v.as_object())
+                {
+                    if let Some(cf) = cc_ext.get("clearcoatFactor").and_then(|v| v.as_f64())
+                        && cf.is_finite()
+                    {
+                        clearcoat = (cf as f32).clamp(0.0, 1.0);
+                    }
+                    clearcoat_roughness = cc_ext
+                        .get("clearcoatRoughnessFactor")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
+                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                }
+                if let Some(aniso) = exts
+                    .get("KHR_materials_anisotropy")
+                    .and_then(|e| e.get("anisotropyStrength"))
+                    .and_then(|v| v.as_f64())
+                    && aniso.is_finite()
+                {
+                    anisotropy = (aniso as f32).clamp(0.0, 1.0);
+                }
+                if let Some(sheen_arr) = exts
+                    .get("KHR_materials_sheen")
+                    .and_then(|e| e.get("sheenColorFactor"))
+                    .and_then(|v| v.as_array())
+                    && sheen_arr.len() >= 3
+                {
+                    let r = sheen_arr[0].as_f64().unwrap_or(0.0) as f32;
+                    let g = sheen_arr[1].as_f64().unwrap_or(0.0) as f32;
+                    let b = sheen_arr[2].as_f64().unwrap_or(0.0) as f32;
+                    if r.is_finite() && g.is_finite() && b.is_finite() {
+                        let max_c = r.max(g).max(b).clamp(0.0, 1.0);
+                        if max_c > 1e-5 {
+                            sheen = max_c;
+                            sheen_tint = [
+                                (r / max_c).clamp(0.0, 1.0),
+                                (g / max_c).clamp(0.0, 1.0),
+                                (b / max_c).clamp(0.0, 1.0),
+                            ];
+                        }
+                    }
+                }
             }
         }
 
@@ -144,11 +288,7 @@ pub fn import_gltf_bytes(
                 sanitize_c(base_c[3], 1.0),
             ],
             metallic: sanitize_c(pbr.metallic_factor(), 0.0),
-            roughness: if pbr.roughness_factor().is_finite() {
-                pbr.roughness_factor().clamp(0.02, 1.0)
-            } else {
-                0.5
-            },
+            roughness: sanitize_c(pbr.roughness_factor(), 0.5),
             emissive: [
                 sanitize_c(emissive[0], 0.0),
                 sanitize_c(emissive[1], 0.0),
@@ -157,16 +297,19 @@ pub fn import_gltf_bytes(
             emissive_strength,
             ior,
             transmission,
-            clearcoat: 0.0,
-            clearcoat_roughness: 0.1,
+            clearcoat,
+            clearcoat_roughness,
             alpha_mode,
             alpha_cutoff,
             double_sided: mat.double_sided(),
             albedo_texture,
             normal_texture,
             metallic_roughness_texture: mr_texture,
-            emissive_texture: None,
+            emissive_texture,
             shader_graph: None,
+            anisotropy,
+            sheen,
+            sheen_tint,
             ..PbrMaterial::default_clay(MaterialId(0), "")
         };
         let mid = scene.add_material(pbr_mat);
@@ -178,6 +321,9 @@ pub fn import_gltf_bytes(
     let default_mat = scene.materials.keys().next().copied();
     let mut created = Vec::new();
     let mut visited_nodes: BTreeSet<usize> = BTreeSet::new();
+    // Mesh cache keyed by `(gltf_mesh_idx, prim_idx, uv_transform_bits, neg_bake)` so identical
+    // instanced primitives share a MeshId while distinct UV transforms or reflections stay isolated!
+    let mut imported_mesh_cache: HashMap<(usize, usize, [u32; 6], bool), MeshId> = HashMap::new();
 
     for gltf_scene in gltf_doc.scenes() {
         for node in gltf_scene.nodes() {
@@ -188,7 +334,9 @@ pub fn import_gltf_bytes(
                 Mat4::IDENTITY,
                 &buffers,
                 &mat_map,
+                &mat_uv_transforms,
                 default_mat,
+                &mut imported_mesh_cache,
                 &mut visited_nodes,
                 &mut created,
             )?;
@@ -197,6 +345,73 @@ pub fn import_gltf_bytes(
 
     scene.bump_version();
     Ok(created)
+}
+
+fn parse_uv_transform_from_tex_info(tex_info: &Value) -> Option<GltfUvTransform> {
+    let base_tc = tex_info
+        .get("texCoord")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let ext = tex_info
+        .get("extensions")
+        .and_then(|e| e.get("KHR_texture_transform"))
+        .and_then(|v| v.as_object());
+
+    if let Some(khr) = ext {
+        let mut tf = GltfUvTransform {
+            tex_coord: base_tc,
+            ..Default::default()
+        };
+        if let Some(arr) = khr.get("offset").and_then(|v| v.as_array())
+            && arr.len() >= 2
+            && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
+            && x.is_finite()
+            && y.is_finite()
+        {
+            tf.offset = [x as f32, y as f32];
+        }
+        if let Some(arr) = khr.get("scale").and_then(|v| v.as_array())
+            && arr.len() >= 2
+            && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
+            && x.is_finite()
+            && y.is_finite()
+        {
+            tf.scale = [x as f32, y as f32];
+        }
+        if let Some(rot) = khr.get("rotation").and_then(|v| v.as_f64())
+            && rot.is_finite()
+        {
+            tf.rotation = rot as f32;
+        }
+        if let Some(tc) = khr.get("texCoord").and_then(|v| v.as_u64()) {
+            tf.tex_coord = tc as u32;
+        }
+        return Some(tf);
+    }
+
+    if base_tc != 0 {
+        return Some(GltfUvTransform {
+            tex_coord: base_tc,
+            ..Default::default()
+        });
+    }
+    None
+}
+
+fn extract_material_uv_transform(raw_mat: &Value) -> Option<GltfUvTransform> {
+    let pbr = raw_mat.get("pbrMetallicRoughness");
+    let candidates = [
+        pbr.and_then(|p| p.get("baseColorTexture")),
+        raw_mat.get("normalTexture"),
+        pbr.and_then(|p| p.get("metallicRoughnessTexture")),
+        raw_mat.get("emissiveTexture"),
+    ];
+    for info in candidates.into_iter().flatten() {
+        if let Some(tf) = parse_uv_transform_from_tex_info(info) {
+            return Some(tf);
+        }
+    }
+    None
 }
 
 fn prevalidate_and_extract_json(bytes: &[u8]) -> Result<Value, IoError> {
@@ -349,7 +564,7 @@ fn load_image_safe(
     img: &gltf::Image,
     buffers: &[Vec<u8>],
     base_dir: Option<&Path>,
-) -> Result<TextureData, IoError> {
+) -> Result<DecodedImage, IoError> {
     let raw_bytes: Vec<u8> = match img.source() {
         gltf::image::Source::View { view, .. } => {
             let buf = buffers
@@ -388,17 +603,14 @@ fn load_image_safe(
     if w == 0 || h == 0 || w > 16384 || h > 16384 {
         return Err(IoError::Gltf("invalid image dimensions".into()));
     }
-    Ok(TextureData {
-        id: TextureId(0),
+    Ok(DecodedImage {
         name: img
             .name()
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("GltfTexture_{}", img.index())),
         width: w,
         height: h,
-        srgb: true,
         pixels: rgba.into_raw(),
-        generation: 1,
     })
 }
 
@@ -698,6 +910,82 @@ fn read_accessor_indices_u32(
     Ok(out)
 }
 
+/// Expand triangle list / strip / fan indices into a flat triangle-list index stream.
+fn expand_primitive_triangles(mode: gltf::mesh::Mode, raw_indices: &[u32]) -> Option<Vec<u32>> {
+    match mode {
+        gltf::mesh::Mode::Triangles => Some(raw_indices.to_vec()),
+        gltf::mesh::Mode::TriangleStrip => {
+            if raw_indices.len() < 3 {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::with_capacity((raw_indices.len() - 2) * 3);
+            for i in 0..(raw_indices.len() - 2) {
+                let (a, b, c) = (raw_indices[i], raw_indices[i + 1], raw_indices[i + 2]);
+                if i.is_multiple_of(2) {
+                    out.extend_from_slice(&[a, b, c]);
+                } else {
+                    out.extend_from_slice(&[b, a, c]);
+                }
+            }
+            Some(out)
+        }
+        gltf::mesh::Mode::TriangleFan => {
+            if raw_indices.len() < 3 {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::with_capacity((raw_indices.len() - 2) * 3);
+            let root = raw_indices[0];
+            for i in 1..(raw_indices.len() - 1) {
+                out.extend_from_slice(&[root, raw_indices[i], raw_indices[i + 1]]);
+            }
+            Some(out)
+        }
+        // Points / Lines / LineLoop / LineStrip are non-surface primitives: skip cleanly
+        _ => None,
+    }
+}
+
+/// Filter out-of-bounds indices, duplicate vertex indices, non-finite coordinates,
+/// and collinear zero-area degenerate triangles cleanly in f64 precision.
+fn filter_valid_triangles(positions: &[[f32; 3]], tri_indices: &[u32]) -> Vec<u32> {
+    let v_count = positions.len() as u32;
+    let mut safe = Vec::with_capacity(tri_indices.len());
+    for t in tri_indices.chunks_exact(3) {
+        let (a, b, c) = (t[0], t[1], t[2]);
+        if a >= v_count || b >= v_count || c >= v_count || a == b || b == c || c == a {
+            continue;
+        }
+        let p0 = positions[a as usize];
+        let p1 = positions[b as usize];
+        let p2 = positions[c as usize];
+        if !p0.iter().all(|v| v.is_finite())
+            || !p1.iter().all(|v| v.is_finite())
+            || !p2.iter().all(|v| v.is_finite())
+        {
+            continue;
+        }
+        let e1 = [
+            p1[0] as f64 - p0[0] as f64,
+            p1[1] as f64 - p0[1] as f64,
+            p1[2] as f64 - p0[2] as f64,
+        ];
+        let e2 = [
+            p2[0] as f64 - p0[0] as f64,
+            p2[1] as f64 - p0[1] as f64,
+            p2[2] as f64 - p0[2] as f64,
+        ];
+        let cx = e1[1] * e2[2] - e1[2] * e2[1];
+        let cy = e1[2] * e2[0] - e1[0] * e2[2];
+        let cz = e1[0] * e2[1] - e1[1] * e2[0];
+        let cross_sq = cx * cx + cy * cy + cz * cz;
+        if !cross_sq.is_finite() || cross_sq <= 1e-24 {
+            continue;
+        }
+        safe.extend_from_slice(&[a, b, c]);
+    }
+    safe
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_node(
     scene: &mut Scene,
@@ -706,7 +994,9 @@ fn import_node(
     parent_reflection: Mat4,
     buffers: &[Vec<u8>],
     mat_map: &HashMap<usize, MaterialId>,
+    mat_uv_transforms: &HashMap<usize, GltfUvTransform>,
     default_mat: Option<MaterialId>,
+    imported_mesh_cache: &mut HashMap<(usize, usize, [u32; 6], bool), MeshId>,
     visited_nodes: &mut BTreeSet<usize>,
     created: &mut Vec<EntityId>,
 ) -> Result<(), IoError> {
@@ -752,72 +1042,146 @@ fn import_node(
     let mut this_entity_id: Option<EntityId> = None;
 
     if let Some(mesh) = node.mesh() {
+        let gltf_mesh_idx = mesh.index();
         let primitives: Vec<_> = mesh.primitives().collect();
         for (pidx, prim) in primitives.iter().enumerate() {
             let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
                 continue;
             };
-            let positions = read_accessor_vecn::<3>(
-                &pos_acc,
-                buffers,
-                gltf::accessor::Dimensions::Vec3,
-            )?;
-            if positions.is_empty() {
-                continue;
-            }
-            let (normals, had_normals) = if let Some(n_acc) = prim.get(&gltf::Semantic::Normals) {
-                let n = read_accessor_vecn::<3>(&n_acc, buffers, gltf::accessor::Dimensions::Vec3)?;
-                (n, true)
-            } else {
-                (vec![[0.0, 1.0, 0.0]; positions.len()], false)
-            };
-            let uvs = if let Some(uv_acc) = prim.get(&gltf::Semantic::TexCoords(0)) {
-                read_accessor_vecn::<2>(&uv_acc, buffers, gltf::accessor::Dimensions::Vec2)?
-            } else {
-                vec![[0.0, 0.0]; positions.len()]
-            };
-            let indices: Vec<u32> = if let Some(idx_acc) = prim.indices() {
-                read_accessor_indices_u32(&idx_acc, buffers)?
-            } else {
-                (0..positions.len() as u32).collect()
-            };
-
-            // Validate index bounds cleanly before constructing mesh
-            let v_count = positions.len() as u32;
-            let safe_indices: Vec<u32> = indices
-                .chunks_exact(3)
-                .filter(|t| t[0] < v_count && t[1] < v_count && t[2] < v_count)
-                .flatten()
-                .copied()
-                .collect();
-
-            let vertices: Vec<Vertex> = (0..positions.len())
-                .map(|i| {
-                    Vertex::new(
-                        Vec3::from_array(positions[i]),
-                        Vec3::from_array(normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])),
-                        Vec2::from_array(uvs.get(i).copied().unwrap_or([0.0, 0.0])),
-                    )
-                })
-                .collect();
-
-            let mut tri_mesh = TriMesh::from_parts(vertices, safe_indices);
-            if !had_normals {
-                tri_mesh.recompute_normals();
-            }
-            if let Some(bake) = mesh_bake_mat {
-                tri_mesh.transform_in_place(bake);
-            }
+            let prim_mat_idx = prim.material().index();
+            let uv_tf = prim_mat_idx
+                .and_then(|idx| mat_uv_transforms.get(&idx).copied())
+                .unwrap_or_default();
+            let neg_bake = mesh_bake_mat.is_some();
+            let cache_key = (gltf_mesh_idx, pidx, uv_tf.bits_key(), neg_bake);
 
             let name = if primitives.len() == 1 {
                 node_name.clone()
             } else {
                 format!("{node_name}_prim{pidx}")
             };
-            let mesh_id = scene.add_mesh(format!("{name}_Mesh"), tri_mesh);
-            let mat_id = prim
-                .material()
-                .index()
+
+            let mesh_id = if let Some(&cached_mid) = imported_mesh_cache.get(&cache_key) {
+                cached_mid
+            } else {
+                let positions = read_accessor_vecn::<3>(
+                    &pos_acc,
+                    buffers,
+                    gltf::accessor::Dimensions::Vec3,
+                )?;
+                if positions.is_empty() {
+                    continue;
+                }
+
+                let raw_indices: Vec<u32> = if let Some(idx_acc) = prim.indices() {
+                    read_accessor_indices_u32(&idx_acc, buffers)?
+                } else {
+                    (0..positions.len() as u32).collect()
+                };
+                let Some(expanded_tris) = expand_primitive_triangles(prim.mode(), &raw_indices)
+                else {
+                    continue;
+                };
+                let safe_indices = filter_valid_triangles(&positions, &expanded_tris);
+                if safe_indices.is_empty() {
+                    continue;
+                }
+
+                let (normals, had_valid_normals) =
+                    if let Some(n_acc) = prim.get(&gltf::Semantic::Normals) {
+                        let n = read_accessor_vecn::<3>(
+                            &n_acc,
+                            buffers,
+                            gltf::accessor::Dimensions::Vec3,
+                        )?;
+                        let any_valid = n.iter().any(|v| {
+                            let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                            l2.is_finite() && l2 > 1e-12
+                        });
+                        (n, any_valid)
+                    } else {
+                        (vec![[0.0, 1.0, 0.0]; positions.len()], false)
+                    };
+
+                // Respect KHR_texture_transform `texCoord` (falling back to TEXCOORD_0)
+                let uv_acc_opt = prim
+                    .get(&gltf::Semantic::TexCoords(uv_tf.tex_coord))
+                    .or_else(|| {
+                        if uv_tf.tex_coord != 0 {
+                            prim.get(&gltf::Semantic::TexCoords(0))
+                        } else {
+                            None
+                        }
+                    });
+                let mut uvs = if let Some(uv_acc) = uv_acc_opt {
+                    read_accessor_vecn::<2>(&uv_acc, buffers, gltf::accessor::Dimensions::Vec2)?
+                } else {
+                    vec![[0.0, 0.0]; positions.len()]
+                };
+                if !uv_tf.is_identity() {
+                    for uv in &mut uvs {
+                        *uv = uv_tf.apply(*uv);
+                    }
+                }
+
+                // Optional vertex colors (`COLOR_0`: Vec4 or Vec3)
+                let colors: Option<Vec<[f32; 4]>> =
+                    if let Some(col_acc) = prim.get(&gltf::Semantic::Colors(0)) {
+                        match col_acc.dimensions() {
+                            gltf::accessor::Dimensions::Vec4 => read_accessor_vecn::<4>(
+                                &col_acc,
+                                buffers,
+                                gltf::accessor::Dimensions::Vec4,
+                            )
+                            .ok(),
+                            gltf::accessor::Dimensions::Vec3 => read_accessor_vecn::<3>(
+                                &col_acc,
+                                buffers,
+                                gltf::accessor::Dimensions::Vec3,
+                            )
+                            .ok()
+                            .map(|v| v.into_iter().map(|c| [c[0], c[1], c[2], 1.0]).collect()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                let vertices: Vec<Vertex> = (0..positions.len())
+                    .map(|i| {
+                        let mut v = Vertex::new(
+                            Vec3::from_array(positions[i]),
+                            Vec3::from_array(normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])),
+                            Vec2::from_array(uvs.get(i).copied().unwrap_or([0.0, 0.0])),
+                        );
+                        if let Some(ref cols) = colors
+                            && let Some(&c) = cols.get(i)
+                        {
+                            v.color = [
+                                c[0].clamp(0.0, 1.0),
+                                c[1].clamp(0.0, 1.0),
+                                c[2].clamp(0.0, 1.0),
+                                c[3].clamp(0.0, 1.0),
+                            ];
+                        }
+                        v
+                    })
+                    .collect();
+
+                let mut tri_mesh = TriMesh::from_parts(vertices, safe_indices);
+                if !had_valid_normals {
+                    tri_mesh.recompute_normals();
+                }
+                if let Some(bake) = mesh_bake_mat {
+                    tri_mesh.transform_in_place(bake);
+                }
+
+                let mid = scene.add_mesh(format!("{name}_Mesh"), tri_mesh);
+                imported_mesh_cache.insert(cache_key, mid);
+                mid
+            };
+
+            let mat_id = prim_mat_idx
                 .and_then(|idx| mat_map.get(&idx).copied())
                 .or(default_mat);
 
@@ -882,7 +1246,9 @@ fn import_node(
             child_reflection,
             buffers,
             mat_map,
+            mat_uv_transforms,
             default_mat,
+            imported_mesh_cache,
             visited_nodes,
             created,
         )?;
@@ -892,9 +1258,10 @@ fn import_node(
     Ok(())
 }
 
-/// Export all visible entities, PBR materials (including `alphaMode`, `alphaCutoff`, `doubleSided`,
-/// `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`),
-/// and embedded textures in `scene` to a self-contained binary glTF 2.0 (`.glb`) byte buffer.
+/// Export all visible entities (preserving parent-child hierarchies & negative-scale safety),
+/// PBR materials (including all 4 core textures, `alphaMode`, `alphaCutoff`, `doubleSided`,
+/// `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`,
+/// and `KHR_materials_clearcoat`), and embedded PNG textures to a self-contained `.glb` buffer.
 pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views = Vec::new();
@@ -903,7 +1270,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     let mut gltf_textures = Vec::new();
     let mut gltf_materials = Vec::new();
     let mut gltf_meshes = Vec::new();
-    let mut gltf_nodes = Vec::new();
+    let mut gltf_nodes: Vec<Value> = Vec::new();
     let mut extensions_used: BTreeSet<&'static str> = BTreeSet::new();
 
     let align4 = |buf: &mut Vec<u8>| {
@@ -912,9 +1279,22 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         }
     };
 
-    // 1. Pack textures as embedded PNG buffer views
+    // 1. Pack textures as embedded PNG buffer views (deduplicating identical name+dimensions+pixels)
     let mut tex_idx_map: HashMap<TextureId, usize> = HashMap::new();
+    let mut packed_tex_dedup: Vec<(String, u32, u32, TextureId, usize)> = Vec::new();
     for (&tid, tex) in &scene.textures {
+        if let Some(&(_, _, _, _, existing_t_idx)) = packed_tex_dedup.iter().find(|(n, w, h, orig_tid, _)| {
+            *n == tex.name
+                && *w == tex.width
+                && *h == tex.height
+                && scene
+                    .textures
+                    .get(orig_tid)
+                    .is_some_and(|orig| orig.pixels == tex.pixels)
+        }) {
+            tex_idx_map.insert(tid, existing_t_idx);
+            continue;
+        }
         let mut png_bytes = Vec::new();
         if let Some(img_buf) =
             image::RgbaImage::from_raw(tex.width, tex.height, tex.pixels.clone())
@@ -942,11 +1322,12 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                 let t_idx = gltf_textures.len();
                 gltf_textures.push(json!({ "source": img_idx }));
                 tex_idx_map.insert(tid, t_idx);
+                packed_tex_dedup.push((tex.name.clone(), tex.width, tex.height, tid, t_idx));
             }
         }
     }
 
-    // 2. Pack PBR materials + KHR_* extensions
+    // 2. Pack PBR materials + all 4 core texture slots + KHR_* extensions
     let mut mat_idx_map: HashMap<MaterialId, usize> = HashMap::new();
     for (&mid, mat) in &scene.materials {
         let mut pbr = json!({
@@ -959,15 +1340,24 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         {
             pbr["baseColorTexture"] = json!({ "index": t_idx });
         }
+        if let Some(tid) = mat.metallic_roughness_texture
+            && let Some(&t_idx) = tex_idx_map.get(&tid)
+        {
+            pbr["metallicRoughnessTexture"] = json!({ "index": t_idx });
+        }
 
+        let has_emissive_color =
+            mat.emissive[0] > 0.0 || mat.emissive[1] > 0.0 || mat.emissive[2] > 0.0;
         let has_emissive = mat.emissive_strength > 0.0
-            && (mat.emissive[0] > 0.0 || mat.emissive[1] > 0.0 || mat.emissive[2] > 0.0);
-        let emissive_factor = if has_emissive {
+            && (has_emissive_color || mat.emissive_texture.is_some());
+        let emissive_factor = if has_emissive_color && mat.emissive_strength > 0.0 {
             [
                 mat.emissive[0].clamp(0.0, 1.0),
                 mat.emissive[1].clamp(0.0, 1.0),
                 mat.emissive[2].clamp(0.0, 1.0),
             ]
+        } else if mat.emissive_texture.is_some() && mat.emissive_strength > 0.0 {
+            [1.0, 1.0, 1.0]
         } else {
             [0.0, 0.0, 0.0]
         };
@@ -993,6 +1383,11 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         {
             mat_obj["normalTexture"] = json!({ "index": t_idx });
         }
+        if let Some(tid) = mat.emissive_texture
+            && let Some(&t_idx) = tex_idx_map.get(&tid)
+        {
+            mat_obj["emissiveTexture"] = json!({ "index": t_idx });
+        }
 
         let mut ext_map = serde_json::Map::new();
         if has_emissive && (mat.emissive_strength - 1.0).abs() > 1e-4 {
@@ -1016,6 +1411,16 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                 json!({ "ior": mat.ior.clamp(1.0, 4.0) }),
             );
         }
+        if mat.clearcoat > 1e-5 {
+            extensions_used.insert("KHR_materials_clearcoat");
+            ext_map.insert(
+                "KHR_materials_clearcoat".into(),
+                json!({
+                    "clearcoatFactor": mat.clearcoat.clamp(0.0, 1.0),
+                    "clearcoatRoughnessFactor": mat.clearcoat_roughness.clamp(0.0, 1.0),
+                }),
+            );
+        }
         if !ext_map.is_empty() {
             mat_obj["extensions"] = Value::Object(ext_map);
         }
@@ -1025,190 +1430,49 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         mat_idx_map.insert(mid, idx);
     }
 
-    // 3. Pack visible entities + meshes with:
-    //    - glTF mesh instancing across shared (MeshId, MaterialId, neg_det)
-    //    - exact quantized (pos, normal, uv) vertex deduplication
-    //    - compact u16 index buffers (50% smaller!) whenever vertex count <= 65535
-    let flip_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
-    let mut mesh_cache: HashMap<(bary_scene::MeshId, Option<MaterialId>, bool), usize> =
-        HashMap::new();
-    let mut root_nodes = Vec::new();
+    // 3. Build parent-child export tree (preserving group parents with visible mesh descendants)
+    let mut children_map: BTreeMap<EntityId, Vec<EntityId>> = BTreeMap::new();
+    let mut root_entities: Vec<EntityId> = Vec::new();
     for (&eid, ent) in &scene.entities {
-        if !scene.is_effectively_visible(eid) {
-            continue;
-        }
-        let Some(mid) = ent.mesh_id else { continue };
-        let Some(asset) = scene.meshes.get(&mid) else {
-            continue;
-        };
-        if asset.mesh.vertices.is_empty() || asset.mesh.indices.is_empty() {
-            continue;
-        }
-
-        let world_mat = scene.world_matrix(eid);
-        let det = world_mat.determinant();
-        let neg_det = det.is_finite() && det < 0.0;
-        let world_tf = if neg_det {
-            Transform::from_mat4(world_mat * flip_x).sanitized()
+        if let Some(pid) = ent.parent
+            && scene.entities.contains_key(&pid)
+        {
+            children_map.entry(pid).or_default().push(eid);
         } else {
-            Transform::from_mat4(world_mat).sanitized()
-        };
+            root_entities.push(eid);
+        }
+    }
 
-        let cache_key = (mid, ent.material_id, neg_det);
-        let mesh_idx = if let Some(&cached_idx) = mesh_cache.get(&cache_key) {
-            cached_idx
-        } else {
-            let export_mesh_cow = if neg_det {
-                std::borrow::Cow::Owned(asset.mesh.transformed(flip_x))
-            } else {
-                std::borrow::Cow::Borrowed(&asset.mesh)
-            };
-            let (dedup_verts, dedup_indices) = deduplicate_gltf_mesh(&export_mesh_cow);
+    let mut exportable_memo: HashMap<EntityId, bool> = HashMap::new();
+    let mut export_ctx = GlbExportContext {
+        scene,
+        bin: &mut bin,
+        buffer_views: &mut buffer_views,
+        accessors: &mut accessors,
+        gltf_meshes: &mut gltf_meshes,
+        gltf_nodes: &mut gltf_nodes,
+        mat_idx_map: &mat_idx_map,
+        mesh_cache: HashMap::new(),
+        children_map: &children_map,
+    };
 
-            // Positions
-            let mut pos_min = [f32::INFINITY; 3];
-            let mut pos_max = [f32::NEG_INFINITY; 3];
-            align4(&mut bin);
-            let pos_off = bin.len();
-            for v in &dedup_verts {
-                let p = [
-                    if v.position[0].is_finite() { v.position[0] } else { 0.0 },
-                    if v.position[1].is_finite() { v.position[1] } else { 0.0 },
-                    if v.position[2].is_finite() { v.position[2] } else { 0.0 },
-                ];
-                for k in 0..3 {
-                    pos_min[k] = pos_min[k].min(p[k]);
-                    pos_max[k] = pos_max[k].max(p[k]);
-                }
-                bin.extend_from_slice(bytemuck::bytes_of(&p));
-            }
-            let pos_bv = buffer_views.len();
-            buffer_views.push(json!({
-                "buffer": 0,
-                "byteOffset": pos_off,
-                "byteLength": dedup_verts.len() * 12,
-                "target": 34962
-            }));
-            let pos_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": pos_bv,
-                "componentType": 5126,
-                "count": dedup_verts.len(),
-                "type": "VEC3",
-                "min": pos_min,
-                "max": pos_max,
-            }));
-
-            // Normals
-            align4(&mut bin);
-            let norm_off = bin.len();
-            for v in &dedup_verts {
-                let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
-                bin.extend_from_slice(bytemuck::bytes_of(&n));
-            }
-            let norm_bv = buffer_views.len();
-            buffer_views.push(json!({
-                "buffer": 0,
-                "byteOffset": norm_off,
-                "byteLength": dedup_verts.len() * 12,
-                "target": 34962
-            }));
-            let norm_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": norm_bv,
-                "componentType": 5126,
-                "count": dedup_verts.len(),
-                "type": "VEC3",
-            }));
-
-            // UVs
-            align4(&mut bin);
-            let uv_off = bin.len();
-            for v in &dedup_verts {
-                let uv = [
-                    if v.uv[0].is_finite() { v.uv[0] } else { 0.0 },
-                    if v.uv[1].is_finite() { v.uv[1] } else { 0.0 },
-                ];
-                bin.extend_from_slice(bytemuck::bytes_of(&uv));
-            }
-            let uv_bv = buffer_views.len();
-            buffer_views.push(json!({
-                "buffer": 0,
-                "byteOffset": uv_off,
-                "byteLength": dedup_verts.len() * 8,
-                "target": 34962
-            }));
-            let uv_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": uv_bv,
-                "componentType": 5126,
-                "count": dedup_verts.len(),
-                "type": "VEC2",
-            }));
-
-            // Indices: compact u16 (componentType 5123) whenever <= 65535 vertices, else u32 (5125)
-            align4(&mut bin);
-            let idx_off = bin.len();
-            let (idx_comp_type, idx_byte_len) = if dedup_verts.len() <= u16::MAX as usize {
-                for &ix in &dedup_indices {
-                    bin.extend_from_slice(&(ix as u16).to_le_bytes());
-                }
-                (5123u32, dedup_indices.len() * 2)
-            } else {
-                bin.extend_from_slice(bytemuck::cast_slice(&dedup_indices));
-                (5125u32, dedup_indices.len() * 4)
-            };
-            let idx_bv = buffer_views.len();
-            buffer_views.push(json!({
-                "buffer": 0,
-                "byteOffset": idx_off,
-                "byteLength": idx_byte_len,
-                "target": 34963
-            }));
-            let idx_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": idx_bv,
-                "componentType": idx_comp_type,
-                "count": dedup_indices.len(),
-                "type": "SCALAR",
-            }));
-
-            let mut prim = json!({
-                "attributes": {
-                    "POSITION": pos_acc,
-                    "NORMAL": norm_acc,
-                    "TEXCOORD_0": uv_acc,
-                },
-                "indices": idx_acc,
-            });
-            if let Some(mat_id) = ent.material_id
-                && let Some(&m_idx) = mat_idx_map.get(&mat_id)
-            {
-                prim["material"] = json!(m_idx);
-            }
-            let m_idx = gltf_meshes.len();
-            gltf_meshes.push(json!({
-                "name": asset.name,
-                "primitives": [prim],
-            }));
-            mesh_cache.insert(cache_key, m_idx);
-            m_idx
-        };
-
-        let node_idx = gltf_nodes.len();
-        gltf_nodes.push(json!({
-            "name": ent.name,
-            "mesh": mesh_idx,
-            "translation": world_tf.translation.to_array(),
-            "rotation": [
-                world_tf.rotation.x,
-                world_tf.rotation.y,
-                world_tf.rotation.z,
-                world_tf.rotation.w,
-            ],
-            "scale": world_tf.scale.to_array(),
-        }));
-        root_nodes.push(node_idx);
+    let mut root_nodes = Vec::new();
+    let mut visited_export: BTreeSet<EntityId> = BTreeSet::new();
+    for root_eid in root_entities {
+        if is_entity_exportable(
+            scene,
+            root_eid,
+            &children_map,
+            &mut exportable_memo,
+            &mut BTreeSet::new(),
+        ) && let Some(node_idx) = export_ctx.export_node_recursive(
+            root_eid,
+            Mat4::IDENTITY,
+            &mut exportable_memo,
+            &mut visited_export,
+        ) {
+            root_nodes.push(node_idx);
+        }
     }
 
     align4(&mut bin);
@@ -1255,11 +1519,307 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     Ok(glb)
 }
 
+fn entity_has_valid_mesh(scene: &Scene, eid: EntityId) -> bool {
+    let Some(ent) = scene.entities.get(&eid) else {
+        return false;
+    };
+    let Some(mid) = ent.mesh_id else {
+        return false;
+    };
+    scene
+        .meshes
+        .get(&mid)
+        .is_some_and(|a| !a.mesh.vertices.is_empty() && a.mesh.indices.len() >= 3)
+}
+
+fn is_entity_exportable(
+    scene: &Scene,
+    eid: EntityId,
+    children_map: &BTreeMap<EntityId, Vec<EntityId>>,
+    memo: &mut HashMap<EntityId, bool>,
+    visiting: &mut BTreeSet<EntityId>,
+) -> bool {
+    if let Some(&cached) = memo.get(&eid) {
+        return cached;
+    }
+    if !visiting.insert(eid) {
+        return false;
+    }
+    let result = if !scene.is_effectively_visible(eid) {
+        false
+    } else if entity_has_valid_mesh(scene, eid) {
+        true
+    } else if let Some(children) = children_map.get(&eid) {
+        children
+            .iter()
+            .any(|&cid| is_entity_exportable(scene, cid, children_map, memo, visiting))
+    } else {
+        false
+    };
+    visiting.remove(&eid);
+    memo.insert(eid, result);
+    result
+}
+
+struct GlbExportContext<'a> {
+    scene: &'a Scene,
+    bin: &'a mut Vec<u8>,
+    buffer_views: &'a mut Vec<Value>,
+    accessors: &'a mut Vec<Value>,
+    gltf_meshes: &'a mut Vec<Value>,
+    gltf_nodes: &'a mut Vec<Value>,
+    mat_idx_map: &'a HashMap<MaterialId, usize>,
+    mesh_cache: HashMap<(MeshId, Option<MaterialId>, bool), usize>,
+    children_map: &'a BTreeMap<EntityId, Vec<EntityId>>,
+}
+
+impl GlbExportContext<'_> {
+    fn align4(&mut self) {
+        while !self.bin.len().is_multiple_of(4) {
+            self.bin.push(0);
+        }
+    }
+
+    fn pack_mesh(
+        &mut self,
+        mid: MeshId,
+        material_id: Option<MaterialId>,
+        neg_det: bool,
+    ) -> Option<usize> {
+        let cache_key = (mid, material_id, neg_det);
+        if let Some(&cached_idx) = self.mesh_cache.get(&cache_key) {
+            return Some(cached_idx);
+        }
+        let asset = self.scene.meshes.get(&mid)?;
+        if asset.mesh.vertices.is_empty() || asset.mesh.indices.len() < 3 {
+            return None;
+        }
+        let flip_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let export_mesh_cow = if neg_det {
+            std::borrow::Cow::Owned(asset.mesh.transformed(flip_x))
+        } else {
+            std::borrow::Cow::Borrowed(&asset.mesh)
+        };
+        let (dedup_verts, dedup_indices) = deduplicate_gltf_mesh(&export_mesh_cow);
+        if dedup_verts.is_empty() || dedup_indices.len() < 3 {
+            return None;
+        }
+
+        // Positions
+        let mut pos_min = [f32::INFINITY; 3];
+        let mut pos_max = [f32::NEG_INFINITY; 3];
+        self.align4();
+        let pos_off = self.bin.len();
+        for v in &dedup_verts {
+            let p = [
+                if v.position[0].is_finite() { v.position[0] } else { 0.0 },
+                if v.position[1].is_finite() { v.position[1] } else { 0.0 },
+                if v.position[2].is_finite() { v.position[2] } else { 0.0 },
+            ];
+            for k in 0..3 {
+                pos_min[k] = pos_min[k].min(p[k]);
+                pos_max[k] = pos_max[k].max(p[k]);
+            }
+            self.bin.extend_from_slice(bytemuck::bytes_of(&p));
+        }
+        let pos_bv = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": pos_off,
+            "byteLength": dedup_verts.len() * 12,
+            "target": 34962
+        }));
+        let pos_acc = self.accessors.len();
+        self.accessors.push(json!({
+            "bufferView": pos_bv,
+            "componentType": 5126,
+            "count": dedup_verts.len(),
+            "type": "VEC3",
+            "min": pos_min,
+            "max": pos_max,
+        }));
+
+        // Normals
+        self.align4();
+        let norm_off = self.bin.len();
+        for v in &dedup_verts {
+            let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
+            self.bin.extend_from_slice(bytemuck::bytes_of(&n));
+        }
+        let norm_bv = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": norm_off,
+            "byteLength": dedup_verts.len() * 12,
+            "target": 34962
+        }));
+        let norm_acc = self.accessors.len();
+        self.accessors.push(json!({
+            "bufferView": norm_bv,
+            "componentType": 5126,
+            "count": dedup_verts.len(),
+            "type": "VEC3",
+        }));
+
+        // UVs
+        self.align4();
+        let uv_off = self.bin.len();
+        for v in &dedup_verts {
+            let uv = [
+                if v.uv[0].is_finite() { v.uv[0] } else { 0.0 },
+                if v.uv[1].is_finite() { v.uv[1] } else { 0.0 },
+            ];
+            self.bin.extend_from_slice(bytemuck::bytes_of(&uv));
+        }
+        let uv_bv = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": uv_off,
+            "byteLength": dedup_verts.len() * 8,
+            "target": 34962
+        }));
+        let uv_acc = self.accessors.len();
+        self.accessors.push(json!({
+            "bufferView": uv_bv,
+            "componentType": 5126,
+            "count": dedup_verts.len(),
+            "type": "VEC2",
+        }));
+
+        // Indices: compact u16 (componentType 5123) whenever <= 65535 vertices, else u32 (5125)
+        self.align4();
+        let idx_off = self.bin.len();
+        let (idx_comp_type, idx_byte_len) = if dedup_verts.len() <= u16::MAX as usize {
+            for &ix in &dedup_indices {
+                self.bin.extend_from_slice(&(ix as u16).to_le_bytes());
+            }
+            (5123u32, dedup_indices.len() * 2)
+        } else {
+            self.bin.extend_from_slice(bytemuck::cast_slice(&dedup_indices));
+            (5125u32, dedup_indices.len() * 4)
+        };
+        let idx_bv = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": idx_off,
+            "byteLength": idx_byte_len,
+            "target": 34963
+        }));
+        let idx_acc = self.accessors.len();
+        self.accessors.push(json!({
+            "bufferView": idx_bv,
+            "componentType": idx_comp_type,
+            "count": dedup_indices.len(),
+            "type": "SCALAR",
+        }));
+
+        let mut prim = json!({
+            "attributes": {
+                "POSITION": pos_acc,
+                "NORMAL": norm_acc,
+                "TEXCOORD_0": uv_acc,
+            },
+            "indices": idx_acc,
+        });
+        if let Some(mat_id) = material_id
+            && let Some(&m_idx) = self.mat_idx_map.get(&mat_id)
+        {
+            prim["material"] = json!(m_idx);
+        }
+        let m_idx = self.gltf_meshes.len();
+        self.gltf_meshes.push(json!({
+            "name": asset.name,
+            "primitives": [prim],
+        }));
+        self.mesh_cache.insert(cache_key, m_idx);
+        Some(m_idx)
+    }
+
+    fn export_node_recursive(
+        &mut self,
+        eid: EntityId,
+        parent_reflection: Mat4,
+        exportable_memo: &mut HashMap<EntityId, bool>,
+        visited: &mut BTreeSet<EntityId>,
+    ) -> Option<usize> {
+        if !visited.insert(eid) {
+            return None;
+        }
+        let ent = self.scene.entities.get(&eid)?;
+        let flip_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let raw_local = ent.transform.to_mat4();
+        let effective_local = parent_reflection * raw_local;
+        let det = effective_local.determinant();
+        let neg_det = det.is_finite() && det < 0.0;
+
+        let (local_pos_mat, child_reflection) = if neg_det {
+            (effective_local * flip_x, flip_x)
+        } else {
+            (effective_local, Mat4::IDENTITY)
+        };
+        let local_tf = if local_pos_mat.is_finite() && local_pos_mat.determinant().abs() > 1e-10 {
+            Transform::from_mat4(local_pos_mat).sanitized()
+        } else {
+            ent.transform.sanitized()
+        };
+
+        let mesh_idx = ent
+            .mesh_id
+            .and_then(|mid| self.pack_mesh(mid, ent.material_id, neg_det));
+
+        // Reserve node index first so parent precedes its children in `nodes`
+        let node_idx = self.gltf_nodes.len();
+        self.gltf_nodes.push(Value::Null);
+
+        let mut child_node_indices = Vec::new();
+        if let Some(children) = self.children_map.get(&eid) {
+            for &cid in children {
+                if is_entity_exportable(
+                    self.scene,
+                    cid,
+                    self.children_map,
+                    exportable_memo,
+                    &mut BTreeSet::new(),
+                ) && let Some(c_node_idx) = self.export_node_recursive(
+                    cid,
+                    child_reflection,
+                    exportable_memo,
+                    visited,
+                ) {
+                    child_node_indices.push(c_node_idx);
+                }
+            }
+        }
+
+        let mut node_obj = json!({
+            "name": ent.name,
+            "translation": local_tf.translation.to_array(),
+            "rotation": [
+                local_tf.rotation.x,
+                local_tf.rotation.y,
+                local_tf.rotation.z,
+                local_tf.rotation.w,
+            ],
+            "scale": local_tf.scale.to_array(),
+        });
+        if let Some(m_idx) = mesh_idx {
+            node_obj["mesh"] = json!(m_idx);
+        }
+        if !child_node_indices.is_empty() {
+            node_obj["children"] = json!(child_node_indices);
+        }
+        self.gltf_nodes[node_idx] = node_obj;
+        visited.remove(&eid);
+        Some(node_idx)
+    }
+}
+
 /// Exact quantized (position, normal, uv) vertex deduplication for compact indexed glTF export.
+/// Processes triangles in triplets so any out-of-bounds or degenerate index never misaligns faces.
 fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
-    let q = |v: f32, scale: f32| -> i64 {
+    let q = |v: f32, scale: f64| -> i64 {
         if v.is_finite() {
-            (v as f64 * scale as f64).round().clamp(-1e15, 1e15) as i64
+            (v as f64 * scale).round().clamp(-1e15, 1e15) as i64
         } else {
             0
         }
@@ -1269,28 +1829,34 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
     let mut out_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
     let v_len = mesh.vertices.len();
 
-    for &old_i in &mesh.indices {
-        if (old_i as usize) >= v_len {
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= v_len || i1 >= v_len || i2 >= v_len || i0 == i1 || i1 == i2 || i2 == i0 {
             continue;
         }
-        let v = mesh.vertices[old_i as usize];
-        let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
-        let key = [
-            q(v.position[0], 1e5),
-            q(v.position[1], 1e5),
-            q(v.position[2], 1e5),
-            q(n[0], 1e3),
-            q(n[1], 1e3),
-            q(n[2], 1e3),
-            q(v.uv[0], 1e4),
-            q(v.uv[1], 1e4),
-        ];
-        let new_i = *map.entry(key).or_insert_with(|| {
-            let idx = out_verts.len() as u32;
-            out_verts.push(v);
-            idx
-        });
-        out_indices.push(new_i);
+        let mut mapped = [0u32; 3];
+        for (slot, old_i) in mapped.iter_mut().zip([i0, i1, i2]) {
+            let v = mesh.vertices[old_i];
+            let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
+            let key = [
+                q(v.position[0], 1e5),
+                q(v.position[1], 1e5),
+                q(v.position[2], 1e5),
+                q(n[0], 1e3),
+                q(n[1], 1e3),
+                q(n[2], 1e3),
+                q(v.uv[0], 1e6),
+                q(v.uv[1], 1e6),
+            ];
+            *slot = *map.entry(key).or_insert_with(|| {
+                let idx = out_verts.len() as u32;
+                out_verts.push(v);
+                idx
+            });
+        }
+        if mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[2] != mapped[0] {
+            out_indices.extend_from_slice(&mapped);
+        }
     }
     (out_verts, out_indices)
 }

@@ -12,8 +12,8 @@ pub mod web_export;
 pub use bary_ir::{
     BARY_SCENE_IR_SCHEMA, BARY_SCENE_IR_VERSION, BaryAlphaMode, BaryCamera, BaryEnvironment,
     BaryGeometry, BaryGeometryKind, BaryLight, BaryLightKind, BaryMaterial, BaryNode, BaryPhysics,
-    BarySceneIR, BarySceneMeta, export_bary_ir_file, export_bary_ir_json, export_scene_to_bary_ir,
-    import_bary_ir_file, import_bary_ir_json, import_bary_ir_to_scene,
+    BarySceneIR, BarySceneMeta, BaryTexture, export_bary_ir_file, export_bary_ir_json,
+    export_scene_to_bary_ir, import_bary_ir_file, import_bary_ir_json, import_bary_ir_to_scene,
 };
 pub use web_export::export_scene_to_bary_web_html;
 
@@ -1172,5 +1172,554 @@ f -3 -2 -1
         assert!(html.len() < 40_960, "expected < 40 KB HTML, got {} bytes", html.len());
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("bary.scene.v1"));
+    }
+
+    fn encode_rgba_png(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
+        let img = image::RgbaImage::from_raw(w, h, pixels.to_vec()).expect("valid rgba dims");
+        let mut out = Vec::new();
+        let mut cur = std::io::Cursor::new(&mut out);
+        img.write_to(&mut cur, image::ImageFormat::Png).expect("encode png");
+        out
+    }
+
+    #[test]
+    fn gltf_real_4_pbr_png_textures_mask_double_sided_emissive_hierarchy_neg_scale_lossless_roundtrip() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::Vec3;
+        use bary_scene::AlphaMode;
+
+        // 1. Author 4 real distinct PNG 2D textures with non-trivial pixel patterns & dimensions
+        let albedo_px: Vec<u8> = (0..(4 * 4usize))
+            .flat_map(|i| {
+                [
+                    ((i * 17 + 40) % 255) as u8,
+                    ((i * 29 + 10) % 255) as u8,
+                    180,
+                    if i.is_multiple_of(2) { 255 } else { 64 },
+                ]
+            })
+            .collect();
+        let normal_px: Vec<u8> = (0..(4 * 2))
+            .flat_map(|i| [(110 + i * 5) as u8, (128 - i * 3) as u8, 250, 255])
+            .collect();
+        let mr_px: Vec<u8> = (0..(2 * 4))
+            .flat_map(|i| [0, (60 + i * 20) as u8, (180 - i * 15) as u8, 255])
+            .collect();
+        let emissive_px: Vec<u8> = (0..(3 * 3))
+            .flat_map(|i| [(200 + i * 5) as u8, (90 + i * 10) as u8, 30, 255])
+            .collect();
+
+        let png_albedo = encode_rgba_png(4, 4, &albedo_px);
+        let png_normal = encode_rgba_png(4, 2, &normal_px);
+        let png_mr = encode_rgba_png(2, 4, &mr_px);
+        let png_emissive = encode_rgba_png(3, 3, &emissive_px);
+
+        // 2. Pack unit cube geometry (positions, normals, UVs, indices) + 4 PNGs into binary buffer
+        let cube = PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }.build();
+        let mut bin = Vec::new();
+        let align4 = |b: &mut Vec<u8>| {
+            while !b.len().is_multiple_of(4) {
+                b.push(0);
+            }
+        };
+
+        let pos_off = bin.len();
+        for v in &cube.vertices {
+            bin.extend_from_slice(bytemuck::bytes_of(&v.position));
+        }
+        align4(&mut bin);
+        let norm_off = bin.len();
+        for v in &cube.vertices {
+            bin.extend_from_slice(bytemuck::bytes_of(&v.normal));
+        }
+        align4(&mut bin);
+        let uv_off = bin.len();
+        for v in &cube.vertices {
+            bin.extend_from_slice(bytemuck::bytes_of(&v.uv));
+        }
+        align4(&mut bin);
+        let idx_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&cube.indices));
+
+        align4(&mut bin);
+        let img0_off = bin.len();
+        bin.extend_from_slice(&png_albedo);
+        align4(&mut bin);
+        let img1_off = bin.len();
+        bin.extend_from_slice(&png_normal);
+        align4(&mut bin);
+        let img2_off = bin.len();
+        bin.extend_from_slice(&png_mr);
+        align4(&mut bin);
+        let img3_off = bin.len();
+        bin.extend_from_slice(&png_emissive);
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": [
+                "KHR_materials_emissive_strength",
+                "KHR_materials_clearcoat",
+                "KHR_materials_transmission",
+                "KHR_materials_ior"
+            ],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                {
+                    "name": "MirroredParent",
+                    "translation": [1.0, 2.0, 0.0],
+                    "scale": [-1.0, 1.0, 1.0],
+                    "children": [1]
+                },
+                {
+                    "name": "HeroPbrCube",
+                    "mesh": 0,
+                    "translation": [2.5, 0.0, -1.0]
+                }
+            ],
+            "meshes": [{
+                "name": "HeroMesh",
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                    "indices": 3,
+                    "material": 0
+                }]
+            }],
+            "materials": [{
+                "name": "Hero4MapMat",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.92, 0.88, 0.80, 0.95],
+                    "baseColorTexture": { "index": 0 },
+                    "metallicFactor": 0.78,
+                    "roughnessFactor": 0.31,
+                    "metallicRoughnessTexture": { "index": 2 }
+                },
+                "normalTexture": { "index": 1 },
+                "emissiveFactor": [1.0, 0.5, 0.2],
+                "emissiveTexture": { "index": 3 },
+                "alphaMode": "MASK",
+                "alphaCutoff": 0.42,
+                "doubleSided": true,
+                "extensions": {
+                    "KHR_materials_emissive_strength": { "emissiveStrength": 4.75 },
+                    "KHR_materials_clearcoat": { "clearcoatFactor": 0.72, "clearcoatRoughnessFactor": 0.18 },
+                    "KHR_materials_transmission": { "transmissionFactor": 0.35 },
+                    "KHR_materials_ior": { "ior": 1.56 }
+                }
+            }],
+            "textures": [
+                { "source": 0 },
+                { "source": 1 },
+                { "source": 2 },
+                { "source": 3 }
+            ],
+            "images": [
+                { "name": "BaseColorMap", "mimeType": "image/png", "bufferView": 4 },
+                { "name": "NormalMap", "mimeType": "image/png", "bufferView": 5 },
+                { "name": "MetallicRoughnessMap", "mimeType": "image/png", "bufferView": 6 },
+                { "name": "EmissiveMap", "mimeType": "image/png", "bufferView": 7 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": cube.vertices.len(), "type": "VEC3", "min": [-0.5,-0.5,-0.5], "max": [0.5,0.5,0.5] },
+                { "bufferView": 1, "componentType": 5126, "count": cube.vertices.len(), "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": cube.vertices.len(), "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5125, "count": cube.indices.len(), "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": cube.vertices.len() * 12 },
+                { "buffer": 0, "byteOffset": norm_off, "byteLength": cube.vertices.len() * 12 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": cube.vertices.len() * 8 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": cube.indices.len() * 4 },
+                { "buffer": 0, "byteOffset": img0_off, "byteLength": png_albedo.len() },
+                { "buffer": 0, "byteOffset": img1_off, "byteLength": png_normal.len() },
+                { "buffer": 0, "byteOffset": img2_off, "byteLength": png_mr.len() },
+                { "buffer": 0, "byteOffset": img3_off, "byteLength": png_emissive.len() }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let orig_glb = build_glb(&doc, &bin);
+
+        let verify_scene = |scene: &Scene, stage: &str| {
+            let parent_id = scene
+                .find_entity_by_name("MirroredParent")
+                .unwrap_or_else(|| panic!("[{stage}] missing MirroredParent"));
+            let child_id = scene
+                .find_entity_by_name("HeroPbrCube")
+                .unwrap_or_else(|| panic!("[{stage}] missing HeroPbrCube"));
+            assert_eq!(
+                scene.entities[&child_id].parent,
+                Some(parent_id),
+                "[{stage}] parent-child link lost"
+            );
+
+            // Positive determinant + outward CCW winding + exact mirrored world center (-1.5, 2.0, -1.0)
+            assert!(
+                scene.world_matrix(child_id).determinant() > 0.0,
+                "[{stage}] world determinant must stay positive"
+            );
+            let aabb = scene.world_aabb(child_id).unwrap();
+            assert!(
+                (aabb.center() - Vec3::new(-1.5, 2.0, -1.0)).length() < 1e-3,
+                "[{stage}] world center mismatch: {:?}",
+                aabb.center()
+            );
+            let mesh = &scene.meshes[&scene.entities[&child_id].mesh_id.unwrap()].mesh;
+            assert!(
+                mesh.signed_volume() > 0.95,
+                "[{stage}] outward CCW winding failed: vol={}",
+                mesh.signed_volume()
+            );
+            // Verify non-trivial UVs preserved
+            assert!(
+                mesh.vertices.iter().any(|v| (v.uv[0] - 1.0).abs() < 1e-4 && (v.uv[1] - 1.0).abs() < 1e-4),
+                "[{stage}] UV corner (1,1) missing"
+            );
+            assert!(
+                mesh.vertices.iter().any(|v| v.uv[0].abs() < 1e-4 && v.uv[1].abs() < 1e-4),
+                "[{stage}] UV corner (0,0) missing"
+            );
+
+            // Verify all PBR material properties & extensions
+            let mat = &scene.materials[&scene.entities[&child_id].material_id.unwrap()];
+            assert_eq!(mat.name, "Hero4MapMat");
+            assert_eq!(mat.alpha_mode, AlphaMode::Mask);
+            assert!((mat.alpha_cutoff - 0.42).abs() < 1e-4);
+            assert!(mat.double_sided);
+            assert!((mat.metallic - 0.78).abs() < 1e-4);
+            assert!((mat.roughness - 0.31).abs() < 1e-4);
+            assert!((mat.emissive[0] - 1.0).abs() < 1e-4);
+            assert!((mat.emissive[1] - 0.5).abs() < 1e-4);
+            assert!((mat.emissive[2] - 0.2).abs() < 1e-4);
+            assert!((mat.emissive_strength - 4.75).abs() < 1e-3);
+            assert!((mat.clearcoat - 0.72).abs() < 1e-4);
+            assert!((mat.clearcoat_roughness - 0.18).abs() < 1e-4);
+            assert!((mat.transmission - 0.35).abs() < 1e-4);
+            assert!((mat.ior - 1.56).abs() < 1e-4);
+
+            // Verify all 4 PNG 2D textures: dimensions, sRGB/linear colorspace, and 100% exact RGBA8 pixels!
+            let t_alb = &scene.textures[&mat.albedo_texture.expect("albedo_texture")];
+            assert_eq!((t_alb.width, t_alb.height, t_alb.srgb), (4, 4, true));
+            assert_eq!(t_alb.pixels, albedo_px, "[{stage}] albedo pixels mismatch");
+
+            let t_nrm = &scene.textures[&mat.normal_texture.expect("normal_texture")];
+            assert_eq!((t_nrm.width, t_nrm.height, t_nrm.srgb), (4, 2, false));
+            assert_eq!(t_nrm.pixels, normal_px, "[{stage}] normal pixels mismatch");
+
+            let t_mr = &scene.textures[&mat.metallic_roughness_texture.expect("mr_texture")];
+            assert_eq!((t_mr.width, t_mr.height, t_mr.srgb), (2, 4, false));
+            assert_eq!(t_mr.pixels, mr_px, "[{stage}] metallic_roughness pixels mismatch");
+
+            let t_em = &scene.textures[&mat.emissive_texture.expect("emissive_texture")];
+            assert_eq!((t_em.width, t_em.height, t_em.srgb), (3, 3, true));
+            assert_eq!(t_em.pixels, emissive_px, "[{stage}] emissive pixels mismatch");
+        };
+
+        // Pass 1: Import authored GLB -> Scene
+        let mut scene1 = Scene::new_empty("Pass1");
+        gltf_io::import_gltf_bytes(&mut scene1, &orig_glb, None).expect("import pass 1");
+        verify_scene(&scene1, "pass1_import");
+
+        // Pass 2: Export Scene -> GLB -> Re-import Scene2 (verify 100% lossless round-trip!)
+        let exported_glb = gltf_io::export_glb_bytes(&scene1).expect("export glb pass 2");
+        let mut scene2 = Scene::new_empty("Pass2");
+        gltf_io::import_gltf_bytes(&mut scene2, &exported_glb, None).expect("reimport pass 2");
+        verify_scene(&scene2, "pass2_glb_roundtrip");
+
+        // Pass 3: Verify BarySceneIR v1 also preserves all 4 PBR textures, clearcoat & hierarchy!
+        let ir_json = export_bary_ir_json(&scene1).expect("export bary ir");
+        let scene3 = import_bary_ir_json(&ir_json).expect("import bary ir");
+        verify_scene(&scene3, "pass3_bary_ir_roundtrip");
+    }
+
+    #[test]
+    fn gltf_khr_texture_transform_isolated_baking_never_pollutes_shared_mesh() {
+        // Single quad mesh (4 vertices, 2 triangles) referenced by 2 nodes:
+        // - Node "TransformedQuad" uses Mat0 with KHR_texture_transform (offset, scale, rotation=90 deg)
+        // - Node "PlainQuad" uses Mat1 with identity UVs
+        let positions: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+        let mut bin = Vec::new();
+        let pos_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&positions));
+        let uv_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&uvs));
+        let idx_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&indices));
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let png = encode_rgba_png(1, 1, &[255, 255, 255, 255]);
+        let img_off = bin.len();
+        bin.extend_from_slice(&png);
+
+        let rot = std::f32::consts::FRAC_PI_2; // 90 deg CCW in glTF UV space
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_texture_transform"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "TransformedQuad", "mesh": 0 },
+                { "name": "PlainQuad", "mesh": 1, "translation": [2.0, 0.0, 0.0] }
+            ],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "indices": 2, "material": 0 }] },
+                { "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "indices": 2, "material": 1 }] }
+            ],
+            "materials": [
+                {
+                    "name": "MatTransformed",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {
+                            "index": 0,
+                            "extensions": {
+                                "KHR_texture_transform": {
+                                    "offset": [0.25, 0.5],
+                                    "scale": [2.0, 3.0],
+                                    "rotation": rot
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "MatPlain",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": { "index": 0 }
+                    }
+                }
+            ],
+            "textures": [{ "source": 0 }],
+            "images": [{ "mimeType": "image/png", "bufferView": 3 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2" },
+                { "bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": 32 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 12 },
+                { "buffer": 0, "byteOffset": img_off, "byteLength": png.len() }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+
+        let mut scene = Scene::new_empty("KhrUvTest");
+        gltf_io::import_gltf_bytes(&mut scene, &glb, None).expect("import KHR_texture_transform");
+
+        let tf_eid = scene.find_entity_by_name("TransformedQuad").unwrap();
+        let pl_eid = scene.find_entity_by_name("PlainQuad").unwrap();
+        let tf_mid = scene.entities[&tf_eid].mesh_id.unwrap();
+        let pl_mid = scene.entities[&pl_eid].mesh_id.unwrap();
+        assert_ne!(tf_mid, pl_mid, "UV-transformed mesh must never share/pollute plain mesh");
+
+        // PlainQuad UVs must remain exact identity
+        let pl_mesh = &scene.meshes[&pl_mid].mesh;
+        for (v, expected) in pl_mesh.vertices.iter().zip(&uvs) {
+            assert!((v.uv[0] - expected[0]).abs() < 1e-5);
+            assert!((v.uv[1] - expected[1]).abs() < 1e-5);
+        }
+
+        // TransformedQuad UVs must match exact Khronos M = T(0.25, 0.5) * R(pi/2) * S(2, 3):
+        // u' = (u*2)*cos(pi/2) + (v*3)*sin(pi/2) + 0.25 = 3*v + 0.25
+        // v' = -(u*2)*sin(pi/2) + (v*3)*cos(pi/2) + 0.5 = -2*u + 0.5
+        let expected_tf_uvs = [
+            [0.25, 0.5],   // (0, 0)
+            [0.25, -1.5],  // (1, 0)
+            [3.25, -1.5],  // (1, 1)
+            [3.25, 0.5],   // (0, 1)
+        ];
+        let tf_mesh = &scene.meshes[&tf_mid].mesh;
+        for (v, exp) in tf_mesh.vertices.iter().zip(&expected_tf_uvs) {
+            assert!(
+                (v.uv[0] - exp[0]).abs() < 1e-4 && (v.uv[1] - exp[1]).abs() < 1e-4,
+                "UV mismatch: got {:?}, expected {:?}",
+                v.uv,
+                exp
+            );
+        }
+    }
+
+    #[test]
+    fn gltf_dirty_meshes_non_indexed_missing_normals_uvs_degenerate_tris_strip_and_lines_never_panic() {
+        // Primitive 0: Non-indexed Triangles, NO normals, NO UVs:
+        //   tri 0: valid XY triangle (0,0,0)-(2,0,0)-(0,2,0)
+        //   tri 1: collinear zero-area sliver (0,0,0)-(1,0,0)-(2,0,0) -> stripped!
+        //   tri 2: collapsed point triangle (5,5,5)-(5,5,5)-(5,5,5) -> stripped!
+        let p0_pos: [[f32; 3]; 9] = [
+            [0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0],
+            [5.0, 5.0, 5.0], [5.0, 5.0, 5.0], [5.0, 5.0, 5.0],
+        ];
+        // Primitive 1: Non-indexed TriangleStrip (4 verts -> 2 valid triangles) with corrupted [0,0,0] normals
+        let p1_pos: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let p1_zero_nrm: [[f32; 3]; 4] = [[0.0, 0.0, 0.0]; 4];
+        // Primitive 2: Lines mode (non-surface -> cleanly skipped!)
+        // Primitive 3: 100% degenerate triangle -> cleanly skipped!
+        let p3_degen: [[f32; 3]; 3] = [[1.0, 1.0, 1.0]; 3];
+
+        let mut bin = Vec::new();
+        let o0 = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&p0_pos));
+        let o1 = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&p1_pos));
+        let o2 = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&p1_zero_nrm));
+        let o3 = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&p3_degen));
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "DirtyScan", "mesh": 0 }],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0 }, "mode": 4 },
+                    { "attributes": { "POSITION": 1, "NORMAL": 2 }, "mode": 5 },
+                    { "attributes": { "POSITION": 1 }, "mode": 1 },
+                    { "attributes": { "POSITION": 3 }, "mode": 4 }
+                ]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 9, "type": "VEC3", "min": [0,0,0], "max": [5,5,5] },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3", "min": [1,1,1], "max": [1,1,1] }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": o0, "byteLength": p0_pos.len() * 12 },
+                { "buffer": 0, "byteOffset": o1, "byteLength": p1_pos.len() * 12 },
+                { "buffer": 0, "byteOffset": o2, "byteLength": p1_zero_nrm.len() * 12 },
+                { "buffer": 0, "byteOffset": o3, "byteLength": p3_degen.len() * 12 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+
+        let mut scene = Scene::new_empty("DirtyScanScene");
+        let ids = gltf_io::import_gltf_bytes(&mut scene, &glb, None).expect("import dirty glb cleanly");
+        assert_eq!(ids.len(), 2, "only the 2 valid surface primitives should be created");
+
+        // Prim 0: 1 surviving non-degenerate triangle with recomputed +Z normal
+        let m0 = &scene.meshes[&scene.entities[&ids[0]].mesh_id.unwrap()].mesh;
+        assert_eq!(m0.triangle_count(), 1);
+        let d0 = m0.topology_diagnostics();
+        assert_eq!(d0.degenerate_triangles, 0);
+        assert_eq!(d0.non_finite_vertices, 0);
+        assert!((m0.vertices[0].norm().z - 1.0).abs() < 1e-4, "expected recomputed +Z normal");
+
+        // Prim 1: TriangleStrip expanded to 2 valid triangles, zero normals recomputed to +Z
+        let m1 = &scene.meshes[&scene.entities[&ids[1]].mesh_id.unwrap()].mesh;
+        assert_eq!(m1.triangle_count(), 2);
+        let d1 = m1.topology_diagnostics();
+        assert_eq!(d1.degenerate_triangles, 0);
+        assert_eq!(d1.non_finite_vertices, 0);
+        for v in &m1.vertices {
+            assert!((v.norm().z - 1.0).abs() < 1e-4, "strip normal must be recomputed +Z, got {:?}", v.norm());
+        }
+    }
+
+    #[test]
+    fn gltf_khr_texture_transform_texcoord1_and_single_mesh_multi_prim_isolation() {
+        // Single glTF mesh[0] with 2 primitives sharing POSITION/TEXCOORD_0/TEXCOORD_1:
+        // - prim 0 uses Mat0 with KHR_texture_transform { texCoord: 1, offset: [0.5, 0.25], scale: [2.0, 2.0] }
+        // - prim 1 uses Mat1 with default TEXCOORD_0 (no transform)
+        let pos: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let uv0: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let uv1: [[f32; 2]; 3] = [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]];
+        let png = encode_rgba_png(1, 1, &[200, 150, 100, 255]);
+
+        let mut bin = Vec::new();
+        let o_pos = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&pos));
+        let o_uv0 = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&uv0));
+        let o_uv1 = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&uv1));
+        let o_img = bin.len();
+        bin.extend_from_slice(&png);
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_texture_transform"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "DualPrim", "mesh": 0 }],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0, "TEXCOORD_0": 1, "TEXCOORD_1": 2 }, "material": 0 },
+                    { "attributes": { "POSITION": 0, "TEXCOORD_0": 1, "TEXCOORD_1": 2 }, "material": 1 }
+                ]
+            }],
+            "materials": [
+                {
+                    "name": "Uv1Transformed",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {
+                            "index": 0,
+                            "extensions": {
+                                "KHR_texture_transform": {
+                                    "texCoord": 1,
+                                    "offset": [0.5, 0.25],
+                                    "scale": [2.0, 2.0]
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Uv0Plain",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": { "index": 0 }
+                    }
+                }
+            ],
+            "textures": [{ "source": 0 }],
+            "images": [{ "mimeType": "image/png", "bufferView": 3 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": o_pos, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": o_uv0, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": o_uv1, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": o_img, "byteLength": png.len() }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+
+        let mut scene = Scene::new_empty("TexCoord1Test");
+        let ids = gltf_io::import_gltf_bytes(&mut scene, &glb, None).expect("import texcoord1");
+        assert_eq!(ids.len(), 2);
+        let m0 = &scene.meshes[&scene.entities[&ids[0]].mesh_id.unwrap()].mesh;
+        let m1 = &scene.meshes[&scene.entities[&ids[1]].mesh_id.unwrap()].mesh;
+
+        // Prim 0: TEXCOORD_1 * 2 + [0.5, 0.25] => [0.7, 0.65], [1.1, 1.05], [1.5, 1.45]
+        let exp0 = [[0.7, 0.65], [1.1, 1.05], [1.5, 1.45]];
+        for (v, e) in m0.vertices.iter().zip(&exp0) {
+            assert!((v.uv[0] - e[0]).abs() < 1e-5 && (v.uv[1] - e[1]).abs() < 1e-5);
+        }
+        // Prim 1: untouched TEXCOORD_0
+        for (v, e) in m1.vertices.iter().zip(&uv0) {
+            assert!((v.uv[0] - e[0]).abs() < 1e-5 && (v.uv[1] - e[1]).abs() < 1e-5);
+        }
     }
 }

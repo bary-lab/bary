@@ -264,8 +264,57 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         let eff_var = select(c_var, smooth_var / max(sv_w, 1e-5), sv_w > 1e-5);
 
         let glass_s = select(select(0.16, 0.36, sp.step_size == 2u), 0.68, sp.step_size == 1u);
-        let rough_scale = select(mix(0.45, 1.15, smoothstep(0.04, 0.35, c_alb_r.w)), glass_s, is_sky_or_mirror && !is_foggy_sky);
+        let rough_scale = select(mix(0.72, 1.18, smoothstep(0.02, 0.30, c_alb_r.w)), glass_s, is_sky_or_mirror && !is_foggy_sky);
         let phi_l = max((sqrt(max(eff_var, 1e-4)) * 3.8 + 0.16) * rough_scale, 0.025);
+
+        // Edge-preserving min-abs screen-space depth gradient (Schied 2017 SVGF plane-aware depth stopping):
+        // lets foreground grazing ground/road planes filter smoothly without banding across large à-trous
+        // strides while preserving razor-sharp depth silhouettes on watch gears & architecture!
+        var dz_dx = 0.0;
+        var dz_dy = 0.0;
+        if (!is_foggy_sky && c_entity > 0.5) {
+            let lx = u32(max(i32(gid.x) - 1, 0));
+            let rx = u32(min(i32(gid.x) + 1, i32(w) - 1));
+            let ty = u32(max(i32(gid.y) - 1, 0));
+            let by = u32(min(i32(gid.y) + 1, i32(h) - 1));
+
+            let l_idx = gid.y * w + lx;
+            let r_idx = gid.y * w + rx;
+            let t_idx = ty * w + gid.x;
+            let b_idx = by * w + gid.x;
+
+            let l_ok = (lx != gid.x) && (abs(sanitize_f32(gbuf_motion[l_idx].z, -1.0) - c_entity) < 0.5);
+            let r_ok = (rx != gid.x) && (abs(sanitize_f32(gbuf_motion[r_idx].z, -1.0) - c_entity) < 0.5);
+            let t_ok = (ty != gid.y) && (abs(sanitize_f32(gbuf_motion[t_idx].z, -1.0) - c_entity) < 0.5);
+            let b_ok = (by != gid.y) && (abs(sanitize_f32(gbuf_motion[b_idx].z, -1.0) - c_entity) < 0.5);
+
+            let dl_x = c_nd.w - max(sanitize_f32(gbuf_normal[l_idx].w, c_nd.w), 0.0);
+            let dr_x = max(sanitize_f32(gbuf_normal[r_idx].w, c_nd.w), 0.0) - c_nd.w;
+            if (l_ok && r_ok) {
+                dz_dx = select(dr_x, dl_x, abs(dl_x) < abs(dr_x));
+            } else if (l_ok) {
+                dz_dx = dl_x;
+            } else if (r_ok) {
+                dz_dx = dr_x;
+            }
+
+            let dt_y = c_nd.w - max(sanitize_f32(gbuf_normal[t_idx].w, c_nd.w), 0.0);
+            let db_y = max(sanitize_f32(gbuf_normal[b_idx].w, c_nd.w), 0.0) - c_nd.w;
+            if (t_ok && b_ok) {
+                dz_dy = select(db_y, dt_y, abs(dt_y) < abs(db_y));
+            } else if (t_ok) {
+                dz_dy = dt_y;
+            } else if (b_ok) {
+                dz_dy = db_y;
+            }
+
+            let max_dz = max(c_nd.w * 0.08, 0.02);
+            dz_dx = clamp(sanitize_f32(dz_dx, 0.0), -max_dz, max_dz);
+            dz_dy = clamp(sanitize_f32(dz_dy, 0.0), -max_dz, max_dz);
+        }
+
+        let n_pow = select(select(48.0, 64.0, c_alb_r.w < 0.2), 112.0, is_sky_or_mirror);
+        let r_stop_gain = select(6.5, 4.2, c_alb_r.w < 0.25 && !is_sky_or_mirror);
 
         var sum = vec3<f32>(0.0);
         var var_sum = 0.0;
@@ -293,13 +342,15 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 let k_w = kernel[dx + 1] * kernel[dy + 1];
 
-                let n_pow = select(48.0, 112.0, c_alb_r.w < 0.2);
                 let w_norm = select(pow(max(dot(c_nd.xyz, s_nd.xyz), 0.0), n_pow), 1.0, is_foggy_sky);
 
-                let d_dep = abs(c_nd.w - s_nd.w) / max(c_nd.w * 0.05, 0.02);
+                let off_x = f32(sx - i32(gid.x));
+                let off_y = f32(sy - i32(gid.y));
+                let expected_z = c_nd.w + dz_dx * off_x + dz_dy * off_y;
+                let d_dep = abs(expected_z - s_nd.w) / max(c_nd.w * 0.05, 0.02);
                 let w_dep = select(exp(-min(d_dep * d_dep, 40.0)), 1.0, is_foggy_sky);
 
-                let d_r = abs(c_alb_r.w - s_alb_w) * 7.5;
+                let d_r = abs(c_alb_r.w - s_alb_w) * r_stop_gain;
                 let w_rough = select(exp(-min(d_r * d_r, 40.0)), 1.0, is_foggy_sky);
 
                 // Albedo edge-stopping ALWAYS applies (including foggy-sky AA boundaries!)

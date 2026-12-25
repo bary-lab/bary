@@ -1142,4 +1142,770 @@ mod tests {
             "mirror gold dial under double-walled glass at max_bounces=5 must reflect golden light through 4 glass crossings, got lum={lum:.3} (r={cr:.3}, b={cb:.3})"
         );
     }
+
+    #[test]
+    fn pathtracer_2d_albedo_checkerboard_and_dedup_render_distinct_red_blue_quadrants() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Light, MaterialId, PbrMaterial, SkyModel, TextureData, TextureId};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut scene = Scene::new_empty("AlbedoCheckerboardPT");
+        scene.environment.sky_model = SkyModel::StudioGradient;
+        scene.environment.ambient_intensity = 0.9;
+        scene.environment.vignette = 0.0;
+
+        // 8x8 Red/Blue sRGB 2x2-quadrant checkerboard (4x4 texels per quadrant so interior samples
+        // are pure while the center seam exercises bilinear filtering!)
+        let mut checker_pixels: Vec<u8> = Vec::with_capacity(8 * 8 * 4);
+        for ty in 0..8 {
+            for tx in 0..8 {
+                let is_red = (tx < 4) == (ty < 4);
+                if is_red {
+                    checker_pixels.extend_from_slice(&[255, 20, 20, 255]);
+                } else {
+                    checker_pixels.extend_from_slice(&[20, 40, 255, 255]);
+                }
+            }
+        }
+        let checker_tex = scene.add_texture(TextureData {
+            id: TextureId(0),
+            name: "RedBlueChecker8x8".into(),
+            width: 8,
+            height: 8,
+            srgb: true,
+            pixels: checker_pixels,
+            generation: 1,
+        });
+
+        let mat_a = scene.add_material(PbrMaterial {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.85,
+            metallic: 0.0,
+            albedo_texture: Some(checker_tex),
+            ..PbrMaterial::default_clay(MaterialId(0), "CheckerMatA")
+        });
+        // Second material sharing the exact same TextureId exercises texture deduplication
+        let _mat_b = scene.add_material(PbrMaterial {
+            base_color: [0.9, 0.9, 0.9, 1.0],
+            roughness: 0.7,
+            albedo_texture: Some(checker_tex),
+            ..PbrMaterial::default_clay(MaterialId(0), "CheckerMatB")
+        });
+
+        scene.create_primitive_entity(
+            "CheckerPlane",
+            PrimitiveSpec::Plane {
+                width: 4.0,
+                depth: 4.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            },
+            Transform::IDENTITY,
+            Some(mat_a),
+            vec![],
+        );
+
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::directional(lid, "TopSun", Vec3::new(0.0, -1.0, -0.05).normalize(), [1.0, 1.0, 1.0], 3.5),
+        );
+
+        let cam_id = scene.active_camera;
+        if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+            cam.position = Vec3::new(0.0, 3.2, 0.001);
+            cam.target = Vec3::ZERO;
+            cam.up = Vec3::NEG_Z;
+            cam.fov_y_deg = 45.0;
+        }
+
+        let mut pt = GpuPathTracer::new(ctx);
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 64,
+                    height: 64,
+                    samples: 12,
+                    max_bounces: 3,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("2D albedo checkerboard path trace");
+
+        let sample_rgb = |x: usize, y: usize| -> (f32, f32, f32) {
+            let idx = (y * 64 + x) * 4;
+            (
+                frame.rgba[idx] as f32 / 255.0,
+                frame.rgba[idx + 1] as f32 / 255.0,
+                frame.rgba[idx + 2] as f32 / 255.0,
+            )
+        };
+        let (tl_r, _, tl_b) = sample_rgb(18, 18); // (u~0.25, v~0.25) -> Red
+        let (tr_r, _, tr_b) = sample_rgb(46, 18); // (u~0.75, v~0.25) -> Blue
+        let (bl_r, _, bl_b) = sample_rgb(18, 46); // (u~0.25, v~0.75) -> Blue
+        let (br_r, _, br_b) = sample_rgb(46, 46); // (u~0.75, v~0.75) -> Red
+
+        assert!(
+            tl_r > tl_b + 0.35 && br_r > br_b + 0.35,
+            "red quadrants must render strongly red, got TL=({tl_r:.3},{tl_b:.3}) BR=({br_r:.3},{br_b:.3})"
+        );
+        assert!(
+            tr_b > tr_r + 0.35 && bl_b > bl_r + 0.35,
+            "blue quadrants must render strongly blue, got TR=({tr_r:.3},{tr_b:.3}) BL=({bl_r:.3},{bl_b:.3})"
+        );
+        assert!(frame.rgba.chunks_exact(4).all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn pathtracer_2d_normal_mr_and_emissive_textures_affect_shading_without_nan() {
+        use bary_geo::{PrimitiveSpec, TriMesh, Vertex};
+        use bary_math::{Transform, Vec2, Vec3};
+        use bary_scene::{Light, MaterialId, PbrMaterial, SkyModel, TextureData, TextureId};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut pt = GpuPathTracer::new(ctx);
+
+        // --- A. Emissive Texture: left half bright green, right half dark black ---
+        {
+            let mut scene = Scene::new_empty("EmissiveTexPT");
+            scene.environment.sky_model = SkyModel::BlackStudio;
+            scene.environment.ambient_intensity = 0.0;
+            scene.environment.vignette = 0.0;
+            scene.environment.bloom_intensity = 0.0;
+
+            let mut emi_pixels = Vec::with_capacity(8 * 2 * 4);
+            for _ in 0..2 {
+                for tx in 0..8 {
+                    if tx < 4 {
+                        emi_pixels.extend_from_slice(&[0, 255, 0, 255]);
+                    } else {
+                        emi_pixels.extend_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            }
+            let emi_tex = scene.add_texture(TextureData {
+                id: TextureId(0),
+                name: "HalfGreenEmissive".into(),
+                width: 8,
+                height: 2,
+                srgb: true,
+                pixels: emi_pixels,
+                generation: 1,
+            });
+            let mat = scene.add_material(PbrMaterial {
+                base_color: [0.05, 0.05, 0.05, 1.0],
+                emissive: [1.0, 1.0, 1.0],
+                emissive_strength: 4.5,
+                emissive_texture: Some(emi_tex),
+                ..PbrMaterial::default_clay(MaterialId(0), "EmissiveMat")
+            });
+            scene.create_primitive_entity(
+                "EmiPlane",
+                PrimitiveSpec::Plane {
+                    width: 4.0,
+                    depth: 4.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::IDENTITY,
+                Some(mat),
+                vec![],
+            );
+            let cam_id = scene.active_camera;
+            if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+                cam.position = Vec3::new(0.0, 3.2, 0.001);
+                cam.target = Vec3::ZERO;
+                cam.up = Vec3::NEG_Z;
+                cam.fov_y_deg = 45.0;
+            }
+            let frame = pt
+                .render_offline(
+                    &scene,
+                    &PathTraceConfig {
+                        width: 64,
+                        height: 64,
+                        samples: 8,
+                        max_bounces: 2,
+                        denoise: false,
+                        ..Default::default()
+                    },
+                )
+                .expect("emissive texture render");
+            let l_idx = (32 * 64 + 16) * 4;
+            let r_idx = (32 * 64 + 48) * 4;
+            let (lr, lg, lb) = (
+                frame.rgba[l_idx] as f32 / 255.0,
+                frame.rgba[l_idx + 1] as f32 / 255.0,
+                frame.rgba[l_idx + 2] as f32 / 255.0,
+            );
+            let (rr, rg, rb) = (
+                frame.rgba[r_idx] as f32 / 255.0,
+                frame.rgba[r_idx + 1] as f32 / 255.0,
+                frame.rgba[r_idx + 2] as f32 / 255.0,
+            );
+            assert!(
+                lg > 0.55 && lg > lr + 0.25 && lg > lb + 0.25,
+                "left emissive half must glow bright green, got ({lr:.3},{lg:.3},{lb:.3})"
+            );
+            assert!(
+                rr < 0.08 && rg < 0.08 && rb < 0.08,
+                "right unlit half must remain dark, got ({rr:.3},{rg:.3},{rb:.3})"
+            );
+        }
+
+        // --- B. Metallic-Roughness Texture (glTF G=roughness, B=metallic) ---
+        {
+            let mut scene = Scene::new_empty("MrTexPT");
+            scene.environment.sky_model = SkyModel::BlackStudio;
+            scene.environment.ambient_intensity = 0.0;
+            scene.environment.vignette = 0.0;
+
+            // Left half: rough dielectric (G=255 -> rough=1.0, B=0 -> metal=0.0)
+            // Right half: mirror metal (G=8 -> rough~0.03, B=255 -> metal=1.0)
+            let mut mr_pixels = Vec::with_capacity(8 * 2 * 4);
+            for _ in 0..2 {
+                for tx in 0..8 {
+                    if tx < 4 {
+                        mr_pixels.extend_from_slice(&[0, 255, 0, 255]);
+                    } else {
+                        mr_pixels.extend_from_slice(&[0, 8, 255, 255]);
+                    }
+                }
+            }
+            let mr_tex = scene.add_texture(TextureData {
+                id: TextureId(0),
+                name: "SplitMR".into(),
+                width: 8,
+                height: 2,
+                srgb: false,
+                pixels: mr_pixels,
+                generation: 1,
+            });
+            let mat = scene.add_material(PbrMaterial {
+                base_color: [0.95, 0.78, 0.35, 1.0],
+                metallic: 1.0,
+                roughness: 1.0,
+                metallic_roughness_texture: Some(mr_tex),
+                ..PbrMaterial::default_clay(MaterialId(0), "SplitMRMat")
+            });
+            scene.create_primitive_entity(
+                "MrPlane",
+                PrimitiveSpec::Plane {
+                    width: 4.0,
+                    depth: 4.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::IDENTITY,
+                Some(mat),
+                vec![],
+            );
+            // Wide horizontal strip softbox directly at mirror reflection angle so mirror-metal half
+            // reflects full radiance across X while rough dielectric half receives moderate diffuse light
+            let lid = scene.alloc_light_id();
+            scene.lights.insert(
+                lid,
+                Light::rect_area(
+                    lid,
+                    "MirrorSoftbox",
+                    Vec3::new(0.0, 2.5, -2.5),
+                    Vec3::ZERO,
+                    [5.5, 1.2],
+                    [1.0, 1.0, 1.0],
+                    5.0,
+                    false,
+                ),
+            );
+            let cam_id = scene.active_camera;
+            if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+                cam.position = Vec3::new(0.0, 2.5, 2.5);
+                cam.target = Vec3::ZERO;
+                cam.fov_y_deg = 45.0;
+            }
+            let frame = pt
+                .render_offline(
+                    &scene,
+                    &PathTraceConfig {
+                        width: 64,
+                        height: 64,
+                        samples: 16,
+                        max_bounces: 3,
+                        denoise: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("metallic_roughness texture render");
+            let l_idx = (32 * 64 + 16) * 4;
+            let r_idx = (32 * 64 + 48) * 4;
+            let l_lum = (0.2126 * frame.rgba[l_idx] as f32
+                + 0.7152 * frame.rgba[l_idx + 1] as f32
+                + 0.0722 * frame.rgba[l_idx + 2] as f32)
+                / 255.0;
+            let r_lum = (0.2126 * frame.rgba[r_idx] as f32
+                + 0.7152 * frame.rgba[r_idx + 1] as f32
+                + 0.0722 * frame.rgba[r_idx + 2] as f32)
+                / 255.0;
+            assert!(
+                (r_lum - l_lum).abs() > 0.12 && r_lum > l_lum,
+                "smooth mirror-metal half must reflect softbox much brighter than rough dielectric half (left={l_lum:.3}, right={r_lum:.3})"
+            );
+            assert!(frame.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        }
+
+        // --- C. Normal Texture + Analytical TBN + Degenerate-UV NaN Guard ---
+        {
+            let render_normal_tilt = |pt: &mut GpuPathTracer, nm_rgba: [u8; 4]| -> f32 {
+                let mut scene = Scene::new_empty("NormalTexPT");
+                scene.environment.sky_model = SkyModel::BlackStudio;
+                scene.environment.ambient_intensity = 0.0;
+                scene.environment.vignette = 0.0;
+
+                let nm_tex = scene.add_texture(TextureData::solid_color(
+                    TextureId(0),
+                    "TiltNormal",
+                    nm_rgba,
+                    false,
+                ));
+                let mat = scene.add_material(PbrMaterial {
+                    base_color: [0.85, 0.85, 0.85, 1.0],
+                    roughness: 0.9,
+                    metallic: 0.0,
+                    normal_texture: Some(nm_tex),
+                    ..PbrMaterial::default_clay(MaterialId(0), "NormalMat")
+                });
+                scene.create_primitive_entity(
+                    "NormalPlane",
+                    PrimitiveSpec::Plane {
+                        width: 4.0,
+                        depth: 4.0,
+                        subdivisions_x: 1,
+                        subdivisions_z: 1,
+                    },
+                    Transform::IDENTITY,
+                    Some(mat),
+                    vec![],
+                );
+                // Also include a degenerate-UV triangle with the same normal map to verify zero NaN fallback
+                let deg_mesh = scene.add_mesh(
+                    "DegenerateUvTri",
+                    TriMesh::from_parts(
+                        vec![
+                            Vertex::new(Vec3::new(-1.8, 0.01, -1.8), Vec3::Y, Vec2::ZERO),
+                            Vertex::new(Vec3::new(-1.5, 0.01, -1.8), Vec3::Y, Vec2::ZERO),
+                            Vertex::new(Vec3::new(-1.65, 0.01, -1.5), Vec3::Y, Vec2::ZERO),
+                        ],
+                        vec![0, 1, 2],
+                    ),
+                );
+                let deid = scene.alloc_entity_id();
+                scene.entities.insert(
+                    deid,
+                    bary_scene::Entity {
+                        id: deid,
+                        name: "DegTri".into(),
+                        parent: None,
+                        transform: Transform::IDENTITY,
+                        mesh_id: Some(deg_mesh),
+                        material_id: Some(mat),
+                        primitive: None,
+                        geo_node_graph: None,
+                        rig: None,
+                        rigid_body: None,
+                        cloth: None,
+                        visible: true,
+                        locked: false,
+                        tags: vec![],
+                        metadata: Default::default(),
+                    },
+                );
+                // Low-angle side directional light coming from +X (light travels toward -X, -Y)
+                let lid = scene.alloc_light_id();
+                scene.lights.insert(
+                    lid,
+                    Light::directional(
+                        lid,
+                        "SideLight",
+                        Vec3::new(-0.90, -0.43, 0.0).normalize(),
+                        [1.0, 1.0, 1.0],
+                        5.0,
+                    ),
+                );
+                let cam_id = scene.active_camera;
+                if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+                    cam.position = Vec3::new(0.0, 3.2, 0.001);
+                    cam.target = Vec3::ZERO;
+                    cam.up = Vec3::NEG_Z;
+                    cam.fov_y_deg = 45.0;
+                }
+                let frame = pt
+                    .render_offline(
+                        &scene,
+                        &PathTraceConfig {
+                            width: 64,
+                            height: 64,
+                            samples: 8,
+                            max_bounces: 2,
+                            denoise: false,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("normal map render");
+                assert!(frame.rgba.chunks_exact(4).all(|px| px[3] == 255));
+                let cidx = (32 * 64 + 32) * 4;
+                (0.2126 * frame.rgba[cidx] as f32
+                    + 0.7152 * frame.rgba[cidx + 1] as f32
+                    + 0.0722 * frame.rgba[cidx + 2] as f32)
+                    / 255.0
+            };
+
+            // +U aligns with +X on Plane: map_n.x > 0 tilts toward +X light, map_n.x < 0 tilts away
+            let lum_toward = render_normal_tilt(&mut pt, [235, 128, 175, 255]);
+            let lum_away = render_normal_tilt(&mut pt, [20, 128, 175, 255]);
+            assert!(
+                lum_toward > lum_away * 1.45 && lum_toward > 0.30,
+                "normal map tilted toward +X light must be significantly brighter than tilted away (toward={lum_toward:.3}, away={lum_away:.3})"
+            );
+        }
+    }
+
+    #[test]
+    fn pathtracer_alpha_mask_cutout_and_alpha_blend_reveal_background() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{AlphaMode, Light, MaterialId, PbrMaterial, SkyModel, TextureData, TextureId};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut pt = GpuPathTracer::new(ctx);
+
+        // --- A. AlphaMode::Mask Cutout (left half opaque red, right half cutout revealing green floor) ---
+        {
+            let mut scene = Scene::new_empty("AlphaMaskCutoutPT");
+            scene.environment.sky_model = SkyModel::BlackStudio;
+            scene.environment.ambient_intensity = 0.0;
+            scene.environment.vignette = 0.0;
+
+            let mask_tex = scene.add_texture(TextureData {
+                id: TextureId(0),
+                name: "HalfCutout".into(),
+                width: 2,
+                height: 1,
+                srgb: true,
+                pixels: vec![
+                    255, 25, 25, 255, // left: opaque red
+                    255, 25, 25, 0,   // right: transparent cutout
+                ],
+                generation: 1,
+            });
+            let fg_mat = scene.add_material(PbrMaterial {
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                roughness: 0.85,
+                alpha_mode: AlphaMode::Mask,
+                alpha_cutoff: 0.5,
+                albedo_texture: Some(mask_tex),
+                ..PbrMaterial::default_clay(MaterialId(0), "MaskPlaneMat")
+            });
+            let bg_mat = scene.add_material(PbrMaterial {
+                base_color: [0.10, 0.95, 0.15, 1.0],
+                roughness: 0.85,
+                ..PbrMaterial::default_clay(MaterialId(0), "GreenBgFloor")
+            });
+
+            // Background floor at y = 0, foreground cutout plane at y = 0.8
+            scene.create_primitive_entity(
+                "BgFloor",
+                PrimitiveSpec::Plane {
+                    width: 6.0,
+                    depth: 6.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::IDENTITY,
+                Some(bg_mat),
+                vec![],
+            );
+            scene.create_primitive_entity(
+                "FgCutout",
+                PrimitiveSpec::Plane {
+                    width: 4.0,
+                    depth: 4.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)),
+                Some(fg_mat),
+                vec![],
+            );
+
+            // Overhead directional light: proves BOTH camera ray AND shadow ray pass through cutout!
+            let lid = scene.alloc_light_id();
+            scene.lights.insert(
+                lid,
+                Light::directional(lid, "TopSun", Vec3::new(0.0, -1.0, -0.02).normalize(), [1.0, 1.0, 1.0], 4.0),
+            );
+            let cam_id = scene.active_camera;
+            if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+                cam.position = Vec3::new(0.0, 3.6, 0.001);
+                cam.target = Vec3::ZERO;
+                cam.up = Vec3::NEG_Z;
+                cam.fov_y_deg = 45.0;
+            }
+            let frame = pt
+                .render_offline(
+                    &scene,
+                    &PathTraceConfig {
+                        width: 64,
+                        height: 64,
+                        samples: 12,
+                        max_bounces: 3,
+                        denoise: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("alpha mask cutout render");
+            let l_idx = (32 * 64 + 16) * 4;
+            let r_idx = (32 * 64 + 48) * 4;
+            let (lr, lg) = (frame.rgba[l_idx] as f32 / 255.0, frame.rgba[l_idx + 1] as f32 / 255.0);
+            let (rr, rg) = (frame.rgba[r_idx] as f32 / 255.0, frame.rgba[r_idx + 1] as f32 / 255.0);
+            assert!(
+                lr > lg + 0.30,
+                "opaque left half of Mask plane must render red, got ({lr:.3}, {lg:.3})"
+            );
+            assert!(
+                rg > rr + 0.30 && rg > 0.40,
+                "cutout right half must transmit camera & shadow rays to reveal lit green floor (not black!), got ({rr:.3}, {rg:.3})"
+            );
+        }
+
+        // --- B. AlphaMode::Blend semi-transparent red veil over lit green floor ---
+        {
+            let mut scene = Scene::new_empty("AlphaBlendVeilPT");
+            scene.environment.sky_model = SkyModel::BlackStudio;
+            scene.environment.ambient_intensity = 0.0;
+            scene.environment.vignette = 0.0;
+
+            let fg_mat = scene.add_material(PbrMaterial {
+                base_color: [0.95, 0.08, 0.08, 0.35],
+                roughness: 0.85,
+                alpha_mode: AlphaMode::Blend,
+                ..PbrMaterial::default_clay(MaterialId(0), "BlendVeil")
+            });
+            let bg_mat = scene.add_material(PbrMaterial {
+                base_color: [0.08, 0.95, 0.12, 1.0],
+                roughness: 0.85,
+                ..PbrMaterial::default_clay(MaterialId(0), "GreenBgFloor")
+            });
+            scene.create_primitive_entity(
+                "BgFloor",
+                PrimitiveSpec::Plane {
+                    width: 6.0,
+                    depth: 6.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::IDENTITY,
+                Some(bg_mat),
+                vec![],
+            );
+            scene.create_primitive_entity(
+                "FgVeil",
+                PrimitiveSpec::Plane {
+                    width: 4.0,
+                    depth: 4.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)),
+                Some(fg_mat),
+                vec![],
+            );
+            let lid = scene.alloc_light_id();
+            scene.lights.insert(
+                lid,
+                Light::directional(lid, "TopSun", Vec3::new(0.0, -1.0, -0.02).normalize(), [1.0, 1.0, 1.0], 4.5),
+            );
+            let cam_id = scene.active_camera;
+            if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+                cam.position = Vec3::new(0.0, 3.6, 0.001);
+                cam.target = Vec3::ZERO;
+                cam.up = Vec3::NEG_Z;
+                cam.fov_y_deg = 45.0;
+            }
+            let frame = pt
+                .render_offline(
+                    &scene,
+                    &PathTraceConfig {
+                        width: 64,
+                        height: 64,
+                        samples: 32,
+                        max_bounces: 3,
+                        denoise: false,
+                        ..Default::default()
+                    },
+                )
+                .expect("alpha blend veil render");
+            let cidx = (32 * 64 + 32) * 4;
+            let (cr, cg) = (frame.rgba[cidx] as f32 / 255.0, frame.rgba[cidx + 1] as f32 / 255.0);
+            assert!(
+                cr > 0.15 && cg > 0.25,
+                "AlphaMode::Blend veil must show both foreground red and background green, got ({cr:.3}, {cg:.3})"
+            );
+        }
+    }
+
+    #[test]
+    fn pathtracer_sapphire_angled_shadow_transmittance_and_wet_ground_svgf() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Light, MaterialId, PbrMaterial, SkyModel};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        assert!(!ctx.adapter_name.is_empty());
+        assert!(!ctx.backend_name.is_empty());
+        let mut pt = GpuPathTracer::new(ctx);
+
+        // --- A. Tourbillon Sapphire (IOR=1.77, critical angle 34.4 deg) illuminated by 55-deg angled softbox ---
+        // Without air-side Fresnel reciprocity on exit faces, straight shadow rays >34.4 deg hit fake TIR = 0.0!
+        {
+            let mut scene = Scene::new_empty("SapphireAngledShadowPT");
+            scene.environment.sky_model = SkyModel::BlackStudio;
+            scene.environment.ambient_intensity = 0.0;
+            scene.environment.vignette = 0.0;
+
+            let dial_mat = scene.add_material(PbrMaterial {
+                base_color: [0.92, 0.88, 0.78, 1.0],
+                roughness: 0.85,
+                ..PbrMaterial::default_clay(MaterialId(0), "WatchDial")
+            });
+            let sapphire_mat = scene.add_material(PbrMaterial {
+                base_color: [0.99, 0.995, 1.0, 1.0],
+                roughness: 0.01,
+                ior: 1.77,
+                transmission: 0.98,
+                ..PbrMaterial::default_clay(MaterialId(0), "SapphireCrystal")
+            });
+            scene.create_primitive_entity(
+                "DialFloor",
+                PrimitiveSpec::Plane {
+                    width: 8.0,
+                    depth: 8.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::IDENTITY,
+                Some(dial_mat),
+                vec![],
+            );
+            scene.create_primitive_entity(
+                "SapphireSlab",
+                PrimitiveSpec::Cube {
+                    size: [6.0, 0.06, 6.0],
+                },
+                Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+                Some(sapphire_mat),
+                vec![],
+            );
+            // Softbox at ~55 deg off vertical (x=3.2, y=2.2 -> atan2(3.2, 2.2) = 55.5 deg >> 34.4 deg!)
+            let lid = scene.alloc_light_id();
+            scene.lights.insert(
+                lid,
+                Light::rect_area(
+                    lid,
+                    "AngledKeySoftbox",
+                    Vec3::new(3.2, 2.2, 0.0),
+                    Vec3::ZERO,
+                    [1.2, 1.2],
+                    [1.0, 0.98, 0.94],
+                    36.0,
+                    false,
+                ),
+            );
+            let cam_id = scene.active_camera;
+            if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+                cam.position = Vec3::new(0.0, 2.0, 1.8);
+                cam.target = Vec3::ZERO;
+            }
+            let frame = pt
+                .render_offline(
+                    &scene,
+                    &PathTraceConfig {
+                        width: 64,
+                        height: 64,
+                        samples: 16,
+                        max_bounces: 6,
+                        denoise: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("sapphire 55-deg angled shadow render");
+            let lum = frame.mean_luminance();
+            assert!(
+                lum > 0.28,
+                "watch dial under IOR=1.77 sapphire crystal lit at 55 deg must receive physical direct NEE illumination (no fake exit TIR blackout!), got lum={lum:.3}"
+            );
+        }
+
+        // --- B. Hypercar Foreground WetAsphalt Grazing Reflection SVGF Smoothness ---
+        {
+            let mut scene = Scene::new_empty("WetAsphaltSvgfPT");
+            scene.environment.sky_model = SkyModel::NightCityGlow;
+            scene.environment.ambient_intensity = 0.35;
+            scene.environment.vignette = 0.0;
+
+            let wet_mat = scene.add_material(PbrMaterial::cinema_preset("wet_asphalt", "WetRoad"));
+            scene.create_primitive_entity(
+                "WetRoad",
+                PrimitiveSpec::Plane {
+                    width: 18.0,
+                    depth: 18.0,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+                Transform::IDENTITY,
+                Some(wet_mat),
+                vec![],
+            );
+            let lid = scene.alloc_light_id();
+            scene.lights.insert(
+                lid,
+                Light::rect_area(
+                    lid,
+                    "NeonStrip",
+                    Vec3::new(0.0, 1.4, -4.5),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    [5.0, 0.8],
+                    [1.0, 0.35, 0.65],
+                    14.0,
+                    true,
+                ),
+            );
+            let cam_id = scene.active_camera;
+            if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+                cam.position = Vec3::new(0.0, 0.65, 4.2);
+                cam.target = Vec3::new(0.0, 0.0, -1.5);
+                cam.fov_y_deg = 42.0;
+            }
+            let frame = pt
+                .render_offline(
+                    &scene,
+                    &PathTraceConfig {
+                        width: 96,
+                        height: 64,
+                        samples: 16,
+                        max_bounces: 4,
+                        denoise: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("wet asphalt grazing reflection render");
+            let lum = frame.mean_luminance();
+            assert!(
+                lum > 0.04 && lum < 0.90,
+                "wet asphalt foreground scene must render cleanly without clipping or blackout, got lum={lum:.3}"
+            );
+            assert!(frame.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        }
+    }
 }
