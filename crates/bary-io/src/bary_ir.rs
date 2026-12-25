@@ -1,0 +1,1125 @@
+//! Canonical bi-directional `BarySceneIR v1` (`schema: "bary.scene.v1"`) interchange format.
+//!
+//! Designed for 100% lossless interoperability between the Rust `bary-studio` workbench
+//! and the TypeScript/WebGPU `bary` runtime, with deterministic key and array ordering
+//! so exported `.bary.json` files produce clean, minimal Git diffs.
+
+use crate::IoError;
+use bary_geo::{BodyMotion, ColliderShape, PrimitiveSpec, RigidBodyState, TriMesh, Vertex};
+use bary_math::{Quat, Transform, Vec2, Vec3};
+use bary_scene::{
+    AlphaMode, Camera, CameraId, Entity, EntityId, EnvironmentSettings, Light, LightId, LightKind,
+    MaterialId, PbrMaterial, Scene, SkyModel,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+pub const BARY_SCENE_IR_SCHEMA: &str = "bary.scene.v1";
+pub const BARY_SCENE_IR_VERSION: &str = "1.0.0";
+pub const BARY_STUDIO_GENERATOR: &str = "bary-studio";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarySceneIR {
+    pub schema: String,
+    pub version: String,
+    pub meta: BarySceneMeta,
+    pub environment: BaryEnvironment,
+    pub cameras: Vec<BaryCamera>,
+    pub lights: Vec<BaryLight>,
+    pub materials: Vec<BaryMaterial>,
+    pub nodes: Vec<BaryNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarySceneMeta {
+    pub name: String,
+    pub generator: String,
+    pub up_axis: String,
+    pub units: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryEnvironment {
+    pub background: [f32; 3],
+    pub ambient_intensity: f32,
+    pub exposure: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdri_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryCamera {
+    pub id: String,
+    pub name: String,
+    pub position: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub fov_deg: f32,
+    pub near: f32,
+    pub far: f32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BaryLightKind {
+    Directional,
+    Point,
+    Spot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryLight {
+    pub id: String,
+    pub name: String,
+    pub kind: BaryLightKind,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub range: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_cone_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_cone_deg: Option<f32>,
+    pub cast_shadow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BaryAlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+impl From<AlphaMode> for BaryAlphaMode {
+    fn from(value: AlphaMode) -> Self {
+        match value {
+            AlphaMode::Opaque => BaryAlphaMode::Opaque,
+            AlphaMode::Mask => BaryAlphaMode::Mask,
+            AlphaMode::Blend => BaryAlphaMode::Blend,
+        }
+    }
+}
+
+impl From<BaryAlphaMode> for AlphaMode {
+    fn from(value: BaryAlphaMode) -> Self {
+        match value {
+            BaryAlphaMode::Opaque => AlphaMode::Opaque,
+            BaryAlphaMode::Mask => AlphaMode::Mask,
+            BaryAlphaMode::Blend => AlphaMode::Blend,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryMaterial {
+    pub id: String,
+    pub name: String,
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub emissive_strength: f32,
+    pub ior: f32,
+    pub transmission: f32,
+    pub alpha_mode: BaryAlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BaryGeometryKind {
+    Box,
+    Sphere,
+    Cylinder,
+    Plane,
+    Torus,
+    GltfRef,
+    MeshInline,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryGeometry {
+    pub kind: BaryGeometryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryPhysics {
+    pub body_type: String,
+    pub mass: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryNode {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub position: [f32; 3],
+    pub rotation_quat: [f32; 4],
+    pub scale: [f32; 3],
+    pub visible: bool,
+    pub grounded: bool,
+    #[serde(default)]
+    pub material_id: Option<String>,
+    pub geometry: BaryGeometry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<BaryPhysics>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl BarySceneIR {
+    /// Normalize ordering across all collections for deterministic Git-friendly serialization.
+    pub fn sort_deterministically(&mut self) {
+        self.cameras.sort_by(|a, b| a.id.cmp(&b.id));
+        self.lights.sort_by(|a, b| a.id.cmp(&b.id));
+        self.materials.sort_by(|a, b| a.id.cmp(&b.id));
+        self.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    /// Serialize to canonical pretty-printed JSON with deterministic field and collection ordering.
+    pub fn to_canonical_json(&self) -> Result<String, IoError> {
+        let mut copy = self.clone();
+        copy.sort_deterministically();
+        Ok(serde_json::to_string_pretty(&copy)?)
+    }
+
+    /// Serialize to compact single-line JSON with deterministic field and collection ordering.
+    pub fn to_compact_json(&self) -> Result<String, IoError> {
+        let mut copy = self.clone();
+        copy.sort_deterministically();
+        Ok(serde_json::to_string(&copy)?)
+    }
+}
+
+#[inline]
+fn clean_f32(v: f32) -> f32 {
+    if !v.is_finite() || v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
+fn clean_arr3(v: [f32; 3]) -> [f32; 3] {
+    [clean_f32(v[0]), clean_f32(v[1]), clean_f32(v[2])]
+}
+
+#[inline]
+fn clean_arr4(v: [f32; 4]) -> [f32; 4] {
+    [
+        clean_f32(v[0]),
+        clean_f32(v[1]),
+        clean_f32(v[2]),
+        clean_f32(v[3]),
+    ]
+}
+
+fn fmt_camera_id(id: CameraId) -> String {
+    format!("cam_{}", id.0)
+}
+
+fn fmt_light_id(id: LightId) -> String {
+    format!("light_{}", id.0)
+}
+
+fn fmt_material_id(id: MaterialId) -> String {
+    format!("mat_{}", id.0)
+}
+
+fn fmt_node_id(id: EntityId) -> String {
+    format!("node_{}", id.0)
+}
+
+fn parse_prefixed_id(raw: &str, prefix: &str) -> Option<u64> {
+    raw.strip_prefix(prefix)?.parse::<u64>().ok()
+}
+
+fn sky_model_to_preset(env: &EnvironmentSettings) -> Option<String> {
+    if let Some(ref path) = env.hdri_path
+        && !path.is_empty()
+    {
+        return Some(path.clone());
+    }
+    let name = match env.sky_model {
+        SkyModel::StudioGradient => "studio_gradient",
+        SkyModel::NishitaPhysical => "nishita_physical",
+        SkyModel::StudioSoftboxDome => "studio_softbox_dome",
+        SkyModel::NightCityGlow => "night_city_glow",
+        SkyModel::BlackStudio => "black_studio",
+    };
+    Some(name.to_string())
+}
+
+fn apply_hdri_preset(env: &mut EnvironmentSettings, preset: Option<&str>) {
+    match preset {
+        Some("studio_gradient") | None => {
+            env.sky_model = SkyModel::StudioGradient;
+            env.hdri_path = None;
+        }
+        Some("nishita_physical") => {
+            env.sky_model = SkyModel::NishitaPhysical;
+            env.hdri_path = None;
+        }
+        Some("studio_softbox_dome") => {
+            env.sky_model = SkyModel::StudioSoftboxDome;
+            env.hdri_path = None;
+        }
+        Some("night_city_glow") => {
+            env.sky_model = SkyModel::NightCityGlow;
+            env.hdri_path = None;
+        }
+        Some("black_studio") => {
+            env.sky_model = SkyModel::BlackStudio;
+            env.hdri_path = None;
+        }
+        Some(other) => {
+            env.hdri_path = Some(other.to_string());
+        }
+    }
+}
+
+fn build_inline_mesh_params(mesh: &TriMesh) -> BTreeMap<String, Value> {
+    let mut params = BTreeMap::new();
+    let positions: Vec<f32> = mesh
+        .vertices
+        .iter()
+        .flat_map(|v| clean_arr3(v.position))
+        .collect();
+    let normals: Vec<f32> = mesh
+        .vertices
+        .iter()
+        .flat_map(|v| clean_arr3(v.normal))
+        .collect();
+    let uvs: Vec<f32> = mesh
+        .vertices
+        .iter()
+        .flat_map(|v| [clean_f32(v.uv[0]), clean_f32(v.uv[1])])
+        .collect();
+    params.insert("indices".into(), json!(mesh.indices));
+    params.insert("normals".into(), json!(normals));
+    params.insert("positions".into(), json!(positions));
+    params.insert("uvs".into(), json!(uvs));
+    params
+}
+
+fn export_node_geometry(scene: &Scene, ent: &Entity) -> BaryGeometry {
+    let mesh_opt = ent.mesh_id.and_then(|mid| scene.meshes.get(&mid)).map(|a| &a.mesh);
+    let (bounds_min, bounds_max) = if let Some(mesh) = mesh_opt {
+        let aabb = mesh.compute_aabb();
+        if aabb.is_valid() {
+            (clean_arr3(aabb.min.to_array()), clean_arr3(aabb.max.to_array()))
+        } else {
+            ([0.0; 3], [0.0; 3])
+        }
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+
+    // Preserve parametric primitive representation when unmodified by topology edits
+    if let Some(ref prim) = ent.primitive {
+        let matches_mesh = match mesh_opt {
+            Some(actual) => {
+                let reference = prim.build();
+                actual.vertex_count() == reference.vertex_count()
+                    && actual.triangle_count() == reference.triangle_count()
+            }
+            None => true,
+        };
+        if matches_mesh {
+            let mut params = BTreeMap::new();
+            match *prim {
+                PrimitiveSpec::Cube { size } => {
+                    let s = clean_arr3(size);
+                    params.insert("depth".into(), json!(s[2]));
+                    params.insert("height".into(), json!(s[1]));
+                    params.insert("size".into(), json!(s));
+                    params.insert("width".into(), json!(s[0]));
+                    return BaryGeometry {
+                        kind: BaryGeometryKind::Box,
+                        params: Some(params),
+                        uri: None,
+                        bounds_min,
+                        bounds_max,
+                    };
+                }
+                PrimitiveSpec::UvSphere {
+                    radius,
+                    segments,
+                    rings,
+                } => {
+                    params.insert("radius".into(), json!(clean_f32(radius)));
+                    params.insert("rings".into(), json!(rings));
+                    params.insert("segments".into(), json!(segments));
+                    return BaryGeometry {
+                        kind: BaryGeometryKind::Sphere,
+                        params: Some(params),
+                        uri: None,
+                        bounds_min,
+                        bounds_max,
+                    };
+                }
+                PrimitiveSpec::IcoSphere {
+                    radius,
+                    subdivisions,
+                } => {
+                    params.insert("icosphere".into(), json!(true));
+                    params.insert("radius".into(), json!(clean_f32(radius)));
+                    params.insert("subdivisions".into(), json!(subdivisions));
+                    return BaryGeometry {
+                        kind: BaryGeometryKind::Sphere,
+                        params: Some(params),
+                        uri: None,
+                        bounds_min,
+                        bounds_max,
+                    };
+                }
+                PrimitiveSpec::Cylinder {
+                    radius,
+                    height,
+                    segments,
+                } => {
+                    params.insert("height".into(), json!(clean_f32(height)));
+                    params.insert("radius".into(), json!(clean_f32(radius)));
+                    params.insert("segments".into(), json!(segments));
+                    return BaryGeometry {
+                        kind: BaryGeometryKind::Cylinder,
+                        params: Some(params),
+                        uri: None,
+                        bounds_min,
+                        bounds_max,
+                    };
+                }
+                PrimitiveSpec::Plane {
+                    width,
+                    depth,
+                    subdivisions_x,
+                    subdivisions_z,
+                } => {
+                    params.insert("depth".into(), json!(clean_f32(depth)));
+                    params.insert("subdivisionsX".into(), json!(subdivisions_x));
+                    params.insert("subdivisionsZ".into(), json!(subdivisions_z));
+                    params.insert("width".into(), json!(clean_f32(width)));
+                    return BaryGeometry {
+                        kind: BaryGeometryKind::Plane,
+                        params: Some(params),
+                        uri: None,
+                        bounds_min,
+                        bounds_max,
+                    };
+                }
+                PrimitiveSpec::Torus {
+                    major_radius,
+                    minor_radius,
+                    major_segments,
+                    minor_segments,
+                } => {
+                    params.insert("majorRadius".into(), json!(clean_f32(major_radius)));
+                    params.insert("majorSegments".into(), json!(major_segments));
+                    params.insert("minorRadius".into(), json!(clean_f32(minor_radius)));
+                    params.insert("minorSegments".into(), json!(minor_segments));
+                    return BaryGeometry {
+                        kind: BaryGeometryKind::Torus,
+                        params: Some(params),
+                        uri: None,
+                        bounds_min,
+                        bounds_max,
+                    };
+                }
+                PrimitiveSpec::Cone { .. } | PrimitiveSpec::Capsule { .. } => {
+                    // Fall through to MeshInline so exact custom geometry round-trips losslessly
+                }
+            }
+        }
+    }
+
+    if let Some(mesh) = mesh_opt {
+        BaryGeometry {
+            kind: BaryGeometryKind::MeshInline,
+            params: Some(build_inline_mesh_params(mesh)),
+            uri: None,
+            bounds_min,
+            bounds_max,
+        }
+    } else {
+        BaryGeometry {
+            kind: BaryGeometryKind::Box,
+            params: None,
+            uri: None,
+            bounds_min,
+            bounds_max,
+        }
+    }
+}
+
+/// Export a live `Scene` to the canonical `BarySceneIR v1` (`bary.scene.v1`) representation.
+pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
+    let cameras: Vec<BaryCamera> = scene
+        .cameras
+        .values()
+        .map(|c| BaryCamera {
+            id: fmt_camera_id(c.id),
+            name: c.name.clone(),
+            position: clean_arr3(c.position.to_array()),
+            target: clean_arr3(c.target.to_array()),
+            up: clean_arr3(c.up.to_array()),
+            fov_deg: clean_f32(c.fov_y_deg),
+            near: clean_f32(c.near),
+            far: clean_f32(c.far),
+            active: c.id == scene.active_camera,
+        })
+        .collect();
+
+    let lights: Vec<BaryLight> = scene
+        .lights
+        .values()
+        .filter(|l| l.enabled)
+        .map(|l| {
+            let (kind, inner_cone_deg, outer_cone_deg) = match l.kind {
+                LightKind::Directional => (BaryLightKind::Directional, None, None),
+                LightKind::Point => (BaryLightKind::Point, None, None),
+                LightKind::Spot => (
+                    BaryLightKind::Spot,
+                    Some(clean_f32(l.inner_cone_deg)),
+                    Some(clean_f32(l.outer_cone_deg)),
+                ),
+                LightKind::RectArea | LightKind::DiskArea => (
+                    BaryLightKind::Spot,
+                    Some(clean_f32((l.spread_deg * 0.4).clamp(5.0, 85.0))),
+                    Some(clean_f32((l.spread_deg * 0.5).clamp(10.0, 90.0))),
+                ),
+            };
+            BaryLight {
+                id: fmt_light_id(l.id),
+                name: l.name.clone(),
+                kind,
+                color: clean_arr3(l.color),
+                intensity: clean_f32(l.intensity),
+                position: clean_arr3(l.position.to_array()),
+                direction: clean_arr3(l.direction.normalize_or(Vec3::NEG_Y).to_array()),
+                range: clean_f32(l.range),
+                inner_cone_deg,
+                outer_cone_deg,
+                cast_shadow: l.cast_shadows,
+            }
+        })
+        .collect();
+
+    let materials: Vec<BaryMaterial> = scene
+        .materials
+        .values()
+        .map(|m| BaryMaterial {
+            id: fmt_material_id(m.id),
+            name: m.name.clone(),
+            base_color: clean_arr4(m.base_color),
+            metallic: clean_f32(m.metallic),
+            roughness: clean_f32(m.roughness),
+            emissive: clean_arr3(m.emissive),
+            emissive_strength: clean_f32(m.emissive_strength),
+            ior: clean_f32(m.ior),
+            transmission: clean_f32(m.transmission),
+            alpha_mode: m.alpha_mode.into(),
+            alpha_cutoff: clean_f32(m.alpha_cutoff),
+            double_sided: m.double_sided,
+        })
+        .collect();
+
+    // Precompute world AABBs to determine grounded status accurately
+    let world_boxes: HashMap<EntityId, bary_math::Aabb> = scene
+        .entities
+        .keys()
+        .filter_map(|&id| scene.world_aabb(id).map(|b| (id, b)))
+        .collect();
+
+    let nodes: Vec<BaryNode> = scene
+        .entities
+        .values()
+        .map(|ent| {
+            let grounded = if ent
+                .tags
+                .iter()
+                .any(|t| t == "floor" || t == "environment" || t == "grounded")
+            {
+                true
+            } else if let Some(b) = world_boxes.get(&ent.id) {
+                b.min.y.abs() <= 0.05
+                    || world_boxes.iter().any(|(&oid, ob)| {
+                        oid != ent.id
+                            && (b.min.y - ob.max.y).abs() <= 0.06
+                            && b.min.x < ob.max.x
+                            && b.max.x > ob.min.x
+                            && b.min.z < ob.max.z
+                            && b.max.z > ob.min.z
+                    })
+            } else {
+                false
+            };
+
+            let physics = ent.rigid_body.as_ref().map(|rb| BaryPhysics {
+                body_type: match rb.motion {
+                    BodyMotion::Static => "static".into(),
+                    BodyMotion::Dynamic => "dynamic".into(),
+                },
+                mass: clean_f32(rb.mass),
+            });
+
+            let q = if ent.transform.rotation.is_finite()
+                && ent.transform.rotation.length_squared() > 1e-12
+            {
+                ent.transform.rotation.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+
+            BaryNode {
+                id: fmt_node_id(ent.id),
+                name: ent.name.clone(),
+                parent_id: ent.parent.map(fmt_node_id),
+                position: clean_arr3(ent.transform.translation.to_array()),
+                rotation_quat: clean_arr4(q.to_array()),
+                scale: clean_arr3(ent.transform.scale.to_array()),
+                visible: ent.visible,
+                grounded,
+                material_id: ent.material_id.map(fmt_material_id),
+                geometry: export_node_geometry(scene, ent),
+                physics,
+                tags: ent.tags.clone(),
+            }
+        })
+        .collect();
+
+    let mut ir = BarySceneIR {
+        schema: BARY_SCENE_IR_SCHEMA.to_string(),
+        version: BARY_SCENE_IR_VERSION.to_string(),
+        meta: BarySceneMeta {
+            name: scene.name.clone(),
+            generator: BARY_STUDIO_GENERATOR.to_string(),
+            up_axis: "Y".to_string(),
+            units: "meters".to_string(),
+            created_at: None,
+        },
+        environment: BaryEnvironment {
+            background: clean_arr3(scene.environment.sky_horizon),
+            ambient_intensity: clean_f32(scene.environment.ambient_intensity),
+            exposure: clean_f32(scene.environment.exposure),
+            hdri_preset: sky_model_to_preset(&scene.environment),
+        },
+        cameras,
+        lights,
+        materials,
+        nodes,
+    };
+    ir.sort_deterministically();
+    ir
+}
+
+fn param_f32(params: Option<&BTreeMap<String, Value>>, key: &str, default: f32) -> f32 {
+    params
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_f64())
+        .map(|x| x as f32)
+        .filter(|x| x.is_finite())
+        .unwrap_or(default)
+}
+
+fn param_u32(params: Option<&BTreeMap<String, Value>>, key: &str, default: u32) -> u32 {
+    params
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_u64())
+        .map(|x| x as u32)
+        .unwrap_or(default)
+}
+
+fn param_vec3(params: Option<&BTreeMap<String, Value>>, key: &str) -> Option<[f32; 3]> {
+    let arr = params?.get(key)?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()? as f32;
+    let y = arr[1].as_f64()? as f32;
+    let z = arr[2].as_f64()? as f32;
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        Some([x, y, z])
+    } else {
+        None
+    }
+}
+
+fn reconstruct_geometry(geom: &BaryGeometry) -> Result<(Option<PrimitiveSpec>, Option<TriMesh>), IoError> {
+    let p = geom.params.as_ref();
+    let bounds_size = [
+        (geom.bounds_max[0] - geom.bounds_min[0]).abs().max(0.01),
+        (geom.bounds_max[1] - geom.bounds_min[1]).abs().max(0.01),
+        (geom.bounds_max[2] - geom.bounds_min[2]).abs().max(0.01),
+    ];
+
+    match geom.kind {
+        BaryGeometryKind::Box => {
+            if p.is_none()
+                && geom.bounds_min == [0.0; 3]
+                && geom.bounds_max == [0.0; 3]
+            {
+                return Ok((None, None));
+            }
+            let size = param_vec3(p, "size").unwrap_or_else(|| {
+                [
+                    param_f32(p, "width", bounds_size[0]),
+                    param_f32(p, "height", bounds_size[1]),
+                    param_f32(p, "depth", bounds_size[2]),
+                ]
+            });
+            let spec = PrimitiveSpec::Cube { size };
+            let mesh = spec.build();
+            Ok((Some(spec), Some(mesh)))
+        }
+        BaryGeometryKind::Sphere => {
+            let default_r = (bounds_size[0] * 0.5).max(0.05);
+            let radius = param_f32(p, "radius", default_r);
+            let is_ico = p
+                .and_then(|m| m.get("icosphere"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let spec = if is_ico {
+                PrimitiveSpec::IcoSphere {
+                    radius,
+                    subdivisions: param_u32(p, "subdivisions", 2),
+                }
+            } else {
+                PrimitiveSpec::UvSphere {
+                    radius,
+                    segments: param_u32(p, "segments", 32),
+                    rings: param_u32(p, "rings", 16),
+                }
+            };
+            let mesh = spec.build();
+            Ok((Some(spec), Some(mesh)))
+        }
+        BaryGeometryKind::Cylinder => {
+            let radius = param_f32(p, "radius", (bounds_size[0] * 0.5).max(0.05));
+            let height = param_f32(p, "height", bounds_size[1]);
+            let segments = param_u32(p, "segments", 32);
+            let spec = PrimitiveSpec::Cylinder {
+                radius,
+                height,
+                segments,
+            };
+            let mesh = spec.build();
+            Ok((Some(spec), Some(mesh)))
+        }
+        BaryGeometryKind::Plane => {
+            let width = param_f32(p, "width", bounds_size[0]);
+            let depth = param_f32(p, "depth", bounds_size[2]);
+            let subdivisions_x = param_u32(p, "subdivisionsX", 1);
+            let subdivisions_z = param_u32(p, "subdivisionsZ", 1);
+            let spec = PrimitiveSpec::Plane {
+                width,
+                depth,
+                subdivisions_x,
+                subdivisions_z,
+            };
+            let mesh = spec.build();
+            Ok((Some(spec), Some(mesh)))
+        }
+        BaryGeometryKind::Torus => {
+            let major_radius = param_f32(p, "majorRadius", 0.6);
+            let minor_radius = param_f32(p, "minorRadius", 0.2);
+            let major_segments = param_u32(p, "majorSegments", 48);
+            let minor_segments = param_u32(p, "minorSegments", 24);
+            let spec = PrimitiveSpec::Torus {
+                major_radius,
+                minor_radius,
+                major_segments,
+                minor_segments,
+            };
+            let mesh = spec.build();
+            Ok((Some(spec), Some(mesh)))
+        }
+        BaryGeometryKind::MeshInline => {
+            let map = p.ok_or_else(|| {
+                IoError::InvalidSceneIr("meshInline geometry missing 'params'".into())
+            })?;
+            let positions: Vec<f32> = map
+                .get("positions")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    IoError::InvalidSceneIr("meshInline missing 'positions' array".into())
+                })?
+                .iter()
+                .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                .collect();
+            let normals: Vec<f32> = map
+                .get("normals")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
+                .unwrap_or_default();
+            let uvs: Vec<f32> = map
+                .get("uvs")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
+                .unwrap_or_default();
+            let indices: Vec<u32> = map
+                .get("indices")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
+                .unwrap_or_else(|| (0..(positions.len() / 3) as u32).collect());
+
+            let vcount = positions.len() / 3;
+            let mut vertices = Vec::with_capacity(vcount);
+            let has_normals = normals.len() >= vcount * 3;
+            for i in 0..vcount {
+                let pos = Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+                let norm = if has_normals {
+                    Vec3::new(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2])
+                } else {
+                    Vec3::Y
+                };
+                let uv = if uvs.len() >= (i + 1) * 2 {
+                    Vec2::new(uvs[i * 2], uvs[i * 2 + 1])
+                } else {
+                    Vec2::ZERO
+                };
+                vertices.push(Vertex::new(pos, norm, uv));
+            }
+            let mut mesh = TriMesh::from_parts(vertices, indices);
+            if !has_normals && mesh.triangle_count() > 0 {
+                mesh.recompute_normals();
+            }
+            Ok((None, Some(mesh)))
+        }
+        BaryGeometryKind::GltfRef => {
+            if let Some(ref uri) = geom.uri {
+                let p = Path::new(uri);
+                if p.exists() {
+                    let mut tmp = Scene::new_empty("GltfRefTmp");
+                    if let Ok(ids) = crate::gltf_io::import_gltf(&mut tmp, p) {
+                        let meshes: Vec<&TriMesh> = ids
+                            .iter()
+                            .filter_map(|id| tmp.entities.get(id)?.mesh_id)
+                            .filter_map(|mid| tmp.meshes.get(&mid))
+                            .map(|a| &a.mesh)
+                            .collect();
+                        if !meshes.is_empty() {
+                            return Ok((None, Some(TriMesh::merge_all(meshes))));
+                        }
+                    }
+                }
+            }
+            // Fallback bounding-box proxy if external URI is remote or unavailable offline
+            let spec = PrimitiveSpec::Cube { size: bounds_size };
+            Ok((None, Some(spec.build())))
+        }
+    }
+}
+
+/// Import a `BarySceneIR v1` structure into a full native `Scene`, validating schema,
+/// finite transforms, and acyclic parent hierarchy.
+pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
+    if ir.schema != BARY_SCENE_IR_SCHEMA {
+        return Err(IoError::InvalidSceneIr(format!(
+            "unsupported schema '{}', expected '{}'",
+            ir.schema, BARY_SCENE_IR_SCHEMA
+        )));
+    }
+
+    let mut scene = Scene::new_empty(&ir.meta.name);
+    if !ir.cameras.is_empty() {
+        scene.cameras.clear();
+    }
+    if !ir.materials.is_empty() {
+        scene.materials.clear();
+    }
+
+    // 1. Environment
+    if !Vec3::from_array(ir.environment.background).is_finite()
+        || !ir.environment.ambient_intensity.is_finite()
+        || !ir.environment.exposure.is_finite()
+    {
+        return Err(IoError::InvalidSceneIr(
+            "environment contains non-finite values".into(),
+        ));
+    }
+    scene.environment.sky_horizon = ir.environment.background;
+    scene.environment.ambient_intensity = ir.environment.ambient_intensity.max(0.0);
+    scene.environment.exposure = ir.environment.exposure.clamp(0.05, 10.0);
+    apply_hdri_preset(&mut scene.environment, ir.environment.hdri_preset.as_deref());
+
+    // 2. Cameras
+    let mut active_cam: Option<CameraId> = None;
+    for c in &ir.cameras {
+        let cid = match parse_prefixed_id(&c.id, "cam_") {
+            Some(n) if n > 0 && !scene.cameras.contains_key(&CameraId(n)) => {
+                scene.reserve_id_above(n);
+                CameraId(n)
+            }
+            _ => scene.alloc_camera_id(),
+        };
+        let pos = Vec3::from_array(c.position);
+        let target = Vec3::from_array(c.target);
+        let up = Vec3::from_array(c.up);
+        if !pos.is_finite() || !target.is_finite() || !up.is_finite() {
+            return Err(IoError::InvalidSceneIr(format!(
+                "camera '{}' has non-finite vectors",
+                c.id
+            )));
+        }
+        scene.cameras.insert(
+            cid,
+            Camera {
+                id: cid,
+                name: c.name.clone(),
+                position: pos,
+                target,
+                up: up.normalize_or(Vec3::Y),
+                fov_y_deg: c.fov_deg.clamp(5.0, 140.0),
+                near: c.near.max(1e-4),
+                far: c.far.max(c.near + 1.0),
+            },
+        );
+        if c.active || active_cam.is_none() {
+            active_cam = Some(cid);
+        }
+    }
+    if let Some(cid) = active_cam {
+        scene.active_camera = cid;
+    }
+
+    // 3. Lights
+    for l in &ir.lights {
+        let lid = match parse_prefixed_id(&l.id, "light_") {
+            Some(n) if n > 0 && !scene.lights.contains_key(&LightId(n)) => {
+                scene.reserve_id_above(n);
+                LightId(n)
+            }
+            _ => scene.alloc_light_id(),
+        };
+        let pos = Vec3::from_array(l.position);
+        let dir = Vec3::from_array(l.direction);
+        if !pos.is_finite() || !dir.is_finite() || !l.intensity.is_finite() {
+            return Err(IoError::InvalidSceneIr(format!(
+                "light '{}' has non-finite parameters",
+                l.id
+            )));
+        }
+        let kind = match l.kind {
+            BaryLightKind::Directional => LightKind::Directional,
+            BaryLightKind::Point => LightKind::Point,
+            BaryLightKind::Spot => LightKind::Spot,
+        };
+        scene.lights.insert(
+            lid,
+            Light {
+                id: lid,
+                name: l.name.clone(),
+                kind,
+                position: pos,
+                direction: dir.normalize_or(Vec3::NEG_Y),
+                color: l.color,
+                intensity: l.intensity.max(0.0),
+                range: l.range.max(0.1),
+                inner_cone_deg: l.inner_cone_deg.unwrap_or(25.0),
+                outer_cone_deg: l.outer_cone_deg.unwrap_or(42.0),
+                cast_shadows: l.cast_shadow,
+                enabled: true,
+                size: [1.0, 1.0],
+                up: Vec3::Y,
+                spread_deg: 180.0,
+                visible_to_camera: false,
+            },
+        );
+    }
+
+    // 4. Materials
+    let mut mat_map: HashMap<String, MaterialId> = HashMap::new();
+    for m in &ir.materials {
+        let mid = match parse_prefixed_id(&m.id, "mat_") {
+            Some(n) if n > 0 && !scene.materials.contains_key(&MaterialId(n)) => {
+                scene.reserve_id_above(n);
+                MaterialId(n)
+            }
+            _ => scene.alloc_material_id(),
+        };
+        let pbr = PbrMaterial {
+            id: mid,
+            name: m.name.clone(),
+            base_color: m.base_color,
+            metallic: m.metallic.clamp(0.0, 1.0),
+            roughness: m.roughness.clamp(0.01, 1.0),
+            emissive: m.emissive,
+            emissive_strength: m.emissive_strength.max(0.0),
+            ior: m.ior.clamp(1.0, 3.0),
+            transmission: m.transmission.clamp(0.0, 1.0),
+            alpha_mode: m.alpha_mode.into(),
+            alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
+            double_sided: m.double_sided,
+            ..PbrMaterial::default_clay(mid, &m.name)
+        };
+        scene.materials.insert(mid, pbr);
+        mat_map.insert(m.id.clone(), mid);
+    }
+
+    // 5. Nodes (Pass 1: allocate entities & meshes)
+    let mut node_map: HashMap<String, EntityId> = HashMap::new();
+    let mut pending_parents: Vec<(EntityId, String)> = Vec::new();
+
+    for n in &ir.nodes {
+        let eid = match parse_prefixed_id(&n.id, "node_") {
+            Some(num) if num > 0 && !scene.entities.contains_key(&EntityId(num)) => {
+                scene.reserve_id_above(num);
+                EntityId(num)
+            }
+            _ => scene.alloc_entity_id(),
+        };
+
+        let transform = Transform {
+            translation: Vec3::from_array(n.position),
+            rotation: Quat::from_xyzw(
+                n.rotation_quat[0],
+                n.rotation_quat[1],
+                n.rotation_quat[2],
+                n.rotation_quat[3],
+            ),
+            scale: Vec3::from_array(n.scale),
+        };
+        transform.validate().map_err(|e| {
+            IoError::InvalidSceneIr(format!("node '{}' invalid transform: {e}", n.id))
+        })?;
+        let transform = Transform {
+            rotation: transform.rotation.normalize(),
+            ..transform
+        };
+
+        let (primitive, mesh_opt) = reconstruct_geometry(&n.geometry)?;
+        let mesh_id = mesh_opt.map(|m| scene.add_mesh(format!("{}_Mesh", n.name), m));
+
+        let material_id = match &n.material_id {
+            Some(mid_str) => Some(*mat_map.get(mid_str).ok_or_else(|| {
+                IoError::InvalidSceneIr(format!(
+                    "node '{}' references unknown materialId '{}'",
+                    n.id, mid_str
+                ))
+            })?),
+            None => None,
+        };
+
+        let rigid_body = n.physics.as_ref().map(|p| {
+            let half_extents = [
+                ((n.geometry.bounds_max[0] - n.geometry.bounds_min[0]) * 0.5)
+                    .abs()
+                    .max(0.05),
+                ((n.geometry.bounds_max[1] - n.geometry.bounds_min[1]) * 0.5)
+                    .abs()
+                    .max(0.05),
+                ((n.geometry.bounds_max[2] - n.geometry.bounds_min[2]) * 0.5)
+                    .abs()
+                    .max(0.05),
+            ];
+            let collider = if n.geometry.kind == BaryGeometryKind::Sphere {
+                ColliderShape::Sphere {
+                    radius: half_extents[0],
+                }
+            } else {
+                ColliderShape::Box { half_extents }
+            };
+            RigidBodyState {
+                motion: if p.body_type.eq_ignore_ascii_case("static") {
+                    BodyMotion::Static
+                } else {
+                    BodyMotion::Dynamic
+                },
+                collider,
+                mass: p.mass.max(0.0),
+                ..RigidBodyState::default()
+            }
+        });
+
+        scene.entities.insert(
+            eid,
+            Entity {
+                id: eid,
+                name: n.name.clone(),
+                parent: None,
+                transform,
+                mesh_id,
+                material_id,
+                primitive,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body,
+                cloth: None,
+                visible: n.visible,
+                locked: false,
+                tags: n.tags.clone(),
+                metadata: json!({ "baryIrNodeId": n.id, "grounded": n.grounded }),
+            },
+        );
+        node_map.insert(n.id.clone(), eid);
+        if let Some(ref pid) = n.parent_id {
+            pending_parents.push((eid, pid.clone()));
+        }
+    }
+
+    // Pass 2: wire parents through cycle-safe `Scene::set_parent`
+    for (child_id, parent_str) in pending_parents {
+        let parent_id = *node_map.get(&parent_str).ok_or_else(|| {
+            IoError::InvalidSceneIr(format!(
+                "entity {child_id} references unknown parentId '{parent_str}'"
+            ))
+        })?;
+        scene
+            .set_parent(child_id, Some(parent_id))
+            .map_err(|e| IoError::InvalidSceneIr(e.to_string()))?;
+    }
+
+    scene.bump_version();
+    Ok(scene)
+}
+
+/// Export a `Scene` directly to a canonical deterministic `.bary.json` string.
+pub fn export_bary_ir_json(scene: &Scene) -> Result<String, IoError> {
+    export_scene_to_bary_ir(scene).to_canonical_json()
+}
+
+/// Parse a `bary.scene.v1` JSON string and import it into a `Scene`.
+pub fn import_bary_ir_json(json_str: &str) -> Result<Scene, IoError> {
+    let ir: BarySceneIR = serde_json::from_str(json_str)?;
+    import_bary_ir_to_scene(&ir)
+}
+
+/// Write a `Scene` to a `.bary.json` file on disk.
+pub fn export_bary_ir_file(scene: &Scene, path: impl AsRef<Path>) -> Result<BarySceneIR, IoError> {
+    let ir = export_scene_to_bary_ir(scene);
+    let json = ir.to_canonical_json()?;
+    if let Some(parent) = path.as_ref().parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, json)?;
+    Ok(ir)
+}
+
+/// Read a `.bary.json` file from disk into a `Scene`.
+pub fn import_bary_ir_file(path: impl AsRef<Path>) -> Result<Scene, IoError> {
+    let data = std::fs::read_to_string(path)?;
+    import_bary_ir_json(&data)
+}

@@ -27,6 +27,8 @@ pub enum SceneError {
     CameraNotFound(CameraId),
     #[error("reparenting entity {0} under {1} would create a cycle")]
     ParentCycle(EntityId, EntityId),
+    #[error("invalid transform: {0}")]
+    InvalidTransform(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 }
@@ -83,6 +85,12 @@ pub struct OverlapReport {
     pub name_b: String,
     pub overlap_size: [f32; 3],
     pub overlap_volume: f32,
+    /// Minimum Translation Vector to push `entity_a` cleanly out of `entity_b`.
+    #[serde(default)]
+    pub mtv: [f32; 3],
+    /// Minimum penetration depth along the MTV axis (meters).
+    #[serde(default)]
+    pub penetration_depth: f32,
 }
 
 /// Declarative semantic spatial relation for AI placement (`spatial_place_relative`).
@@ -326,6 +334,13 @@ impl Scene {
         TextureId(self.alloc_raw())
     }
 
+    /// Ensure future allocated IDs are strictly greater than `id` (used by IR / project importers).
+    pub fn reserve_id_above(&mut self, id: u64) {
+        if self.next_id <= id {
+            self.next_id = id.saturating_add(1);
+        }
+    }
+
     pub fn add_mesh(&mut self, name: impl Into<String>, mesh: TriMesh) -> MeshId {
         let id = self.alloc_mesh_id();
         self.meshes.insert(
@@ -471,16 +486,54 @@ impl Scene {
         false
     }
 
-    /// Compute full world transform matrix by walking parent chain (cycle-safe).
+    /// Safely set or clear an entity's parent, rejecting missing entities and hierarchy cycles.
+    pub fn set_parent(
+        &mut self,
+        entity: EntityId,
+        new_parent: Option<EntityId>,
+    ) -> Result<(), SceneError> {
+        if !self.entities.contains_key(&entity) {
+            return Err(SceneError::EntityNotFound(entity));
+        }
+        if let Some(pid) = new_parent {
+            if !self.entities.contains_key(&pid) {
+                return Err(SceneError::EntityNotFound(pid));
+            }
+            if self.would_create_cycle(entity, pid) {
+                return Err(SceneError::ParentCycle(entity, pid));
+            }
+        }
+        self.entities.get_mut(&entity).unwrap().parent = new_parent;
+        self.bump_version();
+        Ok(())
+    }
+
+    /// Safely set an entity's local transform after enforcing finite translation/scale and non-zero quaternion.
+    pub fn set_entity_transform(
+        &mut self,
+        entity: EntityId,
+        mut transform: Transform,
+    ) -> Result<(), SceneError> {
+        transform.validate().map_err(SceneError::InvalidTransform)?;
+        transform.rotation = transform.rotation.normalize();
+        let ent = self
+            .entities
+            .get_mut(&entity)
+            .ok_or(SceneError::EntityNotFound(entity))?;
+        ent.transform = transform;
+        self.bump_version();
+        Ok(())
+    }
+
+    /// Compute full world transform matrix by walking parent chain (cycle-safe even on corrupted graphs).
     pub fn world_matrix(&self, id: EntityId) -> Mat4 {
         let mut chain = Vec::new();
+        let mut visited = HashSet::new();
         let mut cur = Some(id);
-        let mut guard = 0usize;
         while let Some(cid) = cur {
-            if guard > 128 {
+            if !visited.insert(cid) || chain.len() >= 128 {
                 break;
             }
-            guard += 1;
             if let Some(ent) = self.entities.get(&cid) {
                 chain.push(ent.transform.to_mat4());
                 cur = ent.parent;
@@ -495,15 +548,14 @@ impl Scene {
         mat
     }
 
-    /// Check effective visibility including ancestor visibility.
+    /// Check effective visibility including ancestor visibility (cycle-safe).
     pub fn is_effectively_visible(&self, id: EntityId) -> bool {
+        let mut visited = HashSet::new();
         let mut cur = Some(id);
-        let mut guard = 0usize;
         while let Some(cid) = cur {
-            if guard > 128 {
+            if !visited.insert(cid) || visited.len() > 128 {
                 break;
             }
-            guard += 1;
             let Some(ent) = self.entities.get(&cid) else {
                 return false;
             };
@@ -637,13 +689,27 @@ impl Scene {
                     if let Some(inter) = items[i].2.intersection(&items[j].2) {
                         let vol = inter.volume();
                         if vol > epsilon * epsilon * epsilon {
+                            let sz = inter.size();
+                            let d = items[i].2.center() - items[j].2.center();
+                            let (mtv, penetration_depth) = if sz.x <= sz.y && sz.x <= sz.z {
+                                let sign = if d.x >= 0.0 { 1.0 } else { -1.0 };
+                                ([sign * sz.x, 0.0, 0.0], sz.x)
+                            } else if sz.y <= sz.z {
+                                let sign = if d.y >= 0.0 { 1.0 } else { -1.0 };
+                                ([0.0, sign * sz.y, 0.0], sz.y)
+                            } else {
+                                let sign = if d.z >= 0.0 { 1.0 } else { -1.0 };
+                                ([0.0, 0.0, sign * sz.z], sz.z)
+                            };
                             reports.push(OverlapReport {
                                 entity_a: items[i].0,
                                 name_a: items[i].1.clone(),
                                 entity_b: items[j].0,
                                 name_b: items[j].1.clone(),
-                                overlap_size: inter.size().to_array(),
+                                overlap_size: sz.to_array(),
                                 overlap_volume: vol,
+                                mtv,
+                                penetration_depth,
                             });
                         }
                     }

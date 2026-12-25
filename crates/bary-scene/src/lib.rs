@@ -13,7 +13,7 @@ pub use animation::{AnimationState, AnimationTrack, InterpolationMode, Keyframe,
 pub use camera::Camera;
 pub use ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
 pub use light::{EnvironmentSettings, Light, LightKind, SkyModel, ToneMapper};
-pub use material::{PbrMaterial, ProceduralSurface, TextureData};
+pub use material::{AlphaMode, PbrMaterial, ProceduralSurface, TextureData};
 pub use rig::{Bone, SkeletonRig, SkinWeights};
 pub use scene::{Entity, MeshAsset, OverlapReport, Scene, SceneError, SceneRaycastHit, SpatialRelation};
 pub use shader_nodes::{BakedPbrMaps, ShaderNodeGraph, ShaderPattern};
@@ -66,10 +66,67 @@ mod tests {
         let mut scene = Scene::new_empty("CycleTest");
         let a = scene.create_primitive_entity("A", PrimitiveSpec::Cube { size: [1.0; 3] }, Transform::IDENTITY, None, vec![]);
         let b = scene.create_primitive_entity("B", PrimitiveSpec::Cube { size: [1.0; 3] }, Transform::IDENTITY, None, vec![]);
-        scene.entities.get_mut(&b).unwrap().parent = Some(a);
+        let c = scene.create_primitive_entity("C", PrimitiveSpec::Cube { size: [1.0; 3] }, Transform::IDENTITY, None, vec![]);
+
+        // Self-parent rejected
+        assert!(matches!(scene.set_parent(a, Some(a)), Err(SceneError::ParentCycle(x, y)) if x == a && y == a));
+
+        // Nonexistent parent rejected
+        assert!(matches!(scene.set_parent(a, Some(EntityId(9999))), Err(SceneError::EntityNotFound(EntityId(9999)))));
+
+        // Valid chain A -> B -> C
+        scene.set_parent(b, Some(a)).unwrap();
+        scene.set_parent(c, Some(b)).unwrap();
+
+        // 2-node cycle (A under B) rejected
         assert!(scene.would_create_cycle(a, b));
-        assert!(scene.would_create_cycle(a, a));
-        assert!(!scene.would_create_cycle(b, a));
+        assert!(matches!(scene.set_parent(a, Some(b)), Err(SceneError::ParentCycle(_, _))));
+
+        // 3-node deep cycle (A under C) rejected
+        assert!(scene.would_create_cycle(a, c));
+        assert!(matches!(scene.set_parent(a, Some(c)), Err(SceneError::ParentCycle(_, _))));
+
+        // Valid reparenting (C directly under A) succeeds
+        assert!(!scene.would_create_cycle(c, a));
+        scene.set_parent(c, Some(a)).unwrap();
+        assert_eq!(scene.entities[&c].parent, Some(a));
+
+        // Even if corrupted JSON creates a cycle, world_matrix terminates cleanly without looping
+        scene.entities.get_mut(&a).unwrap().parent = Some(b);
+        let m = scene.world_matrix(a);
+        assert!(m.is_finite());
+    }
+
+    #[test]
+    fn transform_finite_and_zero_quat_guard_works() {
+        let mut scene = Scene::new_empty("TransformGuardTest");
+        let a = scene.create_primitive_entity("A", PrimitiveSpec::Cube { size: [1.0; 3] }, Transform::IDENTITY, None, vec![]);
+
+        // Reject NaN translation
+        let bad_pos = Transform {
+            translation: Vec3::new(f32::NAN, 0.0, 0.0),
+            ..Transform::IDENTITY
+        };
+        assert!(matches!(scene.set_entity_transform(a, bad_pos), Err(SceneError::InvalidTransform(_))));
+
+        // Reject Inf scale
+        let bad_scale = Transform {
+            scale: Vec3::new(1.0, f32::INFINITY, 1.0),
+            ..Transform::IDENTITY
+        };
+        assert!(matches!(scene.set_entity_transform(a, bad_scale), Err(SceneError::InvalidTransform(_))));
+
+        // Reject zero-length quaternion
+        let bad_quat = Transform {
+            rotation: bary_math::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            ..Transform::IDENTITY
+        };
+        assert!(matches!(scene.set_entity_transform(a, bad_quat), Err(SceneError::InvalidTransform(_))));
+
+        // Sanitized transform recovers cleanly
+        let clean = bad_pos.sanitized();
+        assert!(clean.is_finite());
+        scene.set_entity_transform(a, clean).unwrap();
     }
 
     #[test]

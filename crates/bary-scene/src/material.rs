@@ -134,6 +134,17 @@ fn default_sss_radius() -> [f32; 3] { [1.0, 0.35, 0.18] }
 fn default_sss_color() -> [f32; 3] { [1.0, 0.88, 0.78] }
 fn default_white3() -> [f32; 3] { [1.0, 1.0, 1.0] }
 fn default_one() -> f32 { 1.0 }
+fn default_alpha_cutoff() -> f32 { 0.5 }
+
+/// Alpha blending / masking mode (glTF 2.0 & `bary.scene.v1` compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
 
 /// Physically-based Principled BSDF v2 material definition (Metallic-Roughness + Dielectric
 /// Glass + Beer-Lambert Absorption + Dispersion + SSS + Anisotropy + Sheen + GPU 3D Micro-Surface).
@@ -154,6 +165,10 @@ pub struct PbrMaterial {
     pub transmission: f32,
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
     pub double_sided: bool,
     pub albedo_texture: Option<TextureId>,
     pub normal_texture: Option<TextureId>,
@@ -206,6 +221,8 @@ impl PbrMaterial {
             transmission: 0.0,
             clearcoat: 0.0,
             clearcoat_roughness: 0.1,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: default_alpha_cutoff(),
             double_sided: false,
             albedo_texture: None,
             normal_texture: None,

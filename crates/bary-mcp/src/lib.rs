@@ -13,7 +13,7 @@ pub mod server;
 pub mod state;
 pub mod tools;
 
-pub use audit::{AuditIssue, run_scene_audit};
+pub use audit::{AuditIssue, AutofixAction, AutofixOptions, run_scene_audit, run_scene_autofix};
 pub use protocol::{JsonRpcRequest, JsonRpcResponse, ToolCallOutput, ToolContent, ToolDefinition};
 pub use server::{McpDispatcher, serve_http, serve_stdio};
 pub use state::{GpuViewportBackend, NullViewportBackend, SharedEngine, ViewportBackend};
@@ -102,5 +102,283 @@ mod tests {
         assert_eq!(content[1]["type"], "image");
         assert_eq!(content[1]["mimeType"], "image/png");
         assert!(!content[1]["data"].as_str().unwrap().is_empty());
+    }
+
+    fn call_mcp_tool(d: &McpDispatcher, id: u64, name: &str, arguments: Value) -> Value {
+        let resp: Value = serde_json::from_str(
+            &d.handle_raw_json(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resp["result"]["isError"].is_null(),
+            "tool {name} returned error: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn ai_audit_and_autofix_repairs_floating_penetrating_and_degenerate_scene() {
+        use bary_geo::{PrimitiveSpec, TriMesh, Vertex};
+        use bary_math::{Transform, Vec2, Vec3};
+        use bary_scene::Scene;
+
+        let mut scene = Scene::new_empty("BrokenScene");
+
+        // 1. Floating box high above y=0
+        let _floater = scene.create_primitive_entity(
+            "FloatingCrate",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_translation(Vec3::new(-3.0, 3.5, 0.0)),
+            None,
+            vec!["prop".into()],
+        );
+
+        // 2. Two overlapping boxes penetrating along X
+        let _pen_a = scene.create_primitive_entity(
+            "OverlapA",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            None,
+            vec!["hero".into()],
+        );
+        let _pen_b = scene.create_primitive_entity(
+            "OverlapB",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_translation(Vec3::new(0.65, 0.5, 0.0)),
+            None,
+            vec!["hero".into()],
+        );
+
+        // 3. Entity with negative scale + degenerate zero-area triangles + non-manifold edge
+        let neg_id = scene.create_primitive_entity(
+            "BrokenMesh",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_euler_deg(
+                Vec3::new(3.0, 0.5, 0.0),
+                Vec3::ZERO,
+                Vec3::new(-1.0, 1.0, 1.0),
+            ),
+            None,
+            vec!["prop".into()],
+        );
+        let broken_mid = scene.entities[&neg_id].mesh_id.unwrap();
+        // Inject 2 degenerate zero-area triangles and 1 non-manifold fin sharing an edge of 3 triangles
+        let mut bad_mesh = TriMesh::from_parts(
+            vec![
+                Vertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(0.5, 1.0, 0.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(0.5, 0.0, 1.0), Vec3::Y, Vec2::ZERO),
+                Vertex::new(Vec3::new(0.5, 0.0, -1.0), Vec3::Y, Vec2::ZERO),
+            ],
+            vec![
+                0, 1, 2, // tri 1 on edge (0,1)
+                0, 1, 3, // tri 2 on edge (0,1)
+                0, 1, 4, // tri 3 on edge (0,1) -> non-manifold edge!
+                0, 0, 1, // degenerate zero-area tri #1
+                2, 2, 2, // degenerate zero-area tri #2
+            ],
+        );
+        bad_mesh.bump_generation();
+        scene.meshes.get_mut(&broken_mid).unwrap().mesh = bad_mesh;
+
+        // 4. Entity with NaN translation
+        let nan_id = scene.create_primitive_entity(
+            "NanEntity",
+            PrimitiveSpec::Cube { size: [0.5, 0.5, 0.5] },
+            Transform::IDENTITY,
+            None,
+            vec!["prop".into()],
+        );
+        scene.entities.get_mut(&nan_id).unwrap().transform.translation =
+            Vec3::new(f32::NAN, 1.0, 0.0);
+
+        // 5. Out-of-view entity far behind camera
+        let _far_id = scene.create_primitive_entity(
+            "FarProp",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_translation(Vec3::new(40.0, 0.5, 40.0)),
+            None,
+            vec!["prop".into()],
+        );
+
+        let engine = Arc::new(Mutex::new(CommandEngine::new(scene)));
+        let shared = SharedEngine::new(engine, Arc::new(NullViewportBackend), None);
+        let d = McpDispatcher::new(shared);
+
+        // Step A: Audit flags all defect categories
+        let audit_before = call_mcp_tool(
+            &d,
+            10,
+            "ai_audit_scene",
+            json!({ "check_render_exposure": false }),
+        );
+        let issues_before = audit_before["issues"].as_array().unwrap();
+        let categories: Vec<&str> = issues_before
+            .iter()
+            .filter_map(|i| i["category"].as_str())
+            .collect();
+        assert!(categories.contains(&"floating"), "expected floating issue: {categories:?}");
+        assert!(categories.contains(&"overlap"), "expected overlap issue: {categories:?}");
+        assert!(
+            categories.contains(&"topology_non_manifold"),
+            "expected non-manifold issue: {categories:?}"
+        );
+        assert!(
+            categories.contains(&"topology_degenerate_triangles"),
+            "expected degenerate tri issue: {categories:?}"
+        );
+        assert!(
+            categories.contains(&"negative_scale"),
+            "expected negative_scale issue: {categories:?}"
+        );
+        assert!(
+            categories.contains(&"transform_non_finite"),
+            "expected transform_non_finite issue: {categories:?}"
+        );
+        assert!(
+            categories.contains(&"camera_out_of_view"),
+            "expected camera_out_of_view issue: {categories:?}"
+        );
+        assert!(
+            categories.contains(&"lighting"),
+            "expected lighting issue: {categories:?}"
+        );
+
+        // Verify overlap includes MTV and floating includes drop_delta
+        let ov_issue = issues_before
+            .iter()
+            .find(|i| i["category"] == "overlap")
+            .unwrap();
+        assert!(ov_issue["mtv"].is_array());
+        let fl_issue = issues_before
+            .iter()
+            .find(|i| i["category"] == "floating")
+            .unwrap();
+        assert!(fl_issue["drop_delta"].as_f64().unwrap() < -2.0);
+
+        // Step B: Run deterministic autofix
+        let fix_report = call_mcp_tool(
+            &d,
+            11,
+            "ai_autofix_scene",
+            json!({ "check_render_exposure": false }),
+        );
+        assert!(fix_report["fix_count"].as_u64().unwrap() >= 6);
+        let score_before = fix_report["score_before"].as_i64().unwrap();
+        let score_after = fix_report["score_after"].as_i64().unwrap();
+        assert!(
+            score_after > score_before + 40,
+            "expected big quality improvement: before={score_before}, after={score_after}, report={fix_report}"
+        );
+
+        let after_cats: Vec<&str> = fix_report["audit_after"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["category"].as_str())
+            .collect();
+        assert!(!after_cats.contains(&"floating"), "floating should be fixed: {after_cats:?}");
+        assert!(!after_cats.contains(&"overlap"), "overlap should be fixed: {after_cats:?}");
+        assert!(
+            !after_cats.contains(&"topology_degenerate_triangles"),
+            "degenerate triangles should be stripped: {after_cats:?}"
+        );
+        assert!(
+            !after_cats.contains(&"negative_scale"),
+            "negative scale should be normalized: {after_cats:?}"
+        );
+        assert!(
+            !after_cats.contains(&"transform_non_finite"),
+            "NaN transform should be sanitized: {after_cats:?}"
+        );
+        assert!(
+            !after_cats.contains(&"lighting"),
+            "missing lighting should be fixed: {after_cats:?}"
+        );
+
+        // Step C: Verify autofix is undoable as a single command-bus transaction
+        let undo_out = call_mcp_tool(&d, 12, "scene_undo", json!({}));
+        assert!(undo_out["undone"].as_str().unwrap().contains("AI Autofix"));
+    }
+
+    #[test]
+    fn mcp_bary_ir_export_import_undo_and_web_html_tools() {
+        let d = test_dispatcher();
+
+        // 1. Export canonical BarySceneIR v1 (both inline and to file)
+        let ir_path = std::env::temp_dir().join("bary_studio_mcp_test.bary.json");
+        let exported = call_mcp_tool(
+            &d,
+            20,
+            "export_bary_ir",
+            json!({ "path": ir_path.display().to_string() }),
+        );
+        assert_eq!(exported["schema"], "bary.scene.v1");
+        assert_eq!(exported["version"], "1.0.0");
+        let orig_nodes = exported["node_count"].as_u64().unwrap();
+        assert!(orig_nodes >= 4);
+        let ir_json = exported["ir_json"].as_str().unwrap().to_string();
+        assert!(ir_path.exists());
+
+        // 2. Clear scene, then import back via import_bary_ir (must be undoable!)
+        call_mcp_tool(&d, 21, "scene_clear", json!({ "reset_studio": false }));
+        let empty_summary = call_mcp_tool(&d, 22, "scene_summary", json!({}));
+        assert_eq!(empty_summary["entities"].as_array().unwrap().len(), 0);
+
+        let imported = call_mcp_tool(&d, 23, "import_bary_ir", json!({ "json": ir_json }));
+        assert_eq!(imported["schema"], "bary.scene.v1");
+        assert_eq!(imported["entity_count"].as_u64().unwrap(), orig_nodes);
+        assert_eq!(imported["undoable"], true);
+
+        let restored_summary = call_mcp_tool(&d, 24, "scene_summary", json!({}));
+        assert_eq!(
+            restored_summary["entities"].as_array().unwrap().len() as u64,
+            orig_nodes
+        );
+
+        // Undo reverts the import back to empty scene
+        call_mcp_tool(&d, 25, "scene_undo", json!({}));
+        let undone_summary = call_mcp_tool(&d, 26, "scene_summary", json!({}));
+        assert_eq!(undone_summary["entities"].as_array().unwrap().len(), 0);
+
+        // Redo restores the imported scene again
+        call_mcp_tool(&d, 27, "scene_redo", json!({}));
+        let redone_summary = call_mcp_tool(&d, 28, "scene_summary", json!({}));
+        assert_eq!(
+            redone_summary["entities"].as_array().unwrap().len() as u64,
+            orig_nodes
+        );
+
+        // 3. Export self-contained < 40 KB Bary Web HTML showcase
+        let html_path = std::env::temp_dir().join("bary_studio_mcp_test.html");
+        let web = call_mcp_tool(
+            &d,
+            29,
+            "export_bary_web_html",
+            json!({
+                "title": "MCP Showcase",
+                "path": html_path.display().to_string()
+            }),
+        );
+        assert_eq!(web["within_40kb_budget"], true);
+        assert!(web["bytes"].as_u64().unwrap() < 40_960);
+        let html = web["html"].as_str().unwrap();
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("bary.scene.v1"));
+        assert!(html_path.exists());
+
+        let _ = std::fs::remove_file(&ir_path);
+        let _ = std::fs::remove_file(&html_path);
     }
 }

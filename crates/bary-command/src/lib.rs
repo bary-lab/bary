@@ -616,6 +616,9 @@ struct HistoryEntry {
     after: Scene,
 }
 
+/// Default maximum undo/redo history entries to bound memory during long AI sessions.
+pub const DEFAULT_MAX_HISTORY_DEPTH: usize = 200;
+
 /// Owns the authoritative `Scene`, transactional Undo/Redo history, named checkpoints, and audit log.
 pub struct CommandEngine {
     scene: Scene,
@@ -623,25 +626,46 @@ pub struct CommandEngine {
     redo_stack: Vec<HistoryEntry>,
     snapshots: BTreeMap<String, Scene>,
     log: VecDeque<CommandLogEntry>,
-    max_history: usize,
+    max_history_depth: usize,
     next_log_seq: u64,
 }
 
 impl CommandEngine {
     pub fn new(scene: Scene) -> Self {
+        Self::with_max_history_depth(scene, DEFAULT_MAX_HISTORY_DEPTH)
+    }
+
+    pub fn with_max_history_depth(scene: Scene, max_history_depth: usize) -> Self {
         Self {
             scene,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             snapshots: BTreeMap::new(),
             log: VecDeque::new(),
-            max_history: 120,
+            max_history_depth,
             next_log_seq: 1,
         }
     }
 
     pub fn studio_default() -> Self {
         Self::new(Scene::new_studio_default())
+    }
+
+    #[inline]
+    pub fn max_history_depth(&self) -> usize {
+        self.max_history_depth
+    }
+
+    /// Update the maximum Undo/Redo stack depth, immediately evicting oldest history if reduced.
+    pub fn set_max_history_depth(&mut self, max_depth: usize) {
+        self.max_history_depth = max_depth;
+        while self.undo_stack.len() > self.max_history_depth {
+            self.undo_stack.pop_front();
+        }
+        if self.redo_stack.len() > self.max_history_depth {
+            let excess = self.redo_stack.len() - self.max_history_depth;
+            self.redo_stack.drain(0..excess);
+        }
     }
 
     #[inline]
@@ -765,7 +789,12 @@ impl CommandEngine {
         let label = entry.label.clone();
         self.scene = entry.after.clone();
         self.scene.bump_version();
-        self.undo_stack.push_back(entry);
+        if self.max_history_depth > 0 {
+            while self.undo_stack.len() >= self.max_history_depth {
+                self.undo_stack.pop_front();
+            }
+            self.undo_stack.push_back(entry);
+        }
         self.push_log(source, format!("Redo: {label}"), 1);
         Ok(label)
     }
@@ -824,7 +853,12 @@ impl CommandEngine {
     }
 
     fn push_history(&mut self, label: String, before: Scene, after: Scene) {
-        if self.undo_stack.len() >= self.max_history {
+        if self.max_history_depth == 0 {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            return;
+        }
+        while self.undo_stack.len() >= self.max_history_depth {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(HistoryEntry {
@@ -922,6 +956,16 @@ fn command_label(cmd: &Command) -> String {
     }
 }
 
+fn validate_vec3_finite(label: &str, v: [f32; 3]) -> Result<Vec3, SceneError> {
+    let vec = Vec3::from_array(v);
+    if !vec.is_finite() {
+        return Err(SceneError::InvalidTransform(format!(
+            "non-finite {label}: {v:?}"
+        )));
+    }
+    Ok(vec)
+}
+
 fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, SceneError> {
     match cmd {
         Command::CreatePrimitive {
@@ -945,11 +989,11 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     return Err(SceneError::EntityNotFound(pid));
                 }
             }
-            let transform = Transform::from_euler_deg(
-                Vec3::from_array(translation),
-                Vec3::from_array(rotation_deg),
-                Vec3::from_array(scale),
-            );
+            let t_vec = validate_vec3_finite("translation", translation)?;
+            let r_vec = validate_vec3_finite("rotation_deg", rotation_deg)?;
+            let s_vec = validate_vec3_finite("scale", scale)?;
+            let transform = Transform::from_euler_deg(t_vec, r_vec, s_vec);
+            transform.validate().map_err(SceneError::InvalidTransform)?;
             let id = scene.create_primitive_entity(
                 name.clone(),
                 primitive,
@@ -974,32 +1018,45 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             scale,
             relative,
         } => {
-            let ent = scene
+            let t_opt = translation
+                .map(|v| validate_vec3_finite("translation", v))
+                .transpose()?;
+            let r_opt = rotation_deg
+                .map(|v| validate_vec3_finite("rotation_deg", v))
+                .transpose()?;
+            let s_opt = scale
+                .map(|v| validate_vec3_finite("scale", v))
+                .transpose()?;
+
+            let current = scene
                 .entities
-                .get_mut(&entity_id)
-                .ok_or(SceneError::EntityNotFound(entity_id))?;
+                .get(&entity_id)
+                .ok_or(SceneError::EntityNotFound(entity_id))?
+                .transform;
+            let mut next = current;
             if relative {
-                if let Some(t) = translation {
-                    ent.transform.translation += Vec3::from_array(t);
+                if let Some(t) = t_opt {
+                    next.translation += t;
                 }
-                if let Some(r) = rotation_deg {
-                    let cur = ent.transform.euler_deg();
-                    ent.transform.set_euler_deg(cur + Vec3::from_array(r));
+                if let Some(r) = r_opt {
+                    let cur = next.euler_deg();
+                    next.set_euler_deg(cur + r);
                 }
-                if let Some(s) = scale {
-                    ent.transform.scale *= Vec3::from_array(s);
+                if let Some(s) = s_opt {
+                    next.scale *= s;
                 }
             } else {
-                if let Some(t) = translation {
-                    ent.transform.translation = Vec3::from_array(t);
+                if let Some(t) = t_opt {
+                    next.translation = t;
                 }
-                if let Some(r) = rotation_deg {
-                    ent.transform.set_euler_deg(Vec3::from_array(r));
+                if let Some(r) = r_opt {
+                    next.set_euler_deg(r);
                 }
-                if let Some(s) = scale {
-                    ent.transform.scale = Vec3::from_array(s);
+                if let Some(s) = s_opt {
+                    next.scale = s;
                 }
             }
+            scene.set_entity_transform(entity_id, next)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
                 summary: format!("Transformed entity #{entity_id}"),
@@ -1011,6 +1068,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             new_name,
             offset,
         } => {
+            let off_vec = validate_vec3_finite("offset", offset)?;
             let src = scene
                 .entities
                 .get(&entity_id)
@@ -1029,7 +1087,8 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let id = scene.alloc_entity_id();
             let name = new_name.unwrap_or_else(|| format!("{}_Copy", src.name));
             let mut transform = src.transform;
-            transform.translation += Vec3::from_array(offset);
+            transform.translation += off_vec;
+            transform.validate().map_err(SceneError::InvalidTransform)?;
             scene.entities.insert(
                 id,
                 Entity {
@@ -1108,18 +1167,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             })
         }
         Command::SetParent { entity_id, parent } => {
-            if !scene.entities.contains_key(&entity_id) {
-                return Err(SceneError::EntityNotFound(entity_id));
-            }
-            if let Some(pid) = parent {
-                if !scene.entities.contains_key(&pid) {
-                    return Err(SceneError::EntityNotFound(pid));
-                }
-                if scene.would_create_cycle(entity_id, pid) {
-                    return Err(SceneError::ParentCycle(entity_id, pid));
-                }
-            }
-            scene.entities.get_mut(&entity_id).unwrap().parent = parent;
+            scene.set_parent(entity_id, parent)?;
             Ok(CommandResult {
                 entity_id: Some(entity_id),
                 summary: format!("Updated parent of #{entity_id} to {parent:?}"),
@@ -1156,6 +1204,9 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             relation,
             gap,
         } => {
+            if !gap.is_finite() {
+                return Err(SceneError::InvalidTransform(format!("non-finite gap: {gap}")));
+            }
             let world_delta =
                 scene.compute_relative_placement_delta(entity_id, target_id, relation, gap)?;
             let parent_inv = scene
@@ -1921,11 +1972,11 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             let mesh = asset.build();
             let mesh_id = scene.add_mesh(format!("{name}_Mesh"), mesh);
             let eid = scene.alloc_entity_id();
-            let tr = Transform::from_euler_deg(
-                Vec3::from_array(translation),
-                Vec3::from_array(rotation_deg),
-                Vec3::from_array(scale),
-            );
+            let t_vec = validate_vec3_finite("translation", translation)?;
+            let r_vec = validate_vec3_finite("rotation_deg", rotation_deg)?;
+            let s_vec = validate_vec3_finite("scale", scale)?;
+            let tr = Transform::from_euler_deg(t_vec, r_vec, s_vec);
+            tr.validate().map_err(SceneError::InvalidTransform)?;
             scene.entities.insert(
                 eid,
                 Entity {
@@ -2365,5 +2416,116 @@ mod tests {
         engine2.load_project(&tmp, CommandSource::System).unwrap();
         assert_eq!(engine2.scene().entities.len(), n1);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn undo_history_cap_enforces_max_depth_and_resizing() {
+        let mut engine = CommandEngine::with_max_history_depth(Scene::new_empty("CapTest"), 5);
+        assert_eq!(engine.max_history_depth(), 5);
+
+        for i in 0..12 {
+            engine
+                .execute(
+                    Command::CreatePrimitive {
+                        name: format!("Box_{i}"),
+                        primitive: PrimitiveSpec::Cube { size: [1.0; 3] },
+                        translation: [i as f32, 0.5, 0.0],
+                        rotation_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                        material_id: None,
+                        parent: None,
+                        tags: vec![],
+                        metadata: serde_json::Value::Null,
+                    },
+                    CommandSource::Mcp,
+                )
+                .unwrap();
+        }
+
+        // 12 commands executed, undo stack strictly capped at 5
+        assert_eq!(engine.scene().entities.len(), 12);
+        assert_eq!(engine.undo_depth(), 5);
+
+        // Shrinking cap immediately evicts older entries
+        engine.set_max_history_depth(3);
+        assert_eq!(engine.undo_depth(), 3);
+
+        // Undo 3 times succeeds; 4th fails with NothingToUndo
+        for _ in 0..3 {
+            engine.undo(CommandSource::Mcp).unwrap();
+        }
+        assert!(matches!(
+            engine.undo(CommandSource::Mcp),
+            Err(CommandError::NothingToUndo)
+        ));
+        assert_eq!(engine.scene().entities.len(), 9);
+    }
+
+    #[test]
+    fn parent_cycle_and_non_finite_transform_rejected_via_command_bus() {
+        let mut engine = CommandEngine::new(Scene::new_empty("SafetyTest"));
+        let make_box = |name: &str| Command::CreatePrimitive {
+            name: name.into(),
+            primitive: PrimitiveSpec::Cube { size: [1.0; 3] },
+            translation: [0.0, 0.5, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            material_id: None,
+            parent: None,
+            tags: vec![],
+            metadata: serde_json::Value::Null,
+        };
+        let a = engine.execute(make_box("A"), CommandSource::Mcp).unwrap().entity_id.unwrap();
+        let b = engine.execute(make_box("B"), CommandSource::Mcp).unwrap().entity_id.unwrap();
+        let c = engine.execute(make_box("C"), CommandSource::Mcp).unwrap().entity_id.unwrap();
+
+        // Self-parent rejected
+        assert!(engine
+            .execute(Command::SetParent { entity_id: a, parent: Some(a) }, CommandSource::Mcp)
+            .is_err());
+
+        // Nonexistent parent rejected
+        assert!(engine
+            .execute(
+                Command::SetParent { entity_id: a, parent: Some(EntityId(777_777)) },
+                CommandSource::Mcp
+            )
+            .is_err());
+
+        // A -> B -> C valid, then A under B (2-node) and A under C (3-node) rejected
+        engine.execute(Command::SetParent { entity_id: b, parent: Some(a) }, CommandSource::Mcp).unwrap();
+        engine.execute(Command::SetParent { entity_id: c, parent: Some(b) }, CommandSource::Mcp).unwrap();
+        assert!(engine
+            .execute(Command::SetParent { entity_id: a, parent: Some(b) }, CommandSource::Mcp)
+            .is_err());
+        assert!(engine
+            .execute(Command::SetParent { entity_id: a, parent: Some(c) }, CommandSource::Mcp)
+            .is_err());
+
+        // NaN translation and Inf scale rejected cleanly
+        assert!(engine
+            .execute(
+                Command::TransformEntity {
+                    entity_id: a,
+                    translation: Some([f32::NAN, 0.0, 0.0]),
+                    rotation_deg: None,
+                    scale: None,
+                    relative: false,
+                },
+                CommandSource::Mcp
+            )
+            .is_err());
+        assert!(engine
+            .execute(
+                Command::TransformEntity {
+                    entity_id: a,
+                    translation: None,
+                    rotation_deg: None,
+                    scale: Some([1.0, f32::INFINITY, 1.0]),
+                    relative: false,
+                },
+                CommandSource::Mcp
+            )
+            .is_err());
     }
 }

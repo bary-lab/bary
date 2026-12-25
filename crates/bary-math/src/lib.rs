@@ -111,6 +111,68 @@ impl Transform {
         self.translation + self.rotation * (self.scale * p)
     }
 
+    /// Returns true if translation, scale, and rotation are all finite and rotation is non-zero.
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.translation.is_finite()
+            && self.scale.is_finite()
+            && self.rotation.is_finite()
+            && self.rotation.length_squared() > 1e-12
+    }
+
+    /// Returns true if scale has a negative determinant (inverted winding / handedness).
+    #[inline]
+    pub fn has_negative_scale(&self) -> bool {
+        self.scale.x * self.scale.y * self.scale.z < 0.0
+    }
+
+    /// Returns true if any scale component is non-finite or nearly zero (`|s| < 1e-6`).
+    #[inline]
+    pub fn has_degenerate_scale(&self) -> bool {
+        !self.scale.is_finite()
+            || self.scale.x.abs() < 1e-6
+            || self.scale.y.abs() < 1e-6
+            || self.scale.z.abs() < 1e-6
+    }
+
+    /// Validate that translation, rotation, and scale contain no NaN/Inf and quaternion is non-zero.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.translation.is_finite() {
+            return Err(format!("non-finite translation {:?}", self.translation.to_array()));
+        }
+        if !self.rotation.is_finite() || self.rotation.length_squared() <= 1e-12 {
+            return Err(format!("non-finite or zero-length rotation quaternion {:?}", self.rotation.to_array()));
+        }
+        if !self.scale.is_finite() {
+            return Err(format!("non-finite scale {:?}", self.scale.to_array()));
+        }
+        Ok(())
+    }
+
+    /// Return a clean finite transform, replacing NaN/Inf values and zero-length quaternions
+    /// with safe defaults while preserving valid components.
+    pub fn sanitized(&self) -> Self {
+        let translation = Vec3::new(
+            if self.translation.x.is_finite() { self.translation.x } else { 0.0 },
+            if self.translation.y.is_finite() { self.translation.y } else { 0.0 },
+            if self.translation.z.is_finite() { self.translation.z } else { 0.0 },
+        );
+        let rotation = norm_quat(self.rotation);
+        let fix_s = |v: f32| {
+            if !v.is_finite() || v.abs() < 1e-5 {
+                1.0
+            } else {
+                v
+            }
+        };
+        let scale = Vec3::new(fix_s(self.scale.x), fix_s(self.scale.y), fix_s(self.scale.z));
+        Self {
+            translation,
+            rotation,
+            scale,
+        }
+    }
+
     /// Look from `self.translation` toward `target` with `up` hint (-Z forward).
     pub fn looking_at(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let forward = (target - eye).normalize_or(Vec3::NEG_Z);

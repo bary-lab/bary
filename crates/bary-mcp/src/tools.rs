@@ -1,4 +1,4 @@
-use crate::audit::run_scene_audit;
+use crate::audit::{AutofixOptions, run_scene_audit, run_scene_autofix};
 use crate::protocol::{ToolCallOutput, ToolDefinition};
 use crate::state::SharedEngine;
 use base64::Engine as _;
@@ -797,11 +797,63 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "ai_audit_scene",
-            description: "Run an autonomous QA audit of the 3D scene: checks interpenetrating overlaps, unintentionally floating objects, non-manifold topology, lighting, and real GPU exposure luminance, returning a 0-100 quality score and concrete fix suggestions.",
+            description: "Run an autonomous verify-3d QA audit of the 3D scene: detects mesh penetrations with MTV vectors, floating ungrounded entities with exact drop delta, non-manifold edges & degenerate zero-area triangles per entity, negative-determinant or non-finite transforms, camera frustum clipping/out-of-view entities, and lighting/exposure luminance.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "check_render_exposure": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "ai_autofix_scene",
+            description: "Deterministically repair floating objects, separate mild penetrations using MTV, normalize degenerate/non-finite/negative-scale transforms, strip degenerate zero-area triangles, fix missing lighting/camera framing, and re-run audit as a single undoable transaction, returning before/after quality scores.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "check_render_exposure": { "type": "boolean", "default": false },
+                    "fix_floating": { "type": "boolean", "default": true },
+                    "fix_overlaps": { "type": "boolean", "default": true },
+                    "fix_transforms": { "type": "boolean", "default": true },
+                    "fix_degenerate_triangles": { "type": "boolean", "default": true },
+                    "fix_lighting": { "type": "boolean", "default": true },
+                    "fix_camera": { "type": "boolean", "default": true },
+                    "max_penetration_separation": { "type": "number", "default": 2.0 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "export_bary_ir",
+            description: "Export the live scene to the canonical bi-directional BarySceneIR v1 ('bary.scene.v1') format with deterministic Git-friendly key and node ordering. Returns the canonical JSON string and optionally writes a .bary.json file to disk.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional output file path (e.g. scene.bary.json)." },
+                    "pretty": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "import_bary_ir",
+            description: "Import a canonical BarySceneIR v1 ('bary.scene.v1') scene from an inline JSON string, JSON object, or .bary.json file into the live scene through the transactional command bus (fully undoable via scene_undo).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "json": { "type": "string", "description": "Canonical bary.scene.v1 JSON string." },
+                    "ir": { "type": "object", "description": "Canonical bary.scene.v1 JSON object." },
+                    "path": { "type": "string", "description": "Path to a .bary.json file on disk." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "export_bary_web_html",
+            description: "Export a zero-external-dependency, < 40 KB self-contained interactive Bary Web HTML showcase embedding canonical bary.scene.v1 JSON, an interactive 3D orbit preview, and a live Scene IR inspector.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional output .html file path." },
+                    "title": { "type": "string", "description": "HTML page title (defaults to scene name)." },
+                    "include_html": { "type": "boolean", "default": true }
                 }
             }),
         },
@@ -2086,6 +2138,152 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .unwrap_or(true);
             let report = run_scene_audit(shared, check_exp)?;
             Ok(ToolCallOutput::text(report))
+        }
+        "ai_autofix_scene" => {
+            let opts = AutofixOptions {
+                check_render_exposure: args
+                    .get("check_render_exposure")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                fix_floating: args
+                    .get("fix_floating")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                fix_overlaps: args
+                    .get("fix_overlaps")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                fix_transforms: args
+                    .get("fix_transforms")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                fix_degenerate_triangles: args
+                    .get("fix_degenerate_triangles")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                fix_lighting: args
+                    .get("fix_lighting")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                fix_camera: args
+                    .get("fix_camera")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                max_penetration_separation: opt_f32(&args, "max_penetration_separation")
+                    .unwrap_or(2.0)
+                    .max(0.05),
+            };
+            let report = run_scene_autofix(shared, opts)?;
+            Ok(ToolCallOutput::text(report))
+        }
+        "export_bary_ir" => {
+            let pretty = args.get("pretty").and_then(|v| v.as_bool()).unwrap_or(true);
+            let save_path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            let ir = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                bary_io::export_scene_to_bary_ir(eng.scene())
+            };
+            let ir_json = if pretty {
+                ir.to_canonical_json().map_err(|e| e.to_string())?
+            } else {
+                ir.to_compact_json().map_err(|e| e.to_string())?
+            };
+            if let Some(ref path) = save_path {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(path, &ir_json).map_err(|e| e.to_string())?;
+            }
+            Ok(ToolCallOutput::text(json!({
+                "schema": ir.schema,
+                "version": ir.version,
+                "node_count": ir.nodes.len(),
+                "material_count": ir.materials.len(),
+                "light_count": ir.lights.len(),
+                "camera_count": ir.cameras.len(),
+                "bytes": ir_json.len(),
+                "saved_path": save_path.map(|p| p.display().to_string()),
+                "ir_json": ir_json,
+                "ir": ir,
+            })))
+        }
+        "import_bary_ir" => {
+            let ir: bary_io::BarySceneIR = if let Some(raw) = args.get("json").and_then(|v| v.as_str()) {
+                serde_json::from_str(raw).map_err(|e| format!("invalid BarySceneIR JSON: {e}"))?
+            } else if let Some(obj) = args.get("ir") {
+                serde_json::from_value(obj.clone())
+                    .map_err(|e| format!("invalid BarySceneIR object: {e}"))?
+            } else if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+                serde_json::from_str(&data).map_err(|e| format!("invalid BarySceneIR file: {e}"))?
+            } else {
+                return Err("provide 'json', 'ir', or 'path'".into());
+            };
+            let imported_scene =
+                bary_io::import_bary_ir_to_scene(&ir).map_err(|e| e.to_string())?;
+            let summary = json!({
+                "schema": ir.schema,
+                "scene_name": imported_scene.name,
+                "entity_count": imported_scene.entities.len(),
+                "material_count": imported_scene.materials.len(),
+                "light_count": imported_scene.lights.len(),
+                "camera_count": imported_scene.cameras.len(),
+                "undoable": true,
+            });
+            {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.commit_external_mutation(
+                    format!("Import BarySceneIR v1 '{}'", imported_scene.name),
+                    CommandSource::Mcp,
+                    |scene| {
+                        *scene = imported_scene;
+                        Ok(())
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            shared.notify_changed();
+            Ok(ToolCallOutput::text(summary))
+        }
+        "export_bary_web_html" => {
+            let save_path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            let include_html = args
+                .get("include_html")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let (title, html) = {
+                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                let scene = eng.scene();
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&scene.name)
+                    .to_string();
+                let html = bary_io::export_scene_to_bary_web_html(scene, &title)
+                    .map_err(|e| e.to_string())?;
+                (title, html)
+            };
+            if let Some(ref path) = save_path {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(path, &html).map_err(|e| e.to_string())?;
+            }
+            let bytes = html.len();
+            let mut out = json!({
+                "title": title,
+                "bytes": bytes,
+                "within_40kb_budget": bytes < 40_960,
+                "saved_path": save_path.map(|p| p.display().to_string()),
+            });
+            if include_html {
+                out["html"] = json!(html);
+            }
+            Ok(ToolCallOutput::text(out))
         }
         "viewport_render_turntable" => {
             let out_dir = PathBuf::from(req_str(&args, "output_dir")?);
