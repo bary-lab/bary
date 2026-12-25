@@ -108,6 +108,33 @@ pub enum ProceduralSurface {
         #[serde(default = "default_bump_subtle")]
         bump_strength: f32,
     },
+    /// Diagonal 2x2 twill carbon-fiber composite weave (hypercar aero, watch dials, aerospace).
+    CarbonFiber {
+        #[serde(default = "default_carbon_scale")]
+        scale: f32,
+        #[serde(default = "default_bump_subtle")]
+        bump_strength: f32,
+        #[serde(default = "default_rough_var")]
+        roughness_variation: f32,
+    },
+    /// Multi-directional Gerstner/capillary water ripples with analytical wave-slope normals.
+    WaterRipples {
+        #[serde(default = "default_water_scale")]
+        scale: f32,
+        #[serde(default = "default_water_bump")]
+        bump_strength: f32,
+        #[serde(default = "default_water_chop")]
+        choppiness: f32,
+    },
+    /// Haute-horlogerie Cotes de Geneve parallel brushed wave stripes (watch bridges & plates).
+    GenevaStripes {
+        #[serde(default = "default_geneva_scale")]
+        scale: f32,
+        #[serde(default = "default_bump_subtle")]
+        bump_strength: f32,
+        #[serde(default = "default_rough_var")]
+        roughness_variation: f32,
+    },
 }
 
 fn default_marble_vein() -> [f32; 3] { [0.36, 0.37, 0.40] }
@@ -129,6 +156,11 @@ fn default_bump_asphalt() -> f32 { 0.28 }
 fn default_rough_var() -> f32 { 0.14 }
 fn default_puddle_thresh() -> f32 { 0.46 }
 fn default_puddle_rough() -> f32 { 0.015 }
+fn default_carbon_scale() -> f32 { 48.0 }
+fn default_water_scale() -> f32 { 2.4 }
+fn default_water_bump() -> f32 { 0.22 }
+fn default_water_chop() -> f32 { 0.65 }
+fn default_geneva_scale() -> f32 { 18.0 }
 
 fn default_sss_radius() -> [f32; 3] { [1.0, 0.35, 0.18] }
 fn default_sss_color() -> [f32; 3] { [1.0, 0.88, 0.78] }
@@ -399,6 +431,47 @@ impl PbrMaterial {
                 m.subsurface = 0.52;
                 m.subsurface_radius = [1.0, 0.42, 0.22];
                 m.subsurface_color = [0.98, 0.54, 0.28];
+            }
+            "carbon_fiber" => {
+                m.base_color = [0.055, 0.058, 0.066, 1.0];
+                m.metallic = 0.22;
+                m.roughness = 0.20;
+                m.clearcoat = 0.92;
+                m.clearcoat_roughness = 0.03;
+                m.procedural_surface = ProceduralSurface::CarbonFiber {
+                    scale: 52.0,
+                    bump_strength: 0.05,
+                    roughness_variation: 0.14,
+                };
+            }
+            "pool_water" | "ocean_water" => {
+                let ocean = preset == "ocean_water";
+                m.base_color = [0.94, 0.99, 1.0, 1.0];
+                m.roughness = 0.012;
+                m.ior = 1.333;
+                m.transmission = 0.98;
+                m.absorption_color = if ocean {
+                    [0.12, 0.48, 0.68]
+                } else {
+                    [0.32, 0.84, 0.92]
+                };
+                m.absorption_distance = if ocean { 2.8 } else { 2.2 };
+                m.procedural_surface = ProceduralSurface::WaterRipples {
+                    scale: if ocean { 1.4 } else { 2.8 },
+                    bump_strength: if ocean { 0.34 } else { 0.18 },
+                    choppiness: 0.65,
+                };
+            }
+            "geneva_rhodium" => {
+                m.base_color = [0.76, 0.78, 0.82, 1.0];
+                m.metallic = 0.98;
+                m.roughness = 0.16;
+                m.anisotropy = 0.72;
+                m.procedural_surface = ProceduralSurface::GenevaStripes {
+                    scale: 22.0,
+                    bump_strength: 0.04,
+                    roughness_variation: 0.12,
+                };
             }
             "velvet" | "linen_fabric" => {
                 let velvet = preset == "velvet";

@@ -6,8 +6,9 @@
 //! and automatic post-boolean mesh hygiene (sliver stripping, epsilon vertex welding, outward normals).
 
 use crate::mesh::{TriMesh, Vertex};
-use bary_math::{Vec2, Vec3};
+use bary_math::{Aabb, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +185,91 @@ impl Plane {
             FRONT
         } else {
             COPLANAR
+        }
+    }
+
+    fn split_polygon_classified(
+        &self,
+        poly: CsgPolygon,
+        coplanar_same_to_front: bool,
+        coplanar_opp_to_front: bool,
+        front: &mut Vec<CsgPolygon>,
+        back: &mut Vec<CsgPolygon>,
+    ) {
+        const COPLANAR: u8 = 0;
+        const FRONT: u8 = 1;
+        const BACK: u8 = 2;
+        const SPANNING: u8 = 3;
+
+        let mut poly_type = 0u8;
+        let mut types = Vec::with_capacity(poly.vertices.len());
+        for v in &poly.vertices {
+            let ty = self.classify_point(v.pos);
+            poly_type |= ty;
+            types.push(ty);
+        }
+
+        match poly_type {
+            COPLANAR => {
+                let align = self.normal.dot(poly.plane.normal);
+                let go_front = if align >= 0.0 {
+                    coplanar_same_to_front
+                } else {
+                    coplanar_opp_to_front
+                };
+                if go_front {
+                    front.push(poly);
+                } else {
+                    back.push(poly);
+                }
+            }
+            FRONT => front.push(poly),
+            BACK => back.push(poly),
+            _ => {
+                let mut f: Vec<CsgVertex> = Vec::with_capacity(poly.vertices.len() + 1);
+                let mut b: Vec<CsgVertex> = Vec::with_capacity(poly.vertices.len() + 1);
+                let n = poly.vertices.len();
+                for i in 0..n {
+                    let j = (i + 1) % n;
+                    let ti = types[i];
+                    let tj = types[j];
+                    let vi = poly.vertices[i];
+                    let vj = poly.vertices[j];
+                    if ti != BACK {
+                        push_dedup(&mut f, vi);
+                    }
+                    if ti != FRONT {
+                        push_dedup(&mut b, vi);
+                    }
+                    if (ti | tj) == SPANNING {
+                        let denom = self.normal.dot(vj.pos.sub(vi.pos));
+                        let t = if denom.is_finite() && denom.abs() > 1e-12 {
+                            ((self.w - self.normal.dot(vi.pos)) / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let v = vi.lerp(&vj, t);
+                        if v.pos.is_finite() {
+                            push_dedup(&mut f, v);
+                            push_dedup(&mut b, v);
+                        }
+                    }
+                }
+                clean_polygon_loop(&mut f);
+                clean_polygon_loop(&mut b);
+                if f.len() >= 3 && polygon_has_area(&f) {
+                    front.push(CsgPolygon {
+                        vertices: f,
+                        plane: poly.plane,
+                    });
+                }
+                if b.len() >= 3 && polygon_has_area(&b) {
+                    back.push(CsgPolygon {
+                        vertices: b,
+                        plane: poly.plane,
+                    });
+                }
+            }
         }
     }
 
@@ -376,61 +462,63 @@ impl BspNode {
         }
     }
 
-    fn invert(&mut self) {
-        for p in &mut self.polygons {
-            p.flip();
-        }
-        if let Some(ref mut pl) = self.plane {
-            pl.flip();
-        }
-        if let Some(ref mut f) = self.front {
-            f.invert();
-        }
-        if let Some(ref mut b) = self.back {
-            b.invert();
-        }
-        std::mem::swap(&mut self.front, &mut self.back);
-    }
-
-    fn clip_polygons(&self, polygons: Vec<CsgPolygon>) -> Vec<CsgPolygon> {
+    /// Non-destructive read-only BSP polygon classifier:
+    /// clips `polygons` against `self` WITHOUT ever fragmenting `polygons` against each other!
+    /// - `keep_outside = true`: keeps pieces strictly outside `self` (front of every leaf)
+    /// - `keep_outside = false`: keeps pieces strictly inside `self` (back of every leaf)
+    fn clip_against(
+        &self,
+        polygons: Vec<CsgPolygon>,
+        keep_outside: bool,
+        keep_coplanar_same: bool,
+        keep_coplanar_opp: bool,
+    ) -> Vec<CsgPolygon> {
         let Some(plane) = self.plane else {
             return polygons;
         };
+        if polygons.is_empty() {
+            return Vec::new();
+        }
+        // Route coplanar polygons to front if we want them kept when keeping outside,
+        // or to back if we want them kept when keeping inside!
+        let same_to_front = if keep_outside {
+            keep_coplanar_same
+        } else {
+            !keep_coplanar_same
+        };
+        let opp_to_front = if keep_outside {
+            keep_coplanar_opp
+        } else {
+            !keep_coplanar_opp
+        };
+
         let mut front = Vec::new();
         let mut back = Vec::new();
         for poly in polygons {
-            plane.split_polygon(poly, None, &mut front, &mut back);
+            plane.split_polygon_classified(poly, same_to_front, opp_to_front, &mut front, &mut back);
         }
-        let mut out_front = match &self.front {
-            Some(f) => f.clip_polygons(front),
-            None => front,
+        let mut out = match &self.front {
+            Some(f) => f.clip_against(front, keep_outside, keep_coplanar_same, keep_coplanar_opp),
+            None => {
+                if keep_outside {
+                    front
+                } else {
+                    Vec::new()
+                }
+            }
         };
         let out_back = match &self.back {
-            Some(b) => b.clip_polygons(back),
-            None => Vec::new(),
+            Some(b) => b.clip_against(back, keep_outside, keep_coplanar_same, keep_coplanar_opp),
+            None => {
+                if keep_outside {
+                    Vec::new()
+                } else {
+                    back
+                }
+            }
         };
-        out_front.extend(out_back);
-        out_front
-    }
-
-    fn clip_to(&mut self, other: &BspNode) {
-        self.polygons = other.clip_polygons(std::mem::take(&mut self.polygons));
-        if let Some(ref mut f) = self.front {
-            f.clip_to(other);
-        }
-        if let Some(ref mut b) = self.back {
-            b.clip_to(other);
-        }
-    }
-
-    fn all_polygons(&self, out: &mut Vec<CsgPolygon>) {
-        out.extend(self.polygons.iter().cloned());
-        if let Some(ref f) = self.front {
-            f.all_polygons(out);
-        }
-        if let Some(ref b) = self.back {
-            b.all_polygons(out);
-        }
+        out.extend(out_back);
+        out
     }
 }
 
@@ -577,23 +665,451 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
         }
     }
     let mut mesh = TriMesh::from_parts(vertices, indices);
-    // Automatic post-boolean cleanup: remove micro-slivers, weld within epsilon, verify outward winding
+    // Automatic post-boolean hygiene pipeline:
+    // 1. Strip micro-slivers & weld vertices on f64 spatial grid
     mesh.remove_degenerate_triangles(1e-8);
-    mesh.weld_vertices(1e-5);
+    mesh.weld_vertices(2e-5);
     mesh.remove_degenerate_triangles(1e-8);
     mesh.compact_vertices();
-    // Preserve crisp flat face normals on CSG hard surfaces while verifying outward orientation!
+
+    // 2. Stitch BSP T-junctions along boundary edges to restore watertight manifold connectivity!
+    stitch_t_junctions(&mut mesh, 2.5e-4);
+    mesh.remove_degenerate_triangles(1e-8);
+    mesh.compact_vertices();
+
+    // 3. Topology-preserving coplanar interior-vertex decimation (dramatically cuts chained CSG bloat!)
+    simplify_coplanar_interior_vertices(&mut mesh);
+    mesh.remove_degenerate_triangles(1e-8);
+    mesh.compact_vertices();
+
+    // 4. Verify outward winding and compute sharp-crease normals (38 deg) WITHOUT destroying indexed sharing!
     let diag = mesh.topology_diagnostics();
     if diag.triangle_count >= 4
         && diag.boundary_edges == 0
         && diag.non_manifold_edges == 0
         && mesh.signed_volume() < -1e-9
     {
-        mesh.flip_normals();
-    } else {
-        mesh.make_flat_shaded();
+        for tri in mesh.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
     }
+    compute_crease_normals(&mut mesh, 38.0);
     mesh
+}
+
+/// Stitch T-junctions on boundary edges where a welded vertex lies strictly on an adjacent edge.
+fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
+    let tol2 = tol * tol;
+    for _pass in 0..4 {
+        let n_verts = mesh.vertices.len();
+        if n_verts == 0 || mesh.indices.len() < 3 {
+            break;
+        }
+        let mut dir_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len());
+        for tri in mesh.indices.chunks_exact(3) {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                *dir_edges.entry((a, b)).or_insert(0) += 1;
+            }
+        }
+        let mut boundary_edges: HashSet<(u32, u32)> = HashSet::new();
+        for (&(a, b), &cnt) in &dir_edges {
+            if cnt == 1 && !dir_edges.contains_key(&(b, a)) {
+                boundary_edges.insert((a, b));
+            }
+        }
+        if boundary_edges.is_empty() {
+            break;
+        }
+
+        // Spatial grid of boundary vertices only (T-junction vertices always sit on boundary edges!)
+        let mut boundary_verts: HashSet<u32> = HashSet::with_capacity(boundary_edges.len());
+        for &(a, b) in &boundary_edges {
+            boundary_verts.insert(a);
+            boundary_verts.insert(b);
+        }
+        let b_list: Vec<u32> = boundary_verts.into_iter().collect();
+
+        let mut new_indices = Vec::with_capacity(mesh.indices.len() + 64);
+        let mut any_split = false;
+
+        for tri in mesh.indices.chunks_exact(3) {
+            let mut split_done = false;
+            for edge_i in 0..3 {
+                let a = tri[edge_i];
+                let b = tri[(edge_i + 1) % 3];
+                let c = tri[(edge_i + 2) % 3];
+                if !boundary_edges.contains(&(a, b)) {
+                    continue;
+                }
+                let pa = DVec3::from_vec3(mesh.vertices[a as usize].pos());
+                let pb = DVec3::from_vec3(mesh.vertices[b as usize].pos());
+                let ab = pb.sub(pa);
+                let ab_len2 = ab.length_squared();
+                if ab_len2 <= 1e-12 {
+                    continue;
+                }
+                let min_x = pa.x.min(pb.x) - tol;
+                let max_x = pa.x.max(pb.x) + tol;
+                let min_y = pa.y.min(pb.y) - tol;
+                let max_y = pa.y.max(pb.y) + tol;
+                let min_z = pa.z.min(pb.z) - tol;
+                let max_z = pa.z.max(pb.z) + tol;
+
+                let mut best_v: Option<u32> = None;
+                let mut best_t = 0.5f64;
+                let mut best_mid_err = f64::INFINITY;
+
+                for &cand in &b_list {
+                    if cand == a || cand == b || cand == c {
+                        continue;
+                    }
+                    let pp = DVec3::from_vec3(mesh.vertices[cand as usize].pos());
+                    if pp.x < min_x
+                        || pp.x > max_x
+                        || pp.y < min_y
+                        || pp.y > max_y
+                        || pp.z < min_z
+                        || pp.z > max_z
+                    {
+                        continue;
+                    }
+                    let ap = pp.sub(pa);
+                    let t = ap.dot(ab) / ab_len2;
+                    if t <= 0.002 || t >= 0.998 {
+                        continue;
+                    }
+                    let proj = pa.lerp(pb, t);
+                    let d2 = pp.sub(proj).length_squared();
+                    if d2 <= tol2 {
+                        let mid_err = (t - 0.5).abs();
+                        if mid_err < best_mid_err {
+                            best_mid_err = mid_err;
+                            best_v = Some(cand);
+                            best_t = t;
+                        }
+                    }
+                }
+                let _ = best_t;
+                if let Some(p_idx) = best_v {
+                    new_indices.extend_from_slice(&[a, p_idx, c, p_idx, b, c]);
+                    split_done = true;
+                    any_split = true;
+                    break;
+                }
+            }
+            if !split_done {
+                new_indices.extend_from_slice(tri);
+            }
+        }
+        if !any_split {
+            break;
+        }
+        mesh.indices = new_indices;
+        mesh.bump_generation();
+    }
+}
+
+/// Remove redundant coplanar interior vertices created by BSP splits while preserving 100% exact
+/// geometry, volume, and watertight manifold topology via verified 2D ear-clipping retriangulation.
+fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
+    for _pass in 0..3 {
+        let n_verts = mesh.vertices.len();
+        let n_tris = mesh.indices.len() / 3;
+        if n_verts < 8 || n_tris < 12 {
+            break;
+        }
+
+        let mut tris: Vec<[u32; 3]> = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let mut tri_alive = vec![true; tris.len()];
+        let mut tri_norm: Vec<DVec3> = Vec::with_capacity(tris.len());
+        let mut v_to_tris: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+
+        for (ti, &[a, b, c]) in tris.iter().enumerate() {
+            let pa = DVec3::from_vec3(mesh.vertices[a as usize].pos());
+            let pb = DVec3::from_vec3(mesh.vertices[b as usize].pos());
+            let pc = DVec3::from_vec3(mesh.vertices[c as usize].pos());
+            let n = pb.sub(pa).cross(pc.sub(pa)).normalize_or(DVec3 { x: 0.0, y: 1.0, z: 0.0 });
+            tri_norm.push(n);
+            v_to_tris[a as usize].push(ti);
+            v_to_tris[b as usize].push(ti);
+            v_to_tris[c as usize].push(ti);
+        }
+
+        let mut removed_any = false;
+        let mut dirty_vert = vec![false; n_verts];
+
+        for v in 0..n_verts {
+            if dirty_vert[v] {
+                continue;
+            }
+            let inc: Vec<usize> = v_to_tris[v]
+                .iter()
+                .copied()
+                .filter(|&ti| tri_alive[ti])
+                .collect();
+            if inc.len() < 3 || inc.len() > 24 {
+                continue;
+            }
+            let ref_n = tri_norm[inc[0]];
+            if !inc.iter().all(|&ti| tri_norm[ti].dot(ref_n) > 0.99995) {
+                continue;
+            }
+            // Collect directed outer boundary edges of the 1-ring fan around `v`
+            let mut next_map: HashMap<u32, u32> = HashMap::with_capacity(inc.len());
+            let mut valid_fan = true;
+            for &ti in &inc {
+                let [a, b, c] = tris[ti];
+                let (u, w) = if a as usize == v {
+                    (b, c)
+                } else if b as usize == v {
+                    (c, a)
+                } else if c as usize == v {
+                    (a, b)
+                } else {
+                    valid_fan = false;
+                    break;
+                };
+                if next_map.insert(u, w).is_some() {
+                    valid_fan = false;
+                    break;
+                }
+            }
+            if !valid_fan || next_map.len() != inc.len() {
+                continue;
+            }
+            // Trace single closed loop of length == inc.len()
+            let start = *next_map.keys().next().unwrap();
+            let mut ring = Vec::with_capacity(inc.len());
+            let mut curr = start;
+            for _ in 0..inc.len() {
+                ring.push(curr);
+                match next_map.get(&curr) {
+                    Some(&nxt) => curr = nxt,
+                    None => {
+                        valid_fan = false;
+                        break;
+                    }
+                }
+            }
+            if !valid_fan || curr != start || ring.len() < 3 {
+                continue;
+            }
+            // Project ring onto local 2D plane basis (t_u, t_v) and ear-clip cleanly
+            let ref_up = if ref_n.y.abs() < 0.9 {
+                DVec3 { x: 0.0, y: 1.0, z: 0.0 }
+            } else {
+                DVec3 { x: 1.0, y: 0.0, z: 0.0 }
+            };
+            let tu = ref_up.cross(ref_n).normalize_or(DVec3 { x: 1.0, y: 0.0, z: 0.0 });
+            let tv = ref_n.cross(tu).normalize_or(DVec3 { x: 0.0, y: 0.0, z: 1.0 });
+            let origin = DVec3::from_vec3(mesh.vertices[v].pos());
+
+            let pts2: Vec<(u32, [f64; 2])> = ring
+                .iter()
+                .map(|&idx| {
+                    let d = DVec3::from_vec3(mesh.vertices[idx as usize].pos()).sub(origin);
+                    (idx, [d.dot(tu), d.dot(tv)])
+                })
+                .collect();
+
+            if let Some(new_fan) = ear_clip_2d(&pts2) {
+                for &ti in &inc {
+                    tri_alive[ti] = false;
+                }
+                for &idx in &ring {
+                    dirty_vert[idx as usize] = true;
+                }
+                dirty_vert[v] = true;
+                for t in new_fan {
+                    tris.push(t);
+                    tri_alive.push(true);
+                    tri_norm.push(ref_n);
+                }
+                removed_any = true;
+            }
+        }
+
+        if !removed_any {
+            break;
+        }
+        let mut rebuilt = Vec::with_capacity(tris.len() * 3);
+        for (ti, t) in tris.iter().enumerate() {
+            if tri_alive[ti] {
+                rebuilt.extend_from_slice(t);
+            }
+        }
+        mesh.indices = rebuilt;
+        mesh.bump_generation();
+    }
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn point_in_tri_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let c1 = cross2(a, b, p);
+    let c2 = cross2(b, c, p);
+    let c3 = cross2(c, a, p);
+    c1 >= -1e-10 && c2 >= -1e-10 && c3 >= -1e-10
+}
+
+fn ear_clip_2d(ring_in: &[(u32, [f64; 2])]) -> Option<Vec<[u32; 3]>> {
+    if ring_in.len() < 3 {
+        return None;
+    }
+    // Verify CCW signed area
+    let mut area2 = 0.0f64;
+    for i in 0..ring_in.len() {
+        let p = ring_in[i].1;
+        let q = ring_in[(i + 1) % ring_in.len()].1;
+        area2 += p[0] * q[1] - q[0] * p[1];
+    }
+    if area2 <= 1e-11 {
+        return None;
+    }
+    let mut rem = ring_in.to_vec();
+    let mut out = Vec::with_capacity(rem.len() - 2);
+    let mut guard = rem.len() * rem.len() + 8;
+
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = rem[(i + m - 1) % m];
+            let curr = rem[i];
+            let next = rem[(i + 1) % m];
+            if cross2(prev.1, curr.1, next.1) <= 1e-10 {
+                continue;
+            }
+            let mut contains_other = false;
+            for (j, cand) in rem.iter().enumerate() {
+                if j == (i + m - 1) % m || j == i || j == (i + 1) % m {
+                    continue;
+                }
+                if point_in_tri_2d(cand.1, prev.1, curr.1, next.1) {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if !contains_other {
+                out.push([prev.0, curr.0, next.0]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            return None;
+        }
+    }
+    if rem.len() == 3 && cross2(rem[0].1, rem[1].1, rem[2].1) > 1e-11 {
+        out.push([rem[0].0, rem[1].0, rem[2].0]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Compute smooth area-weighted normals within smooth groups separated by sharp creases (> `angle_deg`),
+/// splitting ONLY crease vertices instead of exploding every triangle into 3 disconnected vertices!
+fn compute_crease_normals(mesh: &mut TriMesh, crease_deg: f32) {
+    let n_verts = mesh.vertices.len();
+    let n_tris = mesh.indices.len() / 3;
+    if n_verts == 0 || n_tris == 0 {
+        return;
+    }
+    let cos_thresh = crease_deg.to_radians().cos();
+    let mut face_n = Vec::with_capacity(n_tris);
+    let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+
+    for (ti, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        let p0 = mesh.vertices[tri[0] as usize].pos();
+        let p1 = mesh.vertices[tri[1] as usize].pos();
+        let p2 = mesh.vertices[tri[2] as usize].pos();
+        let n = (p1 - p0).cross(p2 - p0);
+        let len = n.length();
+        let un = if len.is_finite() && len > 1e-9 {
+            n / len
+        } else {
+            Vec3::Y
+        };
+        face_n.push((un, len));
+        for &vi in tri {
+            v_tris[vi as usize].push(ti);
+        }
+    }
+
+    let mut new_verts: Vec<Vertex> = Vec::with_capacity(n_verts);
+    let mut new_indices = vec![0u32; mesh.indices.len()];
+
+    for vi in 0..n_verts {
+        let inc = &v_tris[vi];
+        if inc.is_empty() {
+            continue;
+        }
+        // Group incident triangles whose normals are within `crease_deg` of each other
+        let mut groups: Vec<(Vec3, Vec<usize>)> = Vec::new();
+        for &ti in inc {
+            let (fn_u, area) = face_n[ti];
+            let mut placed = false;
+            for (g_sum, g_tris) in &mut groups {
+                let g_dir = g_sum.normalize_or(fn_u);
+                if g_dir.dot(fn_u) >= cos_thresh {
+                    *g_sum += fn_u * area.max(1e-6);
+                    g_tris.push(ti);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                groups.push((fn_u * area.max(1e-6), vec![ti]));
+            }
+        }
+        let base_v = mesh.vertices[vi];
+        for (g_sum, g_tris) in groups {
+            let new_idx = new_verts.len() as u32;
+            let mut v = base_v;
+            v.normal = g_sum.normalize_or(Vec3::Y).to_array();
+            new_verts.push(v);
+            for ti in g_tris {
+                let base_i = ti * 3;
+                for k in 0..3 {
+                    if mesh.indices[base_i + k] as usize == vi {
+                        new_indices[base_i + k] = new_idx;
+                    }
+                }
+            }
+        }
+    }
+    mesh.vertices = new_verts;
+    mesh.indices = new_indices;
+    mesh.recompute_tangents();
+    mesh.bump_generation();
+}
+
+fn poly_intersects_aabb(poly: &CsgPolygon, aabb: &Aabb) -> bool {
+    let mut pmin = [f64::INFINITY; 3];
+    let mut pmax = [f64::NEG_INFINITY; 3];
+    for v in &poly.vertices {
+        pmin[0] = pmin[0].min(v.pos.x);
+        pmin[1] = pmin[1].min(v.pos.y);
+        pmin[2] = pmin[2].min(v.pos.z);
+        pmax[0] = pmax[0].max(v.pos.x);
+        pmax[1] = pmax[1].max(v.pos.y);
+        pmax[2] = pmax[2].max(v.pos.z);
+    }
+    pmax[0] >= aabb.min.x as f64
+        && pmin[0] <= aabb.max.x as f64
+        && pmax[1] >= aabb.min.y as f64
+        && pmin[1] <= aabb.max.y as f64
+        && pmax[2] >= aabb.min.z as f64
+        && pmin[2] <= aabb.max.z as f64
 }
 
 fn sanitize_for_csg(mesh: &TriMesh) -> TriMesh {
@@ -641,48 +1157,60 @@ pub fn csg_boolean(mesh_a: &TriMesh, mesh_b: &TriMesh, op: BooleanOp) -> TriMesh
         };
     }
 
-    // 3. Exact f64 BSP solid boolean
-    let mut a = BspNode::new(polys_a);
-    let mut b = BspNode::new(polys_b);
+    // 3. Exact Non-Destructive Read-Only Classifier f64 BSP + AABB Spatial Isolation:
+    // Polygons strictly outside the other operand's AABB are NEVER sliced by its planes,
+    // and active polygons are clipped against the other operand's BSP without self-splitting!
+    let pad = Vec3::splat(2e-3);
+    let aabb_a_exp = Aabb {
+        min: aabb_a.min - pad,
+        max: aabb_a.max + pad,
+    };
+    let aabb_b_exp = Aabb {
+        min: aabb_b.min - pad,
+        max: aabb_b.max + pad,
+    };
 
+    let (mut active_a, far_a): (Vec<_>, Vec<_>) = polys_a
+        .iter()
+        .cloned()
+        .partition(|p| poly_intersects_aabb(p, &aabb_b_exp));
+    let (mut active_b, far_b): (Vec<_>, Vec<_>) = polys_b
+        .iter()
+        .cloned()
+        .partition(|p| poly_intersects_aabb(p, &aabb_a_exp));
+
+    let bsp_a = BspNode::new(polys_a);
+    let bsp_b = BspNode::new(polys_b);
+
+    let mut out_polys = Vec::with_capacity(active_a.len() + active_b.len() + far_a.len());
     match op {
         BooleanOp::Union => {
-            a.clip_to(&b);
-            b.clip_to(&a);
-            b.invert();
-            b.clip_to(&a);
-            b.invert();
-            let mut b_polys = Vec::new();
-            b.all_polygons(&mut b_polys);
-            a.build(b_polys, 0);
+            out_polys.extend(far_a);
+            out_polys.extend(far_b);
+            // Keep A outside B (keeping coplanar-same faces, dropping opposite internal touching faces)
+            out_polys.extend(bsp_b.clip_against(std::mem::take(&mut active_a), true, true, false));
+            // Keep B outside A (dropping all coplanar faces to avoid duplicates & internal walls)
+            out_polys.extend(bsp_a.clip_against(std::mem::take(&mut active_b), true, false, false));
         }
         BooleanOp::Difference => {
-            a.invert();
-            a.clip_to(&b);
-            b.clip_to(&a);
-            b.invert();
-            b.clip_to(&a);
-            b.invert();
-            let mut b_polys = Vec::new();
-            b.all_polygons(&mut b_polys);
-            a.build(b_polys, 0);
-            a.invert();
+            out_polys.extend(far_a);
+            // Keep A outside B (dropping coplanar-same carved skin, keeping opposite grazing faces)
+            out_polys.extend(bsp_b.clip_against(std::mem::take(&mut active_a), true, false, true));
+            // Keep B strictly inside A and invert its winding to form the carved cavity walls!
+            let mut b_in_a = bsp_a.clip_against(std::mem::take(&mut active_b), false, false, false);
+            for p in &mut b_in_a {
+                p.flip();
+            }
+            out_polys.extend(b_in_a);
         }
         BooleanOp::Intersection => {
-            a.invert();
-            b.clip_to(&a);
-            b.invert();
-            a.clip_to(&b);
-            b.clip_to(&a);
-            let mut b_polys = Vec::new();
-            b.all_polygons(&mut b_polys);
-            a.build(b_polys, 0);
-            a.invert();
+            // Keep A inside B (keeping coplanar-same faces)
+            out_polys.extend(bsp_b.clip_against(std::mem::take(&mut active_a), false, true, false));
+            // Keep B inside A (dropping all coplanar faces to avoid duplicates)
+            out_polys.extend(bsp_a.clip_against(std::mem::take(&mut active_b), false, false, false));
         }
     }
 
-    let mut out_polys = Vec::new();
-    a.all_polygons(&mut out_polys);
     let result = csg_to_trimesh(out_polys);
 
     // 4. Grazing 2D-wafer guard: if Intersection of two 3D solids collapses to a zero-volume

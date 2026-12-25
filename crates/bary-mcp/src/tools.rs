@@ -876,13 +876,13 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // ---- Bary Studio v2.0 Cinema Engine AI Director Tools ----
         ToolDefinition {
             name: "cinema_create_asset",
-            description: "Create a high-precision micro-beveled cinema 3D asset (studio_cyclorama, beveled_box, fluted_backdrop, perfume_flacon_glass/liquid/collar/cap, arch_window_wall/mullions, sculpted_vase, jade_bowl, draped_curtain, cyber_facade).",
+            description: "Create a high-precision micro-beveled cinema or industrial CAD 3D asset (studio_cyclorama, beveled_box, fluted_backdrop, perfume_flacon_glass/liquid/collar/cap, arch_window_wall/mullions, sculpted_vase, jade_bowl, draped_curtain, cyber_facade, lathe, spline_loft, involute_gear, helical_spring, faceted_blade).",
             input_schema: json!({
                 "type": "object",
                 "required": ["name", "asset"],
                 "properties": {
                     "name": { "type": "string" },
-                    "asset": { "type": "object", "description": "Tagged CinemaAssetSpec, e.g. {\"asset\":\"beveled_box\",\"size\":[1.4,0.4,1.4],\"bevel\":0.03}" },
+                    "asset": { "type": "object", "description": "Tagged CinemaAssetSpec, e.g. {\"asset\":\"beveled_box\",\"size\":[1.4,0.4,1.4],\"bevel\":0.03} or {\"asset\":\"involute_gear\",\"teeth\":36,\"pitch_radius\":0.5,\"spokes\":5}" },
                     "translation": { "type": "array", "items": { "type": "number" } },
                     "rotation_deg": { "type": "array", "items": { "type": "number" } },
                     "scale": { "type": "array", "items": { "type": "number" } },
@@ -894,7 +894,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "cinema_create_material",
-            description: "Create a Principled BSDF v2 Cinema Material with presets (crystal_glass, amber_perfume, rose_perfume, brushed_gold, brushed_titanium, obsidian, carrara_marble, nero_marble, travertine, oak_wood, walnut_wood, plaster, jade_sss, terracotta_sss, velvet, linen_fabric, wet_asphalt, wet_concrete, dark_bronze) and GPU 3D micro-surface, SSS, Beer-Lambert absorption, and glass dispersion overrides.",
+            description: "Create a Principled BSDF v2 Cinema Material with presets (crystal_glass, amber_perfume, rose_perfume, brushed_gold, brushed_titanium, obsidian, carrara_marble, nero_marble, travertine, oak_wood, walnut_wood, plaster, jade_sss, terracotta_sss, velvet, linen_fabric, wet_asphalt, wet_concrete, dark_bronze, carbon_fiber, pool_water, ocean_water, geneva_rhodium) and GPU 3D micro-surface (marble_veins, oak_wood, brushed_metal, wet_asphalt, plaster_stucco, fabric_weave, micro_scratches, carbon_fiber, water_ripples, geneva_stripes), SSS, Beer-Lambert absorption, and glass dispersion overrides.",
             input_schema: json!({
                 "type": "object",
                 "required": ["name"],

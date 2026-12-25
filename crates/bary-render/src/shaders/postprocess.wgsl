@@ -97,13 +97,16 @@ fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
     v = agx_default_contrast_approx(v);
 
     if (punchy) {
+        // Apply contrast power FIRST, then boost chroma around the NEW luminance so neutral &
+        // saturated midtones match Blender 5.x AgX - Punchy without double-crushing brightness!
+        v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.30));
         let l = luma(v);
-        v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.32));
-        v = vec3<f32>(l) + 1.32 * (v - vec3<f32>(l));
+        v = vec3<f32>(l) + 1.28 * (v - vec3<f32>(l));
     }
 
     v = agx_mat_inv * v;
-    return pow(clamp(sanitize_vec3(v), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    // Match Blender 5.x AgX Rec.1886 -> sRGB display encoding cleanly across all 16.5 stops
+    return pow(clamp(sanitize_vec3(v), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.32));
 }
 
 fn aces_tonemap(x_in: vec3<f32>) -> vec3<f32> {
@@ -204,8 +207,8 @@ fn cs_tonemap_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (pp.vignette > 0.0005) {
-        let vig = clamp(1.0 - r2 * pp.vignette * 1.85, 0.25, 1.0);
-        hdr *= vig * vig;
+        let vig = clamp(1.0 - r2 * pp.vignette * 1.05, 0.50, 1.0);
+        hdr *= vig;
     }
 
     var mapped: vec3<f32>;

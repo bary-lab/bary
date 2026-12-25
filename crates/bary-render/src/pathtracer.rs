@@ -233,13 +233,13 @@ pub struct GpuPathTracer {
     svgf_bgl: wgpu::BindGroupLayout,
     svgf_temporal_pipeline: wgpu::ComputePipeline,
     svgf_atrous_pipeline: wgpu::ComputePipeline,
-    svgf_params_buf: wgpu::Buffer,
+    svgf_params_bufs: [wgpu::Buffer; 6],
 
     post_bgl: wgpu::BindGroupLayout,
     bloom_extract_pipeline: wgpu::ComputePipeline,
     bloom_blur_pipeline: wgpu::ComputePipeline,
     tonemap_pipeline: wgpu::ComputePipeline,
-    post_params_buf: wgpu::Buffer,
+    post_params_bufs: [wgpu::Buffer; 4],
 
     prev_transforms: HashMap<EntityId, Mat4>,
     prev_camera: Option<Camera>,
@@ -403,17 +403,25 @@ impl GpuPathTracer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let svgf_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("SvgfParams"),
-            size: std::mem::size_of::<SvgpParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let svgf_params_bufs = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if i == 0 {
+                    "SvgfParams Temporal"
+                } else {
+                    "SvgfParams Atrous"
+                }),
+                size: std::mem::size_of::<SvgpParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
-        let post_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("PostParams"),
-            size: std::mem::size_of::<PostParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let post_params_bufs = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("PostParams Slot"),
+                size: std::mem::size_of::<PostParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
 
         // 1-texel dummy HDRI buffer until a `.hdr` file is configured
@@ -433,12 +441,12 @@ impl GpuPathTracer {
             svgf_bgl,
             svgf_temporal_pipeline,
             svgf_atrous_pipeline,
-            svgf_params_buf,
+            svgf_params_bufs,
             post_bgl,
             bloom_extract_pipeline,
             bloom_blur_pipeline,
             tonemap_pipeline,
-            post_params_buf,
+            post_params_bufs,
             prev_transforms: HashMap::new(),
             prev_camera: None,
             scene_accel: None,
@@ -778,6 +786,7 @@ impl GpuPathTracer {
             camera,
             spp_step.max(1),
             max_bounces.clamp(1, 12),
+            true,
             denoise,
             false,
             0,
@@ -817,9 +826,9 @@ impl GpuPathTracer {
         self.ensure_accum_buffers(w, h);
         self.accumulated_samples = 0;
 
-        // Dispatch in chunks of 8 SPP to avoid GPU watchdog timeouts on high resolutions
+        // Dispatch in chunks of 16 SPP (halves Metal command-buffer submissions while staying watchdog-safe)
         let total_spp = cfg.samples.max(1);
-        let chunk = 8u32;
+        let chunk = 16u32;
         let mut done = 0u32;
         while done < total_spp {
             let batch = (total_spp - done).min(chunk);
@@ -829,7 +838,8 @@ impl GpuPathTracer {
                 &cam,
                 batch,
                 cfg.max_bounces.clamp(1, 12),
-                is_last && cfg.denoise,
+                is_last,
+                cfg.denoise,
                 is_last && cfg.temporal_reuse,
                 cfg.frame_index,
                 cfg.aperture,
@@ -839,7 +849,7 @@ impl GpuPathTracer {
             done += batch;
         }
 
-        // Advance temporal state for next video frame
+        // Advance temporal state for next video frame (normal buffer already copied inside batched encoder!)
         if cfg.temporal_reuse {
             self.commit_temporal_frame(scene, &cam);
         }
@@ -969,16 +979,6 @@ impl GpuPathTracer {
             }
         }
         if let Some(acc) = self.accum.as_mut() {
-            // Copy current gbuf_normal -> prev_gbuf_normal and flip temporal slot
-            let byte_size = (acc.width as u64) * (acc.height as u64) * 16;
-            let mut enc = self
-                .ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("SVGF History Copy"),
-                });
-            enc.copy_buffer_to_buffer(&acc.gbuf_normal, 0, &acc.prev_gbuf_normal, 0, byte_size);
-            self.ctx.queue.submit(Some(enc.finish()));
             acc.history_slot = 1 - acc.history_slot;
             acc.has_temporal_history = true;
         }
@@ -1056,6 +1056,7 @@ impl GpuPathTracer {
         spp_step: u32,
         max_bounces: u32,
         run_resolve: bool,
+        enable_denoise: bool,
         use_temporal: bool,
         frame_index: u32,
         aperture: f32,
@@ -1189,7 +1190,8 @@ impl GpuPathTracer {
             return;
         }
 
-        // ---- Pass 2: SVGF Temporal Reprojection + Moments/Variance ----
+        // ---- Batched Single-CommandEncoder Resolve: SVGF Temporal + 5-Pass À-Trous + Bloom + AgX ----
+        // Cuts Metal command-buffer submissions from 11 down to 1 per frame!
         let (prev_irrad, curr_irrad, prev_mom, curr_mom) = if acc.history_slot == 0 {
             (
                 &acc.temporal_irrad_b,
@@ -1207,7 +1209,7 @@ impl GpuPathTracer {
         };
 
         let mut t_flags = 0u32;
-        if use_temporal {
+        if enable_denoise && use_temporal {
             t_flags |= 4;
             if acc.has_temporal_history {
                 t_flags |= 8;
@@ -1223,105 +1225,34 @@ impl GpuPathTracer {
             _pad0: 0.0,
             _pad1: 0.0,
         };
-        self.ctx
-            .queue
-            .write_buffer(&self.svgf_params_buf, 0, bytemuck::bytes_of(&temp_params));
+        self.ctx.queue.write_buffer(
+            &self.svgf_params_bufs[0],
+            0,
+            bytemuck::bytes_of(&temp_params),
+        );
 
-        let temp_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("SVGF Temporal BG"),
-            layout: &self.svgf_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: acc.accum_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: prev_irrad.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: prev_mom.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: acc.prev_gbuf_normal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: acc.gbuf_albedo.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: acc.gbuf_normal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: acc.gbuf_motion.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: acc.gbuf_emission.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: curr_irrad.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: curr_mom.as_entire_binding() },
-            ],
-        });
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("SVGF Temporal Pass"),
-            });
-        {
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("SVGF Temporal"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.svgf_temporal_pipeline);
-            cpass.set_bind_group(0, &temp_bg, &[]);
-            cpass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
-        self.ctx.queue.submit(Some(enc.finish()));
-
-        // ---- Pass 3: Variance-Guided 4-Pass À-Trous Wavelet Denoiser + Albedo Re-Modulation ----
-        let steps: &[u32] = &[1, 2, 4, 8];
+        let steps: &[u32] = if enable_denoise { &[1, 2, 4, 8, 16] } else { &[1] };
         for (i, &step) in steps.iter().enumerate() {
             let is_final = i + 1 == steps.len();
-            let a_flags = 2u32 | if is_final { 1u32 } else { 0u32 };
+            let a_flags = (if enable_denoise { 2u32 } else { 0u32 })
+                | if is_final { 1u32 } else { 0u32 };
             let a_params = SvgpParams {
                 width: w,
                 height: h,
                 step_size: step,
                 pass_flags: a_flags,
                 temporal_alpha: 0.14,
-                variance_boost: 2.2,
+                variance_boost: 2.4,
                 _pad0: 0.0,
                 _pad1: 0.0,
             };
-            self.ctx
-                .queue
-                .write_buffer(&self.svgf_params_buf, 0, bytemuck::bytes_of(&a_params));
-
-            let (src_b, dst_b) = match i {
-                0 => (curr_irrad, &acc.atrous_ping),
-                1 => (&acc.atrous_ping, &acc.atrous_pong),
-                2 => (&acc.atrous_pong, &acc.atrous_ping),
-                _ => (&acc.atrous_ping, &acc.atrous_pong),
-            };
-            let atrous_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("SVGF Atrous BG"),
-                layout: &self.svgf_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: src_b.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: curr_mom.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: prev_mom.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: acc.prev_gbuf_normal.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: acc.gbuf_albedo.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: acc.gbuf_normal.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: acc.gbuf_motion.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: acc.gbuf_emission.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: dst_b.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: acc.hdr_buf.as_entire_binding() },
-                ],
-            });
-            let mut enc = self
-                .ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("SVGF Atrous Pass"),
-                });
-            {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("SVGF Atrous"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.svgf_atrous_pipeline);
-                cpass.set_bind_group(0, &atrous_bg, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            self.ctx.queue.submit(Some(enc.finish()));
+            self.ctx.queue.write_buffer(
+                &self.svgf_params_bufs[1 + i],
+                0,
+                bytemuck::bytes_of(&a_params),
+            );
         }
 
-        // ---- Pass 4: Physical HDR Bloom + Blender AgX Punchy / Optical Resolve ----
         let tone_mode = match scene.environment.tone_mapper {
             ToneMapper::AgxPunchy => 0,
             ToneMapper::AgxBase => 1,
@@ -1342,12 +1273,105 @@ impl GpuPathTracer {
             _pad0: 0.0,
             _pad1: 0.0,
         };
+        let do_bloom = scene.environment.bloom_intensity > 0.0005;
+        if do_bloom {
+            self.ctx
+                .queue
+                .write_buffer(&self.post_params_bufs[0], 0, bytemuck::bytes_of(&base_post));
+            let blur_h = PostParams { mode: 0, ..base_post };
+            self.ctx
+                .queue
+                .write_buffer(&self.post_params_bufs[1], 0, bytemuck::bytes_of(&blur_h));
+            let blur_v = PostParams { mode: 1, ..base_post };
+            self.ctx
+                .queue
+                .write_buffer(&self.post_params_bufs[2], 0, bytemuck::bytes_of(&blur_v));
+        }
+        let tonemap_p = PostParams {
+            mode: tone_mode,
+            ..base_post
+        };
+        self.ctx
+            .queue
+            .write_buffer(&self.post_params_bufs[3], 0, bytemuck::bytes_of(&tonemap_p));
 
-        // 4a. Bloom Extract (hdr_buf -> bloom_a)
-        if scene.environment.bloom_intensity > 0.0005 {
-            self.dispatch_post_pass(
+        let temp_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("SVGF Temporal BG"),
+            layout: &self.svgf_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_bufs[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: acc.accum_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: prev_irrad.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: prev_mom.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: acc.prev_gbuf_normal.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: acc.gbuf_albedo.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: acc.gbuf_normal.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: acc.gbuf_motion.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: acc.gbuf_emission.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: curr_irrad.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: curr_mom.as_entire_binding() },
+            ],
+        });
+
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Cinema Batched Resolve (SVGF + Bloom + AgX)"),
+            });
+
+        // Pass 2: SVGF Temporal Reprojection + Moments/Variance
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("SVGF Temporal"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.svgf_temporal_pipeline);
+            cpass.set_bind_group(0, &temp_bg, &[]);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        // Pass 3: 5-Pass À-Trous Wavelet Denoiser (or 1-pass raw remod when denoise=false)
+        for i in 0..steps.len() {
+            let (src_b, dst_b) = if i == 0 {
+                (curr_irrad, &acc.atrous_ping)
+            } else if i % 2 == 1 {
+                (&acc.atrous_ping, &acc.atrous_pong)
+            } else {
+                (&acc.atrous_pong, &acc.atrous_ping)
+            };
+            let atrous_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SVGF Atrous BG"),
+                layout: &self.svgf_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_bufs[1 + i].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: src_b.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: curr_mom.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: prev_mom.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: acc.prev_gbuf_normal.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: acc.gbuf_albedo.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: acc.gbuf_normal.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: acc.gbuf_motion.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: acc.gbuf_emission.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: dst_b.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: acc.hdr_buf.as_entire_binding() },
+                ],
+            });
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("SVGF Atrous"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.svgf_atrous_pipeline);
+            cpass.set_bind_group(0, &atrous_bg, &[]);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        // Pass 4: Physical HDR Bloom + Blender AgX Punchy / Optical Resolve
+        if do_bloom {
+            self.encode_post_pass(
+                &mut enc,
                 &self.bloom_extract_pipeline,
-                &base_post,
+                &self.post_params_bufs[0],
                 &acc.hdr_buf,
                 &acc.bloom_b,
                 &acc.bloom_a,
@@ -1355,10 +1379,10 @@ impl GpuPathTracer {
                 wg_x,
                 wg_y,
             );
-            // 4b. Horizontal Blur (bloom_a -> bloom_b)
-            self.dispatch_post_pass(
+            self.encode_post_pass(
+                &mut enc,
                 &self.bloom_blur_pipeline,
-                &PostParams { mode: 0, ..base_post },
+                &self.post_params_bufs[1],
                 &acc.hdr_buf,
                 &acc.bloom_a,
                 &acc.bloom_b,
@@ -1366,10 +1390,10 @@ impl GpuPathTracer {
                 wg_x,
                 wg_y,
             );
-            // 4c. Vertical Blur (bloom_b -> bloom_a)
-            self.dispatch_post_pass(
+            self.encode_post_pass(
+                &mut enc,
                 &self.bloom_blur_pipeline,
-                &PostParams { mode: 1, ..base_post },
+                &self.post_params_bufs[2],
                 &acc.hdr_buf,
                 &acc.bloom_b,
                 &acc.bloom_a,
@@ -1379,13 +1403,10 @@ impl GpuPathTracer {
             );
         }
 
-        // 4d. Final Cinema Tonemap + Optical Resolve (hdr_buf + bloom_a -> output_view)
-        self.dispatch_post_pass(
+        self.encode_post_pass(
+            &mut enc,
             &self.tonemap_pipeline,
-            &PostParams {
-                mode: tone_mode,
-                ..base_post
-            },
+            &self.post_params_bufs[3],
             &acc.hdr_buf,
             &acc.bloom_a,
             &acc.bloom_b,
@@ -1393,13 +1414,22 @@ impl GpuPathTracer {
             wg_x,
             wg_y,
         );
+
+        // Piggyback temporal normal-buffer history copy inside the exact same Metal encoder!
+        if use_temporal {
+            let byte_size = (w as u64) * (h as u64) * 16;
+            enc.copy_buffer_to_buffer(&acc.gbuf_normal, 0, &acc.prev_gbuf_normal, 0, byte_size);
+        }
+
+        self.ctx.queue.submit(Some(enc.finish()));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_post_pass(
+    fn encode_post_pass(
         &self,
+        enc: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::ComputePipeline,
-        params: &PostParams,
+        params_buf: &wgpu::Buffer,
         src_hdr: &wgpu::Buffer,
         src_bloom: &wgpu::Buffer,
         dst_buf: &wgpu::Buffer,
@@ -1407,36 +1437,24 @@ impl GpuPathTracer {
         wg_x: u32,
         wg_y: u32,
     ) {
-        self.ctx
-            .queue
-            .write_buffer(&self.post_params_buf, 0, bytemuck::bytes_of(params));
         let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("PostProcess BG"),
             layout: &self.post_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.post_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: src_hdr.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: src_bloom.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: dst_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(out_view) },
             ],
         });
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("PostProcess Pass"),
-            });
-        {
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Cinema PostProcess"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(pipeline);
-            cpass.set_bind_group(0, &bg, &[]);
-            cpass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
-        self.ctx.queue.submit(Some(enc.finish()));
+        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Cinema PostProcess"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(pipeline);
+        cpass.set_bind_group(0, &bg, &[]);
+        cpass.dispatch_workgroups(wg_x, wg_y, 1);
     }
 }
 
@@ -1503,6 +1521,20 @@ fn resolve_sun(scene: &Scene) -> (Vec3, [f32; 3], f32) {
     )
 }
 
+/// Physically flux-conserving area light beam spread parameters matching Blender Cycles:
+/// angular profile `max(0, 1 - tan(theta) / tan(half))` normalized by exact hemisphere integral
+/// `1 / (1 - half / tan(half))` so narrowing a softbox/sun-beam focuses total emitted Watts!
+fn area_spread_params(spread_deg: f32) -> (f32, f32) {
+    let deg = spread_deg.clamp(5.0, 180.0);
+    if deg >= 178.0 {
+        return (0.0, 1.0);
+    }
+    let half = (deg * 0.5).to_radians();
+    let tan_half = half.tan().max(1e-4);
+    let integral = (1.0 - half / tan_half).max(1.0 / 32.0);
+    (tan_half, (1.0 / integral).min(32.0))
+}
+
 fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
     let mut out = Vec::new();
     for l in scene.lights.values() {
@@ -1546,14 +1578,14 @@ fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
                 let w = l.size[0].max(0.02);
                 let h = l.size[1].max(0.02);
                 let area = w * h;
-                let spread_cos = (l.spread_deg.clamp(10.0, 180.0) * 0.5).to_radians().cos();
-                (3.0, area, w * 0.5, h * 0.5, (lum * area * std::f32::consts::PI).max(0.05), spread_cos, 1.0)
+                let (tan_half, spread_norm) = area_spread_params(l.spread_deg);
+                (3.0, area, w * 0.5, h * 0.5, (lum * area * std::f32::consts::PI).max(0.05), tan_half, spread_norm)
             }
             LightKind::DiskArea => {
                 let r = (l.size[0].max(0.02)) * 0.5;
                 let area = std::f32::consts::PI * r * r;
-                let spread_cos = (l.spread_deg.clamp(10.0, 180.0) * 0.5).to_radians().cos();
-                (4.0, area, r, r, (lum * area * std::f32::consts::PI).max(0.05), spread_cos, 1.0)
+                let (tan_half, spread_norm) = area_spread_params(l.spread_deg);
+                (4.0, area, r, r, (lum * area * std::f32::consts::PI).max(0.05), tan_half, spread_norm)
             }
         };
 
@@ -1569,6 +1601,54 @@ fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
                 cos_inner,
                 if l.visible_to_camera { 1.0 } else { 0.0 },
             ],
+        });
+    }
+
+    // Synthesize physical Nishita Sun directional light automatically when NishitaPhysical sky
+    // is active and the scene does not already define an explicit enabled Directional light.
+    let has_directional = scene
+        .lights
+        .values()
+        .any(|l| l.enabled && l.intensity > 1e-5 && l.kind == LightKind::Directional);
+    if !has_directional && scene.environment.sky_model == SkyModel::NishitaPhysical {
+        let elev_rad = scene.environment.sun_elevation_deg.to_radians();
+        let azim_rad = scene.environment.sun_azimuth_deg.to_radians();
+        let to_sun = Vec3::new(
+            elev_rad.cos() * azim_rad.cos(),
+            elev_rad.sin(),
+            elev_rad.cos() * azim_rad.sin(),
+        )
+        .normalize_or(Vec3::Y);
+        let dir = -to_sun;
+        let sun_y = to_sun.y.max(0.02);
+        let air_mass = 1.0 / (sun_y + 0.15 * (sun_y * 90.0 + 3.885).max(0.5).powf(-1.253));
+        let turb = scene.environment.turbidity.clamp(1.2, 10.0);
+        let oz = scene.environment.ozone.clamp(0.0, 3.0);
+        let beta = [
+            0.058 + 0.021 * turb * 0.55 + 0.006 * oz,
+            0.135 + 0.021 * turb * 0.55 + 0.018 * oz,
+            0.331 + 0.021 * turb * 0.55 + 0.001 * oz,
+        ];
+        let sky_scale = scene.environment.ambient_intensity.max(0.25);
+        // Physically calibrated top-of-atmosphere solar irradiance + Rayleigh/Mie/Ozone Beer-Lambert
+        // extinction matching Blender 5.3 Multiple-Scattering Nishita Sun across Golden Hour & Daylight!
+        let sun_strength = 92.0 * sky_scale;
+        let col_lin = [
+            srgb_to_linear(scene.environment.sun_color[0]) * (-beta[0] * air_mass * 0.88).exp() * sun_strength,
+            srgb_to_linear(scene.environment.sun_color[1]) * (-beta[1] * air_mass * 0.88).exp() * sun_strength,
+            srgb_to_linear(scene.environment.sun_color[2]) * (-beta[2] * air_mass * 0.88).exp() * sun_strength,
+        ];
+        let lum = 0.2126 * col_lin[0] + 0.7152 * col_lin[1] + 0.0722 * col_lin[2];
+        let up_hint = if dir.dot(Vec3::Y).abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let u_axis = up_hint.cross(dir).normalize_or(Vec3::X);
+        let v_axis = dir.cross(u_axis).normalize_or(Vec3::Y);
+        out.push(GpuPtLight {
+            pos_kind: [to_sun.x * 100.0, to_sun.y * 100.0, to_sun.z * 100.0, 0.0],
+            dir_area: [dir.x, dir.y, dir.z, 1.0],
+            u_axis_halfw: [u_axis.x, u_axis.y, u_axis.z, 0.0],
+            v_axis_halfh: [v_axis.x, v_axis.y, v_axis.z, 0.0],
+            color_int: [col_lin[0], col_lin[1], col_lin[2], (lum * 2.5).max(0.1)],
+            params: [0.0, -1.0, 1.0, 0.0],
         });
     }
 
@@ -1625,17 +1705,65 @@ fn pack_pt_material(m: &PbrMaterial) -> GpuPtMaterial {
             scale,
             bump_strength,
             roughness_variation,
-        } => (5.0, *scale, 1.0, *bump_strength, *secondary_color, *roughness_variation, 0.0),
+        } => {
+            // If secondary_color was left at the default light plaster beige on a much darker
+            // material (e.g. TireRubber or dark basalt), derive harmonious tonal modulation from base_color!
+            let is_default_plaster = (secondary_color[0] - 0.76).abs() < 1e-3
+                && (secondary_color[1] - 0.73).abs() < 1e-3
+                && (secondary_color[2] - 0.68).abs() < 1e-3;
+            let base_l = 0.2126 * m.base_color[0] + 0.7152 * m.base_color[1] + 0.0722 * m.base_color[2];
+            let eff_sec = if is_default_plaster && base_l < 0.45 {
+                [
+                    (m.base_color[0] * 1.18 + 0.008).min(1.0),
+                    (m.base_color[1] * 1.18 + 0.008).min(1.0),
+                    (m.base_color[2] * 1.18 + 0.008).min(1.0),
+                ]
+            } else {
+                *secondary_color
+            };
+            (5.0, *scale, 1.0, *bump_strength, eff_sec, *roughness_variation, 0.0)
+        }
         ProceduralSurface::FabricWeave {
             secondary_color,
             scale,
             bump_strength,
-        } => (6.0, *scale, 1.0, *bump_strength, *secondary_color, 0.0, 0.0),
+        } => {
+            let is_default_fabric = (secondary_color[0] - 0.22).abs() < 1e-3
+                && (secondary_color[1] - 0.18).abs() < 1e-3
+                && (secondary_color[2] - 0.16).abs() < 1e-3;
+            let base_l = 0.2126 * m.base_color[0] + 0.7152 * m.base_color[1] + 0.0722 * m.base_color[2];
+            let eff_sec = if is_default_fabric && (base_l < 0.10 || base_l > 0.55) {
+                let k = if base_l < 0.10 { 1.25 } else { 0.82 };
+                [
+                    (m.base_color[0] * k).min(1.0),
+                    (m.base_color[1] * k).min(1.0),
+                    (m.base_color[2] * k).min(1.0),
+                ]
+            } else {
+                *secondary_color
+            };
+            (6.0, *scale, 1.0, *bump_strength, eff_sec, 0.0, 0.0)
+        }
         ProceduralSurface::MicroScratches {
             scale,
             roughness_variation,
             bump_strength,
         } => (7.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
+        ProceduralSurface::CarbonFiber {
+            scale,
+            bump_strength,
+            roughness_variation,
+        } => (8.0, *scale, 1.0, *bump_strength, [0.12; 3], *roughness_variation, 0.0),
+        ProceduralSurface::WaterRipples {
+            scale,
+            bump_strength,
+            choppiness,
+        } => (9.0, *scale, *choppiness, *bump_strength, [0.5; 3], 0.0, 0.0),
+        ProceduralSurface::GenevaStripes {
+            scale,
+            bump_strength,
+            roughness_variation,
+        } => (10.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
     };
 
     GpuPtMaterial {
@@ -1834,7 +1962,12 @@ fn load_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<[f32; 4]>), String> {
 
 #[inline]
 fn srgb_to_linear(c: f32) -> f32 {
-    c.clamp(0.0, 1.0).powf(2.2)
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 #[inline]

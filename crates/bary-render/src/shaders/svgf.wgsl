@@ -81,8 +81,9 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_entity = sanitize_f32(c_mot.z, 0.0);
     let is_sky_or_mirror = sanitize_f32(c_mot.w, 0.0) > 0.5;
 
-    // Lightweight 3x3 same-entity outlier firefly clamp (eliminates glass dispersion speckles without blurring reflections!)
+    // Lightweight 3x3 same-entity + same-albedo outlier firefly clamp (eliminates glass speckles without silhouette halos!)
     if (c_entity > 0.5) {
+        let c_alb_tmp = sanitize_radiance(gbuf_albedo[idx].rgb);
         var n_sum = vec3<f32>(0.0);
         var n_cnt = 0.0;
         for (var dy = -1; dy <= 1; dy++) {
@@ -94,15 +95,22 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
                 let n_idx = u32(ny) * w + u32(nx);
                 if (abs(sanitize_f32(gbuf_motion[n_idx].z, -1.0) - c_entity) < 0.5) {
-                    let na = src_a[n_idx];
-                    n_sum += sanitize_radiance(na.rgb / max(sanitize_f32(na.w, 1.0), 1.0));
-                    n_cnt += 1.0;
+                    let n_alb = sanitize_radiance(gbuf_albedo[n_idx].rgb);
+                    let da = c_alb_tmp - n_alb;
+                    if (dot(da, da) < 0.025) {
+                        let na = src_a[n_idx];
+                        n_sum += sanitize_radiance(na.rgb / max(sanitize_f32(na.w, 1.0), 1.0));
+                        n_cnt += 1.0;
+                    }
                 }
             }
         }
         if (n_cnt >= 3.0) {
             let n_avg = n_sum / n_cnt;
-            let cap = max(n_avg * 2.4 + vec3<f32>(0.15), vec3<f32>(0.25));
+            // Preserve crisp specular glints on smooth metals/glass while aggressively clamping matte GI fireflies
+            let mul = select(2.3, 3.6, is_sky_or_mirror);
+            let bias = select(0.14, 0.35, is_sky_or_mirror);
+            let cap = max(n_avg * mul + vec3<f32>(bias), vec3<f32>(0.25));
             curr_irrad = min(curr_irrad, cap);
         }
     }
@@ -139,6 +147,9 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let prev_hist = clamp(sanitize_f32(prev_ir.w, 0.0), 0.0, 14.0);
                     history = min(prev_hist + 1.0, 14.0);
                     let alpha = clamp(max(sanitize_f32(sp.temporal_alpha, 0.2), 1.0 / max(history, 1.0)), 0.05, 1.0);
+                    // Salvi / SVGF variance-guided mean +/- 1.75*sigma temporal history clamping (tighter anti-ghosting & lower flicker!)
+                    var m1_n = vec3<f32>(0.0);
+                    var m2_n = vec3<f32>(0.0);
                     var n_min = curr_irrad;
                     var n_max = curr_irrad;
                     for (var dy = -1; dy <= 1; dy++) {
@@ -147,12 +158,17 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                             let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
                             let na = src_a[u32(ny) * w + u32(nx)];
                             let nc = sanitize_radiance(na.rgb / max(sanitize_f32(na.w, 1.0), 1.0));
+                            m1_n += nc;
+                            m2_n += nc * nc;
                             n_min = min(n_min, nc);
                             n_max = max(n_max, nc);
                         }
                     }
-                    let margin = (n_max - n_min) * 0.45 + vec3<f32>(0.08);
-                    let clamped_prev = clamp(sanitize_radiance(prev_ir.rgb), max(n_min - margin, vec3<f32>(0.0)), n_max + margin);
+                    let mu_n = m1_n * (1.0 / 9.0);
+                    let sig_n = sqrt(max(m2_n * (1.0 / 9.0) - mu_n * mu_n, vec3<f32>(0.0)));
+                    let box_min = max(max(n_min, mu_n - sig_n * 1.75) - vec3<f32>(0.04), vec3<f32>(0.0));
+                    let box_max = min(n_max + vec3<f32>(0.06), mu_n + sig_n * 1.75 + vec3<f32>(0.06));
+                    let clamped_prev = clamp(sanitize_radiance(prev_ir.rgb), box_min, max(box_max, box_min));
 
                     out_irrad = sanitize_radiance(mix(clamped_prev, curr_irrad, alpha));
                     m1 = sanitize_f32(mix(sanitize_f32(p_mom.x, curr_lum), curr_lum, alpha), curr_lum);
@@ -220,15 +236,36 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     var filtered = c_col;
     var filtered_var = c_var;
 
-    // Preserve pure mirrors, crisp refractive glass, and sky with ultra-conservative filtering!
-    if (enable_denoise && c_entity > 0.5) {
+    // Preserve pure mirrors, crisp refractive glass, and crisp lights; smooth noisy volumetric sky & matte/glossy surfaces cleanly!
+    let is_foggy_sky = (c_entity <= 0.5) && (c_nd.w > 400.0);
+    if (enable_denoise && (c_entity > 0.5 || is_foggy_sky)) {
         let kernel = array<f32, 3>(0.25, 0.5, 0.25);
         let step = i32(sp.step_size);
         let c_lum = luma(c_col);
 
-        let glass_s = select(0.15, 0.48, sp.step_size == 1u);
-        let rough_scale = select(mix(0.35, 1.0, smoothstep(0.04, 0.35, c_alb_r.w)), glass_s, is_sky_or_mirror);
-        let phi_l = max((sqrt(max(c_var, 1e-4)) * 3.2 + 0.12) * rough_scale, 0.02);
+        // Schied et al. (2017) SVGF Section 4.3: 3x3 Gaussian-filtered local variance
+        // stabilizes edge-stopping weights in noisy dark volumetric mist & multi-bounce GI!
+        var smooth_var = 0.0;
+        var sv_w = 0.0;
+        for (var vy = -1; vy <= 1; vy++) {
+            for (var vx = -1; vx <= 1; vx++) {
+                let gx = clamp(i32(gid.x) + vx, 0, i32(w) - 1);
+                let gy = clamp(i32(gid.y) + vy, 0, i32(h) - 1);
+                let g_idx = u32(gy) * w + u32(gx);
+                if (abs(sanitize_f32(gbuf_motion[g_idx].z, -1.0) - c_entity) < 0.5) {
+                    let g_dat = src_a[g_idx];
+                    let gv = max(sanitize_f32(select(g_dat.w, src_b[g_idx].z, sp.step_size == 1u), 0.0), 0.0);
+                    let gw = kernel[vx + 1] * kernel[vy + 1];
+                    smooth_var += gv * gw;
+                    sv_w += gw;
+                }
+            }
+        }
+        let eff_var = select(c_var, smooth_var / max(sv_w, 1e-5), sv_w > 1e-5);
+
+        let glass_s = select(select(0.16, 0.36, sp.step_size == 2u), 0.68, sp.step_size == 1u);
+        let rough_scale = select(mix(0.45, 1.15, smoothstep(0.04, 0.35, c_alb_r.w)), glass_s, is_sky_or_mirror && !is_foggy_sky);
+        let phi_l = max((sqrt(max(eff_var, 1e-4)) * 3.8 + 0.16) * rough_scale, 0.025);
 
         var sum = vec3<f32>(0.0);
         var var_sum = 0.0;
@@ -250,23 +287,30 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let s_var = max(sanitize_f32(select(s_dat.w, src_b[s_idx].z, sp.step_size == 1u), 0.0), 0.0);
                 let s_nd_raw = gbuf_normal[s_idx];
                 let s_nd = vec4<f32>(safe_normalize(s_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(s_nd_raw.w, 500.0), 0.0));
-                let s_alb_w = clamp(sanitize_f32(gbuf_albedo[s_idx].w, 0.5), 0.01, 1.0);
+                let s_alb_raw = gbuf_albedo[s_idx];
+                let s_alb_rgb = sanitize_radiance(s_alb_raw.rgb);
+                let s_alb_w = clamp(sanitize_f32(s_alb_raw.w, 0.5), 0.01, 1.0);
 
                 let k_w = kernel[dx + 1] * kernel[dy + 1];
 
-                let n_pow = select(64.0, 128.0, c_alb_r.w < 0.2);
-                let w_norm = pow(max(dot(c_nd.xyz, s_nd.xyz), 0.0), n_pow);
+                let n_pow = select(48.0, 112.0, c_alb_r.w < 0.2);
+                let w_norm = select(pow(max(dot(c_nd.xyz, s_nd.xyz), 0.0), n_pow), 1.0, is_foggy_sky);
 
-                let d_dep = abs(c_nd.w - s_nd.w) / max(c_nd.w * 0.045, 0.02);
-                let w_dep = exp(-min(d_dep * d_dep, 40.0));
+                let d_dep = abs(c_nd.w - s_nd.w) / max(c_nd.w * 0.05, 0.02);
+                let w_dep = select(exp(-min(d_dep * d_dep, 40.0)), 1.0, is_foggy_sky);
 
-                let d_r = abs(c_alb_r.w - s_alb_w) * 8.0;
-                let w_rough = exp(-min(d_r * d_r, 40.0));
+                let d_r = abs(c_alb_r.w - s_alb_w) * 7.5;
+                let w_rough = select(exp(-min(d_r * d_r, 40.0)), 1.0, is_foggy_sky);
+
+                // Albedo edge-stopping ALWAYS applies (including foggy-sky AA boundaries!)
+                // preventing 1px dark outlines where dark walls meet foggy sky exits!
+                let d_alb_v = c_alb_r.rgb - s_alb_rgb;
+                let w_alb = exp(-min(dot(d_alb_v, d_alb_v) * 64.0, 40.0));
 
                 let d_l = abs(c_lum - luma(s_col)) / phi_l;
                 let w_lum = exp(-min(d_l, 40.0));
 
-                let weight = sanitize_f32(k_w * w_norm * w_dep * w_rough * w_lum, 0.0);
+                let weight = sanitize_f32(k_w * w_norm * w_dep * w_rough * w_alb * w_lum, 0.0);
                 if (weight > 0.0) {
                     sum += s_col * weight;
                     var_sum += s_var * weight * weight;

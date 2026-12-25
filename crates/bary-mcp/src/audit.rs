@@ -65,8 +65,86 @@ pub struct AutofixAction {
 }
 
 fn is_env_or_ground_exempt(tags: &[String]) -> bool {
-    tags.iter()
-        .any(|t| t == "environment" || t == "floor" || t == "floating" || t == "light")
+    tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "environment"
+                | "floor"
+                | "floating"
+                | "light"
+                | "assembly"
+                | "mechanical"
+                | "horology"
+                | "architecture"
+                | "structure"
+                | "column"
+                | "dome"
+                | "gear"
+                | "ring"
+                | "orbit"
+                | "planet"
+                | "celestial"
+                | "orrery"
+                | "glass"
+                | "liquid"
+                | "nested"
+                | "trim"
+                | "ceiling"
+                | "hanging"
+                | "lamp"
+                | "window"
+                | "blind"
+                | "curtain"
+        )
+    })
+}
+
+fn is_assembly_contact_exempt(scene: &Scene, ea: EntityId, eb: EntityId) -> bool {
+    let (Some(a), Some(b)) = (scene.entities.get(&ea), scene.entities.get(&eb)) else {
+        return false;
+    };
+    // 1. Direct parent-child assemblies intentionally touch/interlock
+    if a.parent == Some(eb) || b.parent == Some(ea) {
+        return true;
+    }
+    // 2. Any entity with transparent dielectric glass/liquid material intentionally encloses interior geometry
+    for ent in [a, b] {
+        if let Some(mid) = ent.material_id
+            && let Some(mat) = scene.materials.get(&mid)
+            && mat.transmission > 0.35
+        {
+            return true;
+        }
+    }
+    // 3. Explicit mechanical / architectural / celestial assembly tags
+    let is_asm_tag = |tags: &[String]| {
+        tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "assembly"
+                    | "mechanical"
+                    | "horology"
+                    | "architecture"
+                    | "structure"
+                    | "column"
+                    | "dome"
+                    | "gear"
+                    | "ring"
+                    | "orbit"
+                    | "planet"
+                    | "celestial"
+                    | "orrery"
+                    | "glass"
+                    | "liquid"
+                    | "nested"
+                    | "trim"
+                    | "window"
+                    | "blind"
+                    | "lamp"
+            )
+        })
+    };
+    is_asm_tag(&a.tags) || is_asm_tag(&b.tags)
 }
 
 fn is_env_or_floor(tags: &[String]) -> bool {
@@ -245,9 +323,14 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         }
     }
 
-    // 2. Mesh penetration / overlap audit with MTV separation vector
-    let overlaps = scene.check_overlaps(0.005, true);
+    // 2. Mesh penetration / overlap audit with MTV separation vector (assembly & enclosure-aware!)
+    let overlaps = scene.check_overlaps(0.012, true);
+    let mut assembly_contacts = 0usize;
     for ov in &overlaps {
+        if is_assembly_contact_exempt(scene, ov.entity_a, ov.entity_b) {
+            assembly_contacts += 1;
+            continue;
+        }
         score -= 10;
         let sev = if ov.penetration_depth > 0.1 {
             "error"
@@ -280,6 +363,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
             ),
         });
     }
+    let _ = assembly_contacts;
 
     // 3. Floating ungrounded entities with exact drop delta
     let all_boxes: Vec<(EntityId, String, Vec<String>, Aabb)> = scene

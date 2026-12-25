@@ -294,6 +294,7 @@ dependencies = [
  "bary-geo",
  "bary-math",
  "bary-scene",
+ "flate2",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

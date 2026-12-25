@@ -290,12 +290,16 @@ fn build_recursive(
         return push_leaf(infos, bounds, nodes, tri_indices);
     }
 
-    // Binned SAH across all 3 axes (8 bins)
+    // 12-bin Surface Area Heuristic (SAH) across all 3 axes with exact leaf-cost termination
+    let parent_area = bounds.surface_area();
     let mut best_cost = f32::INFINITY;
     let mut best_axis = 0usize;
-    let mut best_split = 0.0f32;
+    let mut best_split_bin = 0usize;
+    let mut best_min_c = 0.0f32;
+    let mut best_inv_axis_len = 0.0f32;
 
-    const BINS: usize = 8;
+    const BINS: usize = 12;
+    const TRAVERSAL_COST: f32 = 1.25;
     for axis in 0..3 {
         let axis_len = extent[axis];
         if !axis_len.is_finite() || axis_len < 1e-6 {
@@ -338,16 +342,32 @@ fn build_recursive(
             if cost.is_finite() && cost > 0.0 && cost < best_cost {
                 best_cost = cost;
                 best_axis = axis;
-                best_split = min_c + axis_len * (i as f32 / BINS as f32);
+                best_split_bin = i;
+                best_min_c = min_c;
+                best_inv_axis_len = inv_axis_len;
             }
         }
+    }
+
+    // Exact SAH leaf-cost termination: stop splitting tight triangle clusters (<= 8 tris)
+    // when traversal + child intersection cost exceeds testing the leaf directly.
+    if infos.len() <= 8
+        && parent_area.is_finite()
+        && parent_area > 1e-9
+        && best_cost.is_finite()
+        && TRAVERSAL_COST * parent_area + best_cost >= parent_area * infos.len() as f32
+    {
+        return push_leaf(infos, bounds, nodes, tri_indices);
     }
 
     let mid = if best_cost.is_finite() {
         let mut i = 0usize;
         let mut j = infos.len();
         while i < j {
-            if infos[i].centroid[best_axis] < best_split {
+            let norm = ((infos[i].centroid[best_axis] - best_min_c) * best_inv_axis_len)
+                .clamp(0.0, 0.999_999);
+            let b = ((norm * BINS as f32) as usize).min(BINS - 1);
+            if b < best_split_bin {
                 i += 1;
             } else {
                 j -= 1;

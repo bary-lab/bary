@@ -1025,8 +1025,13 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         mat_idx_map.insert(mid, idx);
     }
 
-    // 3. Pack visible entities + meshes (repairing negative-scale determinants cleanly!)
+    // 3. Pack visible entities + meshes with:
+    //    - glTF mesh instancing across shared (MeshId, MaterialId, neg_det)
+    //    - exact quantized (pos, normal, uv) vertex deduplication
+    //    - compact u16 index buffers (50% smaller!) whenever vertex count <= 65535
     let flip_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let mut mesh_cache: HashMap<(bary_scene::MeshId, Option<MaterialId>, bool), usize> =
+        HashMap::new();
     let mut root_nodes = Vec::new();
     for (&eid, ent) in &scene.entities {
         if !scene.is_effectively_visible(eid) {
@@ -1042,139 +1047,153 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
 
         let world_mat = scene.world_matrix(eid);
         let det = world_mat.determinant();
-        let (export_mesh_cow, world_tf) = if det.is_finite() && det < 0.0 {
-            let fixed_mesh = asset.mesh.transformed(flip_x);
-            let pos_mat = world_mat * flip_x;
-            (
-                std::borrow::Cow::Owned(fixed_mesh),
-                Transform::from_mat4(pos_mat).sanitized(),
-            )
+        let neg_det = det.is_finite() && det < 0.0;
+        let world_tf = if neg_det {
+            Transform::from_mat4(world_mat * flip_x).sanitized()
         } else {
-            (
-                std::borrow::Cow::Borrowed(&asset.mesh),
-                Transform::from_mat4(world_mat).sanitized(),
-            )
+            Transform::from_mat4(world_mat).sanitized()
         };
-        let mesh: &TriMesh = &export_mesh_cow;
 
-        // Positions
-        let mut pos_min = [f32::INFINITY; 3];
-        let mut pos_max = [f32::NEG_INFINITY; 3];
-        align4(&mut bin);
-        let pos_off = bin.len();
-        for v in &mesh.vertices {
-            let p = [
-                if v.position[0].is_finite() { v.position[0] } else { 0.0 },
-                if v.position[1].is_finite() { v.position[1] } else { 0.0 },
-                if v.position[2].is_finite() { v.position[2] } else { 0.0 },
-            ];
-            for k in 0..3 {
-                pos_min[k] = pos_min[k].min(p[k]);
-                pos_max[k] = pos_max[k].max(p[k]);
+        let cache_key = (mid, ent.material_id, neg_det);
+        let mesh_idx = if let Some(&cached_idx) = mesh_cache.get(&cache_key) {
+            cached_idx
+        } else {
+            let export_mesh_cow = if neg_det {
+                std::borrow::Cow::Owned(asset.mesh.transformed(flip_x))
+            } else {
+                std::borrow::Cow::Borrowed(&asset.mesh)
+            };
+            let (dedup_verts, dedup_indices) = deduplicate_gltf_mesh(&export_mesh_cow);
+
+            // Positions
+            let mut pos_min = [f32::INFINITY; 3];
+            let mut pos_max = [f32::NEG_INFINITY; 3];
+            align4(&mut bin);
+            let pos_off = bin.len();
+            for v in &dedup_verts {
+                let p = [
+                    if v.position[0].is_finite() { v.position[0] } else { 0.0 },
+                    if v.position[1].is_finite() { v.position[1] } else { 0.0 },
+                    if v.position[2].is_finite() { v.position[2] } else { 0.0 },
+                ];
+                for k in 0..3 {
+                    pos_min[k] = pos_min[k].min(p[k]);
+                    pos_max[k] = pos_max[k].max(p[k]);
+                }
+                bin.extend_from_slice(bytemuck::bytes_of(&p));
             }
-            bin.extend_from_slice(bytemuck::bytes_of(&p));
-        }
-        let pos_bv = buffer_views.len();
-        buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": pos_off,
-            "byteLength": mesh.vertices.len() * 12,
-            "target": 34962
-        }));
-        let pos_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": pos_bv,
-            "componentType": 5126,
-            "count": mesh.vertices.len(),
-            "type": "VEC3",
-            "min": pos_min,
-            "max": pos_max,
-        }));
+            let pos_bv = buffer_views.len();
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": pos_off,
+                "byteLength": dedup_verts.len() * 12,
+                "target": 34962
+            }));
+            let pos_acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": pos_bv,
+                "componentType": 5126,
+                "count": dedup_verts.len(),
+                "type": "VEC3",
+                "min": pos_min,
+                "max": pos_max,
+            }));
 
-        // Normals
-        align4(&mut bin);
-        let norm_off = bin.len();
-        for v in &mesh.vertices {
-            let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
-            bin.extend_from_slice(bytemuck::bytes_of(&n));
-        }
-        let norm_bv = buffer_views.len();
-        buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": norm_off,
-            "byteLength": mesh.vertices.len() * 12,
-            "target": 34962
-        }));
-        let norm_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": norm_bv,
-            "componentType": 5126,
-            "count": mesh.vertices.len(),
-            "type": "VEC3",
-        }));
+            // Normals
+            align4(&mut bin);
+            let norm_off = bin.len();
+            for v in &dedup_verts {
+                let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
+                bin.extend_from_slice(bytemuck::bytes_of(&n));
+            }
+            let norm_bv = buffer_views.len();
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": norm_off,
+                "byteLength": dedup_verts.len() * 12,
+                "target": 34962
+            }));
+            let norm_acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": norm_bv,
+                "componentType": 5126,
+                "count": dedup_verts.len(),
+                "type": "VEC3",
+            }));
 
-        // UVs
-        align4(&mut bin);
-        let uv_off = bin.len();
-        for v in &mesh.vertices {
-            let uv = [
-                if v.uv[0].is_finite() { v.uv[0] } else { 0.0 },
-                if v.uv[1].is_finite() { v.uv[1] } else { 0.0 },
-            ];
-            bin.extend_from_slice(bytemuck::bytes_of(&uv));
-        }
-        let uv_bv = buffer_views.len();
-        buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": uv_off,
-            "byteLength": mesh.vertices.len() * 8,
-            "target": 34962
-        }));
-        let uv_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": uv_bv,
-            "componentType": 5126,
-            "count": mesh.vertices.len(),
-            "type": "VEC2",
-        }));
+            // UVs
+            align4(&mut bin);
+            let uv_off = bin.len();
+            for v in &dedup_verts {
+                let uv = [
+                    if v.uv[0].is_finite() { v.uv[0] } else { 0.0 },
+                    if v.uv[1].is_finite() { v.uv[1] } else { 0.0 },
+                ];
+                bin.extend_from_slice(bytemuck::bytes_of(&uv));
+            }
+            let uv_bv = buffer_views.len();
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": uv_off,
+                "byteLength": dedup_verts.len() * 8,
+                "target": 34962
+            }));
+            let uv_acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": uv_bv,
+                "componentType": 5126,
+                "count": dedup_verts.len(),
+                "type": "VEC2",
+            }));
 
-        // Indices (u32)
-        align4(&mut bin);
-        let idx_off = bin.len();
-        bin.extend_from_slice(bytemuck::cast_slice(&mesh.indices));
-        let idx_bv = buffer_views.len();
-        buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": idx_off,
-            "byteLength": mesh.indices.len() * 4,
-            "target": 34963
-        }));
-        let idx_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": idx_bv,
-            "componentType": 5125,
-            "count": mesh.indices.len(),
-            "type": "SCALAR",
-        }));
+            // Indices: compact u16 (componentType 5123) whenever <= 65535 vertices, else u32 (5125)
+            align4(&mut bin);
+            let idx_off = bin.len();
+            let (idx_comp_type, idx_byte_len) = if dedup_verts.len() <= u16::MAX as usize {
+                for &ix in &dedup_indices {
+                    bin.extend_from_slice(&(ix as u16).to_le_bytes());
+                }
+                (5123u32, dedup_indices.len() * 2)
+            } else {
+                bin.extend_from_slice(bytemuck::cast_slice(&dedup_indices));
+                (5125u32, dedup_indices.len() * 4)
+            };
+            let idx_bv = buffer_views.len();
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": idx_off,
+                "byteLength": idx_byte_len,
+                "target": 34963
+            }));
+            let idx_acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": idx_bv,
+                "componentType": idx_comp_type,
+                "count": dedup_indices.len(),
+                "type": "SCALAR",
+            }));
 
-        let mut prim = json!({
-            "attributes": {
-                "POSITION": pos_acc,
-                "NORMAL": norm_acc,
-                "TEXCOORD_0": uv_acc,
-            },
-            "indices": idx_acc,
-        });
-        if let Some(mat_id) = ent.material_id
-            && let Some(&m_idx) = mat_idx_map.get(&mat_id)
-        {
-            prim["material"] = json!(m_idx);
-        }
-        let mesh_idx = gltf_meshes.len();
-        gltf_meshes.push(json!({
-            "name": asset.name,
-            "primitives": [prim],
-        }));
+            let mut prim = json!({
+                "attributes": {
+                    "POSITION": pos_acc,
+                    "NORMAL": norm_acc,
+                    "TEXCOORD_0": uv_acc,
+                },
+                "indices": idx_acc,
+            });
+            if let Some(mat_id) = ent.material_id
+                && let Some(&m_idx) = mat_idx_map.get(&mat_id)
+            {
+                prim["material"] = json!(m_idx);
+            }
+            let m_idx = gltf_meshes.len();
+            gltf_meshes.push(json!({
+                "name": asset.name,
+                "primitives": [prim],
+            }));
+            mesh_cache.insert(cache_key, m_idx);
+            m_idx
+        };
 
         let node_idx = gltf_nodes.len();
         gltf_nodes.push(json!({
@@ -1234,6 +1253,46 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
     glb.extend_from_slice(&bin);
     Ok(glb)
+}
+
+/// Exact quantized (position, normal, uv) vertex deduplication for compact indexed glTF export.
+fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
+    let q = |v: f32, scale: f32| -> i64 {
+        if v.is_finite() {
+            (v as f64 * scale as f64).round().clamp(-1e15, 1e15) as i64
+        } else {
+            0
+        }
+    };
+    let mut map: HashMap<[i64; 8], u32> = HashMap::with_capacity(mesh.vertices.len());
+    let mut out_verts: Vec<Vertex> = Vec::with_capacity(mesh.vertices.len());
+    let mut out_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
+    let v_len = mesh.vertices.len();
+
+    for &old_i in &mesh.indices {
+        if (old_i as usize) >= v_len {
+            continue;
+        }
+        let v = mesh.vertices[old_i as usize];
+        let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
+        let key = [
+            q(v.position[0], 1e5),
+            q(v.position[1], 1e5),
+            q(v.position[2], 1e5),
+            q(n[0], 1e3),
+            q(n[1], 1e3),
+            q(n[2], 1e3),
+            q(v.uv[0], 1e4),
+            q(v.uv[1], 1e4),
+        ];
+        let new_i = *map.entry(key).or_insert_with(|| {
+            let idx = out_verts.len() as u32;
+            out_verts.push(v);
+            idx
+        });
+        out_indices.push(new_i);
+    }
+    (out_verts, out_indices)
 }
 
 /// Export all visible entities, PBR materials, and embedded textures in `scene` to a self-contained binary glTF 2.0 (`.glb`).

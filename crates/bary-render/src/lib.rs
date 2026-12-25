@@ -627,4 +627,519 @@ mod tests {
         let err = pollster::block_on(guard.pop());
         assert!(err.is_none(), "wgpu validation error: {err:?}");
     }
+
+    #[test]
+    fn pathtracer_transparent_glass_transmits_direct_shadows() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Light, MaterialId, PbrMaterial, SkyModel};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut scene = Scene::new_empty("GlassShadowTest");
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        scene.environment.vignette = 0.0;
+
+        let white_id = scene.add_material(PbrMaterial {
+            base_color: [0.95, 0.95, 0.95, 1.0],
+            roughness: 0.9,
+            ..PbrMaterial::default_clay(MaterialId(0), "WhiteFloor")
+        });
+        let glass_id = scene.add_material(PbrMaterial {
+            base_color: [0.99, 0.995, 1.0, 1.0],
+            roughness: 0.02,
+            ior: 1.52,
+            transmission: 0.96,
+            ..PbrMaterial::default_clay(MaterialId(0), "SapphireCover")
+        });
+
+        let floor_mesh = scene.add_mesh(
+            "Floor",
+            PrimitiveSpec::Plane {
+                width: 8.0,
+                depth: 8.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            }
+            .build(),
+        );
+        let glass_mesh = scene.add_mesh(
+            "GlassCover",
+            PrimitiveSpec::Cube {
+                size: [4.0, 0.05, 4.0],
+            }
+            .build(),
+        );
+
+        let feid = scene.alloc_entity_id();
+        scene.entities.insert(
+            feid,
+            bary_scene::Entity {
+                id: feid,
+                name: "Floor".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(floor_mesh),
+                material_id: Some(white_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+        let geid = scene.alloc_entity_id();
+        scene.entities.insert(
+            geid,
+            bary_scene::Entity {
+                id: geid,
+                name: "GlassCover".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(0.0, 0.6, 0.0)),
+                mesh_id: Some(glass_mesh),
+                material_id: Some(glass_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+
+        // Small overhead softbox (too small to hit by diffuse brute force, requires transparent NEE shadows!)
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::rect_area(
+                lid,
+                "SmallSoftbox",
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::ZERO,
+                [0.6, 0.6],
+                [1.0, 1.0, 1.0],
+                28.0,
+                false,
+            ),
+        );
+
+        let cam_id = scene.active_camera;
+        if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+            cam.position = Vec3::new(0.0, 1.8, 2.2);
+            cam.target = Vec3::ZERO;
+        }
+
+        let mut pt = GpuPathTracer::new(ctx);
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 96,
+                    height: 96,
+                    samples: 16,
+                    max_bounces: 6,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("transparent glass shadow render");
+        let lum = frame.mean_luminance();
+        assert!(
+            lum > 0.22,
+            "floor underneath clear glass must receive direct NEE illumination, got lum={lum}"
+        );
+    }
+
+    #[test]
+    fn pathtracer_nishita_sky_auto_sun_and_multiscatter_metal() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{MaterialId, PbrMaterial, SkyModel};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut scene = Scene::new_empty("NishitaMetalTest");
+        scene.environment.sky_model = SkyModel::NishitaPhysical;
+        scene.environment.sun_elevation_deg = 28.0;
+        scene.environment.sun_azimuth_deg = 140.0;
+        scene.environment.ambient_intensity = 0.6;
+        scene.environment.vignette = 0.0;
+
+        let metal_id = scene.add_material(PbrMaterial {
+            base_color: [0.92, 0.88, 0.78, 1.0],
+            metallic: 1.0,
+            roughness: 0.65,
+            ..PbrMaterial::default_clay(MaterialId(0), "BrushedGold")
+        });
+        let sphere_mesh = scene.add_mesh(
+            "Sphere",
+            PrimitiveSpec::UvSphere {
+                radius: 0.8,
+                segments: 24,
+                rings: 16,
+            }
+            .build(),
+        );
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            bary_scene::Entity {
+                id: eid,
+                name: "GoldSphere".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(0.0, 0.8, 0.0)),
+                mesh_id: Some(sphere_mesh),
+                material_id: Some(metal_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+        let cam_id = scene.active_camera;
+        if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+            cam.position = Vec3::new(0.0, 1.2, 2.6);
+            cam.target = Vec3::new(0.0, 0.8, 0.0);
+        }
+
+        let mut pt = GpuPathTracer::new(ctx);
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 96,
+                    height: 96,
+                    samples: 16,
+                    max_bounces: 4,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("nishita daylight + multiscatter metal render");
+        let lum = frame.mean_luminance();
+        assert!(
+            lum > 0.28 && lum < 0.98,
+            "Nishita daylight sky + multiscatter metal should be bright & balanced, got lum={lum}"
+        );
+    }
+
+    #[test]
+    fn pathtracer_dispersive_glass_reflection_stays_achromatic() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Light, MaterialId, PbrMaterial, SkyModel};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut scene = Scene::new_empty("DispersiveGlassReflectionTest");
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        scene.environment.vignette = 0.0;
+
+        let glass_id = scene.add_material(PbrMaterial {
+            base_color: [0.99, 0.99, 0.99, 1.0],
+            roughness: 0.01,
+            ior: 1.52,
+            transmission: 0.98,
+            dispersion: 0.04,
+            ..PbrMaterial::default_clay(MaterialId(0), "DispersiveSapphire")
+        });
+        let slab = scene.add_mesh(
+            "Slab",
+            PrimitiveSpec::Cube {
+                size: [4.0, 0.1, 4.0],
+            }
+            .build(),
+        );
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            bary_scene::Entity {
+                id: eid,
+                name: "SapphireSlab".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(slab),
+                material_id: Some(glass_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+        // Bright pure-white softbox positioned directly at mirror reflection angle!
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::rect_area(
+                lid,
+                "WhiteSoftbox",
+                Vec3::new(0.0, 1.5, -2.5),
+                Vec3::ZERO,
+                [3.5, 3.5],
+                [1.0, 1.0, 1.0],
+                24.0,
+                false,
+            ),
+        );
+        let cam_id = scene.active_camera;
+        if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+            cam.position = Vec3::new(0.0, 1.5, 2.5);
+            cam.target = Vec3::ZERO;
+        }
+
+        let mut pt = GpuPathTracer::new(ctx);
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 64,
+                    height: 64,
+                    samples: 24,
+                    max_bounces: 4,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("dispersive reflection render");
+        // Inspect center reflected pixel: R, G, B must stay neutral white (zero magenta/green shift!)
+        let idx = (32 * 64 + 32) * 4;
+        let r = frame.rgba[idx] as f32 / 255.0;
+        let g = frame.rgba[idx + 1] as f32 / 255.0;
+        let b = frame.rgba[idx + 2] as f32 / 255.0;
+        assert!(
+            r > 0.35 && g > 0.35 && b > 0.35,
+            "expected bright softbox reflection on sapphire glass, got ({r:.3}, {g:.3}, {b:.3})"
+        );
+        assert!(
+            (r - g).abs() < 0.08 && (g - b).abs() < 0.08,
+            "glass reflection must be achromatic white (no pink dispersion tint!), got ({r:.3}, {g:.3}, {b:.3})"
+        );
+    }
+
+    #[test]
+    fn pathtracer_new_procedural_surfaces_and_smooth_glass_fresnel() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Light, MaterialId, PbrMaterial, ProceduralSurface, SkyModel};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut scene = Scene::new_empty("Iter5ProceduralAndGlassSplit");
+        scene.environment.sky_model = SkyModel::NishitaPhysical;
+        scene.environment.sun_elevation_deg = 32.0;
+        scene.environment.ambient_intensity = 0.7;
+        scene.environment.vignette = 0.0;
+
+        let mats = [
+            PbrMaterial {
+                base_color: [0.07, 0.075, 0.085, 1.0],
+                metallic: 0.08,
+                roughness: 0.24,
+                clearcoat: 0.85,
+                procedural_surface: ProceduralSurface::CarbonFiber {
+                    scale: 42.0,
+                    bump_strength: 0.08,
+                    roughness_variation: 0.14,
+                },
+                ..PbrMaterial::default_clay(MaterialId(0), "Carbon")
+            },
+            PbrMaterial {
+                base_color: [0.85, 0.96, 0.99, 1.0],
+                roughness: 0.015,
+                ior: 1.333,
+                transmission: 0.96,
+                procedural_surface: ProceduralSurface::WaterRipples {
+                    scale: 2.6,
+                    bump_strength: 0.10,
+                    choppiness: 0.55,
+                },
+                ..PbrMaterial::default_clay(MaterialId(0), "PoolWater")
+            },
+            PbrMaterial {
+                base_color: [0.76, 0.78, 0.82, 1.0],
+                metallic: 0.95,
+                roughness: 0.20,
+                procedural_surface: ProceduralSurface::GenevaStripes {
+                    scale: 16.0,
+                    bump_strength: 0.08,
+                    roughness_variation: 0.12,
+                },
+                ..PbrMaterial::default_clay(MaterialId(0), "GenevaPlate")
+            },
+        ];
+
+        let box_mesh = scene.add_mesh(
+            "Swatch",
+            PrimitiveSpec::Cube {
+                size: [1.2, 0.4, 1.2],
+            }
+            .build(),
+        );
+        for (i, mat) in mats.into_iter().enumerate() {
+            let mid = scene.add_material(mat);
+            let eid = scene.alloc_entity_id();
+            let x = (i as f32 - 1.0) * 1.45;
+            scene.entities.insert(
+                eid,
+                bary_scene::Entity {
+                    id: eid,
+                    name: format!("Swatch_{i}"),
+                    parent: None,
+                    transform: Transform::from_translation(Vec3::new(x, 0.0, 0.0)),
+                    mesh_id: Some(box_mesh),
+                    material_id: Some(mid),
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: vec![],
+                    metadata: Default::default(),
+                },
+            );
+        }
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::rect_area(
+                lid,
+                "KeySoftbox",
+                Vec3::new(0.0, 3.0, -2.5),
+                Vec3::ZERO,
+                [4.0, 3.0],
+                [1.0, 0.98, 0.95],
+                12.0,
+                false,
+            ),
+        );
+        let cam_id = scene.active_camera;
+        if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+            cam.position = Vec3::new(0.0, 2.2, 3.6);
+            cam.target = Vec3::ZERO;
+        }
+
+        let mut pt = GpuPathTracer::new(ctx);
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 96,
+                    height: 64,
+                    samples: 8,
+                    max_bounces: 4,
+                    denoise: false,
+                    ..Default::default()
+                },
+            )
+            .expect("iter5 procedural shaders & glass Fresnel split render");
+        let lum = frame.mean_luminance();
+        assert!(
+            lum > 0.18 && lum < 0.96,
+            "new CarbonFiber/WaterRipples/GenevaStripes scene must render cleanly, got lum={lum}"
+        );
+    }
+
+    #[test]
+    fn pathtracer_double_walled_glass_preserves_interior_specular_at_low_max_bounces() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{MaterialId, PbrMaterial, SkyModel};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut scene = Scene::new_empty("DoubleWalledGlassBounceCredit");
+        scene.environment.sky_model = SkyModel::StudioSoftboxDome;
+        scene.environment.sky_zenith = [1.0, 1.0, 1.0];
+        scene.environment.sky_horizon = [1.0, 1.0, 1.0];
+        scene.environment.ground_color = [0.2, 0.2, 0.2];
+        scene.environment.ambient_intensity = 1.8;
+        scene.environment.vignette = 0.0;
+
+        let glass_id = scene.add_material(PbrMaterial {
+            base_color: [0.99, 0.99, 1.0, 1.0],
+            roughness: 0.008,
+            ior: 1.40,
+            transmission: 0.98,
+            ..PbrMaterial::default_clay(MaterialId(0), "SapphireDome")
+        });
+        let gold_id = scene.add_material(PbrMaterial {
+            base_color: [0.98, 0.84, 0.45, 1.0],
+            metallic: 1.0,
+            roughness: 0.04,
+            ..PbrMaterial::default_clay(MaterialId(0), "MirrorGold")
+        });
+        let slab = scene.add_mesh(
+            "Slab",
+            PrimitiveSpec::Cube {
+                size: [4.0, 0.08, 4.0],
+            }
+            .build(),
+        );
+        for (name, y, mid) in [("GoldDial", 0.0, gold_id), ("GlassCover", 0.25, glass_id)] {
+            let eid = scene.alloc_entity_id();
+            scene.entities.insert(
+                eid,
+                bary_scene::Entity {
+                    id: eid,
+                    name: name.into(),
+                    parent: None,
+                    transform: Transform::from_translation(Vec3::new(0.0, y, 0.0)),
+                    mesh_id: Some(slab),
+                    material_id: Some(mid),
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: vec![],
+                    metadata: Default::default(),
+                },
+            );
+        }
+        let cam_id = scene.active_camera;
+        if let Some(cam) = scene.cameras.get_mut(&cam_id) {
+            cam.position = Vec3::new(0.0, 1.8, 1.6);
+            cam.target = Vec3::ZERO;
+        }
+        let mut pt = GpuPathTracer::new(ctx);
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 64,
+                    height: 64,
+                    samples: 16,
+                    max_bounces: 5,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("double-walled glass bounce credit render");
+        let lum = frame.mean_luminance();
+        let cidx = (32 * 64 + 32) * 4;
+        let cr = frame.rgba[cidx] as f32 / 255.0;
+        let cb = frame.rgba[cidx + 2] as f32 / 255.0;
+        assert!(
+            lum > 0.45 && cr > cb * 1.20,
+            "mirror gold dial under double-walled glass at max_bounces=5 must reflect golden light through 4 glass crossings, got lum={lum:.3} (r={cr:.3}, b={cb:.3})"
+        );
+    }
 }

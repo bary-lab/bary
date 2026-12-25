@@ -12,10 +12,11 @@ pub mod primitives;
 pub mod sculpt;
 
 pub use assets::{
-    CinemaAssetSpec, build_arch_window_wall, build_beveled_box, build_cyber_facade,
-    build_draped_curtain, build_fluted_backdrop, build_jade_bowl, build_perfume_flacon_cap,
+    CinemaAssetSpec, build_arch_window_wall, build_beveled_box, build_cad_lathe,
+    build_cyber_facade, build_draped_curtain, build_faceted_blade, build_fluted_backdrop,
+    build_helical_spring, build_involute_gear, build_jade_bowl, build_perfume_flacon_cap,
     build_perfume_flacon_collar, build_perfume_flacon_glass, build_perfume_flacon_liquid,
-    build_sculpted_vase, build_studio_cyclorama, revolve_profile,
+    build_sculpted_vase, build_spline_loft, build_studio_cyclorama, revolve_profile,
 };
 pub use boolean::{BooleanOp, csg_boolean};
 pub use bvh::{BvhHit, BvhNode, MeshBvh};
@@ -1067,5 +1068,151 @@ mod tests {
             assert!(v.pos().is_finite() && v.norm().is_finite());
             assert!(v.pos().y >= -0.05 && v.pos().y < 5.0);
         }
+    }
+
+    #[test]
+    fn csg_chained_3way_carved_altar_stays_compact_and_clean() {
+        let base = PrimitiveSpec::Cube { size: [2.0, 2.0, 2.0] }.build(); // vol 8.0
+        let cyl_x = PrimitiveSpec::Cylinder {
+            radius: 0.55,
+            height: 2.6,
+            segments: 24,
+        }
+        .build()
+        .transformed(Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2));
+        let cyl_z = PrimitiveSpec::Cylinder {
+            radius: 0.55,
+            height: 2.6,
+            segments: 24,
+        }
+        .build()
+        .transformed(Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2));
+        let top_bowl = PrimitiveSpec::UvSphere {
+            radius: 0.65,
+            segments: 20,
+            rings: 10,
+        }
+        .build()
+        .transformed(Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)));
+
+        let s1 = csg_boolean(&base, &cyl_x, BooleanOp::Difference);
+        let s2 = csg_boolean(&s1, &cyl_z, BooleanOp::Difference);
+        let s3 = csg_boolean(&s2, &top_bowl, BooleanOp::Difference);
+
+        let diag = s3.topology_diagnostics();
+        let vol = s3.signed_volume();
+        assert_eq!(diag.non_finite_vertices, 0);
+        assert!(vol > 3.5 && vol < 6.5, "unexpected carved altar volume: {vol}");
+        assert!(
+            s3.triangle_count() < 4500,
+            "3-way chained CSG exploded to {} tris (should stay compact < 4500!)",
+            s3.triangle_count()
+        );
+        assert!(
+            diag.non_manifold_edges <= 4,
+            "too many non-manifold edges: {}",
+            diag.non_manifold_edges
+        );
+    }
+
+    #[test]
+    fn native_cad_primitives_all_produce_valid_solid_geometry_and_bvh() {
+        let specs = [
+            CinemaAssetSpec::Lathe {
+                profile: vec![[0.6, 0.0], [0.95, 0.05], [1.0, 0.25], [1.0, 0.65], [0.88, 0.72]],
+                segments: 96,
+                flute_count: 60,
+                flute_amp: 0.018,
+                flute_y_min: 0.22,
+                flute_y_max: 0.66,
+                cap_ends: true,
+            },
+            CinemaAssetSpec::SplineLoft {
+                stations: vec![
+                    vec![[-0.4, 0.0, -1.0], [0.4, 0.0, -1.0], [0.3, 0.3, -1.0], [-0.3, 0.3, -1.0]],
+                    vec![[-0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.45, 0.55, 0.0], [-0.45, 0.55, 0.0]],
+                    vec![[-0.35, 0.05, 1.0], [0.35, 0.05, 1.0], [0.22, 0.28, 1.0], [-0.22, 0.28, 1.0]],
+                ],
+                subdiv_u: 3,
+                subdiv_v: 3,
+                closed_loop: true,
+                cap_ends: true,
+            },
+            CinemaAssetSpec::InvoluteGear {
+                teeth: 32,
+                pitch_radius: 0.6,
+                thickness: 0.08,
+                bore_radius: 0.09,
+                spokes: 5,
+                rim_width: 0.09,
+                spoke_width: 0.055,
+                bevel: 0.008,
+            },
+            CinemaAssetSpec::HelicalSpring {
+                turns: 4.5,
+                inner_radius: 0.12,
+                outer_radius: 0.42,
+                height: 0.0,
+                wire_radius: 0.012,
+                steps_per_turn: 24,
+                wire_sides: 8,
+            },
+            CinemaAssetSpec::HelicalSpring {
+                turns: 3.0,
+                inner_radius: 0.25,
+                outer_radius: 0.25,
+                height: 0.8,
+                wire_radius: 0.03,
+                steps_per_turn: 24,
+                wire_sides: 8,
+            },
+            CinemaAssetSpec::FacetedBlade {
+                length: 0.68,
+                tail_length: 0.16,
+                base_width: 0.08,
+                tip_width: 0.006,
+                ridge_height: 0.024,
+            },
+        ];
+
+        for (idx, spec) in specs.iter().enumerate() {
+            let mesh = spec.build();
+            assert!(mesh.triangle_count() >= 12, "too few tris for spec #{idx}");
+            let diag = mesh.topology_diagnostics();
+            assert_eq!(diag.non_finite_vertices, 0, "NaN vertices in spec #{idx}");
+            assert!(
+                mesh.signed_volume() > 0.0,
+                "negative/zero volume in spec #{idx}: {}",
+                mesh.signed_volume()
+            );
+            let bvh = MeshBvh::build(&mesh);
+            assert!(!bvh.is_empty());
+        }
+    }
+
+    #[test]
+    fn beveled_box_thin_architectural_glass_has_zero_normal_pillowing() {
+        let pane = CinemaAssetSpec::BeveledBox {
+            size: [2.8, 3.2, 0.03],
+            bevel: 0.004,
+            segments: 2,
+        }
+        .build();
+        let mut interior_front = 0usize;
+        let mut exact_planar = 0usize;
+        for v in &pane.vertices {
+            // Every vertex strictly inside the flat +Z glass face (at least 1cm inside edge)
+            if v.position[2] > 0.014 && v.position[0].abs() < 1.38 && v.position[1].abs() < 1.58 {
+                interior_front += 1;
+                if v.normal[2] > 0.9999 {
+                    exact_planar += 1;
+                }
+            }
+        }
+        assert!(interior_front >= 9, "expected flat interior grid vertices, got {interior_front}");
+        assert_eq!(
+            exact_planar, interior_front,
+            "thin beveled glass pane must have zero normal pillowing across flat interior ({exact_planar}/{interior_front})"
+        );
     }
 }
