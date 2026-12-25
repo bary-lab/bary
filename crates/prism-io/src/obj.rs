@@ -117,6 +117,7 @@ pub fn import_obj(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoErr
                 mesh_id: Some(mesh_id),
                 material_id: default_mat,
                 primitive: None,
+                geo_node_graph: None,
                 visible: true,
                 locked: false,
                 tags: vec!["imported".into(), "obj".into()],

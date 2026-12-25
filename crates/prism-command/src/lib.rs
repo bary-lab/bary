@@ -4,7 +4,10 @@
 //! Both the interactive desktop UI and the native MCP AI server mutate scene state
 //! exclusively through `CommandEngine`.
 
-use prism_geo::{PrimitiveSpec, TriMesh};
+use prism_geo::{
+    BooleanOp, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec, SculptStroke, TriMesh,
+    apply_sculpt_stroke, csg_boolean,
+};
 use prism_math::{Aabb, Transform, Vec3};
 use prism_scene::{
     Camera, CameraId, Entity, EntityId, Light, LightId, LightKind, MaterialId, PbrMaterial, Scene,
@@ -248,6 +251,85 @@ pub enum Command {
         entity_id: EntityId,
         mesh: TriMesh,
     },
+    // ---------- Phase 2: Half-Edge Modeling, CSG Boolean, Sculpting & Geometry Nodes ----------
+    MeshExtrude {
+        entity_id: EntityId,
+        #[serde(default)]
+        face_indices: Vec<usize>,
+        /// Optional normal direction filter (e.g. `[0, 1, 0]`) when `face_indices` is empty.
+        #[serde(default)]
+        normal_filter: Option<[f32; 3]>,
+        #[serde(default = "default_min_dot")]
+        min_dot: f32,
+        distance: f32,
+        #[serde(default)]
+        direction: Option<[f32; 3]>,
+    },
+    MeshInset {
+        entity_id: EntityId,
+        #[serde(default)]
+        face_indices: Vec<usize>,
+        #[serde(default)]
+        normal_filter: Option<[f32; 3]>,
+        #[serde(default = "default_min_dot")]
+        min_dot: f32,
+        thickness: f32,
+        #[serde(default)]
+        depth: f32,
+    },
+    MeshBevel {
+        entity_id: EntityId,
+        width: f32,
+        #[serde(default = "default_one_u32")]
+        segments: u32,
+    },
+    MeshSubdivide {
+        entity_id: EntityId,
+        #[serde(default = "default_one_u32")]
+        iterations: u32,
+    },
+    MeshSmooth {
+        entity_id: EntityId,
+        #[serde(default = "default_two_u32")]
+        iterations: u32,
+        #[serde(default = "default_smooth_factor")]
+        factor: f32,
+    },
+    MeshMirror {
+        entity_id: EntityId,
+        /// 0 = X, 1 = Y, 2 = Z
+        axis: u8,
+        #[serde(default = "default_true")]
+        keep_original: bool,
+    },
+    MeshBoolean {
+        target_entity_id: EntityId,
+        cutter_entity_id: EntityId,
+        boolean_op: BooleanOp,
+        #[serde(default)]
+        delete_cutter: bool,
+    },
+    SculptMesh {
+        entity_id: EntityId,
+        stroke: SculptStroke,
+    },
+    SetGeoNodeGraph {
+        entity_id: EntityId,
+        graph: GeoNodeGraph,
+    },
+}
+
+fn default_min_dot() -> f32 {
+    0.85
+}
+fn default_one_u32() -> u32 {
+    1
+}
+fn default_two_u32() -> u32 {
+    2
+}
+fn default_smooth_factor() -> f32 {
+    0.4
 }
 
 fn default_scale() -> [f32; 3] {
@@ -591,6 +673,21 @@ fn command_label(cmd: &Command) -> String {
             }
         }
         Command::ReplaceMesh { entity_id, .. } => format!("EditMesh #{entity_id}"),
+        Command::MeshExtrude { entity_id, .. } => format!("Extrude #{entity_id}"),
+        Command::MeshInset { entity_id, .. } => format!("Inset #{entity_id}"),
+        Command::MeshBevel { entity_id, .. } => format!("Bevel #{entity_id}"),
+        Command::MeshSubdivide { entity_id, .. } => format!("Subdivide #{entity_id}"),
+        Command::MeshSmooth { entity_id, .. } => format!("Smooth #{entity_id}"),
+        Command::MeshMirror { entity_id, .. } => format!("Mirror #{entity_id}"),
+        Command::MeshBoolean { target_entity_id, boolean_op, .. } => {
+            format!("Boolean({boolean_op:?}) #{target_entity_id}")
+        }
+        Command::SculptMesh { entity_id, stroke } => {
+            format!("Sculpt({:?}) #{entity_id}", stroke.brush)
+        }
+        Command::SetGeoNodeGraph { entity_id, graph } => {
+            format!("GeoNodes '{}' -> #{entity_id}", graph.name)
+        }
     }
 }
 
@@ -712,6 +809,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     mesh_id: new_mesh_id,
                     material_id: src.material_id,
                     primitive: src.primitive,
+                    geo_node_graph: src.geo_node_graph,
                     visible: src.visible,
                     locked: src.locked,
                     tags: src.tags,
@@ -1207,6 +1305,228 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        Command::MeshExtrude {
+            entity_id,
+            face_indices,
+            normal_filter,
+            min_dot,
+            distance,
+            direction,
+        } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let he = HalfEdgeMesh::from_trimesh(&mesh, true);
+            let faces = resolve_face_selection(&he, face_indices, normal_filter, min_dot);
+            let out_he = he.extrude_faces(&faces, distance, direction.map(Vec3::from_array));
+            let new_mesh = out_he.to_trimesh(true);
+            let tris = new_mesh.triangle_count();
+            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Extruded {} face(s) on #{entity_id} -> {tris} tris", faces.len()),
+                ..Default::default()
+            })
+        }
+        Command::MeshInset {
+            entity_id,
+            face_indices,
+            normal_filter,
+            min_dot,
+            thickness,
+            depth,
+        } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let he = HalfEdgeMesh::from_trimesh(&mesh, true);
+            let faces = resolve_face_selection(&he, face_indices, normal_filter, min_dot);
+            let out_he = he.inset_faces(&faces, thickness, depth);
+            let new_mesh = out_he.to_trimesh(true);
+            let tris = new_mesh.triangle_count();
+            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Inset {} face(s) on #{entity_id} -> {tris} tris", faces.len()),
+                ..Default::default()
+            })
+        }
+        Command::MeshBevel {
+            entity_id,
+            width,
+            segments,
+        } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let he = HalfEdgeMesh::from_trimesh(&mesh, true);
+            let out_he = he.bevel(width, segments);
+            let new_mesh = out_he.to_trimesh(segments <= 1);
+            let tris = new_mesh.triangle_count();
+            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Beveled #{entity_id} (w={width:.3}, seg={segments}) -> {tris} tris"),
+                ..Default::default()
+            })
+        }
+        Command::MeshSubdivide {
+            entity_id,
+            iterations,
+        } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let he = HalfEdgeMesh::from_trimesh(&mesh, true);
+            let out_he = he.catmull_clark_subdivide(iterations);
+            let new_mesh = out_he.to_trimesh(false);
+            let tris = new_mesh.triangle_count();
+            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Catmull-Clark subdivided #{entity_id} x{iterations} -> {tris} tris"),
+                ..Default::default()
+            })
+        }
+        Command::MeshSmooth {
+            entity_id,
+            iterations,
+            factor,
+        } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let mut he = HalfEdgeMesh::from_trimesh(&mesh, false);
+            he.taubin_smooth(iterations, factor);
+            let new_mesh = he.to_trimesh(false);
+            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Smoothed #{entity_id} ({iterations} iterations)"),
+                ..Default::default()
+            })
+        }
+        Command::MeshMirror {
+            entity_id,
+            axis,
+            keep_original,
+        } => {
+            let mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let he = HalfEdgeMesh::from_trimesh(&mesh, true);
+            let mirrored = he.mirror(axis, keep_original);
+            let new_mesh = mirrored.to_trimesh(true);
+            let tris = new_mesh.triangle_count();
+            replace_entity_mesh(scene, entity_id, new_mesh)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Mirrored #{entity_id} across axis {axis} -> {tris} tris"),
+                ..Default::default()
+            })
+        }
+        Command::MeshBoolean {
+            target_entity_id,
+            cutter_entity_id,
+            boolean_op,
+            delete_cutter,
+        } => {
+            let target_mesh = get_entity_mesh_clone(scene, target_entity_id)?;
+            let cutter_mesh = get_entity_mesh_clone(scene, cutter_entity_id)?;
+            let target_world = scene.world_matrix(target_entity_id);
+            let cutter_world = scene.world_matrix(cutter_entity_id);
+            let target_inv = if target_world.determinant().abs() > 1e-8 {
+                target_world.inverse()
+            } else {
+                prism_math::Mat4::IDENTITY
+            };
+            // Bring cutter into target's local space so result preserves target's transform cleanly
+            let cutter_in_target = cutter_mesh.transformed(target_inv * cutter_world);
+            let result = csg_boolean(&target_mesh, &cutter_in_target, boolean_op);
+            let tris = result.triangle_count();
+            replace_entity_mesh(scene, target_entity_id, result)?;
+            if delete_cutter {
+                scene.entities.remove(&cutter_entity_id);
+            }
+            Ok(CommandResult {
+                entity_id: Some(target_entity_id),
+                summary: format!("CSG {boolean_op:?} on #{target_entity_id} with #{cutter_entity_id} -> {tris} tris"),
+                ..Default::default()
+            })
+        }
+        Command::SculptMesh { entity_id, stroke } => {
+            let mut mesh = get_entity_mesh_clone(scene, entity_id)?;
+            let res = apply_sculpt_stroke(&mut mesh, &stroke);
+            replace_entity_mesh(scene, entity_id, mesh)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!(
+                    "Sculpt {:?} on #{entity_id}: {} verts in {:.2} ms",
+                    stroke.brush, res.affected_vertices, res.stroke_ms
+                ),
+                ..Default::default()
+            })
+        }
+        Command::SetGeoNodeGraph { entity_id, graph } => {
+            if !scene.entities.contains_key(&entity_id) {
+                return Err(SceneError::EntityNotFound(entity_id));
+            }
+            let evaluated = graph
+                .evaluate()
+                .map_err(|e| SceneError::InvalidArgument(e.to_string()))?;
+            let tris = evaluated.triangle_count();
+            let graph_name = graph.name.clone();
+            if let Some(ent) = scene.entities.get_mut(&entity_id) {
+                ent.geo_node_graph = Some(graph);
+                ent.primitive = None;
+            }
+            replace_entity_mesh(scene, entity_id, evaluated)?;
+            Ok(CommandResult {
+                entity_id: Some(entity_id),
+                summary: format!("Evaluated Geometry Node Graph '{graph_name}' on #{entity_id} -> {tris} tris"),
+                ..Default::default()
+            })
+        }
+    }
+}
+
+fn get_entity_mesh_clone(scene: &Scene, entity_id: EntityId) -> Result<TriMesh, SceneError> {
+    let ent = scene
+        .entities
+        .get(&entity_id)
+        .ok_or(SceneError::EntityNotFound(entity_id))?;
+    let mid = ent
+        .mesh_id
+        .ok_or_else(|| SceneError::InvalidArgument(format!("entity {entity_id} has no mesh")))?;
+    let asset = scene
+        .meshes
+        .get(&mid)
+        .ok_or(SceneError::MeshNotFound(mid))?;
+    Ok(asset.mesh.clone())
+}
+
+fn replace_entity_mesh(
+    scene: &mut Scene,
+    entity_id: EntityId,
+    mut mesh: TriMesh,
+) -> Result<(), SceneError> {
+    let ent = scene
+        .entities
+        .get(&entity_id)
+        .ok_or(SceneError::EntityNotFound(entity_id))?;
+    mesh.bump_generation();
+    if let Some(mid) = ent.mesh_id {
+        if let Some(asset) = scene.meshes.get_mut(&mid) {
+            asset.mesh = mesh;
+            return Ok(());
+        }
+    }
+    let name = ent.name.clone();
+    let mid = scene.add_mesh(format!("{name}_Mesh"), mesh);
+    scene.entities.get_mut(&entity_id).unwrap().mesh_id = Some(mid);
+    Ok(())
+}
+
+fn resolve_face_selection(
+    he: &HalfEdgeMesh,
+    face_indices: Vec<usize>,
+    normal_filter: Option<[f32; 3]>,
+    min_dot: f32,
+) -> Vec<usize> {
+    if !face_indices.is_empty() {
+        face_indices
+    } else if let Some(dir) = normal_filter {
+        he.select_faces_by_normal(Vec3::from_array(dir), min_dot)
+    } else {
+        (0..he.faces.len()).collect()
     }
 }
 

@@ -2,7 +2,7 @@ use crate::camera::Camera;
 use crate::ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
 use crate::light::{EnvironmentSettings, Light};
 use crate::material::{PbrMaterial, TextureData};
-use prism_geo::{MeshBvh, PrimitiveSpec, TriMesh};
+use prism_geo::{GeoNodeGraph, MeshBvh, PrimitiveSpec, TriMesh};
 use prism_math::{Aabb, Mat4, Ray, Transform, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,6 +36,8 @@ pub struct Entity {
     pub mesh_id: Option<MeshId>,
     pub material_id: Option<MaterialId>,
     pub primitive: Option<PrimitiveSpec>,
+    #[serde(default)]
+    pub geo_node_graph: Option<GeoNodeGraph>,
     pub visible: bool,
     pub locked: bool,
     pub tags: Vec<String>,
@@ -368,6 +370,7 @@ impl Scene {
                 mesh_id: Some(mesh_id),
                 material_id: mat_id,
                 primitive: Some(spec),
+                geo_node_graph: None,
                 visible: true,
                 locked: false,
                 tags,

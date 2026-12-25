@@ -1,7 +1,10 @@
+use crate::node_editor::draw_geometry_nodes_panel;
 use egui::{Color32, Id, RichText, Sense, Ui, Vec2 as EguiVec2, WidgetText};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
 use prism_command::{Command, CommandEngine, CommandSource};
-use prism_geo::PrimitiveSpec;
+use prism_geo::{
+    BooleanOp, BrushFalloff, PrimitiveSpec, SculptBrushKind, SculptStroke, apply_sculpt_stroke,
+};
 use prism_math::{Transform, Vec2, Vec3};
 use prism_render::{GizmoAxis, GizmoMode, RenderStats, ShadingMode, pick_gizmo_axis};
 use prism_scene::{EntityId, LightKind, MaterialId, SpatialRelation};
@@ -14,6 +17,14 @@ pub enum DockTab {
     Inspector,
     Materials,
     AiActivity,
+    GeometryNodes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionMode {
+    Object,
+    Edit,
+    Sculpt,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +43,13 @@ pub struct WorkbenchState {
     pub selected_material: Option<MaterialId>,
     pub shading: ShadingMode,
     pub gizmo_mode: GizmoMode,
+    pub interaction_mode: InteractionMode,
+    pub sculpt_brush: SculptBrushKind,
+    pub sculpt_radius: f32,
+    pub sculpt_strength: f32,
+    pub sculpt_symmetry_x: bool,
+    pub sculpt_pre_mesh: Option<(EntityId, prism_geo::TriMesh)>,
+    pub boolean_cutter: Option<EntityId>,
     pub show_grid: bool,
     pub show_wireframe_overlay: bool,
     pub search_query: String,
@@ -54,8 +72,11 @@ impl WorkbenchState {
             tree.split_right(NodeIndex::root(), 0.77, vec![DockTab::Inspector]);
         let [_left, center] =
             tree.split_left(left_and_center, 0.21, vec![DockTab::Outliner]);
-        let [_viewport, _bottom] =
-            tree.split_below(center, 0.78, vec![DockTab::AiActivity]);
+        let [_viewport, _bottom] = tree.split_below(
+            center,
+            0.74,
+            vec![DockTab::AiActivity, DockTab::GeometryNodes],
+        );
         let [_inspector, _materials] =
             tree.split_below(right, 0.52, vec![DockTab::Materials]);
 
@@ -65,6 +86,13 @@ impl WorkbenchState {
             selected_material: None,
             shading: ShadingMode::Pbr,
             gizmo_mode: GizmoMode::Translate,
+            interaction_mode: InteractionMode::Object,
+            sculpt_brush: SculptBrushKind::Draw,
+            sculpt_radius: 0.32,
+            sculpt_strength: 0.08,
+            sculpt_symmetry_x: true,
+            sculpt_pre_mesh: None,
+            boolean_cutter: None,
             show_grid: true,
             show_wireframe_overlay: false,
             search_query: String::new(),
@@ -151,7 +179,14 @@ impl WorkbenchState {
                 }
                 return;
             }
-            if i.key_pressed(egui::Key::G) {
+            if i.key_pressed(egui::Key::Tab) {
+                self.interaction_mode = match self.interaction_mode {
+                    InteractionMode::Object => InteractionMode::Edit,
+                    InteractionMode::Edit => InteractionMode::Sculpt,
+                    InteractionMode::Sculpt => InteractionMode::Object,
+                };
+                self.status_message = format!("Mode: {:?} (Tab)", self.interaction_mode);
+            } else if i.key_pressed(egui::Key::G) {
                 self.gizmo_mode = GizmoMode::Translate;
                 self.status_message = "Gizmo: Translate (G)".into();
             } else if i.key_pressed(egui::Key::R) {
@@ -227,6 +262,22 @@ impl WorkbenchState {
                     .size(14.0)
                     .color(Color32::from_rgb(242, 153, 50)),
             );
+            ui.separator();
+
+            // Interaction mode switcher (Object / Edit / Sculpt)
+            for (imode, lbl) in [
+                (InteractionMode::Object, "Object"),
+                (InteractionMode::Edit, "Edit"),
+                (InteractionMode::Sculpt, "Sculpt"),
+            ] {
+                if ui
+                    .selectable_label(self.interaction_mode == imode, lbl)
+                    .clicked()
+                {
+                    self.interaction_mode = imode;
+                    self.status_message = format!("Switched to {lbl} Mode");
+                }
+            }
             ui.separator();
 
             // Gizmo switcher
@@ -357,6 +408,7 @@ impl<'a> TabViewer for PrismTabViewer<'a> {
             DockTab::Inspector => "Inspector".into(),
             DockTab::Materials => "Materials & World".into(),
             DockTab::AiActivity => "AI MCP & Command Log".into(),
+            DockTab::GeometryNodes => "Geometry Nodes".into(),
         }
     }
 
@@ -367,6 +419,12 @@ impl<'a> TabViewer for PrismTabViewer<'a> {
             DockTab::Inspector => self.draw_inspector(ui),
             DockTab::Materials => self.draw_materials(ui),
             DockTab::AiActivity => self.draw_ai_activity(ui),
+            DockTab::GeometryNodes => draw_geometry_nodes_panel(
+                ui,
+                self.state.selected_entity,
+                self.engine_arc,
+                &mut self.state.status_message,
+            ),
         }
     }
 }
@@ -425,8 +483,79 @@ impl<'a> PrismTabViewer<'a> {
             }
         }
 
-        // Primary pointer: Gizmo drag OR BVH raycast entity picking
-        if !modifiers.alt {
+        // Primary pointer: Sculpting (in Sculpt Mode) OR Gizmo drag / BVH raycast picking
+        if !modifiers.alt && self.state.interaction_mode == InteractionMode::Sculpt {
+            if let (Some(pos), Some(sel_id)) = (pointer_pos, self.state.selected_entity) {
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    if let Ok(eng) = self.engine_arc.lock() {
+                        if let Some(mid) = eng.scene().entities.get(&sel_id).and_then(|e| e.mesh_id) {
+                            if let Some(asset) = eng.scene().meshes.get(&mid) {
+                                self.state.sculpt_pre_mesh = Some((sel_id, asset.mesh.clone()));
+                            }
+                        }
+                    }
+                }
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    let uv = Vec2::new(
+                        (pos.x - rect.left()) / rect.width().max(1.0),
+                        (pos.y - rect.top()) / rect.height().max(1.0),
+                    );
+                    if let Ok(mut eng) = self.engine_arc.lock() {
+                        let ray = eng.scene().active_camera().ray_from_uv(uv, aspect);
+                        if let Some(hit) = eng.scene_mut().raycast(&ray, 300.0) {
+                            if hit.entity_id == sel_id {
+                                let inv = eng.scene().world_matrix(sel_id).inverse();
+                                let local_pt = inv.transform_point3(Vec3::from_array(hit.point));
+                                let sign = if modifiers.ctrl { -1.0 } else { 1.0 };
+                                let stroke = SculptStroke {
+                                    brush: self.state.sculpt_brush,
+                                    points: vec![local_pt.to_array()],
+                                    radius: self.state.sculpt_radius,
+                                    strength: self.state.sculpt_strength * sign,
+                                    falloff: BrushFalloff::Smooth,
+                                    symmetry_x: self.state.sculpt_symmetry_x,
+                                    symmetry_y: false,
+                                    symmetry_z: false,
+                                };
+                                if let Some(mid) =
+                                    eng.scene().entities.get(&sel_id).and_then(|e| e.mesh_id)
+                                {
+                                    if let Some(asset) = eng.scene_mut().meshes.get_mut(&mid) {
+                                        let r = apply_sculpt_stroke(&mut asset.mesh, &stroke);
+                                        self.state.status_message = format!(
+                                            "Sculpt {:?}: {} verts ({:.2} ms)",
+                                            stroke.brush, r.affected_vertices, r.stroke_ms
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary) {
+                    if let Some((sid, pre_mesh)) = self.state.sculpt_pre_mesh.take() {
+                        if let Ok(mut eng) = self.engine_arc.lock() {
+                            if let Some(mid) = eng.scene().entities.get(&sid).and_then(|e| e.mesh_id) {
+                                if let Some(final_mesh) =
+                                    eng.scene().meshes.get(&mid).map(|a| a.mesh.clone())
+                                {
+                                    if let Some(asset) = eng.scene_mut().meshes.get_mut(&mid) {
+                                        asset.mesh = pre_mesh;
+                                    }
+                                    let _ = eng.execute(
+                                        Command::ReplaceMesh {
+                                            entity_id: sid,
+                                            mesh: final_mesh,
+                                        },
+                                        CommandSource::Ui,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !modifiers.alt {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 if let (Some(pos), Some(sel_id)) = (pointer_pos, self.state.selected_entity) {
                     let uv = Vec2::new(
@@ -926,6 +1055,147 @@ impl<'a> PrismTabViewer<'a> {
                 }
             }
         });
+
+        // Phase 2: Half-Edge Modeling, CSG Boolean & Sculpting Controls
+        ui.separator();
+        ui.label(RichText::new("Half-Edge Modeling (Phase 2)").strong());
+        ui.horizontal_wrapped(|ui| {
+            let mut run_cmd = |cmd: Command| {
+                if let Ok(mut eng) = self.engine_arc.lock() {
+                    match eng.execute(cmd, CommandSource::Ui) {
+                        Ok(r) => self.state.status_message = r.summary,
+                        Err(e) => self.state.status_message = format!("Edit error: {e}"),
+                    }
+                }
+            };
+            if ui.small_button("Extrude Top").clicked() {
+                run_cmd(Command::MeshExtrude {
+                    entity_id: eid,
+                    face_indices: vec![],
+                    normal_filter: Some([0.0, 1.0, 0.0]),
+                    min_dot: 0.85,
+                    distance: 0.45,
+                    direction: None,
+                });
+            }
+            if ui.small_button("Inset Top").clicked() {
+                run_cmd(Command::MeshInset {
+                    entity_id: eid,
+                    face_indices: vec![],
+                    normal_filter: Some([0.0, 1.0, 0.0]),
+                    min_dot: 0.85,
+                    thickness: 0.25,
+                    depth: 0.0,
+                });
+            }
+            if ui.small_button("Bevel").clicked() {
+                run_cmd(Command::MeshBevel {
+                    entity_id: eid,
+                    width: 0.14,
+                    segments: 1,
+                });
+            }
+            if ui.small_button("Subdivide (CC)").clicked() {
+                run_cmd(Command::MeshSubdivide {
+                    entity_id: eid,
+                    iterations: 1,
+                });
+            }
+            if ui.small_button("Smooth").clicked() {
+                run_cmd(Command::MeshSmooth {
+                    entity_id: eid,
+                    iterations: 3,
+                    factor: 0.4,
+                });
+            }
+            if ui.small_button("Mirror X").clicked() {
+                run_cmd(Command::MeshMirror {
+                    entity_id: eid,
+                    axis: 0,
+                    keep_original: true,
+                });
+            }
+        });
+
+        // CSG Boolean quick panel
+        let other_ents: Vec<(EntityId, String)> = self
+            .engine_arc
+            .lock()
+            .map(|e| {
+                e.scene()
+                    .entities
+                    .values()
+                    .filter(|x| x.id != eid && x.mesh_id.is_some())
+                    .map(|x| (x.id, x.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !other_ents.is_empty() {
+            if self.state.boolean_cutter.is_none() || self.state.boolean_cutter == Some(eid) {
+                self.state.boolean_cutter = Some(other_ents[0].0);
+            }
+            ui.horizontal(|ui| {
+                ui.label("CSG Cutter:");
+                let cname = self
+                    .state
+                    .boolean_cutter
+                    .and_then(|cid| other_ents.iter().find(|(i, _)| *i == cid).map(|(_, n)| n.as_str()))
+                    .unwrap_or("Pick");
+                egui::ComboBox::from_id_salt("csg_cutter_combo")
+                    .selected_text(cname)
+                    .show_ui(ui, |ui| {
+                        for (cid, name) in &other_ents {
+                            ui.selectable_value(&mut self.state.boolean_cutter, Some(*cid), name);
+                        }
+                    });
+            });
+            if let Some(cutter_id) = self.state.boolean_cutter {
+                ui.horizontal(|ui| {
+                    for (lbl, op) in [
+                        ("Union", BooleanOp::Union),
+                        ("Diff", BooleanOp::Difference),
+                        ("Intersect", BooleanOp::Intersection),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            if let Ok(mut eng) = self.engine_arc.lock() {
+                                if let Ok(r) = eng.execute(
+                                    Command::MeshBoolean {
+                                        target_entity_id: eid,
+                                        cutter_entity_id: cutter_id,
+                                        boolean_op: op,
+                                        delete_cutter: false,
+                                    },
+                                    CommandSource::Ui,
+                                ) {
+                                    self.state.status_message = r.summary;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // Sculpt Brush Settings (shown cleanly whenever in Sculpt Mode)
+        if self.state.interaction_mode == InteractionMode::Sculpt {
+            ui.separator();
+            ui.label(RichText::new("Sculpt Brushes (Drag on Mesh)").strong().color(Color32::from_rgb(242, 153, 50)));
+            ui.horizontal_wrapped(|ui| {
+                for (b, lbl) in [
+                    (SculptBrushKind::Draw, "Draw"),
+                    (SculptBrushKind::Clay, "Clay"),
+                    (SculptBrushKind::Smooth, "Smooth"),
+                    (SculptBrushKind::Inflate, "Inflate"),
+                    (SculptBrushKind::Pinch, "Pinch"),
+                    (SculptBrushKind::Crease, "Crease"),
+                ] {
+                    ui.selectable_value(&mut self.state.sculpt_brush, b, lbl);
+                }
+            });
+            ui.add(egui::Slider::new(&mut self.state.sculpt_radius, 0.05..=2.0).text("Radius"));
+            ui.add(egui::Slider::new(&mut self.state.sculpt_strength, 0.01..=0.4).text("Strength"));
+            ui.checkbox(&mut self.state.sculpt_symmetry_x, "X Symmetry");
+        }
     }
 
     fn draw_materials(&mut self, ui: &mut Ui) {

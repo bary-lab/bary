@@ -1,4 +1,5 @@
 mod app;
+mod node_editor;
 mod theme;
 mod workbench;
 

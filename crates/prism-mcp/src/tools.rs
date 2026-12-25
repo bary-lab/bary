@@ -2,7 +2,7 @@ use crate::protocol::{ToolCallOutput, ToolDefinition};
 use crate::state::SharedEngine;
 use base64::Engine as _;
 use prism_command::{Command, CommandSource};
-use prism_geo::PrimitiveSpec;
+use prism_geo::{BooleanOp, GeoNodeGraph, PrimitiveSpec, SculptStroke};
 use prism_math::{Ray, Vec3};
 use prism_render::{OffscreenRenderRequest, ShadingMode};
 use prism_scene::{Camera, CameraId, EntityId, LightId, LightKind, MaterialId, SpatialRelation};
@@ -457,6 +457,152 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "required": ["path"],
                 "properties": { "path": { "type": "string" } }
+            }),
+        },
+        // ---------- Phase 2: Half-Edge Modeling, CSG Boolean, Sculpting & Geometry Nodes ----------
+        ToolDefinition {
+            name: "mesh_extrude_faces",
+            description: "Extrude selected faces on an entity's Half-Edge mesh along their normals or custom direction (supports face_indices or semantic normal_filter e.g. [0,1,0] for top faces).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "distance"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "distance": { "type": "number" },
+                    "face_indices": { "type": "array", "items": { "type": "integer" } },
+                    "normal_filter": { "type": "array", "items": { "type": "number" } },
+                    "min_dot": { "type": "number", "default": 0.85 },
+                    "direction": { "type": "array", "items": { "type": "number" } }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "mesh_inset_faces",
+            description: "Inset selected faces inward on an entity's Half-Edge mesh with optional depth offset.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "thickness"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "thickness": { "type": "number" },
+                    "depth": { "type": "number", "default": 0.0 },
+                    "face_indices": { "type": "array", "items": { "type": "integer" } },
+                    "normal_filter": { "type": "array", "items": { "type": "number" } },
+                    "min_dot": { "type": "number", "default": 0.85 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "mesh_bevel",
+            description: "Chamfer or round hard-surface edges on an entity's Half-Edge mesh.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "width": { "type": "number", "default": 0.14 },
+                    "segments": { "type": "integer", "default": 1 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "mesh_subdivide",
+            description: "Apply Catmull-Clark Subdivision Surface smoothing to an entity's mesh.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "iterations": { "type": "integer", "default": 1 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "mesh_smooth",
+            description: "Apply volume-preserving Taubin smoothing to an entity's mesh.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "iterations": { "type": "integer", "default": 3 },
+                    "factor": { "type": "number", "default": 0.4 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "mesh_mirror",
+            description: "Mirror an entity's mesh across X (0), Y (1), or Z (2) axis.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "axis"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "axis": { "type": "integer", "enum": [0, 1, 2] },
+                    "keep_original": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "mesh_boolean",
+            description: "Perform exact solid CSG Boolean (union, difference, intersection) between target_entity_id and cutter_entity_id in world space.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["target_entity_id", "cutter_entity_id", "op"],
+                "properties": {
+                    "target_entity_id": { "type": "integer" },
+                    "cutter_entity_id": { "type": "integer" },
+                    "op": { "type": "string", "enum": ["union", "difference", "intersection"] },
+                    "delete_cutter": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "sculpt_stroke",
+            description: "Apply a high-poly parallel sculpting brush stroke (draw, clay, smooth, grab, inflate, pinch, crease) with optional X/Y/Z symmetry.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "stroke"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "stroke": {
+                        "type": "object",
+                        "description": "{\"brush\":\"draw\",\"points\":[[0,0.5,0.5]],\"radius\":0.3,\"strength\":0.1,\"symmetry_x\":true}"
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "geo_node_graph_set",
+            description: "Attach and immediately evaluate a non-destructive procedural Geometry Node Graph DAG on an entity.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "graph"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "graph": { "type": "object" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "geo_node_graph_preset",
+            description: "Apply a built-in procedural Geometry Node Graph preset (terrain, radial_temple, scattered_crystals) onto an entity.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id", "preset"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "preset": { "type": "string", "enum": ["terrain", "radial_temple", "scattered_crystals"] }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "geo_node_graph_inspect",
+            description: "Read the current procedural Geometry Node Graph JSON attached to an entity.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": { "entity_id": { "type": "integer" } }
             }),
         },
     ]
@@ -1117,6 +1263,135 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             prism_io::export_asset(eng.scene(), path).map_err(|e| e.to_string())?;
             Ok(ToolCallOutput::text(json!({ "exported": path })))
         }
+        "mesh_extrude_faces" => {
+            let cmd = Command::MeshExtrude {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                face_indices: opt_usize_vec(&args, "face_indices").unwrap_or_default(),
+                normal_filter: opt_vec3(&args, "normal_filter"),
+                min_dot: opt_f32(&args, "min_dot").unwrap_or(0.85),
+                distance: opt_f32(&args, "distance")
+                    .ok_or_else(|| "missing 'distance'".to_string())?,
+                direction: opt_vec3(&args, "direction"),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "mesh_inset_faces" => {
+            let cmd = Command::MeshInset {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                face_indices: opt_usize_vec(&args, "face_indices").unwrap_or_default(),
+                normal_filter: opt_vec3(&args, "normal_filter"),
+                min_dot: opt_f32(&args, "min_dot").unwrap_or(0.85),
+                thickness: opt_f32(&args, "thickness")
+                    .ok_or_else(|| "missing 'thickness'".to_string())?,
+                depth: opt_f32(&args, "depth").unwrap_or(0.0),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "mesh_bevel" => {
+            let cmd = Command::MeshBevel {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                width: opt_f32(&args, "width").unwrap_or(0.14),
+                segments: args.get("segments").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "mesh_subdivide" => {
+            let cmd = Command::MeshSubdivide {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                iterations: args.get("iterations").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "mesh_smooth" => {
+            let cmd = Command::MeshSmooth {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                iterations: args.get("iterations").and_then(|v| v.as_u64()).unwrap_or(3) as u32,
+                factor: opt_f32(&args, "factor").unwrap_or(0.4),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "mesh_mirror" => {
+            let cmd = Command::MeshMirror {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                axis: req_u64(&args, "axis")? as u8,
+                keep_original: args
+                    .get("keep_original")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "mesh_boolean" => {
+            let op: BooleanOp = serde_json::from_value(
+                args.get("op")
+                    .cloned()
+                    .ok_or_else(|| "missing 'op'".to_string())?,
+            )
+            .map_err(|e| format!("invalid boolean op: {e}"))?;
+            let cmd = Command::MeshBoolean {
+                target_entity_id: EntityId(req_u64(&args, "target_entity_id")?),
+                cutter_entity_id: EntityId(req_u64(&args, "cutter_entity_id")?),
+                boolean_op: op,
+                delete_cutter: args
+                    .get("delete_cutter")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "sculpt_stroke" => {
+            let stroke: SculptStroke = serde_json::from_value(
+                args.get("stroke")
+                    .cloned()
+                    .ok_or_else(|| "missing 'stroke'".to_string())?,
+            )
+            .map_err(|e| format!("invalid sculpt stroke: {e}"))?;
+            let cmd = Command::SculptMesh {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                stroke,
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "geo_node_graph_set" => {
+            let graph: GeoNodeGraph = serde_json::from_value(
+                args.get("graph")
+                    .cloned()
+                    .ok_or_else(|| "missing 'graph'".to_string())?,
+            )
+            .map_err(|e| format!("invalid geometry node graph: {e}"))?;
+            let cmd = Command::SetGeoNodeGraph {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                graph,
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "geo_node_graph_preset" => {
+            let preset = req_str(&args, "preset")?;
+            let graph = match preset {
+                "terrain" => GeoNodeGraph::preset_procedural_terrain(),
+                "radial_temple" => GeoNodeGraph::preset_radial_temple(),
+                "scattered_crystals" => GeoNodeGraph::preset_scattered_crystals(),
+                other => return Err(format!("unknown preset '{other}'")),
+            };
+            let cmd = Command::SetGeoNodeGraph {
+                entity_id: EntityId(req_u64(&args, "entity_id")?),
+                graph,
+            };
+            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+        }
+        "geo_node_graph_inspect" => {
+            let eid = EntityId(req_u64(&args, "entity_id")?);
+            let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let ent = eng
+                .scene()
+                .entities
+                .get(&eid)
+                .ok_or_else(|| format!("entity {eid} not found"))?;
+            Ok(ToolCallOutput::text(json!({
+                "entity_id": eid,
+                "geo_node_graph": ent.geo_node_graph,
+            })))
+        }
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -1185,6 +1460,15 @@ fn opt_string_vec(args: &Value, key: &str) -> Option<Vec<String>> {
     Some(
         arr.iter()
             .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+    )
+}
+
+fn opt_usize_vec(args: &Value, key: &str) -> Option<Vec<usize>> {
+    let arr = args.get(key)?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|v| v.as_u64().map(|x| x as usize))
             .collect(),
     )
 }
