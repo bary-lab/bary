@@ -405,12 +405,13 @@ fn compute_surface_tbn(
     return onb_fb;
 }
 
-/// Perturb shading normal using tangent-space normal map and analytical world-space TBN.
+/// Perturb shading normal using tangent-space normal map, `normalTexture.scale`, and analytical TBN.
 fn apply_normal_map(
     tri_idx: u32,
     inst_l2w: mat4x4<f32>,
     uv: vec2<f32>,
     tex_id: u32,
+    normal_scale: f32,
     base_n: vec3<f32>,
     geom_n: vec3<f32>,
 ) -> vec3<f32> {
@@ -420,6 +421,8 @@ fn apply_normal_map(
     let tbn = compute_surface_tbn(tri_idx, inst_l2w, base_n);
     let nm = sample_pt_texture(tex_id, uv, false).xyz;
     var map_n = nm * 2.0 - vec3<f32>(1.0);
+    map_n.x *= normal_scale;
+    map_n.y *= normal_scale;
     map_n.z = max(map_n.z, 0.05);
     map_n = safe_normalize(map_n, vec3<f32>(0.0, 0.0, 1.0));
     let perturbed = safe_normalize(tbn[0] * map_n.x + tbn[1] * map_n.y + base_n * map_n.z, base_n);
@@ -1257,7 +1260,12 @@ fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) ->
             return vis;
         }
         let mat = materials[min(sh.mat_idx, max_mat_idx)];
-        let trans = mat.params.z;
+        var sh_metal = mat.base_color.w;
+        if (mat.params.z > 0.05 && mat.tex_ids.z != INVALID_TEX_ID) {
+            sh_metal = clamp(sh_metal * sample_pt_texture(mat.tex_ids.z, sh.uv, false).b, 0.0, 1.0);
+        }
+        // glTF KHR_materials_transmission / Principled BSDF: metals NEVER transmit light!
+        let trans = mat.params.z * (1.0 - sh_metal);
         let alpha_mode = mat.alpha_meta.x;
 
         if (alpha_mode == 2u) {
@@ -1419,6 +1427,27 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+/// Exact OpenPBR / Blender Cycles Principled BSDF Fresnel:
+/// - Dielectric: `KHR_materials_specular` F0/F90 tint & IOR scaling
+/// - Conductor: Kutz et al. (2021) F82-Tint edge reflectance (`cos(82 deg) = 1/7`)
+fn eval_principled_fresnel(cos_theta: f32, albedo: vec3<f32>, metallic: f32, spec_tint: vec3<f32>) -> vec3<f32> {
+    let c = clamp(cos_theta, 0.0, 1.0);
+    let omc = 1.0 - c;
+    let omc5 = omc * omc * omc * omc * omc;
+    let f0_d = min(vec3<f32>(0.04) * spec_tint, vec3<f32>(1.0));
+    let f90_d = min(spec_tint, vec3<f32>(1.0));
+    let f_d = f0_d + max(f90_d - f0_d, vec3<f32>(0.0)) * omc5;
+    if (metallic <= 1e-4) {
+        return f_d;
+    }
+    let s_m = albedo + (vec3<f32>(1.0) - albedo) * omc5;
+    let tint_m = clamp(spec_tint, vec3<f32>(0.0), vec3<f32>(1.0));
+    let f82_s = albedo + (vec3<f32>(1.0) - albedo) * 0.45939365;
+    let b_m = f82_s * (vec3<f32>(1.0) - tint_m);
+    let f_m = clamp(s_m - b_m * c * (omc5 * omc) * 17.651474, vec3<f32>(0.0), vec3<f32>(1.0));
+    return mix(f_d, f_m, metallic);
+}
+
 /// Roughness-attenuated grazing Fresnel (Lagarde / Principled BSDF v2 directional energy balance):
 /// prevents matte & rough dielectric floors/walls from losing 40-50% diffuse GI at grazing angles!
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
@@ -1520,6 +1549,7 @@ fn eval_principled_bsdf(
     sheen_tint: vec3<f32>,
     subsurface: f32,
     sss_color: vec3<f32>,
+    spec_tint: vec3<f32>,
 ) -> BsdfEval {
     let n = onb[2];
     let ndotl = dot(n, wi);
@@ -1541,8 +1571,9 @@ fn eval_principled_bsdf(
     let vdoth = max(dot(wo, h_w), 1e-4);
 
     let aa = get_aniso_alpha(roughness, anisotropy);
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let f_spec = fresnel_schlick(vdoth, f0);
+    let f0 = mix(min(vec3<f32>(0.04) * spec_tint, vec3<f32>(1.0)), albedo, metallic);
+    let f90 = mix(min(spec_tint, vec3<f32>(1.0)), vec3<f32>(1.0), metallic);
+    let f_spec = eval_principled_fresnel(vdoth, albedo, metallic, spec_tint);
     let d_ggx = ggx_d_aniso(h_l, aa.x, aa.y);
     let g2 = ggx_g2_aniso(v_l, l_l, aa.x, aa.y);
     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
@@ -1570,7 +1601,7 @@ fn eval_principled_bsdf(
         coat_atten = 1.0 - clearcoat * f_cc.x;
     }
 
-    let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness);
+    let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness) * f90;
     let f_cc_v = fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
     let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.12), 0.12, 0.94);
     let cc_prob = select(0.0, clamp(clearcoat * (0.05 + 0.85 * f_cc_v), 0.02, 0.45), clearcoat > 0.01);
@@ -2091,7 +2122,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             let ior = max(mat.params.y, 1.01);
-            let transmission = mat.params.z;
+            // Physical dielectric-only transmission (KHR_materials_transmission & Principled BSDF):
+            // conductor slab (`metallic`) never transmits light even if `transmissionFactor = 1.0`!
+            let transmission = mat.params.z * (1.0 - metallic);
+            let is_non_proc = mat.proc_meta.x < 0.5;
+            let normal_scale = select(1.0, mat.proc_meta.y, is_non_proc);
+            let ior_r = (ior - 1.0) / (ior + 1.0);
+            let ior_scale = (ior_r * ior_r) / 0.04;
+            let spec_tint = select(vec3<f32>(1.0), min(mat.proc_extra.rgb * mat.proc_meta.z * ior_scale, vec3<f32>(2.5)), is_non_proc);
             let clearcoat = surf.clearcoat;
             let cc_rough = clamp(mat.emissive.w, 0.01, 0.8);
             let subsurface = mat.sss_params.w;
@@ -2108,7 +2146,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             var shade_n = surf.normal;
             if (mat.tex_ids.y != INVALID_TEX_ID) {
-                shade_n = apply_normal_map(hit.tri_idx, inst.local_to_world, hit.uv, mat.tex_ids.y, shade_n, hit.geom_normal);
+                shade_n = apply_normal_map(hit.tri_idx, inst.local_to_world, hit.uv, mat.tex_ids.y, normal_scale, shade_n, hit.geom_normal);
             }
             if (dot(shade_n, hit.geom_normal) < 0.05) {
                 shade_n = safe_normalize(mix(hit.geom_normal, shade_n, 0.25), hit.geom_normal);
@@ -2243,7 +2281,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                             if (ndotl > 0.0) {
                                 let bsdf = eval_principled_bsdf(
                                     onb, wo, ls.wi, albedo, metallic, roughness,
-                                    clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color
+                                    clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, spec_tint
                                 );
                                 if (luma(bsdf.f) > 1e-6) {
                                     let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(ls.wi, hit.geom_normal) >= 0.0);
@@ -2304,7 +2342,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (r_ls.valid && r_phat > 1e-7) {
                         let bsdf = eval_principled_bsdf(
                             onb, wo, r_ls.wi, albedo, metallic, roughness,
-                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color
+                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, spec_tint
                         );
                         if (luma(bsdf.f) > 1e-6) {
                             let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(r_ls.wi, hit.geom_normal) >= 0.0);
@@ -2333,7 +2371,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (ndotl_s > 1e-4) {
                         let bsdf_s = eval_principled_bsdf(
                             onb, wo, sk.dir, albedo, metallic, roughness,
-                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color
+                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, spec_tint
                         );
                         if (luma(bsdf_s.f) > 1e-6) {
                             let sh_off_s = select(-hit.geom_normal, hit.geom_normal, dot(sk.dir, hit.geom_normal) >= 0.0);
@@ -2478,7 +2516,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                         let r_bsdf = eval_principled_bsdf(
                                             r_onb, -r_rd, r_ls.wi, r_albedo, r_metal, r_rough,
                                             r_surf.clearcoat, clamp(r_mat.emissive.w, 0.01, 0.8), r_mat.sss_radius.w,
-                                            r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb
+                                            r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb, vec3<f32>(1.0)
                                         );
                                         refl_col += (r_bsdf.f * r_ls.radiance_div_pdf * r_vis * r_ndotl) / p_pick;
                                     }
@@ -2561,8 +2599,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 prev_bsdf_pdf = 1.0 / max(g_alpha * g_alpha, 0.005);
             } else {
                 opaque_bounces += 1u;
-                let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-                let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness);
+                let f0 = mix(min(vec3<f32>(0.04) * spec_tint, vec3<f32>(1.0)), albedo, metallic);
+                let f90 = mix(spec_tint, vec3<f32>(1.0), metallic);
+                let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness) * f90;
                 let f_cc_v = fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
                 let coat_atten_v = 1.0 - clearcoat * f_cc_v;
                 let cc_prob = select(0.0, clamp(clearcoat * (0.05 + 0.85 * f_cc_v), 0.02, 0.45), clearcoat > 0.01);
@@ -2597,7 +2636,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                     let l_l = transpose(onb) * wi;
                     let vdoth_s = max(dot(wo, h_w), 0.0);
-                    var f_h = fresnel_schlick(vdoth_s, f0);
+                    var f_h = eval_principled_fresnel(vdoth_s, albedo, metallic, spec_tint);
                     if (irid_factor > 0.005) {
                         f_h = mix(f_h, eval_iridescence(1.0, irid_ior, vdoth_s, irid_thick_nm, f0), irid_factor);
                     }
@@ -2745,7 +2784,7 @@ fn restir_eval_target(
     let onb = make_onb(surf_nrm);
     let bsdf = eval_principled_bsdf(
         onb, wo, ls.wi, surf_alb, metallic, roughness,
-        clearcoat, cc_rough, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0)
+        clearcoat, cc_rough, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(1.0)
     );
     let ph = luma(bsdf.f * ls.radiance_div_pdf * ndotl);
     return select(0.0, ph, is_finite_f32(ph) && ph > 1e-7);
@@ -2860,7 +2899,8 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var shade_n = surf.normal;
     if (mat.tex_ids.y != INVALID_TEX_ID) {
-        shade_n = apply_normal_map(hit.tri_idx, inst.local_to_world, hit.uv, mat.tex_ids.y, shade_n, hit.geom_normal);
+        let ns_r = select(1.0, mat.proc_meta.y, mat.proc_meta.x < 0.5);
+        shade_n = apply_normal_map(hit.tri_idx, inst.local_to_world, hit.uv, mat.tex_ids.y, ns_r, shade_n, hit.geom_normal);
     }
     if (dot(shade_n, hit.geom_normal) < 0.05) {
         shade_n = safe_normalize(mix(hit.geom_normal, shade_n, 0.25), hit.geom_normal);
@@ -3122,7 +3162,7 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let onb = make_onb(q_nrm);
                     let bsdf = eval_principled_bsdf(
                         onb, wo, ls.wi, q_alb, q_metal, q_rough,
-                        q_cc, q_ccr, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0)
+                        q_cc, q_ccr, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(1.0)
                     );
                     if (luma(bsdf.f) > 1e-6) {
                         let p_pick = max(lights[best_l].color_int.w / max(pt.fog_params.w, 1e-6), 1e-6);

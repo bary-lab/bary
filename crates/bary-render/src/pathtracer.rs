@@ -2934,7 +2934,15 @@ fn pack_pt_textures(
 
 fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPtMaterial {
     let (proc_kind, scale, detail, bump, sec_col, r_var, extra2) = match &m.procedural_surface {
-        ProceduralSurface::None => (0.0, 1.0, 1.0, 0.0, [0.5; 3], 0.0, 0.0),
+        ProceduralSurface::None => (
+            0.0,
+            m.normal_scale.clamp(0.0, 10.0),
+            m.specular_factor.clamp(0.0, 1.0),
+            0.0,
+            m.specular_color,
+            0.0,
+            0.0,
+        ),
         ProceduralSurface::MarbleVeins {
             secondary_color,
             scale,

@@ -254,6 +254,15 @@ pub struct PbrMaterial {
     /// Distance (meters) at which transmitted light attenuates to `absorption_color`.
     #[serde(default = "default_one")]
     pub absorption_distance: f32,
+    /// Normal map strength multiplier (`normalTexture.scale`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub normal_scale: f32,
+    /// Dielectric specular reflectance multiplier (`KHR_materials_specular`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub specular_factor: f32,
+    /// Dielectric specular reflectance tint (`KHR_materials_specular`, sRGB, default white).
+    #[serde(default = "default_white3")]
+    pub specular_color: [f32; 3],
     /// Spectral RGB glass dispersion strength (`0.0` off, `0.02..0.12` crystal/diamond).
     #[serde(default)]
     pub dispersion: f32,
@@ -297,6 +306,9 @@ impl PbrMaterial {
             sheen_tint: [1.0, 1.0, 1.0],
             absorption_color: [1.0, 1.0, 1.0],
             absorption_distance: 1.0,
+            normal_scale: 1.0,
+            specular_factor: 1.0,
+            specular_color: [1.0, 1.0, 1.0],
             dispersion: 0.0,
             procedural_surface: ProceduralSurface::None,
         }

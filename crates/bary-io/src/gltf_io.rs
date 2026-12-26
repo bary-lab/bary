@@ -236,6 +236,14 @@ pub fn import_gltf_bytes(
         let mut transmission = 0.0f32;
         let mut clearcoat = 0.0f32;
         let mut clearcoat_roughness = 0.1f32;
+        let normal_scale = mat
+            .normal_texture()
+            .map(|info| info.scale())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0)
+            .clamp(0.0, 10.0);
+        let mut specular_factor = 1.0f32;
+        let mut specular_color = [1.0f32; 3];
         let mut anisotropy = 0.0f32;
         let mut anisotropy_rotation = 0.0f32;
         let mut anisotropy_texture: Option<TextureId> = None;
@@ -398,6 +406,27 @@ pub fn import_gltf_bytes(
                         absorption_distance = (ad as f32).clamp(0.001, 1000.0);
                     }
                 }
+                if let Some(spec_ext) = exts
+                    .get("KHR_materials_specular")
+                    .and_then(|v| v.as_object())
+                {
+                    if let Some(sf) = spec_ext.get("specularFactor").and_then(|v| v.as_f64())
+                        && sf.is_finite()
+                    {
+                        specular_factor = (sf as f32).clamp(0.0, 1.0);
+                    }
+                    if let Some(sc_arr) =
+                        spec_ext.get("specularColorFactor").and_then(|v| v.as_array())
+                        && sc_arr.len() >= 3
+                    {
+                        let r = sc_arr[0].as_f64().unwrap_or(1.0) as f32;
+                        let g = sc_arr[1].as_f64().unwrap_or(1.0) as f32;
+                        let b = sc_arr[2].as_f64().unwrap_or(1.0) as f32;
+                        if r.is_finite() && g.is_finite() && b.is_finite() {
+                            specular_color = [lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b)];
+                        }
+                    }
+                }
                 if let Some(disp) = exts
                     .get("KHR_materials_dispersion")
                     .and_then(|e| e.get("dispersion"))
@@ -467,6 +496,9 @@ pub fn import_gltf_bytes(
             sheen_tint,
             absorption_color,
             absorption_distance,
+            normal_scale,
+            specular_factor,
+            specular_color,
             dispersion,
             ..PbrMaterial::default_clay(MaterialId(0), "")
         };
@@ -1944,7 +1976,11 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         if let Some(tid) = mat.normal_texture
             && let Some(&t_idx) = tex_idx_map.get(&tid)
         {
-            mat_obj["normalTexture"] = json!({ "index": t_idx });
+            if (mat.normal_scale - 1.0).abs() > 1e-4 {
+                mat_obj["normalTexture"] = json!({ "index": t_idx, "scale": mat.normal_scale });
+            } else {
+                mat_obj["normalTexture"] = json!({ "index": t_idx });
+            }
         }
         if let Some(tid) = mat.emissive_texture
             && let Some(&t_idx) = tex_idx_map.get(&tid)
@@ -2038,6 +2074,30 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                     "iridescenceThicknessMaximum": mat.iridescence_thickness_nm.clamp(0.0, 1200.0),
                 }),
             );
+        }
+        let spec_min = mat.specular_color[0]
+            .min(mat.specular_color[1])
+            .min(mat.specular_color[2]);
+        if (mat.specular_factor - 1.0).abs() > 1e-4 || spec_min < 0.995 {
+            extensions_used.insert("KHR_materials_specular");
+            let mut sobj = serde_json::Map::new();
+            if (mat.specular_factor - 1.0).abs() > 1e-4 {
+                sobj.insert(
+                    "specularFactor".into(),
+                    json!(mat.specular_factor.clamp(0.0, 1.0)),
+                );
+            }
+            if spec_min < 0.995 {
+                sobj.insert(
+                    "specularColorFactor".into(),
+                    json!([
+                        srgb_to_lin(mat.specular_color[0]),
+                        srgb_to_lin(mat.specular_color[1]),
+                        srgb_to_lin(mat.specular_color[2]),
+                    ]),
+                );
+            }
+            ext_map.insert("KHR_materials_specular".into(), Value::Object(sobj));
         }
         if mat.dispersion > 1e-5 {
             extensions_used.insert("KHR_materials_dispersion");
