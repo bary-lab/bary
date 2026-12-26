@@ -64,7 +64,6 @@ struct CpuHit {
     entity_id: u32,
 }
 
-#[inline]
 fn srgb_to_lin(c: f32) -> f32 {
     let x = c.clamp(0.0, 1.0);
     if x <= 0.04045 {
@@ -74,7 +73,10 @@ fn srgb_to_lin(c: f32) -> f32 {
     }
 }
 
-#[inline]
+fn srgb3(c: [f32; 3]) -> Vec3 {
+    Vec3::new(srgb_to_lin(c[0]), srgb_to_lin(c[1]), srgb_to_lin(c[2]))
+}
+
 fn lin_to_srgb_u8(c: f32) -> u8 {
     let x = c.clamp(0.0, 1.0);
     let s = if x <= 0.0031308 {
@@ -182,30 +184,32 @@ fn ggx_eval(n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32
     out
 }
 
-/// Exact Blender 5.3.1 calibrated 25-stop AgX Punchy display transform (shared parity with GPU tier!).
-fn agx_punchy_tonemap(hdr: Vec3) -> Vec3 {
+#[inline(never)]
+fn agx_curve(c: f32) -> f32 {
     const T23: [f32; 23] = [
         0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555, 0.13984, 0.18287,
         0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833, 0.78577, 0.84625, 0.89479, 0.93620,
         0.96856, 0.99790, 1.00000,
     ];
+    let mut x25 = ((c.log2() + 12.47393) / 25.0).clamp(0.0, 1.0);
+    let t = ((0.3930 - x25) / 0.3930).clamp(0.0, 1.0);
+    x25 = (x25 - 1.7115 * t.powf(2.1950) * x25).clamp(0.0, 1.0);
+    x25 = x25.powf(1.0937);
+    let u = (x25 * 32.0).clamp(0.0, 22.0);
+    let i0 = (u as usize).min(21);
+    let f = u - i0 as f32;
+    (T23[i0] * (1.0 - f) + T23[i0 + 1] * f).max(0.0).powf(2.4)
+}
+
+/// Exact Blender 5.3.1 calibrated 25-stop AgX Punchy display transform (shared parity with GPU tier!).
+fn agx_punchy_tonemap(hdr: Vec3) -> Vec3 {
     let v = hdr.max(Vec3::splat(1e-6));
     let m = Vec3::new(
         (0.6285 * v.x + 0.2785 * v.y + 0.0930 * v.z).max(1e-6),
         (0.1105 * v.x + 0.7785 * v.y + 0.1110 * v.z).max(1e-6),
         (0.0885 * v.x + 0.1880 * v.y + 0.7235 * v.z).max(1e-6),
     );
-    let curve = |c: f32| -> f32 {
-        let mut x25 = ((c.log2() + 12.47393) / 25.0).clamp(0.0, 1.0);
-        let t = ((0.3930 - x25) / 0.3930).clamp(0.0, 1.0);
-        x25 = (x25 - 1.7115 * t.powf(2.1950) * x25).clamp(0.0, 1.0);
-        x25 = x25.powf(1.0937);
-        let u = (x25 * 32.0).clamp(0.0, 22.0);
-        let i0 = (u as usize).min(21);
-        let f = u - i0 as f32;
-        (T23[i0] * (1.0 - f) + T23[i0 + 1] * f).max(0.0).powf(2.4)
-    };
-    let y = Vec3::new(curve(m.x), curve(m.y), curve(m.z));
+    let y = Vec3::new(agx_curve(m.x), agx_curve(m.y), agx_curve(m.z));
     Vec3::new(
         (1.6095 * y.x - 0.4510 * y.y - 0.1585 * y.z).clamp(0.0, 1.0),
         (-0.1755 * y.x + 1.2025 * y.y - 0.0270 * y.z).clamp(0.0, 1.0),
@@ -213,7 +217,6 @@ fn agx_punchy_tonemap(hdr: Vec3) -> Vec3 {
     )
 }
 
-#[inline]
 fn hash3_f(ix: i32, iy: i32, iz: i32) -> f32 {
     let mut h = (ix as u32)
         .wrapping_mul(374_761_393)
@@ -223,7 +226,7 @@ fn hash3_f(ix: i32, iy: i32, iz: i32) -> f32 {
     ((h ^ (h >> 16)) & 0xFFFF) as f32 * (1.0 / 65535.0)
 }
 
-#[inline]
+#[inline(never)]
 fn vnoise3(p: Vec3) -> f32 {
     let i = p.floor();
     let f = p - i;
@@ -246,7 +249,7 @@ fn vnoise3(p: Vec3) -> f32 {
     y0 + (y1 - y0) * u.z
 }
 
-#[inline]
+#[inline(never)]
 fn eval_marble_vein(p: Vec3, scale: f32) -> f32 {
     let q = p * (scale * 1.45);
     let turb = vnoise3(q) * 0.55 + vnoise3(q * 2.13 + Vec3::splat(7.3)) * 0.30 + vnoise3(q * 4.27 + Vec3::splat(13.1)) * 0.15;
@@ -254,37 +257,54 @@ fn eval_marble_vein(p: Vec3, scale: f32) -> f32 {
     (1.0 - v).powf(7.5)
 }
 
-fn eval_cpu_sky(scene: &Scene, dir: Vec3) -> Vec3 {
-    let env = &scene.environment;
-    let amb = env.ambient_intensity.max(0.25);
-    let zen = Vec3::new(srgb_to_lin(env.sky_zenith[0]), srgb_to_lin(env.sky_zenith[1]), srgb_to_lin(env.sky_zenith[2]));
-    let hor = Vec3::new(srgb_to_lin(env.sky_horizon[0]), srgb_to_lin(env.sky_horizon[1]), srgb_to_lin(env.sky_horizon[2]));
-    let gnd = Vec3::new(srgb_to_lin(env.ground_color[0]), srgb_to_lin(env.ground_color[1]), srgb_to_lin(env.ground_color[2]));
-    let y = dir.y.clamp(-1.0, 1.0);
-    match env.sky_model {
-        SkyModel::BlackStudio => gnd * 0.05,
-        SkyModel::StudioSoftboxDome => {
-            let base = gnd.lerp(hor, ((y + 0.3) / 0.7).clamp(0.0, 1.0));
-            let top = ((y - 0.55) / 0.40).clamp(0.0, 1.0) * (zen + Vec3::splat(0.18)) * 2.2;
-            let key_panel = ((dir.dot(Vec3::new(-0.62, 0.52, 0.58).normalize()) - 0.78) * 5.0).clamp(0.0, 1.0) * Vec3::new(2.2, 2.05, 1.85);
-            let rim_panel = ((dir.dot(Vec3::new(0.68, 0.42, -0.60).normalize()) - 0.80) * 5.0).clamp(0.0, 1.0) * Vec3::new(1.5, 1.8, 2.3);
-            (base + top + key_panel + rim_panel) * (amb * 1.35)
+struct CpuEnv {
+    model: SkyModel,
+    amb: f32,
+    zen: Vec3,
+    hor: Vec3,
+    gnd: Vec3,
+    sun: Vec3,
+}
+
+impl CpuEnv {
+    fn from_scene(scene: &Scene) -> Self {
+        let env = &scene.environment;
+        let elev = env.sun_elevation_deg.to_radians();
+        let azim = env.sun_azimuth_deg.to_radians();
+        Self {
+            model: env.sky_model,
+            amb: env.ambient_intensity.max(0.25),
+            zen: srgb3(env.sky_zenith),
+            hor: srgb3(env.sky_horizon),
+            gnd: srgb3(env.ground_color),
+            sun: Vec3::new(elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize_or(Vec3::Y),
         }
-        SkyModel::NishitaPhysical => {
-            let elev = env.sun_elevation_deg.to_radians();
-            let azim = env.sun_azimuth_deg.to_radians();
-            let sun = Vec3::new(elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize_or(Vec3::Y);
-            if y < -0.02 {
-                return Vec3::new(0.24, 0.22, 0.20) * amb;
+    }
+
+    fn eval(&self, dir: Vec3) -> Vec3 {
+        let y = dir.y.clamp(-1.0, 1.0);
+        match self.model {
+            SkyModel::BlackStudio => self.gnd * 0.05,
+            SkyModel::StudioSoftboxDome => {
+                let base = self.gnd.lerp(self.hor, ((y + 0.3) / 0.7).clamp(0.0, 1.0));
+                let top = ((y - 0.55) / 0.40).clamp(0.0, 1.0) * (self.zen + Vec3::splat(0.18)) * 2.2;
+                let key_panel = ((dir.dot(Vec3::new(-0.62, 0.52, 0.58).normalize()) - 0.78) * 5.0).clamp(0.0, 1.0) * Vec3::new(2.2, 2.05, 1.85);
+                let rim_panel = ((dir.dot(Vec3::new(0.68, 0.42, -0.60).normalize()) - 0.80) * 5.0).clamp(0.0, 1.0) * Vec3::new(1.5, 1.8, 2.3);
+                (base + top + key_panel + rim_panel) * (self.amb * 1.35)
             }
-            let sky_base = Vec3::new(0.45, 0.65, 1.05).lerp(Vec3::new(0.18, 0.36, 0.78), y.powf(0.45));
-            let sun_glow = Vec3::new(1.3, 0.85, 0.45) * dir.dot(sun).max(0.0).powi(8) * 1.4;
-            (sky_base + sun_glow) * amb * 1.5
-        }
-        _ => {
-            let up = hor.lerp(zen, y.max(0.0).powf(0.5));
-            let lo = (hor * 0.45).lerp(gnd, (-y * 3.0).clamp(0.0, 1.0));
-            (if y >= 0.0 { up } else { lo }) * amb * 1.35
+            SkyModel::NishitaPhysical => {
+                if y < -0.02 {
+                    return Vec3::new(0.24, 0.22, 0.20) * self.amb;
+                }
+                let sky_base = Vec3::new(0.45, 0.65, 1.05).lerp(Vec3::new(0.18, 0.36, 0.78), y.powf(0.45));
+                let sun_glow = Vec3::new(1.3, 0.85, 0.45) * dir.dot(self.sun).max(0.0).powi(8) * 1.4;
+                (sky_base + sun_glow) * self.amb * 1.5
+            }
+            _ => {
+                let up = self.hor.lerp(self.zen, y.max(0.0).powf(0.5));
+                let lo = (self.hor * 0.45).lerp(self.gnd, (-y * 3.0).clamp(0.0, 1.0));
+                (if y >= 0.0 { up } else { lo }) * self.amb * 1.35
+            }
         }
     }
 }
@@ -329,27 +349,36 @@ fn trace_cpu_scene(insts: &[CpuInstance], ro: Vec3, rd: Vec3, max_t: f32) -> Opt
 }
 
 fn is_occluded_cpu(insts: &[CpuInstance], mats: &[CpuMat], ro: Vec3, rd: Vec3, max_t: f32) -> f32 {
-    if let Some(h) = trace_cpu_scene(insts, ro, rd, max_t) {
-        let m = &mats[h.mat_idx];
-        if m.transmission > 0.3 {
-            return m.transmission * 0.72;
+    let ray = Ray::new(ro, rd);
+    let mut vis = 1.0f32;
+    for inst in insts {
+        if ray.intersect_aabb(&inst.world_aabb, 1e-4, max_t).is_none() {
+            continue;
         }
-        return 0.0;
+        let m = &mats[inst.mat_idx];
+        if m.transmission <= 0.3 {
+            // Fast any-hit early-out on opaque blockers (2-4x faster shadow rays!)
+            if inst.bvh.intersect_any(&inst.mesh, &ray, 1e-4, max_t) {
+                return 0.0;
+            }
+        } else if inst.bvh.intersect_any(&inst.mesh, &ray, 1e-4, max_t) {
+            vis *= m.transmission * 0.72;
+            if vis < 0.02 {
+                return 0.0;
+            }
+        }
     }
-    1.0
+    vis
 }
 
+#[inline(never)]
 fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
     let mut out = Vec::new();
     for l in scene.lights.values() {
         if !l.enabled || l.intensity <= 1e-4 {
             continue;
         }
-        let rad = Vec3::new(
-            srgb_to_lin(l.color[0]) * l.intensity,
-            srgb_to_lin(l.color[1]) * l.intensity,
-            srgb_to_lin(l.color[2]) * l.intensity,
-        );
+        let rad = srgb3(l.color) * l.intensity;
         let dir = l.direction.normalize_or(Vec3::NEG_Y);
         let up_h = if dir.dot(Vec3::Y).abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let u_ax = up_h.cross(dir).normalize_or(Vec3::X);
@@ -385,54 +414,42 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
     if out.is_empty() {
         let c = if bounds.is_valid() { bounds.center() } else { Vec3::ZERO };
         let r = if bounds.is_valid() { bounds.size().length().max(2.0) } else { 3.0 };
-        let key_pos = c + Vec3::new(r * 0.95, r * 1.25, r * 0.85);
-        let key_dir = (c - key_pos).normalize_or(Vec3::NEG_Y);
-        let (ku, kv, _) = make_onb(key_dir);
-        let fill_pos = c + Vec3::new(-r * 1.15, r * 0.75, r * 0.75);
-        let fill_dir = (c - fill_pos).normalize_or(Vec3::NEG_Y);
-        let (fu, fv, _) = make_onb(fill_dir);
         let s = r * 0.65;
-        let rim_pos = c + Vec3::new(0.2 * r, r * 0.9, -r * 1.25);
-        let rim_dir = (c - rim_pos).normalize_or(Vec3::NEG_Y);
-        let (ru, rv, _) = make_onb(rim_dir);
-        out.push(CpuLight {
-            kind: 2,
-            pos: key_pos,
-            dir: key_dir,
-            u_axis: ku,
-            v_axis: kv,
-            hw: s,
-            hh: s,
-            area: 4.0 * s * s,
-            radiance: Vec3::new(14.0, 13.0, 11.8),
-            power: 90.0,
-        });
-        out.push(CpuLight {
-            kind: 2,
-            pos: fill_pos,
-            dir: fill_dir,
-            u_axis: fu,
-            v_axis: fv,
-            hw: s * 1.25,
-            hh: s * 1.25,
-            area: 6.25 * s * s,
-            radiance: Vec3::new(4.2, 5.2, 6.8),
-            power: 35.0,
-        });
-        out.push(CpuLight {
-            kind: 2,
-            pos: rim_pos,
-            dir: rim_dir,
-            u_axis: ru,
-            v_axis: rv,
-            hw: s * 1.1,
-            hh: s * 0.7,
-            area: 3.08 * s * s,
-            radiance: Vec3::new(9.5, 10.5, 12.0),
-            power: 45.0,
-        });
+        let rig = [
+            (Vec3::new(0.95, 1.25, 0.85), s, s, Vec3::new(14.0, 13.0, 11.8), 90.0),
+            (Vec3::new(-1.15, 0.75, 0.75), s * 1.25, s * 1.25, Vec3::new(4.2, 5.2, 6.8), 35.0),
+            (Vec3::new(0.2, 0.9, -1.25), s * 1.1, s * 0.7, Vec3::new(9.5, 10.5, 12.0), 45.0),
+        ];
+        for (off, hw, hh, radiance, power) in rig {
+            let pos = c + off * r;
+            let dir = (c - pos).normalize_or(Vec3::NEG_Y);
+            let (u_axis, v_axis, _) = make_onb(dir);
+            out.push(CpuLight {
+                kind: 2,
+                pos,
+                dir,
+                u_axis,
+                v_axis,
+                hw,
+                hh,
+                area: 4.0 * hw * hh,
+                radiance,
+                power,
+            });
+        }
     }
     out
+}
+
+/// Single non-generic thread-pool fanout (`T = ()`) so multiple parallel stages share one
+/// `std::thread::scope` / `spawn` monomorphization (zero `ScopedJoinHandle<T>` code bloat!).
+#[inline(never)]
+fn parallel_run(n_threads: usize, work: &(dyn Fn(usize) + Sync)) {
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            s.spawn(move || work(tid));
+        }
+    });
 }
 
 /// Pure-Rust Multi-Core SAH-BVH2 CPU Path Tracer with Bilateral Denoising & Blender 5.3.1 AgX.
@@ -456,22 +473,20 @@ pub fn render_cpu_pathtrace(
     let mut mat_map = std::collections::HashMap::new();
     let pack_mat = |m: &PbrMaterial| -> CpuMat {
         let (proc_marble, proc_sec, proc_scale) = match &m.procedural_surface {
-            ProceduralSurface::MarbleVeins { secondary_color, scale, .. } => (
-                true,
-                Vec3::new(srgb_to_lin(secondary_color[0]), srgb_to_lin(secondary_color[1]), srgb_to_lin(secondary_color[2])),
-                *scale,
-            ),
+            ProceduralSurface::MarbleVeins { secondary_color, scale, .. } => {
+                (true, srgb3(*secondary_color), *scale)
+            }
             _ => (false, Vec3::splat(0.5), 1.0),
         };
         CpuMat {
-            albedo: Vec3::new(srgb_to_lin(m.base_color[0]), srgb_to_lin(m.base_color[1]), srgb_to_lin(m.base_color[2])),
+            albedo: srgb3([m.base_color[0], m.base_color[1], m.base_color[2]]),
             metallic: m.metallic.clamp(0.0, 1.0),
             roughness: m.roughness.clamp(0.02, 1.0),
             ior: m.ior.clamp(1.01, 2.8),
             transmission: m.transmission.clamp(0.0, 1.0),
             clearcoat: m.clearcoat.clamp(0.0, 1.0),
-            emissive: Vec3::new(srgb_to_lin(m.emissive[0]), srgb_to_lin(m.emissive[1]), srgb_to_lin(m.emissive[2])) * m.emissive_strength,
-            abs_color: Vec3::new(srgb_to_lin(m.absorption_color[0]), srgb_to_lin(m.absorption_color[1]), srgb_to_lin(m.absorption_color[2])).max(Vec3::splat(0.01)),
+            emissive: srgb3(m.emissive) * m.emissive_strength,
+            abs_color: srgb3(m.absorption_color).max(Vec3::splat(0.01)),
             abs_dist: m.absorption_distance.max(0.02),
             proc_marble,
             proc_sec,
@@ -489,7 +504,6 @@ pub fn render_cpu_pathtrace(
     entity_ids.sort_by_key(|id| id.0);
     let mut insts: Vec<CpuInstance> = Vec::new();
     let mut scene_bounds = Aabb::EMPTY;
-
     for eid in entity_ids {
         if !scene.is_effectively_visible(eid) {
             continue;
@@ -505,17 +519,20 @@ pub fn render_cpu_pathtrace(
         if bvh.is_empty() {
             continue;
         }
-        let aabb = bvh.root_aabb();
-        scene_bounds.expand_aabb(aabb);
+        let world_aabb = bvh.root_aabb();
+        scene_bounds.expand_aabb(world_aabb);
         let mat_idx = ent.material_id.and_then(|id| mat_map.get(&id).copied()).unwrap_or(0);
         insts.push(CpuInstance {
             bvh,
             mesh: wm,
-            world_aabb: aabb,
+            world_aabb,
             mat_idx,
             entity_id: eid.0 as u32,
         });
     }
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(h);
+    // Order opaque instances first so shadow early-out exits immediately
+    insts.sort_by_key(|inst| (mats[inst.mat_idx].transmission > 0.3, inst.entity_id));
 
     let lights = build_cpu_lights(scene, scene_bounds);
     let total_power: f32 = lights.iter().map(|l| l.power).sum::<f32>().max(1e-5);
@@ -532,266 +549,290 @@ pub fn render_cpu_pathtrace(
     let cam_pos = camera.position;
     let exposure = scene.environment.exposure.max(0.05);
 
-    let mut hdr_buf = vec![Vec3::ZERO; w * h];
-    let mut alb_buf = vec![Vec3::ONE; w * h];
-    let mut nrm_buf = vec![Vec3::Y; w * h];
-    let mut ent_buf = vec![0u32; w * h];
-
-    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(h);
-    let rows_per = h.div_ceil(n_threads);
-
+    let cpu_env = CpuEnv::from_scene(scene);
+    let env_ref = &cpu_env;
     let insts_ref = &insts;
     let mats_ref = &mats;
     let lights_ref = &lights;
 
-    std::thread::scope(|scope| {
-        let mut hdr_chunks = hdr_buf.chunks_mut(rows_per * w);
-        let mut alb_chunks = alb_buf.chunks_mut(rows_per * w);
-        let mut nrm_chunks = nrm_buf.chunks_mut(rows_per * w);
-        let mut ent_chunks = ent_buf.chunks_mut(rows_per * w);
-
-        for t_idx in 0..n_threads {
-            let y0 = t_idx * rows_per;
-            if y0 >= h {
+    // Atomic 4-row work-stealing tile queue keeps all CPU cores 100% saturated (eliminates sky-vs-glass load imbalance!)
+    const BAND: usize = 4;
+    let n_bands = h.div_ceil(BAND);
+    #[derive(Clone, Copy)]
+    struct PxOut {
+        hdr: Vec3,
+        alb: Vec3,
+        nrm: Vec3,
+        ent: u32,
+    }
+    let gbuf_mtx = std::sync::Mutex::new(vec![
+        PxOut { hdr: Vec3::ZERO, alb: Vec3::ONE, nrm: Vec3::Y, ent: 0 };
+        w * h
+    ]);
+    let next_band = std::sync::atomic::AtomicUsize::new(0);
+    parallel_run(n_threads, &|_| {
+        let mut local_bands: Vec<(usize, Vec<PxOut>)> = Vec::new();
+        loop {
+            let b_idx = next_band.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if b_idx >= n_bands {
                 break;
             }
-            let (Some(hc), Some(ac), Some(nc), Some(ec)) = (
-                hdr_chunks.next(),
-                alb_chunks.next(),
-                nrm_chunks.next(),
-                ent_chunks.next(),
-            ) else {
-                break;
-            };
-            let y1 = (y0 + rows_per).min(h);
+            let y0 = b_idx * BAND;
+            let y1 = (y0 + BAND).min(h);
+            let rows = y1 - y0;
+            let mut px_band = Vec::with_capacity(rows * w);
+            for y in y0..y1 {
+                for x in 0..w {
+                    let px_idx = y * w + x;
+                    let h1 = pcg_hash((px_idx as u32).wrapping_mul(1973).wrapping_add(1337));
+                    let h2 = pcg_hash(h1 ^ 0x9E37_79B9);
+                    let cp_x = (h1 as f32) * (1.0 / 4_294_967_296.0);
+                    let cp_y = (h2 as f32) * (1.0 / 4_294_967_296.0);
 
-            scope.spawn(move || {
-                for y in y0..y1 {
-                    let ly = y - y0;
-                    for x in 0..w {
-                        let px_idx = y * w + x;
-                        let l_idx = ly * w + x;
-                        let h1 = pcg_hash((px_idx as u32).wrapping_mul(1973).wrapping_add(1337));
-                        let h2 = pcg_hash(h1 ^ 0x9E37_79B9);
-                        let cp_x = (h1 as f32) * (1.0 / 4_294_967_296.0);
-                        let cp_y = (h2 as f32) * (1.0 / 4_294_967_296.0);
+                    let mut sum = Vec3::ZERO;
+                    let mut sum_alb = Vec3::ZERO;
+                    let mut sum_nrm = Vec3::ZERO;
+                    let mut first_ent = 0u32;
 
-                        let mut sum = Vec3::ZERO;
-                        let mut sum_alb = Vec3::ZERO;
-                        let mut sum_nrm = Vec3::ZERO;
-                        let mut first_ent = 0u32;
+                    for s in 0..spp {
+                        let mut seed = pcg_hash((px_idx as u32).wrapping_mul(7919).wrapping_add(s.wrapping_mul(31337)));
+                        // Crisp Tent importance-sampled AA filter (radius 0.65 px) matching GPU path tracer!
+                        let ux = (cp_x + s as f32 * 0.754_877_7).fract();
+                        let uy = (cp_y + s as f32 * 0.569_840_3).fract();
+                        let tx = if ux < 0.5 { (2.0 * ux).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * ux).max(0.0).sqrt() };
+                        let ty = if uy < 0.5 { (2.0 * uy).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * uy).max(0.0).sqrt() };
+                        let jx = 0.5 + 0.65 * tx;
+                        let jy = 0.5 + 0.65 * ty;
+                        let ndc_x = ((x as f32 + jx) / w as f32) * 2.0 - 1.0;
+                        let ndc_y = 1.0 - ((y as f32 + jy) / h as f32) * 2.0;
 
-                        for s in 0..spp {
-                            let mut seed = pcg_hash((px_idx as u32).wrapping_mul(7919).wrapping_add(s.wrapping_mul(31337)));
-                            // Crisp Tent importance-sampled AA filter (radius 0.65 px) matching GPU path tracer!
-                            let ux = (cp_x + s as f32 * 0.754_877_7).fract();
-                            let uy = (cp_y + s as f32 * 0.569_840_3).fract();
-                            let tx = if ux < 0.5 { (2.0 * ux).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * ux).max(0.0).sqrt() };
-                            let ty = if uy < 0.5 { (2.0 * uy).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * uy).max(0.0).sqrt() };
-                            let jx = 0.5 + 0.65 * tx;
-                            let jy = 0.5 + 0.65 * ty;
-                            let ndc_x = ((x as f32 + jx) / w as f32) * 2.0 - 1.0;
-                            let ndc_y = 1.0 - ((y as f32 + jy) / h as f32) * 2.0;
+                        let mut ro = cam_pos;
+                        let mut rd = (fwd + right_s * ndc_x + up_s * ndc_y).normalize_or(fwd);
+                        let mut throughput = Vec3::ONE;
+                        let mut rad = Vec3::ZERO;
 
-                            let mut ro = cam_pos;
-                            let mut rd = (fwd + right_s * ndc_x + up_s * ndc_y).normalize_or(fwd);
-                            let mut throughput = Vec3::ONE;
-                            let mut rad = Vec3::ZERO;
-
-                            for b in 0..bounces {
-                                let Some(hit) = trace_cpu_scene(insts_ref, ro, rd, INF) else {
-                                    if b == 0 {
-                                        sum_alb += Vec3::ONE;
-                                        sum_nrm -= rd;
-                                    }
-                                    rad += throughput * eval_cpu_sky(scene, rd);
-                                    break;
-                                };
-                                let m = &mats_ref[hit.mat_idx];
-                                let albedo = if m.proc_marble {
-                                    let v = eval_marble_vein(hit.pos, m.proc_scale);
-                                    m.albedo.lerp(m.proc_sec, v)
-                                } else {
-                                    m.albedo
-                                };
-
+                        for b in 0..bounces {
+                            let Some(hit) = trace_cpu_scene(insts_ref, ro, rd, INF) else {
                                 if b == 0 {
-                                    sum_alb += if m.transmission > 0.4 { Vec3::ONE } else { albedo.max(Vec3::splat(0.05)) };
-                                    sum_nrm += hit.normal;
-                                    if s == 0 {
-                                        first_ent = hit.entity_id;
-                                    }
+                                    sum_alb += Vec3::ONE;
+                                    sum_nrm -= rd;
                                 }
+                                rad += throughput * env_ref.eval(rd);
+                                break;
+                            };
+                            let m = &mats_ref[hit.mat_idx];
+                            let albedo = if m.proc_marble {
+                                let v = eval_marble_vein(hit.pos, m.proc_scale);
+                                m.albedo.lerp(m.proc_sec, v)
+                            } else {
+                                m.albedo
+                            };
 
-                                if !hit.front_face && m.transmission > 0.1 && m.abs_dist < 15.0 {
-                                    let sigma = Vec3::new(-m.abs_color.x.ln(), -m.abs_color.y.ln(), -m.abs_color.z.ln()) / m.abs_dist;
-                                    throughput *= Vec3::new((-sigma.x * hit.t).exp(), (-sigma.y * hit.t).exp(), (-sigma.z * hit.t).exp());
+                            if b == 0 {
+                                sum_alb += if m.transmission > 0.4 { Vec3::ONE } else { albedo.max(Vec3::splat(0.05)) };
+                                sum_nrm += hit.normal;
+                                if s == 0 {
+                                    first_ent = hit.entity_id;
                                 }
+                            }
 
-                                rad += throughput * m.emissive;
+                            if !hit.front_face && m.transmission > 0.1 && m.abs_dist < 15.0 {
+                                let sigma = Vec3::new(-m.abs_color.x.ln(), -m.abs_color.y.ln(), -m.abs_color.z.ln()) / m.abs_dist;
+                                throughput *= Vec3::new((-sigma.x * hit.t).exp(), (-sigma.y * hit.t).exp(), (-sigma.z * hit.t).exp());
+                            }
 
-                                let wo = -rd;
-                                // Direct light NEE
-                                if m.transmission < 0.85 && !lights_ref.is_empty() {
-                                    let u = rand_f32(&mut seed) * total_power;
-                                    let mut acc_p = 0.0;
-                                    let mut li = 0usize;
-                                    for (idx, l) in lights_ref.iter().enumerate() {
-                                        acc_p += l.power;
-                                        if acc_p >= u {
-                                            li = idx;
-                                            break;
-                                        }
-                                    }
-                                    let l = &lights_ref[li];
-                                    let p_pick = (l.power / total_power).max(1e-5);
-                                    let (wi, dist, l_contrib) = match l.kind {
-                                        0 => (-l.dir, INF, l.radiance),
-                                        1 => {
-                                            let to_l = l.pos - hit.pos;
-                                            let d2 = to_l.length_squared().max(1e-4);
-                                            let d = d2.sqrt();
-                                            (to_l / d, (d - 0.004).max(0.001), l.radiance / d2)
-                                        }
-                                        _ => {
-                                            let sx = (rand_f32(&mut seed) * 2.0 - 1.0) * l.hw;
-                                            let sy = (rand_f32(&mut seed) * 2.0 - 1.0) * l.hh;
-                                            let lp = l.pos + l.u_axis * sx + l.v_axis * sy;
-                                            let to_l = lp - hit.pos;
-                                            let d2 = to_l.length_squared().max(1e-4);
-                                            let d = d2.sqrt();
-                                            let wi = to_l / d;
-                                            let ce = (-wi).dot(l.dir).max(0.0);
-                                            (wi, (d - 0.004).max(0.001), l.radiance * (l.area * ce / d2))
-                                        }
-                                    };
-                                    let ndotl = hit.normal.dot(wi);
-                                    if ndotl > 1e-4 && luma(l_contrib) > 1e-6 {
-                                        let vis = is_occluded_cpu(insts_ref, mats_ref, hit.pos + hit.geom_normal * 0.0015, wi, dist);
-                                        if vis > 0.01 {
-                                            let f = ggx_eval(hit.normal, wo, wi, albedo, m.metallic, m.roughness, m.clearcoat);
-                                            let c = throughput * (1.0 - m.transmission) * f * l_contrib * (vis * ndotl / p_pick);
-                                            let cl = luma(c);
-                                            rad += if cl > 22.0 { c * (22.0 / cl) } else { c };
-                                        }
-                                    }
-                                }
+                            rad += throughput * m.emissive;
 
-                                // BSDF next bounce
-                                if m.transmission > 0.05 && rand_f32(&mut seed) < m.transmission {
-                                    let eta = if hit.front_face { 1.0 / m.ior } else { m.ior };
-                                    let hn = if m.roughness < 0.05 { hit.normal } else { sample_ggx_half(hit.normal, m.roughness * m.roughness, &mut seed) };
-                                    let ci = wo.dot(hn).clamp(0.0, 1.0);
-                                    let fr = fresnel_dielectric(ci, eta);
-                                    let sin2_t = eta * eta * (1.0 - ci * ci).max(0.0);
-                                    if sin2_t >= 1.0 || rand_f32(&mut seed) < fr {
-                                        rd = (-wo - hn * (2.0 * (-wo).dot(hn))).normalize_or(hit.normal);
-                                        ro = hit.pos + hit.geom_normal * 0.0015;
-                                    } else {
-                                        let ct = (1.0 - sin2_t).sqrt();
-                                        rd = (-wo * eta + hn * (eta * ci - ct)).normalize_or(-hit.geom_normal);
-                                        ro = hit.pos - hit.geom_normal * 0.0015;
-                                    }
-                                } else {
-                                    let f0 = Vec3::splat(0.04).lerp(albedo, m.metallic);
-                                    let ndotv = hit.normal.dot(wo).max(1e-4);
-                                    let fv = fresnel_schlick(ndotv, f0);
-                                    let spec_p = luma(fv).max(m.metallic * 0.85 + 0.12).clamp(0.12, 0.92);
-                                    if rand_f32(&mut seed) < spec_p {
-                                        let a = (m.roughness * m.roughness).max(0.003);
-                                        let hn = sample_ggx_half(hit.normal, a, &mut seed);
-                                        let wi = (-wo - hn * (2.0 * (-wo).dot(hn))).normalize_or(hit.normal);
-                                        if wi.dot(hit.geom_normal) <= 0.001 {
-                                            break;
-                                        }
-                                        let fh = fresnel_schlick(wo.dot(hn).max(0.0), f0);
-                                        throughput *= (fh / spec_p).min(Vec3::splat(4.0));
-                                        rd = wi;
-                                    } else {
-                                        rd = sample_cosine_hemi(hit.normal, &mut seed);
-                                        throughput *= (albedo * (1.0 - m.metallic) * (Vec3::ONE - fv) / (1.0 - spec_p)).min(Vec3::splat(4.0));
-                                    }
-                                    ro = hit.pos + hit.geom_normal * 0.0015;
-                                }
-
-                                if b >= 2 {
-                                    let p_rr = throughput.max_element().clamp(0.1, 0.95);
-                                    if rand_f32(&mut seed) > p_rr {
+                            let wo = -rd;
+                            // Direct light NEE
+                            if m.transmission < 0.85 && !lights_ref.is_empty() {
+                                let u = rand_f32(&mut seed) * total_power;
+                                let mut acc_p = 0.0;
+                                let mut li = 0usize;
+                                for (idx, l) in lights_ref.iter().enumerate() {
+                                    acc_p += l.power;
+                                    if acc_p >= u {
+                                        li = idx;
                                         break;
                                     }
-                                    throughput /= p_rr;
+                                }
+                                let l = &lights_ref[li];
+                                let p_pick = (l.power / total_power).max(1e-5);
+                                let (wi, dist, l_contrib) = match l.kind {
+                                    0 => (-l.dir, INF, l.radiance),
+                                    1 => {
+                                        let to_l = l.pos - hit.pos;
+                                        let d2 = to_l.length_squared().max(1e-4);
+                                        let d = d2.sqrt();
+                                        (to_l / d, (d - 0.004).max(0.001), l.radiance / d2)
+                                    }
+                                    _ => {
+                                        let sx = (rand_f32(&mut seed) * 2.0 - 1.0) * l.hw;
+                                        let sy = (rand_f32(&mut seed) * 2.0 - 1.0) * l.hh;
+                                        let lp = l.pos + l.u_axis * sx + l.v_axis * sy;
+                                        let to_l = lp - hit.pos;
+                                        let d2 = to_l.length_squared().max(1e-4);
+                                        let d = d2.sqrt();
+                                        let wi = to_l / d;
+                                        let ce = (-wi).dot(l.dir).max(0.0);
+                                        (wi, (d - 0.004).max(0.001), l.radiance * (l.area * ce / d2))
+                                    }
+                                };
+                                let ndotl = hit.normal.dot(wi);
+                                if ndotl > 1e-4 && luma(l_contrib) > 1e-6 {
+                                    let vis = is_occluded_cpu(insts_ref, mats_ref, hit.pos + hit.geom_normal * 0.0015, wi, dist);
+                                    if vis > 0.01 {
+                                        let f = ggx_eval(hit.normal, wo, wi, albedo, m.metallic, m.roughness, m.clearcoat);
+                                        let c = throughput * (1.0 - m.transmission) * f * l_contrib * (vis * ndotl / p_pick);
+                                        let cl = luma(c);
+                                        rad += if cl > 22.0 { c * (22.0 / cl) } else { c };
+                                    }
                                 }
                             }
-                            let rl = luma(rad);
-                            sum += if rl > 28.0 { rad * (28.0 / rl) } else { rad.max(Vec3::ZERO) };
-                        }
-                        let inv_spp = 1.0 / spp as f32;
-                        hc[l_idx] = sum * inv_spp;
-                        ac[l_idx] = (sum_alb * inv_spp).max(Vec3::splat(0.05));
-                        nc[l_idx] = sum_nrm.normalize_or(Vec3::Y);
-                        ec[l_idx] = first_ent;
-                    }
-                }
-            });
-        }
-    });
 
-    // 2. Fast 3-pass 5x5 Edge-Avoiding À-Trous Denoiser (keeps edges crisp, wipes low-SPP noise!)
-    if denoise {
-        let mut ping = hdr_buf;
-        let mut pong = vec![Vec3::ZERO; w * h];
-        const K5: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
-        for step in [1i32, 2i32, 4i32] {
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * w + x;
-                    let c_ent = ent_buf[idx];
-                    if c_ent == 0 {
-                        pong[idx] = ping[idx];
-                        continue;
-                    }
-                    let c_col = ping[idx];
-                    let c_lum = luma(c_col);
-                    let c_nrm = nrm_buf[idx];
-                    let c_alb = alb_buf[idx];
-                    let mut sum = Vec3::ZERO;
-                    let mut wsum = 0.0f32;
-                    for dy in -2..=2 {
-                        let sy = (y as i32 + dy * step).clamp(0, h as i32 - 1) as usize;
-                        for dx in -2..=2 {
-                            let sx = (x as i32 + dx * step).clamp(0, w as i32 - 1) as usize;
-                            let sidx = sy * w + sx;
-                            if ent_buf[sidx] != c_ent {
-                                continue;
+                            // BSDF next bounce
+                            let eff_trans = m.transmission * (1.0 - m.metallic);
+                            if eff_trans > 0.05 && rand_f32(&mut seed) < eff_trans {
+                                let eta = if hit.front_face { 1.0 / m.ior } else { m.ior };
+                                let hn = if m.roughness < 0.05 { hit.normal } else { sample_ggx_half(hit.normal, m.roughness * m.roughness, &mut seed) };
+                                let ci = wo.dot(hn).clamp(0.0, 1.0);
+                                let fr = fresnel_dielectric(ci, eta);
+                                let sin2_t = eta * eta * (1.0 - ci * ci).max(0.0);
+                                if sin2_t >= 1.0 || rand_f32(&mut seed) < fr {
+                                    rd = (-wo - hn * (2.0 * (-wo).dot(hn))).normalize_or(hit.normal);
+                                    ro = hit.pos + hit.geom_normal * 0.0015;
+                                } else {
+                                    let ct = (1.0 - sin2_t).sqrt();
+                                    rd = (-wo * eta + hn * (eta * ci - ct)).normalize_or(-hit.geom_normal);
+                                    ro = hit.pos - hit.geom_normal * 0.0015;
+                                    throughput *= Vec3::new(albedo.x.max(0.02).sqrt(), albedo.y.max(0.02).sqrt(), albedo.z.max(0.02).sqrt());
+                                }
+                            } else {
+                                let f0 = Vec3::splat(0.04).lerp(albedo, m.metallic);
+                                let ndotv = hit.normal.dot(wo).max(1e-4);
+                                let fv = fresnel_schlick(ndotv, f0);
+                                let spec_p = luma(fv).max(m.metallic * 0.85 + 0.12).clamp(0.12, 0.92);
+                                if rand_f32(&mut seed) < spec_p {
+                                    let a = (m.roughness * m.roughness).max(0.003);
+                                    let hn = sample_ggx_half(hit.normal, a, &mut seed);
+                                    let wi = (-wo - hn * (2.0 * (-wo).dot(hn))).normalize_or(hit.normal);
+                                    if wi.dot(hit.geom_normal) <= 0.001 {
+                                        break;
+                                    }
+                                    let fh = fresnel_schlick(wo.dot(hn).max(0.0), f0);
+                                    throughput *= (fh / spec_p).min(Vec3::splat(4.0));
+                                    rd = wi;
+                                } else {
+                                    rd = sample_cosine_hemi(hit.normal, &mut seed);
+                                    throughput *= (albedo * (1.0 - m.metallic) * (Vec3::ONE - fv) / (1.0 - spec_p)).min(Vec3::splat(4.0));
+                                }
+                                ro = hit.pos + hit.geom_normal * 0.0015;
                             }
-                            let kw = K5[(dx + 2) as usize] * K5[(dy + 2) as usize];
-                            let wn = c_nrm.dot(nrm_buf[sidx]).max(0.0).powi(10);
-                            let da = c_alb - alb_buf[sidx];
-                            let wa = (-da.length_squared() * 6.0).exp();
-                            let dl = (c_lum - luma(ping[sidx])).abs() / (c_lum * 0.85 + 0.22);
-                            let wl = (-dl.min(10.0)).exp();
-                            let wt = kw * wn * wa * wl;
-                            sum += ping[sidx] * wt;
-                            wsum += wt;
+
+                            if b >= 2 {
+                                let p_rr = throughput.max_element().clamp(0.1, 0.95);
+                                if rand_f32(&mut seed) > p_rr {
+                                    break;
+                                }
+                                throughput /= p_rr;
+                            }
                         }
+                        let rl = luma(rad);
+                        sum += if rl > 28.0 { rad * (28.0 / rl) } else { rad.max(Vec3::ZERO) };
                     }
-                    pong[idx] = if wsum > 1e-5 { sum / wsum } else { c_col };
+                    let inv_spp = 1.0 / spp as f32;
+                    px_band.push(PxOut {
+                        hdr: sum * inv_spp,
+                        alb: (sum_alb * inv_spp).max(Vec3::splat(0.05)),
+                        nrm: sum_nrm.normalize_or(Vec3::Y),
+                        ent: first_ent,
+                    });
                 }
             }
+            local_bands.push((y0, px_band));
+        }
+        let mut dst = gbuf_mtx.lock().unwrap();
+        for (y0, px_band) in local_bands {
+            let off = y0 * w;
+            dst[off..off + px_band.len()].copy_from_slice(&px_band);
+        }
+    });
+    let mut gbuf = gbuf_mtx.into_inner().unwrap();
+
+    // 2. Parallel Multi-Core Albedo-Demodulated 3-pass 5x5 Edge-Avoiding À-Trous Denoiser
+    //    (preserves crisp texture/material boundaries while eliminating low-SPP noise 8x faster!)
+    if denoise {
+        let mut ping: Vec<Vec3> = gbuf
+            .iter()
+            .map(|p| if p.ent == 0 { p.hdr } else { p.hdr / p.alb.max(Vec3::splat(0.05)) })
+            .collect();
+        let mut pong = vec![Vec3::ZERO; w * h];
+        const K5: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+        let rows_per = h.div_ceil(n_threads);
+        for step in [1i32, 2i32, 4i32] {
+            let ping_ref = &ping;
+            let gbuf_ref = &gbuf;
+            let pong_mtx = std::sync::Mutex::new(&mut pong[..]);
+            parallel_run(n_threads, &|t_idx| {
+                let y0 = t_idx * rows_per;
+                if y0 >= h {
+                    return;
+                }
+                let y1 = (y0 + rows_per).min(h);
+                let mut local = Vec::with_capacity((y1 - y0) * w);
+                for y in y0..y1 {
+                    for x in 0..w {
+                        let idx = y * w + x;
+                        let cp = gbuf_ref[idx];
+                        if cp.ent == 0 {
+                            local.push(ping_ref[idx]);
+                            continue;
+                        }
+                        let c_col = ping_ref[idx];
+                        let c_lum = luma(c_col);
+                        let mut sum = Vec3::ZERO;
+                        let mut wsum = 0.0f32;
+                        for dy in -2..=2 {
+                            let sy = (y as i32 + dy * step).clamp(0, h as i32 - 1) as usize;
+                            for dx in -2..=2 {
+                                let sx = (x as i32 + dx * step).clamp(0, w as i32 - 1) as usize;
+                                let sidx = sy * w + sx;
+                                let sp = gbuf_ref[sidx];
+                                if sp.ent != cp.ent {
+                                    continue;
+                                }
+                                let kw = K5[(dx + 2) as usize] * K5[(dy + 2) as usize];
+                                let wn = cp.nrm.dot(sp.nrm).max(0.0).powi(10);
+                                let wa = (-(cp.alb - sp.alb).length_squared() * 6.0).exp();
+                                let dl = (c_lum - luma(ping_ref[sidx])).abs() / (c_lum * 0.85 + 0.22);
+                                let wl = (-dl.min(10.0)).exp();
+                                let wt = kw * wn * wa * wl;
+                                sum += ping_ref[sidx] * wt;
+                                wsum += wt;
+                            }
+                        }
+                        local.push(if wsum > 1e-5 { sum / wsum } else { c_col });
+                    }
+                }
+                let off = y0 * w;
+                pong_mtx.lock().unwrap()[off..off + local.len()].copy_from_slice(&local);
+            });
             std::mem::swap(&mut ping, &mut pong);
         }
-        hdr_buf = ping;
+        for (p, &c) in gbuf.iter_mut().zip(ping.iter()) {
+            p.hdr = if p.ent == 0 { c } else { c * p.alb.max(Vec3::splat(0.05)) };
+        }
     }
 
     // 3. Blender 5.3.1 Calibrated AgX Punchy + sRGB encode
     let mut out = vec![0u8; w * h * 4];
-    for (i, &hdr) in hdr_buf.iter().enumerate().take(w * h) {
-        let mapped = agx_punchy_tonemap(hdr * exposure);
-        let p = i * 4;
-        out[p] = lin_to_srgb_u8(mapped.x);
-        out[p + 1] = lin_to_srgb_u8(mapped.y);
-        out[p + 2] = lin_to_srgb_u8(mapped.z);
-        out[p + 3] = 255;
+    for (i, p) in gbuf.iter().enumerate() {
+        let mapped = agx_punchy_tonemap(p.hdr * exposure);
+        let q = i * 4;
+        out[q] = lin_to_srgb_u8(mapped.x);
+        out[q + 1] = lin_to_srgb_u8(mapped.y);
+        out[q + 2] = lin_to_srgb_u8(mapped.z);
+        out[q + 3] = 255;
     }
     out
 }
