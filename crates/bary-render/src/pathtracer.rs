@@ -112,10 +112,12 @@ struct PtParams {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuInstance {
+    // Hot traversal fields packed contiguously in bytes 0..80 (single L1/L2 cache block!)
     world_to_local: [[f32; 4]; 4],
+    meta: [u32; 4], // blas_node_offset, entity_id, mat_idx, flags (bit0=neg_det, bit1=is_opaque, bits2..3=alpha_mode, bit4=has_vol_abs)
+    // Cold hit-shading & motion fields (only read once on final closest hit)
     local_to_world: [[f32; 4]; 4],
     prev_local_to_world: [[f32; 4]; 4],
-    meta: [u32; 4], // blas_node_offset, entity_id, mat_idx, flags (bit0=neg_det)
 }
 
 /// Hot 48-byte triangle geometry block (2.33x higher L1/L2 cache density during BVH leaf intersection).
@@ -973,20 +975,33 @@ impl GpuPathTracer {
         for &raw_idx in &tlas_order {
             let r = &raw_instances[raw_idx as usize];
             let blas_root = blas_root_offsets[&r.blas_key];
-            // Pre-pack static instance opacity & alpha_mode bits into `meta[3]` so `trace_ray`
-            // never loads a 256-byte `GpuPtMaterial` from global VRAM on every BLAS entry!
-            let (alpha_mode, is_opaque) = gpu_mats.get(r.mat_idx as usize).map_or((0u32, true), |m| {
-                let am = m.alpha_meta[0] & 3;
-                let no_trans = m.params[2] < 0.10
-                    || (m.tex_ids[2] == INVALID_TEX_ID && m.params[2] * (1.0 - m.base_color[3]) < 0.10);
-                (am, no_trans && am != 2)
-            });
-            let flags = u32::from(r.neg_det) | (u32::from(is_opaque) << 1) | (alpha_mode << 2);
+            // Pre-pack static instance opacity, alpha_mode & volumetric absorption bits into `meta[3]`
+            // so `trace_ray` and `trace_shadow_anyhit` never fetch 256-byte `GpuPtMaterial` on opaque hits!
+            let (alpha_mode, is_opaque, has_vol_abs) =
+                gpu_mats.get(r.mat_idx as usize).map_or((0u32, true, false), |m| {
+                    let raw_am = m.alpha_meta[0] & 3;
+                    // Fold textureless AlphaMode::Blend with alpha >= 0.995 (e.g. opaque cloud sheets) to Opaque!
+                    let am = if raw_am == 2 && m.tex_ids[0] == INVALID_TEX_ID && m.proc_extra2[2] >= 0.995 {
+                        0u32
+                    } else {
+                        raw_am
+                    };
+                    let no_trans = m.params[2] < 0.10
+                        || (m.tex_ids[2] == INVALID_TEX_ID && m.params[2] * (1.0 - m.base_color[3]) < 0.10);
+                    let opaque = no_trans && am != 2;
+                    let vol_abs = !no_trans
+                        && (m.sheen_abs[0] < 0.995 || m.sheen_abs[1] < 0.995 || m.sheen_abs[2] < 0.995);
+                    (am, opaque, vol_abs)
+                });
+            let flags = u32::from(r.neg_det)
+                | (u32::from(is_opaque) << 1)
+                | (alpha_mode << 2)
+                | (u32::from(has_vol_abs) << 4);
             gpu_instances.push(GpuInstance {
                 world_to_local: r.inv_world.to_cols_array_2d(),
+                meta: [blas_root, r.entity_id, r.mat_idx, flags],
                 local_to_world: r.world.to_cols_array_2d(),
                 prev_local_to_world: r.prev_world.to_cols_array_2d(),
-                meta: [blas_root, r.entity_id, r.mat_idx, flags],
             });
         }
 
@@ -2664,7 +2679,20 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
         }
 
         let mut mid = 0usize;
-        if infos.len() <= 24 {
+        let rem_depth = 11 - depth;
+        if rem_depth < 11 && (infos.len() >> rem_depth) > 1 {
+            // Depth-budget balanced bisection: guarantees <= 1 instance per TLAS leaf even on
+            // 1,000+ instance scenes (e.g. Classroom 1,222 instances, Splash 3.3 854 instances).
+            let axis = if extent.x >= extent.y && extent.x >= extent.z {
+                0
+            } else if extent.y >= extent.z {
+                1
+            } else {
+                2
+            };
+            mid = infos.len() / 2;
+            infos.select_nth_unstable_by(mid, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
+        } else if infos.len() <= 24 {
             // Exact sorted object-sweep SAH across all 3 axes (isolates giant enclosing sky domes / ground planes!)
             let n = infos.len();
             let mut best_cost = f32::INFINITY;

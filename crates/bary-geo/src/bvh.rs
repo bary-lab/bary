@@ -325,6 +325,13 @@ fn build_recursive(
         return push_leaf(infos, bounds, nodes, tri_indices);
     }
 
+    // Depth-budget balanced-split guard: if unbalanced SAH splits leave more triangles than a
+    // remaining binary subtree of depth `MAX_BVH_DEPTH - depth` can resolve down to `MAX_LEAF_TRIS`,
+    // switch to balanced binned bisection across all 3 axes (zero extra sort generics!)
+    // so multi-million-triangle meshes never pile thousands of triangles into depth-20 leaves.
+    let rem_depth = MAX_BVH_DEPTH - depth;
+    let force_balanced = rem_depth < 20 && (infos.len() >> rem_depth) > MAX_LEAF_TRIS;
+
     // 12-bin Surface Area Heuristic (SAH) across all 3 axes with exact leaf-cost termination
     let parent_area = bounds.surface_area();
     let mut best_cost = f32::INFINITY;
@@ -335,6 +342,7 @@ fn build_recursive(
 
     const BINS: usize = 12;
     const TRAVERSAL_COST: f32 = 1.25;
+    let half_target = (infos.len() >> 1) as f32;
     for axis in 0..3 {
         let axis_len = extent[axis];
         if !axis_len.is_finite() || axis_len < 1e-6 {
@@ -372,9 +380,13 @@ fn build_recursive(
             if left_count[split_idx] == 0 || right_cnt == 0 {
                 continue;
             }
-            let cost = left_count[split_idx] as f32 * left_area[split_idx]
-                + right_cnt as f32 * right_box.surface_area();
-            if cost.is_finite() && cost > 0.0 && cost < best_cost {
+            let cost = if force_balanced {
+                (left_count[split_idx] as f32 - half_target).abs()
+            } else {
+                left_count[split_idx] as f32 * left_area[split_idx]
+                    + right_cnt as f32 * right_box.surface_area()
+            };
+            if cost.is_finite() && cost >= 0.0 && cost < best_cost {
                 best_cost = cost;
                 best_axis = axis;
                 best_split_bin = i;

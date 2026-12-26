@@ -44,10 +44,12 @@ struct GpuBvhNode {
 };
 
 struct GpuInstance {
+    // Hot traversal fields packed contiguously in bytes 0..80 (single L1/L2 cache block!)
     world_to_local: mat4x4<f32>,
+    info: vec4<u32>,            // x = blas_node_offset, y = entity_id, z = mat_idx, w = flags (bit0=neg_det, bit1=is_opaque, bits2..3=alpha_mode, bit4=has_vol_abs)
+    // Cold hit-shading & motion fields (only read once on final closest hit)
     local_to_world: mat4x4<f32>,
     prev_local_to_world: mat4x4<f32>,
-    info: vec4<u32>,            // x = blas_node_offset, y = entity_id, z = mat_idx, w = flags (bit0=neg_det)
 };
 
 // SoA Hot/Cold Triangle Buffer (`tri_data: array<vec4<f32>>`, 6 vec4/tri = 96 B/tri):
@@ -1274,12 +1276,277 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     return out;
 }
 
+/// Single-Pass Any-Hit Transparent Shadow Traversal (Cycles / Embree style):
+/// Accumulates order-independent attenuation across `AlphaMode::Blend` clouds/foliage and clear
+/// dielectric glass in ONE single BVH traversal with instant early-exit on ANY opaque hit or when
+/// `max(vis) < 0.02`. Returns `vec3(-1.0)` if a ray encounters colored Beer-Lambert volume glass
+/// (`flags & 16u`), signalling `trace_shadow_transmittance_n` to fall back to the exact ordered
+/// stateful Beer-Lambert solver (100% lossless on Amber / Sapphire / Crystal dispersion!).
+fn trace_shadow_anyhit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> vec3<f32> {
+    let node_count = pt.counts.x;
+    let tri_count = pt.counts.y;
+    let inst_count = pt.extra.z;
+    let tlas_count = pt.extra.w;
+    if (tlas_count == 0u || node_count == 0u || tri_count == 0u || inst_count == 0u) {
+        return vec3<f32>(1.0);
+    }
+
+    let inv_rd = vec3<f32>(
+        1.0 / select(rd.x, 1e-8, abs(rd.x) < 1e-8),
+        1.0 / select(rd.y, 1e-8, abs(rd.y) < 1e-8),
+        1.0 / select(rd.z, 1e-8, abs(rd.z) < 1e-8),
+    );
+    let neg_orig_inv = -ro * inv_rd;
+
+    let tlas_root = bvh_nodes[0];
+    if (intersect_aabb_key(neg_orig_inv, inv_rd, tlas_root.aabb_min, tlas_root.aabb_max, max_t).x >= INF) {
+        return vec3<f32>(1.0);
+    }
+
+    var stack: array<u32, 32>;
+    var sp = 0u;
+    var blas_base = 0u;
+    var in_blas = false;
+    var curr = 0u;
+    var traversing = true;
+
+    var cur_ro = ro;
+    var cur_rd = rd;
+    var cur_inv_rd = inv_rd;
+    var cur_neg = neg_orig_inv;
+    var cur_inst = 0u;
+    var cur_mat = 0u;
+    var cur_flags = 2u;
+    var leaf_inst = 0u;
+    var leaf_end = 0u;
+
+    var vis = vec3<f32>(1.0);
+    var trans_hits = 0u;
+    let max_mat_idx = max(pt.counts.z, 1u) - 1u;
+    var iter = 0u;
+
+    while (traversing && iter < 4096u) {
+        iter += 1u;
+        let node = bvh_nodes[curr];
+        var need_pop = false;
+
+        if (node.tri_count > 0u) {
+            if (in_blas) {
+                let start = node.left_or_first;
+                if (start < tri_count) {
+                    let end = min(start + node.tri_count, tri_count);
+                    let cur_is_opaque = (cur_flags & 2u) != 0u;
+                    let cur_alpha_mode = (cur_flags >> 2u) & 3u;
+                    let cur_has_vol_abs = (cur_flags & 16u) != 0u;
+                    for (var ti = start; ti < end; ti++) {
+                        let gbase = ti * 3u;
+                        let g0 = tri_data[gbase];
+                        let g1 = tri_data[gbase + 1u];
+                        let g2 = tri_data[gbase + 2u];
+                        let v0 = g0.xyz;
+                        let e1 = g1.xyz;
+                        let e2 = g2.xyz;
+                        let h = cross(cur_rd, e2);
+                        let a = dot(e1, h);
+                        if (abs(a) < 1e-12) {
+                            continue;
+                        }
+                        let f = 1.0 / a;
+                        let s = cur_ro - v0;
+                        let u = f * dot(s, h);
+                        if (u < 0.0 || u > 1.0) {
+                            continue;
+                        }
+                        let q = cross(s, e1);
+                        let v = f * dot(cur_rd, q);
+                        if (v < 0.0 || u + v > 1.0) {
+                            continue;
+                        }
+                        let t = f * dot(e2, q);
+                        if (t > 1e-5 && t < max_t) {
+                            if (cur_alpha_mode == 1u) {
+                                let sbase = (tri_count + ti) * 3u;
+                                let hit_uv = vec2<f32>(g0.w, g1.w) * (1.0 - u - v)
+                                    + vec2<f32>(g2.w, tri_data[sbase].w) * u
+                                    + vec2<f32>(tri_data[sbase + 1u].w, tri_data[sbase + 2u].w) * v;
+                                let imat = materials[cur_mat];
+                                var eff_alpha = imat.proc_extra2.z;
+                                if (imat.tex_ids.x != INVALID_TEX_ID) {
+                                    eff_alpha *= sample_pt_texture(imat.tex_ids.x, hit_uv, false).a;
+                                }
+                                if (eff_alpha < imat.proc_extra2.w) {
+                                    continue;
+                                }
+                            }
+                            if (cur_is_opaque) {
+                                return vec3<f32>(0.0);
+                            }
+                            if (cur_has_vol_abs) {
+                                return vec3<f32>(-1.0);
+                            }
+                            let mat = materials[cur_mat];
+                            let sbase = (tri_count + ti) * 3u;
+                            let hit_uv = vec2<f32>(g0.w, g1.w) * (1.0 - u - v)
+                                + vec2<f32>(g2.w, tri_data[sbase].w) * u
+                                + vec2<f32>(tri_data[sbase + 1u].w, tri_data[sbase + 2u].w) * v;
+                            var sh_metal = mat.base_color.w;
+                            if (mat.params.z > 0.05 && mat.tex_ids.z != INVALID_TEX_ID) {
+                                sh_metal = clamp(sh_metal * sample_pt_texture(mat.tex_ids.z, hit_uv, false).b, 0.0, 1.0);
+                            }
+                            let trans = mat.params.z * (1.0 - sh_metal);
+                            if (cur_alpha_mode == 2u) {
+                                var eff_alpha = mat.proc_extra2.z;
+                                if (mat.tex_ids.x != INVALID_TEX_ID) {
+                                    eff_alpha *= sample_pt_texture(mat.tex_ids.x, hit_uv, false).a;
+                                }
+                                let alpha_pass = clamp(1.0 - eff_alpha, 0.0, 1.0);
+                                if (trans < 0.10) {
+                                    if (alpha_pass < 0.01) {
+                                        return vec3<f32>(0.0);
+                                    }
+                                    vis *= alpha_pass;
+                                } else {
+                                    let w2l = instances[cur_inst].world_to_local;
+                                    let n_mat = transpose(mat3x3<f32>(w2l[0].xyz, w2l[1].xyz, w2l[2].xyz));
+                                    let gn = safe_normalize(n_mat * cross(e1, e2), vec3<f32>(0.0, 1.0, 0.0));
+                                    let cos_i = clamp(abs(dot(rd, gn)), 0.0, 1.0);
+                                    let fr = fresnel_dielectric_exact(cos_i, 1.0 / max(mat.params.y, 1.01));
+                                    let surf_tint = mix(vec3<f32>(1.0), mat.base_color.rgb, 0.25);
+                                    vis *= mix(vec3<f32>(trans * (1.0 - fr)) * surf_tint, vec3<f32>(1.0), alpha_pass);
+                                }
+                            } else {
+                                if (trans < 0.10) {
+                                    return vec3<f32>(0.0);
+                                }
+                                let w2l = instances[cur_inst].world_to_local;
+                                let n_mat = transpose(mat3x3<f32>(w2l[0].xyz, w2l[1].xyz, w2l[2].xyz));
+                                let gn = safe_normalize(n_mat * cross(e1, e2), vec3<f32>(0.0, 1.0, 0.0));
+                                let cos_i = clamp(abs(dot(rd, gn)), 0.0, 1.0);
+                                let fr = fresnel_dielectric_exact(cos_i, 1.0 / max(mat.params.y, 1.01));
+                                var glass_alb = mat.base_color.rgb;
+                                if (mat.tex_ids.x != INVALID_TEX_ID) {
+                                    glass_alb *= sample_pt_texture(mat.tex_ids.x, hit_uv, true).rgb;
+                                }
+                                vis *= trans * (1.0 - fr) * sqrt(max(glass_alb, vec3<f32>(0.02)));
+                            }
+                            if (max(vis.r, max(vis.g, vis.b)) < 0.02) {
+                                return vec3<f32>(0.0);
+                            }
+                            trans_hits += 1u;
+                            if (trans_hits >= 6u) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                need_pop = true;
+            } else {
+                let istart = node.left_or_first;
+                leaf_inst = istart;
+                leaf_end = select(0u, min(istart + node.tri_count, inst_count), istart < inst_count);
+                blas_base = sp;
+                in_blas = true;
+                need_pop = true;
+            }
+        } else {
+            let limit = select(tlas_count, node_count, in_blas);
+            let left = curr + 1u;
+            let right = node.left_or_first;
+            let dl = select(vec2<f32>(INF, INF), intersect_aabb_key(cur_neg, cur_inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, max_t), left < limit);
+            let dr = select(vec2<f32>(INF, INF), intersect_aabb_key(cur_neg, cur_inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, max_t), right < limit && right != curr);
+            if (dl.x < INF && dr.x < INF) {
+                if (dl.y < dr.y) {
+                    curr = left;
+                    if (sp < 32u) {
+                        stack[sp] = right;
+                        sp += 1u;
+                    }
+                } else {
+                    curr = right;
+                    if (sp < 32u) {
+                        stack[sp] = left;
+                        sp += 1u;
+                    }
+                }
+            } else if (dl.x < INF) {
+                curr = left;
+            } else if (dr.x < INF) {
+                curr = right;
+            } else {
+                need_pop = true;
+            }
+        }
+
+        if (need_pop) {
+            var popped = false;
+            if (in_blas) {
+                if (sp > blas_base) {
+                    sp -= 1u;
+                    curr = stack[sp];
+                    popped = true;
+                } else {
+                    while (leaf_inst < leaf_end) {
+                        let ii = leaf_inst;
+                        leaf_inst += 1u;
+                        let inst_info = instances[ii].info;
+                        let broot_idx = inst_info.x;
+                        if (broot_idx >= node_count) {
+                            continue;
+                        }
+                        // Once 6 transparent layers have been accumulated, skip further non-opaque
+                        // instances without transforming the ray, while still testing opaque blockers!
+                        if (trans_hits >= 6u && (inst_info.w & 2u) == 0u) {
+                            continue;
+                        }
+                        let w2l = instances[ii].world_to_local;
+                        let l_ro = (w2l * vec4<f32>(ro, 1.0)).xyz;
+                        let l_rd = (w2l * vec4<f32>(rd, 0.0)).xyz;
+                        let l_inv_rd = vec3<f32>(
+                            1.0 / select(l_rd.x, 1e-8, abs(l_rd.x) < 1e-8),
+                            1.0 / select(l_rd.y, 1e-8, abs(l_rd.y) < 1e-8),
+                            1.0 / select(l_rd.z, 1e-8, abs(l_rd.z) < 1e-8),
+                        );
+                        let l_neg = -l_ro * l_inv_rd;
+                        let broot = bvh_nodes[broot_idx];
+                        if (intersect_aabb_key(l_neg, l_inv_rd, broot.aabb_min, broot.aabb_max, max_t).x < INF) {
+                            cur_ro = l_ro;
+                            cur_rd = l_rd;
+                            cur_inv_rd = l_inv_rd;
+                            cur_neg = l_neg;
+                            cur_inst = ii;
+                            cur_mat = min(inst_info.z, max_mat_idx);
+                            cur_flags = inst_info.w;
+                            curr = broot_idx;
+                            popped = true;
+                            break;
+                        }
+                    }
+                    if (!popped) {
+                        in_blas = false;
+                        cur_ro = ro;
+                        cur_rd = rd;
+                        cur_inv_rd = inv_rd;
+                        cur_neg = neg_orig_inv;
+                    }
+                }
+            }
+            if (!popped) {
+                if (sp > 0u) {
+                    sp -= 1u;
+                    curr = stack[sp];
+                } else {
+                    traversing = false;
+                }
+            }
+        }
+    }
+    return vis;
+}
+
 /// Physical transparent shadow transmittance:
-/// Fast early-exit (`vec3(0.0)`) on opaque geometry; transmits direct lighting cleanly through
-/// AlphaMode::Blend veils and up to 6 dielectric glass / sapphire / crystal / window layers
-/// using air-side Fresnel reciprocity (avoiding fake straight-ray TIR blackout on exit faces!)
-/// plus stateful Beer-Lambert volume absorption (including rays originating INSIDE colored glass
-/// on embedded objects such as insects in amber or bones inside translucent flesh!).
+/// Uses Single-Pass Any-Hit traversal (`trace_shadow_anyhit`) for opaque, `AlphaMode::Mask`,
+/// `AlphaMode::Blend`, and clear dielectric glass (1 BVH pass instead of 4 root restarts!),
+/// falling back to exact ordered stateful Beer-Lambert absorption ONLY for colored volumetric glass.
 fn trace_shadow_transmittance_n(
     ro_in: vec3<f32>,
     rd: vec3<f32>,
@@ -1287,11 +1554,17 @@ fn trace_shadow_transmittance_n(
     start_sigma_a: vec3<f32>,
     max_layers: u32,
 ) -> vec3<f32> {
+    var in_medium = (start_sigma_a.r + start_sigma_a.g + start_sigma_a.b) > 1e-6;
+    if (!in_medium) {
+        let fast_vis = trace_shadow_anyhit(ro_in, rd, max_t_in);
+        if (fast_vis.r >= 0.0) {
+            return fast_vis;
+        }
+    }
     var ro = ro_in;
     var rem_t = max_t_in;
     var vis = vec3<f32>(1.0);
     var cur_sigma_a = start_sigma_a;
-    var in_medium = (start_sigma_a.r + start_sigma_a.g + start_sigma_a.b) > 1e-6;
     let max_mat_idx = max(pt.counts.z, 1u) - 1u;
 
     for (var layer = 0u; layer < max_layers; layer++) {
@@ -2086,8 +2359,12 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var prev_sky_nee_active = false;
         var spectral_channel = -1;
         var opaque_bounces = 0u;
+        var diffuse_bounces = 0u;
+        var glossy_bounces = 0u;
         var glass_passes = 0u;
         var trans_passes = 0u;
+        let max_diffuse_bounces = min(max_bounces, 4u);
+        let max_glossy_bounces = min(max_bounces, 4u);
         var has_hit_surface = false;
         var gbuf_recorded = false;
         var accum_ray_t = 0.0;
@@ -2462,10 +2739,13 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             // Direct Sky / HDRI 2D CDF Importance Sampling on primary opaque / partial-transmission hits
             // AND on the first opaque surface seen through smooth glass or mirror reflections
-            // (`opaque_bounces == 0 && prev_was_specular`) — exact Veach MIS parity with Blender Cycles,
-            // slashing refracted HDRI variance 15x on crystal sculptures, amber & windshields!
+            // (`opaque_bounces == 0 && prev_was_specular`) — exact Veach MIS parity with Blender Cycles!
+            // When explicit analytic lights are ALSO present (`n_lights > 0`), stratify Sky-CDF NEE on
+            // even samples (exact MIS) and let odd samples collect sky via BSDF (`prev_sky_nee_active = false`,
+            // weight 1.0 -> strictly unbiased, zero 2x fireflies, 2x fewer incoherent sky shadow rays!).
             prev_sky_nee_active = false;
-            if (opaque_bounces == 0u && (is_primary || prev_was_specular) && eval_opaque_lobe && sky_cdf_active()) {
+            let run_sky_nee = (n_lights == 0u) || (((sample_idx + px_h1) & 1u) == 0u);
+            if (run_sky_nee && opaque_bounces == 0u && (is_primary || prev_was_specular) && eval_opaque_lobe && sky_cdf_active()) {
                 prev_sky_nee_active = true;
                 let opaque_weight = 1.0 - transmission;
                 let sk = sample_sky_cdf(rand_f32(&seed), rand_f32(&seed));
@@ -2490,8 +2770,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
 
-            // Direct delta-light (Sun / Point / Spot) Fresnel specular sparkles on smooth glass & water!
-            if (transmission >= 0.85 && n_lights > 0u) {
+            // Direct delta-light (Sun / Point / Spot) Fresnel specular sparkles on directly viewed smooth glass & water!
+            if (transmission >= 0.85 && hit.front_face && (is_primary || (opaque_bounces == 0u && glass_passes <= 2u)) && n_lights > 0u) {
                 let g_alpha = max(roughness * roughness * 0.65, 0.004);
                 let onb_t = transpose(onb);
                 let v_l = onb_t * wo;
@@ -2518,7 +2798,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let g2_g = ggx_g2_aniso(v_l, onb_t * ls.wi, g_alpha, g_alpha);
                     let spec_g = min((d_g * g2_g * fr_l) / max(4.0 * ndotv * ndotl, 1e-4), 45.0);
                     if (spec_g > 1e-4) {
-                        let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, hit.geom_normal), ls.wi, ls.dist, medium_sigma_a);
+                        let vis = trace_shadow_transmittance_n(offset_ray(hit.shadow_pos, hit.geom_normal), ls.wi, ls.dist, medium_sigma_a, 2u);
                         if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                             let contrib = sanitize_radiance(throughput * spec_g * ls.radiance_div_pdf * vis * ndotl);
                             radiance += select(clamp_fireflies_spectral(contrib, INDIRECT_FIREFLY_CLAMP, spectral_channel), contrib, is_primary);
@@ -2649,7 +2929,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                     }
                                 }
                                 let is_r_spec = (r_metal > 0.35) || (r_rough < 0.18);
-                                if (is_r_spec || fr_prob > 0.25 || r_surf.normal.y < 0.05) {
+                                if (is_r_spec || fr_prob > 0.25 || r_surf.normal.y < -0.5) {
                                     let r_b2_rd = select(
                                         sample_cosine_hemisphere(r_surf.normal, &seed),
                                         safe_normalize(reflect(r_rd, r_surf.normal), r_surf.normal),
@@ -2759,6 +3039,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let v_l = transpose(onb) * wo;
 
                 if (u_lobe < cc_prob) {
+                    glossy_bounces += 1u;
+                    if (glossy_bounces > max_glossy_bounces) {
+                        break;
+                    }
                     let ca = max(cc_rough * cc_rough, 0.0012);
                     let h_l = sample_ggx_vndf(v_l, ca, ca, &seed);
                     let h_w = safe_normalize(onb * h_l, shade_n);
@@ -2776,6 +3060,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     rd = wi;
                     ro = offset_ray(hit.pos, hit.geom_normal);
                 } else if ((u_lobe - cc_prob) / max(1.0 - cc_prob, 1e-4) < spec_prob) {
+                    glossy_bounces += 1u;
+                    if (glossy_bounces > max_glossy_bounces) {
+                        break;
+                    }
                     let aa = get_aniso_alpha(roughness, anisotropy);
                     let h_l = sample_ggx_vndf(v_l, aa.x, aa.y, &seed);
                     let h_w = safe_normalize(onb * h_l, shade_n);
@@ -2798,6 +3086,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     rd = wi;
                     ro = offset_ray(hit.pos, hit.geom_normal);
                 } else {
+                    diffuse_bounces += 1u;
+                    if (diffuse_bounces > max_diffuse_bounces) {
+                        break;
+                    }
                     let eff_p = max((1.0 - cc_prob) * (1.0 - spec_prob), 0.05);
                     if (subsurface > 0.05 && rand_f32(&seed) < subsurface * 0.72) {
                         // Volumetric Chromatic Random-Walk Subsurface Scattering:
