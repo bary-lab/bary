@@ -2198,8 +2198,10 @@ fn resolve_sun(scene: &Scene) -> (Vec3, [f32; 3], f32) {
     if scene.environment.sky_model == SkyModel::NishitaPhysical {
         let elev = scene.environment.sun_elevation_deg.to_radians();
         let azim = scene.environment.sun_azimuth_deg.to_radians();
+        // Match Blender Cycles Nishita `sun_rotation = 270° - az` mapped to Bary Y-up:
+        // sun_bary = (-cos(e)*cos(az), sin(e), +cos(e)*sin(az))
         let to_sun = Vec3::new(
-            elev.cos() * azim.cos(),
+            -elev.cos() * azim.cos(),
             elev.sin(),
             elev.cos() * azim.sin(),
         )
@@ -2514,7 +2516,7 @@ fn pack_pt_lights_and_emissive(
         let elev_rad = scene.environment.sun_elevation_deg.to_radians();
         let azim_rad = scene.environment.sun_azimuth_deg.to_radians();
         let to_sun = Vec3::new(
-            elev_rad.cos() * azim_rad.cos(),
+            -elev_rad.cos() * azim_rad.cos(),
             elev_rad.sin(),
             elev_rad.cos() * azim_rad.sin(),
         )

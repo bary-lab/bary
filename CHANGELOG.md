@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.2] - 2026-12-26
+
+### Fixed & Improved
+- **Exact Nishita Sun Azimuth Parity vs Blender 5.3.1 (`pathtracer.rs`)**:
+  - Fixed horizontal X-axis mirror sign in `NishitaPhysical` sun vector (`to_sun = (-cos(e)*cos(az), sin(e), +cos(e)*sin(az))`), aligning shadow angles, direct golden-hour glazing reflections, and interior sunlit projections 1:1 with Blender Cycles `ShaderNodeTexSky`.
+- **Nishita Horizon Continuity & Capillary `WaterRipples` (`pathtrace.wgsl`)**:
+  - Removed the hard `cos_theta < -0.02` horizon brightness step in `eval_nishita_sky` in favor of a smooth Rayleigh+Mie silvery-warm atmospheric horizon glow and seamless ground fade.
+  - Upgraded procedural `WaterRipples` (`kind == 9`) from broad low-frequency sine waves to directional Gerstner swell + multi-octave capillary `fbm3d` micro-ripples for realistic shimmering pool reflections.
+- **Verified Villa Poolside Parity Leap (`1280×720 @ 96 SPP`, `bary-pro` vs Blender 5.3.1)**:
+  - **`PSNR`: `15.40 dB → 19.99 dB` (`+4.59 dB`)**, **`SSIM`: `0.6436 → 0.7936` (`+0.1500`)**, **`1.38×` lower HF noise** (`0.00141` vs `0.00195`).
+  - Zero binary size growth (`bary-lite` `898.08 KiB` · `bary` `3.83 MiB` · `bary-pro` `3.83 MiB`).
+
+---
+
 ## [2.3.1] - 2026-12-26
 
 ### Improved

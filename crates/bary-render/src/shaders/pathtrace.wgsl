@@ -510,15 +510,13 @@ fn eval_proc_height(kind: u32, p: vec3<f32>, scale: f32, detail: f32, extra: f32
         let shade = select(0.32, 0.78, is_warp);
         return clamp(shade * (0.65 + 0.35 * strand) * (0.75 + 0.25 * cross_s), 0.0, 1.0);
     } else if (kind == 9u) {
-        // Multi-Directional Gerstner / Capillary WaterRipples (world XZ wave field)
+        // Natural Gerstner swell + multi-octave capillary WaterRipples (matches real pool surface)
         let q = vec2<f32>(p.x, p.z) * scale;
         let chop = clamp(detail, 0.1, 1.5);
-        let w1 = sin(q.x * 1.15 + q.y * 0.62) * 0.34;
-        let w2 = sin(q.x * -0.78 + q.y * 1.42 + 1.3) * 0.26;
-        let w3 = sin(q.x * 2.35 - q.y * 1.85 + 2.7) * 0.16 * chop;
-        let w4 = sin(q.x * -1.95 - q.y * 2.65 + 0.8) * 0.12 * chop;
-        let w5 = sin(q.x * 4.10 + q.y * 3.40 + 4.2) * 0.07 * chop;
-        return clamp(0.5 + (w1 + w2 + w3 + w4 + w5) * 0.52, 0.0, 1.0);
+        let swell = sin(q.x * 1.35 + q.y * 0.72) * 0.18 + sin(q.x * -0.92 + q.y * 1.58 + 1.3) * 0.14;
+        let cap1 = (fbm3d(vec3<f32>(q.x * 1.65, 0.37, q.y * 1.65), min(oct, 3u)) - 0.5) * 0.95 * chop;
+        let cap2 = (noise3d(vec3<f32>(q.x * 4.40, 1.71, q.y * 4.40)) - 0.5) * 0.32 * chop;
+        return clamp(0.5 + (swell + cap1 + cap2) * 0.65, 0.0, 1.0);
     } else if (kind == 10u) {
         // Haute-Horlogerie Cotes de Geneve Parallel Wave Stripes
         let stripe_pos = p.x * scale;
@@ -602,15 +600,15 @@ fn eval_procedural_surface(
         res.albedo = mat.base_color.rgb * (0.58 + h0 * 1.05);
         res.roughness = clamp(mat.params.x + (0.55 - h0) * r_var, 0.08, 0.65);
     } else if (kind == 9u) {
-        // WaterRipples: crisp mirror-smooth dielectric water with gentle capillary wave normals!
+        // WaterRipples: crisp mirror-smooth dielectric water with fine capillary wave normals!
         res.roughness = clamp(mat.params.x, 0.008, 0.15);
         if (is_primary && bump > 0.001) {
-            let eps = 0.012;
-            let gx = eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 2u) - h0;
-            let gz = eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 2u) - h0;
+            let eps = 0.010;
+            let gx = eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 3u) - h0;
+            let gz = eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 3u) - h0;
             let grad = vec3<f32>(gx, 0.0, gz) / eps;
             let surf_grad = grad - base_n * dot(grad, base_n);
-            res.normal = safe_normalize(base_n - surf_grad * bump * 0.16, base_n);
+            res.normal = safe_normalize(base_n - surf_grad * bump * 0.13, base_n);
         }
         return res;
     } else if (kind == 10u) {
@@ -666,12 +664,6 @@ fn eval_nishita_sky(dir: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
     let beta_o = vec3<f32>(0.006, 0.018, 0.001) * ozone;
     let tau_sun = exp(-(beta_r + beta_m + beta_o) * sun_air_mass * 0.48);
 
-    if (cos_theta < -0.02) {
-        let g_fade = clamp((-cos_theta) * 3.5, 0.0, 1.0);
-        let hor = mix(vec3<f32>(0.72, 0.62, 0.52), vec3<f32>(0.92, 0.72, 0.54), clamp(1.0 - sun_elev * 2.0, 0.0, 1.0));
-        return mix(hor * 0.45, vec3<f32>(0.22, 0.20, 0.18), g_fade) * sky_scale * (0.45 + 0.55 * sun_y);
-    }
-
     let y_clamped = max(cos_theta, 0.012);
     let air_mass = 1.0 / (y_clamped + 0.15 * pow(max(y_clamped * 90.0 + 3.885, 0.5), -1.253));
     let tau_view = exp(-(beta_r + beta_m + beta_o) * air_mass * 0.40);
@@ -685,13 +677,22 @@ fn eval_nishita_sky(dir: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
     let ext_total = max(beta_r + beta_m + beta_o, vec3<f32>(1e-4));
     let inscatter_f = (vec3<f32>(1.0) - tau_view) / ext_total;
     let direct_sky = (beta_r * phase_r * 1.35 + beta_m * phase_m * 0.95) * inscatter_f * tau_sun * 14.5;
-    let multi_scatter = vec3<f32>(0.36, 0.68, 1.32) * (0.35 + 0.65 * pow(y_clamped, 0.35)) * (0.28 + 0.72 * clamp(sun_elev * 2.4 + 0.15, 0.08, 1.0));
+    let multi_scatter = vec3<f32>(0.42, 0.74, 1.38) * (0.38 + 0.62 * pow(y_clamped, 0.35)) * (0.30 + 0.70 * clamp(sun_elev * 2.4 + 0.15, 0.08, 1.0));
     var sky = direct_sky + multi_scatter;
 
     let sunset_factor = clamp(1.0 - sun_elev * 2.2, 0.0, 1.0);
-    let horizon_band = exp(-y_clamped * 6.5);
-    sky += vec3<f32>(1.65, 0.82, 0.34) * sunset_factor * horizon_band * (0.35 + 0.65 * max(cos_gamma, 0.0)) * 1.45;
+    let horizon_band = exp(-y_clamped * 5.8);
+    // Luminous Rayleigh+Mie silvery-warm atmospheric horizon glow matching Blender 5.3.1
+    let mie_horizon = vec3<f32>(1.35, 1.18, 0.98) * horizon_band * (0.55 + 0.45 * clamp(sun_elev * 3.0, 0.15, 1.0));
+    sky += mie_horizon + vec3<f32>(1.55, 0.86, 0.40) * sunset_factor * horizon_band * (0.30 + 0.70 * max(cos_gamma, 0.0)) * 1.25;
     sky *= sky_scale * 2.05;
+
+    if (cos_theta < 0.0) {
+        // Smooth atmospheric ground-albedo fade with zero hard horizon step discontinuity!
+        let g_fade = smoothstep(0.0, 0.28, -cos_theta);
+        let ground_base = vec3<f32>(0.36, 0.39, 0.44) * sky_scale * (0.50 + 0.50 * sun_y);
+        return mix(sky * 0.82, ground_base, g_fade);
+    }
 
     if (include_sun_disk) {
         let ang_r = max(pt.sun_dir_radius.w, 0.0046);
