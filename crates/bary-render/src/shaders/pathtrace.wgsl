@@ -569,22 +569,26 @@ fn eval_procedural_surface(
         res.albedo = mat.base_color.rgb * (0.94 + h0 * 0.12);
         res.roughness = clamp(mat.params.x + (h0 - 0.5) * r_var, 0.03, 0.85);
     } else if (kind == 4u) {
-        let puddle_noise = fbm3d(vec3<f32>(p.x * 0.42, 0.0, p.z * 0.42), select(2u, 3u, is_primary));
-        let puddle = smoothstep(r_var - 0.06, r_var + 0.06, puddle_noise);
-        let damp = smoothstep(r_var - 0.22, r_var + 0.02, puddle_noise);
-        let dry_col = mat.base_color.rgb * (0.75 + h0 * 0.55);
-        res.albedo = mix(dry_col, dry_col * 0.42, damp);
-        res.roughness = mix(clamp(mat.params.x + (h0 - 0.5) * 0.24, 0.18, 0.92), max(extra2, 0.01), puddle);
-        res.clearcoat = mix(mat.params.w * 0.35, 0.95, puddle);
+        // Silky rain-slicked WetAsphalt: smooth puddle mirrors + fine damp micro-grain (zero dry gravel sparkles)
+        let puddle_noise = fbm3d(vec3<f32>(p.x * 0.44, 0.0, p.z * 0.44), select(2u, 3u, is_primary));
+        let puddle = smoothstep(r_var - 0.08, r_var + 0.08, puddle_noise);
+        let damp = smoothstep(r_var - 0.24, r_var + 0.04, puddle_noise);
+        let dry_col = mat.base_color.rgb * (0.86 + h0 * 0.28);
+        res.albedo = mix(dry_col, dry_col * 0.62, damp);
+        let damp_rough = clamp(mat.params.x + 0.22 + (h0 - 0.5) * 0.14, 0.22, 0.68);
+        res.roughness = mix(damp_rough, max(extra2, 0.012), puddle);
+        res.clearcoat = mix(mat.params.w * 0.08, max(mat.params.w, 0.85), puddle);
         if (is_primary) {
-            let eff_bump = bump * (1.0 - puddle * 0.96);
+            let eff_bump = bump * (1.0 - puddle) * (1.0 - puddle);
             if (eff_bump > 0.002) {
-                let eps = 0.004;
+                let eps = 0.006;
                 let gx = eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 2u) - h0;
                 let gz = eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 2u) - h0;
-                let grad = vec3<f32>(gx, 0.0, gz) / eps;
+                // Scale-normalized bump gradient matches Blender world-space Bump node without harsh spikes
+                let inv_s = 1.0 / max(scale * 0.38, 1.0);
+                let grad = vec3<f32>(gx, 0.0, gz) * (inv_s / eps);
                 let surf_grad = grad - base_n * dot(grad, base_n);
-                res.normal = normalize(base_n - surf_grad * eff_bump * 0.08);
+                res.normal = safe_normalize(base_n - surf_grad * eff_bump * 0.042, base_n);
             }
         }
         return res;
@@ -1456,24 +1460,27 @@ fn eval_principled_bsdf(
 
     var cc = vec3<f32>(0.0);
     var pdf_cc = 0.0;
+    var coat_atten = 1.0;
     if (clearcoat > 0.01) {
-        let ca = max(cc_rough * cc_rough, 0.002);
+        let ca = max(cc_rough * cc_rough, 0.0012);
         let d_cc = ggx_d_aniso(h_l, ca, ca);
         let g_cc = ggx_g2_aniso(v_l, l_l, ca, ca);
         let f_cc = fresnel_schlick(vdoth, vec3<f32>(0.04));
         let cc_ms = ggx_multiscatter_comp(ndotv, cc_rough, vec3<f32>(0.04));
         cc = clearcoat * ((d_cc * g_cc * f_cc) / max(4.0 * ndotv * ndotl, 1e-4)) * cc_ms;
         pdf_cc = ggx_g1_aniso(v_l, ca, ca) * d_cc / max(4.0 * ndotv, 1e-4);
+        coat_atten = 1.0 - clearcoat * f_cc.x;
     }
 
     let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness);
+    let f_cc_v = fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
     let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.12), 0.12, 0.94);
-    let cc_prob = clearcoat * 0.28;
+    let cc_prob = select(0.0, clamp(clearcoat * (0.05 + 0.85 * f_cc_v), 0.02, 0.45), clearcoat > 0.01);
     let pdf_spec = ggx_g1_aniso(v_l, aa.x, aa.y) * d_ggx / max(4.0 * ndotv, 1e-4);
     let pdf_diff = ndotl * INV_PI;
     let pdf = sanitize_f32(mix(mix(pdf_diff, pdf_spec, spec_prob), pdf_cc, cc_prob), 1e-6);
 
-    return BsdfEval(sanitize_radiance(diff + min(spec + cc, vec3<f32>(50.0))), max(pdf, 1e-6));
+    return BsdfEval(sanitize_radiance((diff + min(spec, vec3<f32>(50.0))) * coat_atten + min(cc, vec3<f32>(50.0))), max(pdf, 1e-6));
 }
 
 // ============================================================================
@@ -2351,13 +2358,15 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 opaque_bounces += 1u;
                 let f0 = mix(vec3<f32>(0.04), albedo, metallic);
                 let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness);
-                let cc_prob = clearcoat * 0.28;
+                let f_cc_v = fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
+                let coat_atten_v = 1.0 - clearcoat * f_cc_v;
+                let cc_prob = select(0.0, clamp(clearcoat * (0.05 + 0.85 * f_cc_v), 0.02, 0.45), clearcoat > 0.01);
                 let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.12), 0.12, 0.94);
                 let u_lobe = rand_f32(&seed);
                 let v_l = transpose(onb) * wo;
 
                 if (u_lobe < cc_prob) {
-                    let ca = max(cc_rough * cc_rough, 0.002);
+                    let ca = max(cc_rough * cc_rough, 0.0012);
                     let h_l = sample_ggx_vndf(v_l, ca, ca, &seed);
                     let h_w = safe_normalize(onb * h_l, shade_n);
                     let wi = safe_normalize(reflect(-wo, h_w), shade_n);
@@ -2386,7 +2395,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let g_ratio = ggx_g2_aniso(v_l, l_l, aa.x, aa.y) / max(ggx_g1_aniso(v_l, aa.x, aa.y), 1e-4);
                     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
                     let eff_p = (1.0 - cc_prob) * spec_prob;
-                    throughput *= min(sanitize_radiance(f_h * g_ratio * ms_comp / max(eff_p, 0.05)), vec3<f32>(5.0));
+                    throughput *= min(sanitize_radiance(coat_atten_v * f_h * g_ratio * ms_comp / max(eff_p, 0.05)), vec3<f32>(5.0));
                     prev_was_specular = roughness < 0.09;
                     prev_bsdf_pdf = ggx_g1_aniso(v_l, aa.x, aa.y) * ggx_d_aniso(h_l, aa.x, aa.y) / max(4.0 * ndotv, 1e-4) * eff_p;
                     rd = wi;
@@ -2396,12 +2405,12 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (subsurface > 0.1 && rand_f32(&seed) < subsurface * 0.45) {
                         rd = sample_cosine_hemisphere(-shade_n, &seed);
                         ro = hit.pos - hit.geom_normal * 0.004;
-                        throughput *= sanitize_radiance(mix(albedo, sss_color, 0.65) * (1.0 - metallic) / eff_p);
+                        throughput *= sanitize_radiance(coat_atten_v * mix(albedo, sss_color, 0.65) * (1.0 - metallic) / eff_p);
                     } else {
                         rd = sample_cosine_hemisphere(shade_n, &seed);
                         ro = hit.pos + hit.geom_normal * 0.0015;
                         let diff_col = mix(albedo, mix(albedo, sss_color, 0.35), subsurface);
-                        throughput *= sanitize_radiance(diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p);
+                        throughput *= sanitize_radiance(coat_atten_v * diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p);
                     }
                     prev_was_specular = false;
                     prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;
