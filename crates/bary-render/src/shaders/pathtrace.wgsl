@@ -50,15 +50,9 @@ struct GpuInstance {
     info: vec4<u32>,            // x = blas_node_offset, y = entity_id, z = mat_idx, w = flags (bit0=neg_det)
 };
 
-struct GpuTri {
-    v0: vec4<f32>,              // xyz = local p0, w = u0
-    e1: vec4<f32>,              // xyz = local (p1 - p0), w = v0
-    e2: vec4<f32>,              // xyz = local (p2 - p0), w = u1
-    n0: vec4<f32>,              // xyz = local n0, w = v1
-    n1: vec4<f32>,              // xyz = local n1, w = 0
-    n2: vec4<f32>,              // xyz = local n2, w = 0
-    uv2: vec4<f32>,             // x = u2, y = v2, z = pad, w = pad
-};
+// SoA Hot/Cold Triangle Buffer (`tri_data: array<vec4<f32>>`, 6 vec4/tri = 96 B/tri):
+//   Hot geometry  [0 .. 3*tri_count): 3 vec4/tri = 48 B/tri (v0+u0, e1+v0, e2+u1) -> 2.33x higher L1/L2 cache density!
+//   Cold shading  [3*tri_count .. 6*tri_count): 3 vec4/tri = 48 B/tri (n0+v1, n1+u2, n2+v2), only fetched on final hit!
 
 struct GpuPtTexture {
     offset: u32,
@@ -95,7 +89,7 @@ struct GpuPtLight {
 @group(0) @binding(0) var<uniform> pt: PtParams;
 @group(0) @binding(1) var<storage, read> bvh_nodes: array<GpuBvhNode>;
 @group(0) @binding(2) var<storage, read> instances: array<GpuInstance>;
-@group(0) @binding(3) var<storage, read> triangles: array<GpuTri>;
+@group(0) @binding(3) var<storage, read> tri_data: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> materials: array<GpuPtMaterial>;
 @group(0) @binding(5) var<storage, read> lights: array<GpuPtLight>;
 @group(0) @binding(6) var<storage, read> hdri_data: array<vec4<f32>>;
@@ -376,15 +370,20 @@ fn compute_surface_tbn(
     base_n: vec3<f32>,
 ) -> mat3x3<f32> {
     let onb_fb = make_onb(base_n);
-    if (tri_idx >= arrayLength(&triangles)) {
+    let tri_count = pt.counts.y;
+    if (tri_idx >= tri_count) {
         return onb_fb;
     }
-    let tri = triangles[tri_idx];
-    let e1 = (inst_l2w * vec4<f32>(tri.e1.xyz, 0.0)).xyz;
-    let e2 = (inst_l2w * vec4<f32>(tri.e2.xyz, 0.0)).xyz;
-    let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
-    let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
-    let uv2 = tri.uv2.xy;
+    let gbase = tri_idx * 3u;
+    let sbase = (tri_count + tri_idx) * 3u;
+    let g0 = tri_data[gbase];
+    let g1 = tri_data[gbase + 1u];
+    let g2 = tri_data[gbase + 2u];
+    let e1 = (inst_l2w * vec4<f32>(g1.xyz, 0.0)).xyz;
+    let e2 = (inst_l2w * vec4<f32>(g2.xyz, 0.0)).xyz;
+    let uv0 = vec2<f32>(g0.w, g1.w);
+    let uv1 = vec2<f32>(g2.w, tri_data[sbase].w);
+    let uv2 = vec2<f32>(tri_data[sbase + 1u].w, tri_data[sbase + 2u].w);
     let duv1 = uv1 - uv0;
     let duv2 = uv2 - uv0;
 
@@ -415,7 +414,7 @@ fn apply_normal_map(
     base_n: vec3<f32>,
     geom_n: vec3<f32>,
 ) -> vec3<f32> {
-    if (tex_id == INVALID_TEX_ID || tri_idx >= arrayLength(&triangles)) {
+    if (tex_id == INVALID_TEX_ID || tri_idx >= pt.counts.y) {
         return base_n;
     }
     let tbn = compute_surface_tbn(tri_idx, inst_l2w, base_n);
@@ -932,14 +931,23 @@ fn eval_sky_cdf_pdf(dir: vec3<f32>) -> f32 {
 // (Per-mesh BLAS cached on GPU; zero CPU mesh flattening on animated frames!)
 // ============================================================================
 
-fn intersect_aabb(neg_orig_inv: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, best_t: f32) -> f32 {
+/// Returns `vec2(cull_t, order_key)` or `vec2(INF, INF)` on miss.
+/// - `cull_t = max(raw_near, 1e-5)` is the exact conservative lower bound for `stack_t` culling
+///   (matching the `1e-5` triangle `t_min` so sub-0.25mm glass never suffers AABB near-clipping).
+/// - `order_key = select(near, far, raw_near <= 1e-5)` visits near objects BEFORE giant enclosing
+///   boxes (e.g. a 600m sky dome wrapping a 30m city), tightening `best_t` immediately and culling
+///   far subtrees without ever biasing or dropping a valid hit!
+fn intersect_aabb_key(neg_orig_inv: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, best_t: f32) -> vec2<f32> {
     let t0 = fma(bmin, inv_rd, neg_orig_inv);
     let t1 = fma(bmax, inv_rd, neg_orig_inv);
     let tmin_v = min(t0, t1);
     let tmax_v = max(t0, t1);
-    let near = max(max(tmin_v.x, tmin_v.y), max(tmin_v.z, 0.00025));
+    let raw_near = max(max(tmin_v.x, tmin_v.y), tmin_v.z);
+    let near = max(raw_near, 1e-5);
     let far = min(min(tmax_v.x, tmax_v.y), min(tmax_v.z, best_t));
-    return select(INF, near, far >= near);
+    let hit = far >= near;
+    let key = select(near, far, raw_near <= 1e-5);
+    return select(vec2<f32>(INF, INF), vec2<f32>(near, key), hit);
 }
 
 struct HitInfo {
@@ -985,16 +993,19 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     let neg_orig_inv = -ro * inv_rd;
 
     let tlas_root = bvh_nodes[0];
-    if (intersect_aabb(neg_orig_inv, inv_rd, tlas_root.aabb_min, tlas_root.aabb_max, max_t) >= INF) {
+    if (intersect_aabb_key(neg_orig_inv, inv_rd, tlas_root.aabb_min, tlas_root.aabb_max, max_t).x >= INF) {
         return out;
     }
 
-    // Unified Single-Loop TLAS+BLAS Stack Traversal (maximizes Apple Metal SIMD-32 occupancy
-    // with one 32-entry register stack & zero nested-loop warp divergence!)
+    // Unified Single-Loop TLAS+BLAS Stack Traversal with Zero-Register-Cost Pop Culling:
+    // Max depth: TLAS 11 + BLAS 20 = 31 < 32 -> ZERO stack overflow AND ZERO extra stack_t register spill!
+    // On every popped node (`from_pop == true`), re-tests the already-loaded `node.aabb` against updated
+    // `best_t` in registers before loading child nodes, triangles, or instance matrices!
     var stack: array<u32, 32>;
     var sp = 0u;
     var blas_base = 0u;
     var in_blas = false;
+    var from_pop = false;
     var curr = 0u;
     var traversing = true;
 
@@ -1023,15 +1034,21 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
         let node = bvh_nodes[curr];
         var need_pop = false;
 
-        if (node.tri_count > 0u) {
+        if (from_pop && intersect_aabb_key(cur_neg, cur_inv_rd, node.aabb_min, node.aabb_max, best_t).x >= INF) {
+            need_pop = true;
+        } else if (node.tri_count > 0u) {
             if (in_blas) {
                 let start = node.left_or_first;
                 if (start < tri_count) {
                     let end = min(start + node.tri_count, tri_count);
                     for (var ti = start; ti < end; ti++) {
-                        let v0 = triangles[ti].v0.xyz;
-                        let e1 = triangles[ti].e1.xyz;
-                        let e2 = triangles[ti].e2.xyz;
+                        let gbase = ti * 3u;
+                        let g0 = tri_data[gbase];
+                        let g1 = tri_data[gbase + 1u];
+                        let g2 = tri_data[gbase + 2u];
+                        let v0 = g0.xyz;
+                        let e1 = g1.xyz;
+                        let e2 = g2.xyz;
                         let h = cross(cur_rd, e2);
                         let a = dot(e1, h);
                         if (abs(a) < 1e-12) {
@@ -1051,9 +1068,10 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                         let t = f * dot(e2, q);
                         if (t > 1e-5 && t < best_t) {
                             if (cur_alpha_mode == 1u) {
-                                let t_uv0 = vec2<f32>(triangles[ti].v0.w, triangles[ti].e1.w);
-                                let t_uv1 = vec2<f32>(triangles[ti].e2.w, triangles[ti].n0.w);
-                                let t_uv2 = triangles[ti].uv2.xy;
+                                let sbase = (tri_count + ti) * 3u;
+                                let t_uv0 = vec2<f32>(g0.w, g1.w);
+                                let t_uv1 = vec2<f32>(g2.w, tri_data[sbase].w);
+                                let t_uv2 = vec2<f32>(tri_data[sbase + 1u].w, tri_data[sbase + 2u].w);
                                 let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
                                 let imat = materials[cur_mat];
                                 var eff_alpha = imat.proc_extra2.z;
@@ -1070,6 +1088,7 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                                 out.t = t;
                                 out.mat_idx = cur_mat;
                                 out.inst_idx = cur_inst;
+                                out.tri_idx = 0xFFFFFFFFu;
                                 return out;
                             }
                             out.hit = true;
@@ -1096,10 +1115,11 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
             let limit = select(tlas_count, node_count, in_blas);
             let left = curr + 1u;
             let right = node.left_or_first;
-            let dl = select(INF, intersect_aabb(cur_neg, cur_inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < limit);
-            let dr = select(INF, intersect_aabb(cur_neg, cur_inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < limit && right != curr);
-            if (dl < INF && dr < INF) {
-                if (dl < dr) {
+            let dl = select(vec2<f32>(INF, INF), intersect_aabb_key(cur_neg, cur_inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < limit);
+            let dr = select(vec2<f32>(INF, INF), intersect_aabb_key(cur_neg, cur_inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < limit && right != curr);
+            if (dl.x < INF && dr.x < INF) {
+                from_pop = false;
+                if (dl.y < dr.y) {
                     curr = left;
                     if (sp < 32u) {
                         stack[sp] = right;
@@ -1112,9 +1132,11 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                         sp += 1u;
                     }
                 }
-            } else if (dl < INF) {
+            } else if (dl.x < INF) {
+                from_pop = false;
                 curr = left;
-            } else if (dr < INF) {
+            } else if (dr.x < INF) {
+                from_pop = false;
                 curr = right;
             } else {
                 need_pop = true;
@@ -1122,70 +1144,82 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
         }
 
         if (need_pop) {
-            if (in_blas && sp > blas_base) {
-                sp -= 1u;
-                curr = stack[sp];
-            } else if (in_blas) {
-                // Finished current BLAS (or just entered a TLAS leaf): try next instance in leaf
-                var entered = false;
-                while (leaf_inst < leaf_end) {
-                    let ii = leaf_inst;
-                    leaf_inst += 1u;
-                    let inst_info = instances[ii].info;
-                    let broot_idx = inst_info.x;
-                    if (broot_idx >= node_count) {
-                        continue;
+            var popped = false;
+            if (in_blas) {
+                if (sp > blas_base) {
+                    sp -= 1u;
+                    curr = stack[sp];
+                    from_pop = true;
+                    popped = true;
+                } else {
+                    // Finished current BLAS (or just entered a TLAS leaf): try next instance in leaf
+                    while (leaf_inst < leaf_end) {
+                        let ii = leaf_inst;
+                        leaf_inst += 1u;
+                        let inst_info = instances[ii].info;
+                        let broot_idx = inst_info.x;
+                        if (broot_idx >= node_count) {
+                            continue;
+                        }
+                        let w2l = instances[ii].world_to_local;
+                        let l_ro = (w2l * vec4<f32>(ro, 1.0)).xyz;
+                        let l_rd = (w2l * vec4<f32>(rd, 0.0)).xyz;
+                        let l_inv_rd = vec3<f32>(
+                            1.0 / select(l_rd.x, 1e-8, abs(l_rd.x) < 1e-8),
+                            1.0 / select(l_rd.y, 1e-8, abs(l_rd.y) < 1e-8),
+                            1.0 / select(l_rd.z, 1e-8, abs(l_rd.z) < 1e-8),
+                        );
+                        let l_neg = -l_ro * l_inv_rd;
+                        let broot = bvh_nodes[broot_idx];
+                        if (intersect_aabb_key(l_neg, l_inv_rd, broot.aabb_min, broot.aabb_max, best_t).x < INF) {
+                            cur_ro = l_ro;
+                            cur_rd = l_rd;
+                            cur_inv_rd = l_inv_rd;
+                            cur_neg = l_neg;
+                            cur_inst = ii;
+                            cur_mat = min(inst_info.z, max_mat_idx);
+                            let imat = materials[cur_mat];
+                            cur_alpha_mode = imat.alpha_meta.x;
+                            let no_trans = (imat.params.z < 0.10)
+                                || (imat.tex_ids.z == INVALID_TEX_ID && imat.params.z * (1.0 - imat.base_color.w) < 0.10);
+                            cur_is_opaque = no_trans && (cur_alpha_mode != 2u);
+                            curr = broot_idx;
+                            from_pop = false;
+                            popped = true;
+                            break;
+                        }
                     }
-                    let w2l = instances[ii].world_to_local;
-                    let l_ro = (w2l * vec4<f32>(ro, 1.0)).xyz;
-                    let l_rd = (w2l * vec4<f32>(rd, 0.0)).xyz;
-                    let l_inv_rd = vec3<f32>(
-                        1.0 / select(l_rd.x, 1e-8, abs(l_rd.x) < 1e-8),
-                        1.0 / select(l_rd.y, 1e-8, abs(l_rd.y) < 1e-8),
-                        1.0 / select(l_rd.z, 1e-8, abs(l_rd.z) < 1e-8),
-                    );
-                    let l_neg = -l_ro * l_inv_rd;
-                    let broot = bvh_nodes[broot_idx];
-                    if (intersect_aabb(l_neg, l_inv_rd, broot.aabb_min, broot.aabb_max, best_t) < INF) {
-                        cur_ro = l_ro;
-                        cur_rd = l_rd;
-                        cur_inv_rd = l_inv_rd;
-                        cur_neg = l_neg;
-                        cur_inst = ii;
-                        cur_mat = min(inst_info.z, max_mat_idx);
-                        let imat = materials[cur_mat];
-                        cur_alpha_mode = imat.alpha_meta.x;
-                        cur_is_opaque = (imat.params.z < 0.10) && (cur_alpha_mode != 2u);
-                        curr = broot_idx;
-                        entered = true;
-                        break;
+                    if (!popped) {
+                        // Return to TLAS world-space traversal
+                        in_blas = false;
+                        cur_ro = ro;
+                        cur_rd = rd;
+                        cur_inv_rd = inv_rd;
+                        cur_neg = neg_orig_inv;
                     }
                 }
-                if (!entered) {
-                    // Return to TLAS world-space traversal
-                    in_blas = false;
-                    cur_ro = ro;
-                    cur_rd = rd;
-                    cur_inv_rd = inv_rd;
-                    cur_neg = neg_orig_inv;
-                    if (sp > 0u) {
-                        sp -= 1u;
-                        curr = stack[sp];
-                    } else {
-                        traversing = false;
-                    }
+            }
+            if (!popped) {
+                if (sp > 0u) {
+                    sp -= 1u;
+                    curr = stack[sp];
+                    from_pop = true;
+                } else {
+                    traversing = false;
                 }
-            } else if (sp > 0u) {
-                sp -= 1u;
-                curr = stack[sp];
-            } else {
-                traversing = false;
             }
         }
     }
 
     if (out.hit) {
-        let tri = triangles[best_tri];
+        let gbase = best_tri * 3u;
+        let sbase = (tri_count + best_tri) * 3u;
+        let g0 = tri_data[gbase];
+        let g1 = tri_data[gbase + 1u];
+        let g2 = tri_data[gbase + 2u];
+        let s0 = tri_data[sbase];
+        let s1 = tri_data[sbase + 1u];
+        let s2 = tri_data[sbase + 2u];
         let inst = instances[best_inst];
         out.t = best_t;
         out.pos = ro + rd * best_t;
@@ -1199,14 +1233,14 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
         );
         let n_mat = transpose(w2l_3);
         let det_sign = select(1.0, -1.0, (inst.info.w & 1u) != 0u);
-        let gn = safe_normalize(n_mat * cross(tri.e1.xyz, tri.e2.xyz) * det_sign, vec3<f32>(0.0, 1.0, 0.0));
+        let gn = safe_normalize(n_mat * cross(g1.xyz, g2.xyz) * det_sign, vec3<f32>(0.0, 1.0, 0.0));
         out.front_face = dot(rd, gn) < 0.0;
         out.geom_normal = select(-gn, gn, out.front_face);
         out.inst_idx = best_inst;
         out.mat_idx = best_mat;
-        let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
-        let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
-        let uv2 = tri.uv2.xy;
+        let uv0 = vec2<f32>(g0.w, g1.w);
+        let uv1 = vec2<f32>(g2.w, s0.w);
+        let uv2 = vec2<f32>(s1.w, s2.w);
         out.uv = uv0 * w + uv1 * best_u + uv2 * best_v;
         out.tri_idx = best_tri;
 
@@ -1214,21 +1248,21 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
             out.normal = out.geom_normal;
             out.shadow_pos = out.pos;
         } else {
-            let e1_w = (inst.local_to_world * vec4<f32>(tri.e1.xyz, 0.0)).xyz;
-            let e2_w = (inst.local_to_world * vec4<f32>(tri.e2.xyz, 0.0)).xyz;
+            let e1_w = (inst.local_to_world * vec4<f32>(g1.xyz, 0.0)).xyz;
+            let e2_w = (inst.local_to_world * vec4<f32>(g2.xyz, 0.0)).xyz;
             out.tri_world_area = 0.5 * length(cross(e1_w, e2_w));
 
-            let sn_local = tri.n0.xyz * w + tri.n1.xyz * best_u + tri.n2.xyz * best_v;
+            let sn_local = s0.xyz * w + s1.xyz * best_u + s2.xyz * best_v;
             let sn = safe_normalize(n_mat * sn_local, gn);
             out.normal = select(-sn, sn, dot(sn, out.geom_normal) >= 0.0);
 
             // Chiang, Li & Burley (2019) Shadow Terminator Geometry Offset in world space
-            let p0 = (inst.local_to_world * vec4<f32>(tri.v0.xyz, 1.0)).xyz;
+            let p0 = (inst.local_to_world * vec4<f32>(g0.xyz, 1.0)).xyz;
             let p1 = p0 + e1_w;
             let p2 = p0 + e2_w;
-            let wn0 = safe_normalize(n_mat * tri.n0.xyz, out.geom_normal);
-            let wn1 = safe_normalize(n_mat * tri.n1.xyz, out.geom_normal);
-            let wn2 = safe_normalize(n_mat * tri.n2.xyz, out.geom_normal);
+            let wn0 = safe_normalize(n_mat * s0.xyz, out.geom_normal);
+            let wn1 = safe_normalize(n_mat * s1.xyz, out.geom_normal);
+            let wn2 = safe_normalize(n_mat * s2.xyz, out.geom_normal);
             let n0_o = select(-wn0, wn0, dot(wn0, out.geom_normal) >= 0.0);
             let n1_o = select(-wn1, wn1, dot(wn1, out.geom_normal) >= 0.0);
             let n2_o = select(-wn2, wn2, dot(wn2, out.geom_normal) >= 0.0);
@@ -1258,6 +1292,9 @@ fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) ->
         let sh = trace_ray(ro, rd, rem_t, true);
         if (!sh.hit) {
             return vis;
+        }
+        if (sh.tri_idx == 0xFFFFFFFFu) {
+            return vec3<f32>(0.0);
         }
         let mat = materials[min(sh.mat_idx, max_mat_idx)];
         var sh_metal = mat.base_color.w;

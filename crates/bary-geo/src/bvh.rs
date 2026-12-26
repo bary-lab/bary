@@ -19,8 +19,8 @@ pub struct BvhNode {
 const _: () = assert!(std::mem::size_of::<BvhNode>() == 32);
 const _: () = assert!(std::mem::size_of::<BvhNode>().is_multiple_of(16));
 
-/// Maximum tree depth (fits comfortably inside both CPU 64-entry stack and GPU 28-entry Metal stack).
-const MAX_BVH_DEPTH: usize = 26;
+/// Maximum tree depth (TLAS 11 + BLAS 20 = 31 < GPU 32-entry register stack -> zero spill & zero overflow!).
+const MAX_BVH_DEPTH: usize = 20;
 const MAX_LEAF_TRIS: usize = 4;
 
 #[derive(Debug, Clone, Copy)]

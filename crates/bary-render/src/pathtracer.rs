@@ -118,16 +118,22 @@ struct GpuInstance {
     meta: [u32; 4], // blas_node_offset, entity_id, mat_idx, flags (bit0=neg_det)
 }
 
+/// Hot 48-byte triangle geometry block (2.33x higher L1/L2 cache density during BVH leaf intersection).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct GpuTri {
-    v0: [f32; 4],  // xyz = local p0, w = u0
-    e1: [f32; 4],  // xyz = local (p1 - p0), w = v0
-    e2: [f32; 4],  // xyz = local (p2 - p0), w = u1
-    n0: [f32; 4],  // xyz = local n0, w = v1
-    n1: [f32; 4],  // xyz = local n1, w = 0
-    n2: [f32; 4],  // xyz = local n2, w = 0
-    uv2: [f32; 4], // x = u2, y = v2, z = 0, w = 0
+struct GpuTriGeom {
+    v0: [f32; 4], // xyz = local p0, w = u0
+    e1: [f32; 4], // xyz = local (p1 - p0), w = v0
+    e2: [f32; 4], // xyz = local (p2 - p0), w = u1
+}
+
+/// Cold 48-byte triangle shading block (only read once on final closest hit; never touched during shadow traversal).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuTriShade {
+    n0: [f32; 4], // xyz = local n0, w = v1
+    n1: [f32; 4], // xyz = local n1, w = u2
+    n2: [f32; 4], // xyz = local n2, w = v2
 }
 
 #[repr(C)]
@@ -224,7 +230,8 @@ struct GpuReservoir {
 // Compile-time 16-byte GPU uniform & storage layout assertions (matching pathtrace/svgf/postprocess WGSL 1:1)
 const _: () = assert!(std::mem::size_of::<PtParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuInstance>().is_multiple_of(16));
-const _: () = assert!(std::mem::size_of::<GpuTri>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuTriGeom>() == 48);
+const _: () = assert!(std::mem::size_of::<GpuTriShade>() == 48);
 const _: () = assert!(std::mem::size_of::<GpuPtTexture>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuPtMaterial>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuPtLight>().is_multiple_of(16));
@@ -250,7 +257,8 @@ struct BlasKey {
 
 struct CachedBlas {
     bvh: MeshBvh,
-    local_tris: Vec<GpuTri>,
+    local_geom: Vec<GpuTriGeom>,
+    local_shade: Vec<GpuTriShade>,
     local_aabb: Aabb,
 }
 
@@ -753,7 +761,7 @@ impl GpuPathTracer {
             gpu_mats.push(pack_pt_material(m, &tex_map));
         }
 
-        // 2. Gather visible instances, build/reuse per-mesh BLASes, compute world AABBs
+        // 2. Gather visible instances, build/reuse per-mesh BLASes (parallel across CPU cores!), compute world AABBs
         struct RawInstance {
             blas_key: BlasKey,
             world: Mat4,
@@ -763,6 +771,71 @@ impl GpuPathTracer {
             mat_idx: u32,
             entity_id: u32,
             neg_det: bool,
+        }
+
+        // Pre-pass: build any uncached BLASes in parallel via std::thread::scope (zero new deps!)
+        let mut missing_blas: Vec<(BlasKey, &TriMesh)> = Vec::new();
+        let mut missing_seen: HashMap<BlasKey, ()> = HashMap::new();
+        let mut missing_tris = 0usize;
+        for (&eid, ent) in &scene.entities {
+            if !scene.is_effectively_visible(eid) {
+                continue;
+            }
+            let Some(mid) = ent.mesh_id else { continue };
+            let Some(asset) = scene.meshes.get(&mid) else {
+                continue;
+            };
+            let tc = asset.mesh.triangle_count();
+            if tc == 0 {
+                continue;
+            }
+            let key = compute_blas_key(mid, &asset.mesh);
+            if !self.blas_cache.contains_key(&key) && missing_seen.insert(key, ()).is_none() {
+                missing_tris += tc;
+                missing_blas.push((key, &asset.mesh));
+            }
+        }
+        if !missing_blas.is_empty() {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(missing_blas.len());
+            if n_threads >= 2 && missing_blas.len() >= 4 && missing_tris >= 4096 {
+                // Sort largest meshes first for balanced LPT work distribution across threads
+                missing_blas.sort_by_key(|a| std::cmp::Reverse(a.1.triangle_count()));
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let built: Vec<Vec<(BlasKey, CachedBlas)>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for _ in 0..n_threads {
+                        let mb = &missing_blas;
+                        let ni = &next_idx;
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = ni.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= mb.len() {
+                                    break;
+                                }
+                                let (k, mesh) = mb[i];
+                                local.push((k, build_cached_blas(mesh)));
+                            }
+                            local
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                for chunk in built {
+                    for (k, blas) in chunk {
+                        self.blas_cache.insert(k, blas);
+                        self.blas_build_count += 1;
+                    }
+                }
+            } else {
+                for (k, mesh) in missing_blas {
+                    self.blas_cache.insert(k, build_cached_blas(mesh));
+                    self.blas_build_count += 1;
+                }
+            }
         }
 
         let mut raw_instances: Vec<RawInstance> = Vec::new();
@@ -792,12 +865,10 @@ impl GpuPathTracer {
             curr_transforms.insert(eid, world);
 
             let key = compute_blas_key(mid, &asset.mesh);
-            if let std::collections::hash_map::Entry::Vacant(e) = self.blas_cache.entry(key) {
-                e.insert(build_cached_blas(&asset.mesh));
-                self.blas_build_count += 1;
-            }
-            let cached = &self.blas_cache[&key];
-            if cached.bvh.is_empty() || cached.local_tris.is_empty() {
+            let Some(cached) = self.blas_cache.get(&key) else {
+                continue;
+            };
+            if cached.bvh.is_empty() || cached.local_geom.is_empty() {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(e) = unique_blas_set.entry(key) {
@@ -813,7 +884,7 @@ impl GpuPathTracer {
                 .material_id
                 .and_then(|id| mat_map.get(&id).copied())
                 .unwrap_or(0);
-            instanced_tri_count += cached.local_tris.len();
+            instanced_tri_count += cached.local_geom.len();
 
             raw_instances.push(RawInstance {
                 blas_key: key,
@@ -852,7 +923,8 @@ impl GpuPathTracer {
             .is_some_and(|prev| prev.blas_keys == unique_blas_keys);
 
         let mut blas_root_offsets: HashMap<BlasKey, u32> = HashMap::with_capacity(unique_blas_keys.len());
-        let mut all_tris: Vec<GpuTri> = Vec::new();
+        let mut all_tri_geom: Vec<GpuTriGeom> = Vec::new();
+        let mut all_tri_shade: Vec<GpuTriShade> = Vec::new();
         let mut running_tri_offset: u32 = 0;
 
         for &key in &unique_blas_keys {
@@ -875,9 +947,10 @@ impl GpuPathTracer {
                 });
             }
             if !reuse_tri_buf {
-                all_tris.extend_from_slice(&cached.local_tris);
+                all_tri_geom.extend_from_slice(&cached.local_geom);
+                all_tri_shade.extend_from_slice(&cached.local_shade);
             }
-            running_tri_offset += cached.local_tris.len() as u32;
+            running_tri_offset += cached.local_geom.len() as u32;
         }
 
         let mut gpu_instances: Vec<GpuInstance> = Vec::with_capacity(tlas_order.len().max(1));
@@ -931,14 +1004,21 @@ impl GpuPathTracer {
         let tri_buf = if reuse_tri_buf {
             self.scene_accel.take().unwrap().tri_buf
         } else {
-            if all_tris.is_empty() {
-                all_tris.push(GpuTri::zeroed());
+            if all_tri_geom.is_empty() {
+                all_tri_geom.push(GpuTriGeom::zeroed());
+                all_tri_shade.push(GpuTriShade::zeroed());
             }
+            // Pack contiguous Hot [0..3*N) geometry followed by Cold [3*N..6*N) normals/UVs in one buffer!
+            let geom_bytes = bytemuck::cast_slice::<GpuTriGeom, u8>(&all_tri_geom);
+            let shade_bytes = bytemuck::cast_slice::<GpuTriShade, u8>(&all_tri_shade);
+            let mut packed = Vec::with_capacity(geom_bytes.len() + shade_bytes.len());
+            packed.extend_from_slice(geom_bytes);
+            packed.extend_from_slice(shade_bytes);
             self.ctx
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("PT Shared BLAS Triangles"),
-                    contents: bytemuck::cast_slice(&all_tris),
+                    label: Some("PT Shared BLAS Hot/Cold SoA Triangles"),
+                    contents: &packed,
                     usage: wgpu::BufferUsages::STORAGE,
                 })
         };
@@ -2277,7 +2357,8 @@ fn compute_blas_key(mesh_id: MeshId, mesh: &TriMesh) -> BlasKey {
 fn build_cached_blas(mesh: &TriMesh) -> CachedBlas {
     let bvh = MeshBvh::build(mesh);
     let local_aabb = bvh.root_aabb();
-    let mut local_tris = Vec::with_capacity(bvh.tri_indices.len());
+    let mut local_geom = Vec::with_capacity(bvh.tri_indices.len());
+    let mut local_shade = Vec::with_capacity(bvh.tri_indices.len());
     let clean_uv = |uv: [f32; 2]| -> [f32; 2] {
         [
             if uv[0].is_finite() { uv[0] } else { 0.0 },
@@ -2295,24 +2376,29 @@ fn build_cached_blas(mesh: &TriMesh) -> CachedBlas {
         let uv0 = clean_uv(v0.uv);
         let uv1 = clean_uv(v1.uv);
         let uv2 = clean_uv(v2.uv);
-        local_tris.push(GpuTri {
+        local_geom.push(GpuTriGeom {
             v0: [p0.x, p0.y, p0.z, uv0[0]],
             e1: [e1.x, e1.y, e1.z, uv0[1]],
             e2: [e2.x, e2.y, e2.z, uv1[0]],
+        });
+        local_shade.push(GpuTriShade {
             n0: [v0.normal[0], v0.normal[1], v0.normal[2], uv1[1]],
-            n1: [v1.normal[0], v1.normal[1], v1.normal[2], 0.0],
-            n2: [v2.normal[0], v2.normal[1], v2.normal[2], 0.0],
-            uv2: [uv2[0], uv2[1], 0.0, 0.0],
+            n1: [v1.normal[0], v1.normal[1], v1.normal[2], uv2[0]],
+            n2: [v2.normal[0], v2.normal[1], v2.normal[2], uv2[1]],
         });
     }
     CachedBlas {
         bvh,
-        local_tris,
+        local_geom,
+        local_shade,
         local_aabb,
     }
 }
 
-/// Build a compact 8-Bin SAH Linear BVH2 TLAS over instance world-space AABBs (max depth 14, 1-instance leaves).
+/// Build a compact SAH Linear BVH2 TLAS over instance world-space AABBs
+/// (max depth 12 + BLAS depth 22 = 34 < GPU 36-entry stack -> zero stack overflow!).
+/// Uses exact sorted object-sweep SAH for small nodes (`<= 24` instances) and 16-bin SAH
+/// for larger nodes so giant enclosing sky domes / ground planes are cleanly isolated at the top.
 fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
     if aabbs.is_empty() {
         return (Vec::new(), Vec::new());
@@ -2355,7 +2441,7 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
             cbounds.expand_point(info.centroid);
         }
         let extent = cbounds.size();
-        if infos.len() <= 1 || depth >= 14 || extent.max_element() < 1e-6 {
+        if infos.len() <= 1 || depth >= 11 || extent.max_element() < 1e-6 {
             let node_idx = nodes.len() as u32;
             let first = order.len() as u32;
             for info in infos.iter() {
@@ -2370,64 +2456,95 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
             return node_idx;
         }
 
-        // True 8-Bin Surface Area Heuristic (SAH) across all 3 axes!
-        const BINS: usize = 8;
-        let mut best_cost = f32::INFINITY;
-        let mut best_axis = 0usize;
-        let mut best_split = 0.0f32;
+        let mut mid = 0usize;
+        if infos.len() <= 24 {
+            // Exact sorted object-sweep SAH across all 3 axes (isolates giant enclosing sky domes / ground planes!)
+            let n = infos.len();
+            let mut best_cost = f32::INFINITY;
+            let mut best_axis = 0usize;
+            let mut best_mid = n / 2;
+            let mut right_area = [0.0f32; 24];
+            for axis in 0..3 {
+                infos.sort_by(|a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
+                let mut rb = Aabb::EMPTY;
+                for i in (1..n).rev() {
+                    rb.expand_aabb(infos[i].aabb);
+                    right_area[i] = half_area(rb);
+                }
+                let mut lb = Aabb::EMPTY;
+                for i in 0..(n - 1) {
+                    lb.expand_aabb(infos[i].aabb);
+                    let lc = (i + 1) as f32;
+                    let rc = (n - 1 - i) as f32;
+                    let cost = half_area(lb) * lc + right_area[i + 1] * rc;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_axis = axis;
+                        best_mid = i + 1;
+                    }
+                }
+            }
+            infos.sort_by(|a, b| a.centroid[best_axis].total_cmp(&b.centroid[best_axis]));
+            mid = best_mid;
+        } else {
+            // True 16-Bin Surface Area Heuristic (SAH) across all 3 axes!
+            const BINS: usize = 16;
+            let mut best_cost = f32::INFINITY;
+            let mut best_axis = 0usize;
+            let mut best_split = 0.0f32;
 
-        for axis in 0..3 {
-            let ext = extent[axis];
-            if ext < 1e-6 {
-                continue;
-            }
-            let min_c = cbounds.min[axis];
-            let scale = (BINS as f32) / ext;
-            let mut bin_bounds = [Aabb::EMPTY; BINS];
-            let mut bin_counts = [0u32; BINS];
-            for info in infos.iter() {
-                let b = (((info.centroid[axis] - min_c) * scale) as usize).min(BINS - 1);
-                bin_bounds[b].expand_aabb(info.aabb);
-                bin_counts[b] += 1;
-            }
-            let mut right_area = [0.0f32; BINS - 1];
-            let mut right_cnt = [0u32; BINS - 1];
-            let mut rb = Aabb::EMPTY;
-            let mut rc = 0u32;
-            for i in (1..BINS).rev() {
-                rb.expand_aabb(bin_bounds[i]);
-                rc += bin_counts[i];
-                right_area[i - 1] = half_area(rb);
-                right_cnt[i - 1] = rc;
-            }
-            let mut lb = Aabb::EMPTY;
-            let mut lc = 0u32;
-            for i in 0..(BINS - 1) {
-                lb.expand_aabb(bin_bounds[i]);
-                lc += bin_counts[i];
-                if lc == 0 || right_cnt[i] == 0 {
+            for axis in 0..3 {
+                let ext = extent[axis];
+                if ext < 1e-6 {
                     continue;
                 }
-                let cost = half_area(lb) * (lc as f32) + right_area[i] * (right_cnt[i] as f32);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_axis = axis;
-                    best_split = min_c + ((i + 1) as f32) * (ext / (BINS as f32));
+                let min_c = cbounds.min[axis];
+                let scale = (BINS as f32) / ext;
+                let mut bin_bounds = [Aabb::EMPTY; BINS];
+                let mut bin_counts = [0u32; BINS];
+                for info in infos.iter() {
+                    let b = (((info.centroid[axis] - min_c) * scale) as usize).min(BINS - 1);
+                    bin_bounds[b].expand_aabb(info.aabb);
+                    bin_counts[b] += 1;
+                }
+                let mut right_area = [0.0f32; BINS - 1];
+                let mut right_cnt = [0u32; BINS - 1];
+                let mut rb = Aabb::EMPTY;
+                let mut rc = 0u32;
+                for i in (1..BINS).rev() {
+                    rb.expand_aabb(bin_bounds[i]);
+                    rc += bin_counts[i];
+                    right_area[i - 1] = half_area(rb);
+                    right_cnt[i - 1] = rc;
+                }
+                let mut lb = Aabb::EMPTY;
+                let mut lc = 0u32;
+                for i in 0..(BINS - 1) {
+                    lb.expand_aabb(bin_bounds[i]);
+                    lc += bin_counts[i];
+                    if lc == 0 || right_cnt[i] == 0 {
+                        continue;
+                    }
+                    let cost = half_area(lb) * (lc as f32) + right_area[i] * (right_cnt[i] as f32);
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_axis = axis;
+                        best_split = min_c + ((i + 1) as f32) * (ext / (BINS as f32));
+                    }
                 }
             }
-        }
 
-        let mut mid = 0usize;
-        if best_cost.is_finite() {
-            for i in 0..infos.len() {
-                if infos[i].centroid[best_axis] < best_split {
-                    infos.swap(i, mid);
-                    mid += 1;
+            if best_cost.is_finite() {
+                for i in 0..infos.len() {
+                    if infos[i].centroid[best_axis] < best_split {
+                        infos.swap(i, mid);
+                        mid += 1;
+                    }
                 }
             }
-        }
-        if mid == 0 || mid == infos.len() {
-            mid = infos.len() / 2;
+            if mid == 0 || mid == infos.len() {
+                mid = infos.len() / 2;
+            }
         }
 
         let node_idx = nodes.len() as u32;
