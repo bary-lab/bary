@@ -1277,7 +1277,7 @@ pub fn export_bary_ir_json(scene: &Scene) -> Result<String, IoError> {
 
 /// Parse a `bary.scene.v1` JSON string and import it into a `Scene`.
 pub fn import_bary_ir_json(json_str: &str) -> Result<Scene, IoError> {
-    let ir: BarySceneIR = serde_json::from_str(json_str)?;
+    let ir: BarySceneIR = serde_json::from_slice(json_str.as_bytes())?;
     import_bary_ir_to_scene(&ir)
 }
 

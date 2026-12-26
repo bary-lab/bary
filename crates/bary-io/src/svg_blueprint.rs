@@ -3,7 +3,7 @@
 
 use crate::IoError;
 use bary_math::{Aabb, Vec3};
-use bary_scene::{EntityId, Scene};
+use bary_scene::Scene;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -35,10 +35,7 @@ fn collect_world_scene(scene: &Scene) -> (Vec<WorldTri>, Aabb, SceneMetrics) {
     let mut genus_sum = 0i64;
     let mut genus_valid = true;
 
-    let mut entity_ids: Vec<EntityId> = scene.entities.keys().copied().collect();
-    entity_ids.sort_by_key(|e| e.0);
-
-    for eid in entity_ids {
+    for &eid in scene.entities.keys() {
         if !scene.is_effectively_visible(eid) {
             continue;
         }
@@ -508,7 +505,38 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
             (mid.dot(iso_dir), t)
         })
         .collect();
-    iso_tris.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Compact O(N log N) in-place heapsort by depth (avoids ~3 KiB driftsort monomorphization)
+    let n_iso = iso_tris.len();
+    if n_iso > 1 {
+        let sift = |arr: &mut [(f32, &WorldTri)], mut root: usize, end: usize| {
+            loop {
+                let left = root * 2 + 1;
+                if left >= end {
+                    break;
+                }
+                let mut max_i = root;
+                if arr[left].0.total_cmp(&arr[max_i].0).is_gt() {
+                    max_i = left;
+                }
+                let right = left + 1;
+                if right < end && arr[right].0.total_cmp(&arr[max_i].0).is_gt() {
+                    max_i = right;
+                }
+                if max_i == root {
+                    break;
+                }
+                arr.swap(root, max_i);
+                root = max_i;
+            }
+        };
+        for start in (0..n_iso / 2).rev() {
+            sift(&mut iso_tris, start, n_iso);
+        }
+        for end in (1..n_iso).rev() {
+            iso_tris.swap(0, end);
+            sift(&mut iso_tris, 0, end);
+        }
+    }
 
     let tri_step = (iso_tris.len() / 5500).max(1);
     svg.push_str("  <g stroke=\"#0F172A\" stroke-width=\"0.25\">\n");

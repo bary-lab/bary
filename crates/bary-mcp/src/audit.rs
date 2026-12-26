@@ -1113,7 +1113,19 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
                         .map(|b| (e.id, e.name.clone(), b.min.y))
                 })
                 .collect();
-            candidates.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            for i in 1..candidates.len() {
+                let mut j = i;
+                while j > 0
+                    && candidates[j - 1]
+                        .2
+                        .total_cmp(&candidates[j].2)
+                        .then_with(|| candidates[j - 1].0.cmp(&candidates[j].0))
+                        .is_gt()
+                {
+                    candidates.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
 
             for (eid, name, _) in candidates {
                 let all_boxes: Vec<(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)> = staged

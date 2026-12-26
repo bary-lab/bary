@@ -3,7 +3,7 @@
 //! directly readable by Bambu Studio, PrusaSlicer, OrcaSlicer, Cura, and Microsoft 3D Builder.
 
 use crate::IoError;
-use bary_scene::{EntityId, MaterialId, Scene};
+use bary_scene::{MaterialId, Scene};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -59,33 +59,26 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     xml.push_str("  <metadata name=\"Application\">Bary Studio</metadata>\n");
     xml.push_str("  <resources>\n");
 
-    // 1. Pack base materials (id = 1)
-    let mut mat_ids: Vec<MaterialId> = scene.materials.keys().copied().collect();
-    mat_ids.sort_by_key(|m| m.0);
+    // 1. Pack base materials (id = 1; BTreeMap is already sorted by MaterialId)
     let mut mat_index_map: HashMap<MaterialId, usize> = HashMap::new();
     xml.push_str("    <basematerials id=\"1\">\n");
     xml.push_str("      <base name=\"Default\" displaycolor=\"#CCCCCCFF\"/>\n");
-    for (idx, mid) in mat_ids.iter().enumerate() {
-        if let Some(m) = scene.materials.get(mid) {
-            mat_index_map.insert(*mid, idx + 1);
-            let _ = writeln!(
-                xml,
-                "      <base name=\"{}\" displaycolor=\"{}\"/>",
-                xml_escape(&m.name),
-                color_to_hex_rgba(m.base_color)
-            );
-        }
+    for (idx, (&mid, m)) in scene.materials.iter().enumerate() {
+        mat_index_map.insert(mid, idx + 1);
+        let _ = writeln!(
+            xml,
+            "      <base name=\"{}\" displaycolor=\"{}\"/>",
+            xml_escape(&m.name),
+            color_to_hex_rgba(m.base_color)
+        );
     }
     xml.push_str("    </basematerials>\n");
 
     // 2. Pack each visible entity mesh as a 3MF object (scaled m -> mm for slicer compatibility, Z-up rotated!)
-    let mut entity_ids: Vec<EntityId> = scene.entities.keys().copied().collect();
-    entity_ids.sort_by_key(|e| e.0);
-
     let mut next_obj_id = 2u32;
     let mut build_ids: Vec<u32> = Vec::new();
 
-    for eid in entity_ids {
+    for &eid in scene.entities.keys() {
         if !scene.is_effectively_visible(eid) {
             continue;
         }

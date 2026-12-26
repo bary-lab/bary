@@ -174,7 +174,9 @@ pub(crate) fn parse_and_resolve_batch_item(
         resolve_value_recursive(val, bindings, Some(key.as_str()), key)?;
     }
 
-    let cmd: Command = serde_json::from_value(Value::Object(obj))
+    let raw = serde_json::to_vec(&Value::Object(obj))
+        .map_err(|e| format!("invalid command JSON: {e}"))?;
+    let cmd: Command = serde_json::from_slice(&raw)
         .map_err(|e| format!("invalid command JSON: {e}"))?;
     Ok((alias_name, cmd))
 }

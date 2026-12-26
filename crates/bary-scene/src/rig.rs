@@ -62,27 +62,38 @@ impl SkeletonRig {
         let mut weights = Vec::with_capacity(mesh.vertices.len());
         for v in &mesh.vertices {
             let p = v.pos();
-            let mut scored: Vec<(usize, f32)> = (0..bones.len())
-                .map(|bi| {
-                    let a = rest_world[bi];
-                    let b = if bi + 1 < rest_world.len() {
-                        rest_world[bi + 1]
-                    } else {
-                        a + Vec3::new(0.0, 0.25, 0.0)
-                    };
-                    let d = point_to_segment_distance(p, a, b);
-                    let w = 1.0 / (d * d * 8.0 + 0.02);
-                    (bi, w)
-                })
-                .collect();
-            scored.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
-            scored.truncate(4);
-            let sum: f32 = scored.iter().map(|(_, w)| *w).sum::<f32>().max(1e-6);
             let mut j = [0u16; 4];
             let mut w = [0.0f32; 4];
-            for (k, (bi, wt)) in scored.into_iter().enumerate() {
-                j[k] = bi as u16;
-                w[k] = wt / sum;
+            let mut count = 0usize;
+            for bi in 0..bones.len() {
+                let a = rest_world[bi];
+                let b = if bi + 1 < rest_world.len() {
+                    rest_world[bi + 1]
+                } else {
+                    a + Vec3::new(0.0, 0.25, 0.0)
+                };
+                let d = point_to_segment_distance(p, a, b);
+                let wt = 1.0 / (d * d * 8.0 + 0.02);
+                if count < 4 {
+                    j[count] = bi as u16;
+                    w[count] = wt;
+                    count += 1;
+                } else {
+                    let mut min_k = 0;
+                    for k in 1..4 {
+                        if w[k] < w[min_k] {
+                            min_k = k;
+                        }
+                    }
+                    if wt > w[min_k] {
+                        j[min_k] = bi as u16;
+                        w[min_k] = wt;
+                    }
+                }
+            }
+            let sum: f32 = w[..count].iter().sum::<f32>().max(1e-6);
+            for slot in &mut w[..count] {
+                *slot /= sum;
             }
             weights.push(SkinWeights { joints: j, weights: w });
         }

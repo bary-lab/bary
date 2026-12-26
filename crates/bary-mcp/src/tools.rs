@@ -19,6 +19,15 @@ use bary_scene::{Camera, EntityId};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+/// Deserialize a typed MCP argument from a JSON `Value` by routing through the single shared
+/// `serde_json::from_slice` (`SliceRead`) deserializer, eliminating ~100 KiB of duplicate
+/// `Deserialize::<serde_json::Value>` monomorphizations across `Command` & asset enums.
+#[cfg(feature = "full-tools")]
+fn from_json_val<T: serde::de::DeserializeOwned>(val: &Value) -> Result<T, serde_json::Error> {
+    let bytes = serde_json::to_vec(val)?;
+    serde_json::from_slice(&bytes)
+}
+
 #[cfg(feature = "full-tools")]
 fn parse_tool_catalog(raw: &[u8]) -> Vec<ToolDefinition> {
     let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(raw) else {
@@ -515,10 +524,9 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .unwrap_or(false);
             let cmds_val = args
                 .get("commands")
-                .cloned()
                 .ok_or_else(|| "missing 'commands' array".to_string())?;
             let cmds: Vec<Command> =
-                serde_json::from_value(cmds_val).map_err(|e| format!("invalid commands: {e}"))?;
+                from_json_val(cmds_val).map_err(|e| format!("invalid commands: {e}"))?;
             let res = {
                 let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 eng.execute_batch(cmds, label, CommandSource::Mcp, dry_run)
@@ -590,10 +598,9 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         "entity_create_primitive" => {
             let prim_val = args
                 .get("primitive")
-                .cloned()
                 .ok_or_else(|| "missing 'primitive'".to_string())?;
             let primitive: PrimitiveSpec =
-                serde_json::from_value(prim_val).map_err(|e| format!("invalid primitive: {e}"))?;
+                from_json_val(prim_val).map_err(|e| format!("invalid primitive: {e}"))?;
             let cmd = Command::CreatePrimitive {
                 name: req_str(&args, "name")?.to_string(),
                 primitive,
@@ -750,9 +757,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "light_create" => {
-            let kind: LightKind = serde_json::from_value(
+            let kind: LightKind = from_json_val(
                 args.get("kind")
-                    .cloned()
                     .ok_or_else(|| "missing 'kind'".to_string())?,
             )
             .map_err(|e| format!("invalid light kind: {e}"))?;
@@ -895,9 +901,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "spatial_place_relative" => {
-            let relation: SpatialRelation = serde_json::from_value(
+            let relation: SpatialRelation = from_json_val(
                 args.get("relation")
-                    .cloned()
                     .ok_or_else(|| "missing 'relation'".to_string())?,
             )
             .map_err(|e| format!("invalid relation: {e}"))?;
@@ -950,13 +955,16 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .and_then(|v| v.as_u64())
                 .unwrap_or(600)
                 .clamp(64, 4096) as u32;
-            let shading: ShadingMode = args
-                .get("shading")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| format!("invalid shading mode: {e}"))?
-                .unwrap_or(ShadingMode::Pbr);
+            let shading: ShadingMode = match args.get("shading").and_then(|v| v.as_str()) {
+                None | Some("pbr") => ShadingMode::Pbr,
+                Some("wireframe") => ShadingMode::Wireframe,
+                Some("normals") => ShadingMode::Normals,
+                Some("depth") => ShadingMode::Depth,
+                Some("entity_id") => ShadingMode::EntityId,
+                Some("unlit") => ShadingMode::Unlit,
+                Some("path_trace") => ShadingMode::PathTrace,
+                Some(other) => return Err(format!("invalid shading mode: '{other}'")),
+            };
             let quad_view = args
                 .get("quad_view")
                 .and_then(|v| v.as_bool())
@@ -1139,9 +1147,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "mesh_boolean" => {
-            let op: BooleanOp = serde_json::from_value(
+            let op: BooleanOp = from_json_val(
                 args.get("op")
-                    .cloned()
                     .ok_or_else(|| "missing 'op'".to_string())?,
             )
             .map_err(|e| format!("invalid boolean op: {e}"))?;
@@ -1158,9 +1165,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "sculpt_stroke" => {
-            let stroke: SculptStroke = serde_json::from_value(
+            let stroke: SculptStroke = from_json_val(
                 args.get("stroke")
-                    .cloned()
                     .ok_or_else(|| "missing 'stroke'".to_string())?,
             )
             .map_err(|e| format!("invalid sculpt stroke: {e}"))?;
@@ -1172,9 +1178,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "geo_node_graph_set" => {
-            let graph: GeoNodeGraph = serde_json::from_value(
+            let graph: GeoNodeGraph = from_json_val(
                 args.get("graph")
-                    .cloned()
                     .ok_or_else(|| "missing 'graph'".to_string())?,
             )
             .map_err(|e| format!("invalid geometry node graph: {e}"))?;
@@ -1336,9 +1341,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         #[cfg(feature = "full-tools")]
         "shader_graph_set" => {
             let mid = MaterialId(req_u64(&args, "material_id")?);
-            let graph: ShaderNodeGraph = serde_json::from_value(
+            let graph: ShaderNodeGraph = from_json_val(
                 args.get("graph")
-                    .cloned()
                     .ok_or_else(|| "missing 'graph'".to_string())?,
             )
             .map_err(|e| format!("invalid shader graph: {e}"))?;
@@ -1352,9 +1356,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "anim_add_keyframe" => {
-            let target: TrackTarget = serde_json::from_value(
+            let target: TrackTarget = from_json_val(
                 args.get("target")
-                    .cloned()
                     .ok_or_else(|| "missing 'target'".to_string())?,
             )
             .map_err(|e| format!("invalid track target: {e}"))?;
@@ -1369,8 +1372,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             }
             let interpolation: InterpolationMode = args
                 .get("interpolation")
-                .cloned()
-                .map(serde_json::from_value)
+                .map(from_json_val)
                 .transpose()
                 .map_err(|e| format!("invalid interpolation: {e}"))?
                 .unwrap_or(InterpolationMode::CubicBezier);
@@ -1509,7 +1511,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let body: Option<RigidBodyState> = match args.get("body") {
                 Some(Value::Null) | None => None,
                 Some(v) => Some(
-                    serde_json::from_value(v.clone())
+                    from_json_val(v)
                         .map_err(|e| format!("invalid rigid body: {e}"))?,
                 ),
             };
@@ -1644,13 +1646,13 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         #[cfg(feature = "full-tools")]
         "import_bary_ir" => {
             let ir: bary_io::BarySceneIR = if let Some(raw) = args.get("json").and_then(|v| v.as_str()) {
-                serde_json::from_str(raw).map_err(|e| format!("invalid BarySceneIR JSON: {e}"))?
+                serde_json::from_slice(raw.as_bytes()).map_err(|e| format!("invalid BarySceneIR JSON: {e}"))?
             } else if let Some(obj) = args.get("ir") {
-                serde_json::from_value(obj.clone())
+                from_json_val(obj)
                     .map_err(|e| format!("invalid BarySceneIR object: {e}"))?
             } else if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-                serde_json::from_str(&data).map_err(|e| format!("invalid BarySceneIR file: {e}"))?
+                let data = std::fs::read(path).map_err(|e| e.to_string())?;
+                serde_json::from_slice(&data).map_err(|e| format!("invalid BarySceneIR file: {e}"))?
             } else {
                 return Err("provide 'json', 'ir', or 'path'".into());
             };
@@ -1784,9 +1786,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "cinema_create_asset" => {
-            let asset: CinemaAssetSpec = serde_json::from_value(
+            let asset: CinemaAssetSpec = from_json_val(
                 args.get("asset")
-                    .cloned()
                     .ok_or_else(|| "missing 'asset'".to_string())?,
             )
             .map_err(|e| format!("invalid cinema asset: {e}"))?;
@@ -1809,8 +1810,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             #[cfg(feature = "full-tools")]
             let procedural_surface: Option<ProceduralSurface> = args
                 .get("procedural_surface")
-                .cloned()
-                .map(serde_json::from_value)
+                .map(from_json_val)
                 .transpose()
                 .map_err(|e| format!("invalid procedural_surface: {e}"))?;
             #[cfg(not(feature = "full-tools"))]
@@ -1895,14 +1895,12 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         "cinema_set_environment" => {
             let sky_model: Option<SkyModel> = args
                 .get("sky_model")
-                .cloned()
-                .map(serde_json::from_value)
+                .map(from_json_val)
                 .transpose()
                 .map_err(|e| format!("invalid sky_model: {e}"))?;
             let tone_mapper: Option<ToneMapper> = args
                 .get("tone_mapper")
-                .cloned()
-                .map(serde_json::from_value)
+                .map(from_json_val)
                 .transpose()
                 .map_err(|e| format!("invalid tone_mapper: {e}"))?;
             Ok(ToolCallOutput::text(exec_one(

@@ -3,7 +3,7 @@
 //! lighting, Blinn-Phong metallic specular, and subtle AgX-like filmic tone mapping.
 
 use bary_math::{Mat4, Vec3, Vec4};
-use bary_scene::{Camera, EntityId, Scene};
+use bary_scene::{Camera, Scene};
 
 #[derive(Clone, Copy)]
 struct RasterVert {
@@ -72,10 +72,7 @@ fn render_single_view(
     let fill_dir = Vec3::new(-0.72, 0.40, 0.56).normalize();
     let rim_dir = Vec3::new(-0.25, 0.65, -0.78).normalize();
 
-    let mut entity_ids: Vec<EntityId> = scene.entities.keys().copied().collect();
-    entity_ids.sort_by_key(|id| id.0);
-
-    for eid in entity_ids {
+    for &eid in scene.entities.keys() {
         if !scene.is_effectively_visible(eid) {
             continue;
         }

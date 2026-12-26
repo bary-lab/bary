@@ -13,10 +13,7 @@ type StlTriangle = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
 pub fn export_stl_bytes(scene: &Scene) -> Vec<u8> {
     let mut tris: Vec<StlTriangle> = Vec::new();
 
-    let mut entity_ids: Vec<EntityId> = scene.entities.keys().copied().collect();
-    entity_ids.sort_by_key(|id| id.0);
-
-    for eid in entity_ids {
+    for &eid in scene.entities.keys() {
         if !scene.is_effectively_visible(eid) {
             continue;
         }

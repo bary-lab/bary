@@ -10,7 +10,7 @@
 
 use bary_geo::{BvhNode, MeshBvh, TriMesh};
 use bary_math::{Aabb, Ray, Vec3};
-use bary_scene::{Camera, EntityId, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel};
+use bary_scene::{Camera, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel};
 use std::f32::consts::{PI, TAU};
 
 const INV_PI: f32 = 1.0 / PI;
@@ -697,11 +697,10 @@ pub fn render_cpu_pathtrace(
         mats.push(pack_mat(m));
     }
 
-    let mut entity_ids: Vec<EntityId> = scene.entities.keys().copied().collect();
-    entity_ids.sort_by_key(|id| id.0);
     let mut insts: Vec<CpuInstance> = Vec::new();
+    let mut trans_insts: Vec<CpuInstance> = Vec::new();
     let mut scene_bounds = Aabb::EMPTY;
-    for eid in entity_ids {
+    for &eid in scene.entities.keys() {
         if !scene.is_effectively_visible(eid) {
             continue;
         }
@@ -719,17 +718,22 @@ pub fn render_cpu_pathtrace(
         let world_aabb = bvh.root_aabb();
         scene_bounds.expand_aabb(world_aabb);
         let mat_idx = ent.material_id.and_then(|id| mat_map.get(&id).copied()).unwrap_or(0);
-        insts.push(CpuInstance {
+        let ci = CpuInstance {
             bvh,
             mesh: wm,
             world_aabb,
             mat_idx,
             entity_id: eid.0 as u32,
-        });
+        };
+        if mats[mat_idx].transmission > 0.3 {
+            trans_insts.push(ci);
+        } else {
+            insts.push(ci);
+        }
     }
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(h);
-    // Order opaque instances first so shadow early-out exits immediately
-    insts.sort_by_key(|inst| (mats[inst.mat_idx].transmission > 0.3, inst.entity_id));
+    // Order opaque instances first so shadow early-out exits immediately (O(N) stable partition!)
+    insts.extend(trans_insts);
 
     let lights = build_cpu_lights(scene, scene_bounds);
     let total_power: f32 = lights.iter().map(|l| l.power).sum::<f32>().max(1e-5);

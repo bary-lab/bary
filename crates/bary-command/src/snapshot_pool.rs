@@ -726,7 +726,8 @@ pub(crate) fn serialize_compact_barys(scene: &Scene) -> Result<Vec<u8>, CommandE
     };
 
     let mut meta_enc = DeflateEncoder::new(Vec::new(), Compression::fast());
-    serde_json::to_writer(&mut meta_enc, &meta)?;
+    let meta_json_raw = serde_json::to_vec(&meta)?;
+    meta_enc.write_all(&meta_json_raw)?;
     let meta_bytes = meta_enc.finish()?;
 
     let mut blob_enc = DeflateEncoder::new(Vec::new(), Compression::fast());

@@ -52,9 +52,8 @@ impl AnimationTrack {
         {
             *existing = kf;
         } else {
-            self.keyframes.push(kf);
-            self.keyframes
-                .sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+            let pos = self.keyframes.partition_point(|k| k.time < kf.time);
+            self.keyframes.insert(pos, kf);
         }
     }
 
@@ -138,7 +137,13 @@ impl AnimationState {
             .iter()
             .flat_map(|t| t.keyframes.iter().map(|k| k.time))
             .collect();
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for i in 1..times.len() {
+            let mut j = i;
+            while j > 0 && times[j - 1] > times[j] {
+                times.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         times.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
         times
     }

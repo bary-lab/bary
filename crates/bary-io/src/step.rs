@@ -4,7 +4,7 @@
 //! FreeCAD, Fusion 360, SolidWorks, Rhino, and OpenCASCADE open Bary models directly!
 
 use crate::IoError;
-use bary_scene::{EntityId, Scene};
+use bary_scene::Scene;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -93,12 +93,9 @@ pub fn export_step_string(scene: &Scene) -> String {
     let x_dir = sb.emit("DIRECTION('',(1.,0.,0.))");
     let axis = sb.emit(&format!("AXIS2_PLACEMENT_3D('',#{origin},#{z_dir},#{x_dir})"));
 
-    let mut entity_ids: Vec<EntityId> = scene.entities.keys().copied().collect();
-    entity_ids.sort_by_key(|id| id.0);
-
     let mut brep_items: Vec<usize> = vec![axis];
 
-    for eid in entity_ids {
+    for &eid in scene.entities.keys() {
         if !scene.is_effectively_visible(eid) {
             continue;
         }
