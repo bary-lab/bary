@@ -1,75 +1,62 @@
-# Bary Studio Full-History Evolution & Quantitative Retrospective (`v0.1.0` → `v2.4.0`)
+# Bary Studio Full-History Evolution & Quantitative Retrospective (`v0.1.0` → `v2.4.47`)
 
-> An honest, measurement-backed engineering analysis of every milestone from the initial `v0.1.0` desktop prototype (`18.86 MiB`) through the `v2.3.1–v2.3.10` 10-version optimization marathon to the **`v2.4.0`** 3-tier headless cinema & CAD release (`898 KiB` `bary-lite` · `3.82 MiB` `bary` · `53.05 MiB` `bary-pro`).
+> An honest, measurement-backed engineering retrospective across **65 verified releases** — from the initial `v0.1.0` desktop prototype (`~19 MiB`) through the `v2.3.1–v2.4.0` consolidation and the **47-release `v2.4.1–v2.4.47` continuous optimization marathon** (`849 KiB` `bary-lite` · `3.67 MiB` `bary` · `53.05 MiB` `bary-pro` · **53 verified plates + 10 animated comparison videos**).
 
 ---
 
-## 1. Master Release Timeline (`v0.1.0` → `v2.4.0`, 18 Milestones)
+## 1. Master Release Timeline (`v0.1.0` → `v2.4.47`)
 
-| Version | Era / Theme | Binary Footprint (macOS arm64) | Test Suite | Key Breakthroughs & Quantified Impact |
+| Era / Releases | Theme | Binary Footprint (macOS arm64) | Tests | Key Breakthroughs & Quantified Impact |
 | :--- | :--- | :--- | ---: | :--- |
-| **`v0.1.0`** | Initial 8-Crate Prototype | `~19 MiB` (`bary-studio` GUI) | `30` | Core `wgpu` Metal PBR + first WGSL compute path tracer, Half-Edge, CSG, sculpting, GeoNodes, XPBD cloth, glTF/USD/OBJ, 68 MCP tools |
-| **`v0.2.0`** | Interop & Governance | `~19 MiB` | `35` | Bi-directional `BarySceneIR v1`, `< 40 KB` single-file Web HTML exporter, scene-graph cycle guard, bounded undo, `ai_autofix_scene`, 72 MCP tools |
-| **`v0.3.0`** | Industrial Hardening | `~19 MiB` | `81` | `f64` coplanar CSG, non-manifold Half-Edge defense, IEEE-754 bitcast NaN-free WGSL path tracer/SVGF, glTF negative-scale determinant factoring, concave ear-clipping USD/OBJ |
-| **`v1.0.0`** | Production 1.0 Baseline | `18.86 MiB` (`bary-studio`) | `103` | Zero-warning Clippy (`-95` warnings), 51k-tri BVH & 320-cmd undo chaos suites, 55+ adversarial MCP JSON-RPC tests, `0.981 s` 30s killer demo, GitHub Actions CI |
-| **`v2.0.0`** | 3-Tier Diet & `Bary-Pipe` | `2.18 MiB` lite · `3.74 MiB` mcp · `12.45 MiB` studio | `126 + 17` | 8-iteration optics/CSG overhaul (`1.93×–4.42×` faster stills, `4.81×–6.02×` faster videos vs Blender 5.3.1), 2D PBR textures, CoW undo, `$alias` batching, `Bary-Pipe` DSL, STL/3MF/4-View SVG, 5 industrial CAD primitives, `install.sh` |
-| **`v2.1.0`** | Headless-First & True TLAS/BLAS | `2.24 MiB` lite · `3.83 MiB` bary | `135 + 21` | Dropped desktop GUI (`bary-app`), unified **MIT OR Apache-2.0** license, Triangle-BVH narrow-phase `verify-3d`, multi-session HTTP `SessionPool`, `.barys` v3 (`53×` faster save), True Two-Level TLAS/BLAS + Emissive Mesh Light CDF, zero-dep Float32 **OpenEXR & NumPy** 6-AOVs, Docker & Windows CI |
-| **`v2.2.0`** | Sub-1MB `bary-lite` & `bary-pro` OIDN | **`898 KiB`** lite · `3.83 MiB` bary · `53.05 MiB` pro | `136 + 25 + 10` | Broke `< 1 MiB` on `bary-lite` (smaller than `bob` ~1.1 MB & `sculta` ~1.2–1.7 MB) WITH built-in multi-core CPU Path Tracer & ISO STEP AP214; added **Unbiased Spatiotemporal ReSTIR DI**, Equi-Angular Fog, Sky 2D CDF, 25-stop Blender 5.3.1 AgX, 5×5 SVGF, glTF sRGB fix, and Apache-2.0 **Intel OIDN 2.5.1** (`bary-pro`, BMW27 `SSIM 0.960`, `6.49 s`) |
-| **`v2.3.1`** | Global Sharpness & OIDN Precision | `898 KiB` · `3.83 MiB` · `53.05 MiB` | `136 + 25 + 10` | Tent AA filter (`r = 0.65 px`), multi-sample normal G-buffer (`sum_nrm`), OIDN `cleanAux = true` + single-submission batched 3-AOV GPU readback (`-620 ms`), tighter bloom knee (`0.25×`); visibly sharper BMW27 spokes & headlights |
-| **`v2.3.2`** | Villa Sun, Horizon & Water Parity | `898 KiB` · `3.83 MiB` · `53.05 MiB` | `136 + 25 + 10` | Fixed `NishitaPhysical` horizontal X-axis mirror sign to match Blender Cycles 1:1, removed horizon brightness step discontinuity, upgraded `WaterRipples` to Gerstner + multi-octave capillary fbm; Villa **`PSNR +4.59 dB`** (`15.40 → 19.99 dB`), **`SSIM +0.150`** (`0.644 → 0.794`) |
-| **`v2.3.3`** | Hypercar Wet Tarmac & Clearcoat | `898 KiB` · `3.83 MiB` · `53.05 MiB` | `136 + 25 + 10` | Scale-normalized `WetAsphalt` bump + zero puddle bump + `0.08` dry clearcoat (100% eliminated white gravel sparkles); Fresnel-driven energy-conserving Clearcoat BSDF; Hypercar **`PSNR +2.33 dB`** (`17.34 → 19.67 dB`), **`SSIM +0.070`** (`0.745 → 0.815`) |
-| **`v2.3.4`** | GPU Speed #1: O(1) Alias Table | `898 KiB` · `3.83 MiB` · `53.05 MiB` | `136 + 25 + 10` | Replaced O(log N) binary light search with zero-extra-byte **O(1) Walker-Vose Alias Table**, hoisted opaque shadow exit; **BMW27 jumped to `PSNR 30.88 dB` (`+2.23 dB`) & `SSIM 0.9706`** (`7.06 s`) |
-| **`v2.3.5`** | GPU Speed #2: Unified TLAS+BLAS | `898 KiB` · `3.83 MiB` · `53.05 MiB` | `136 + 25 + 10` | Upgraded TLAS to 8-bin SAH (1-instance leaves) and collapsed dual-stack nested BVH loops into a **single-loop unified `stack[32]`**; bit-exact speedup: **Villa `13.34 s → 10.18 s` (`1.31×`)**, **Hypercar `8.08 s → 6.29 s` (`1.29×`)** |
-| **`v2.3.6`** | GPU Speed #3: Adaptive Sampling | `898 KiB` · `3.83 MiB` · `53.05 MiB` | `136 + 25 + 10` | Zero-extra-buffer variance-guided adaptive sampling (`32 SPP` warmup, normal-coherence & albedo-edge guarded, ReSTIR synchronized); **BMW27 `6.54 s` (`SSIM 0.9716`, 192 SPP `-1.48 s`)**, **Hypercar `5.91 s` (`2.87×` faster than Cycles!)** |
-| **`v2.3.7`** | Binary Size Diet Round 2 | **`898 KiB`** · **`3.82 MiB`** · `53.05 MiB` | `136 + 25 + 10` | OS-gated `wgpu` backends (`macos: metal`, `linux: vulkan`, `windows: dx12+vulkan`), slim `axum`/`tokio`, dropped `tracing`, full operator-level WGSL minifier (`-17.3 KiB`), de-monomorphized `bary-io`/`bary-command` path writers; **`bary` dropped to `4,002,672 B` (`3.817 MiB`)** |
-| **`v2.3.8`** | Sci-Fi Animated WebP #1 | `898 KiB` · `3.82 MiB` · `53.05 MiB` | `136 + 25 + 10` | Reproducible `examples/scifi_cyber_fish.py` ("AURELIA-IX": 131 CAD parts, 70.5k tris, articulated swimming wave + spinning gears + dispersive sapphire fins) → `36f` in `26.4 s` (`0.73 s/f`), **`700.5 KiB`** animated WebP |
-| **`v2.3.9`** | Sci-Fi Animated WebP #2 & #3 | `898 KiB` · `3.82 MiB` · `53.05 MiB` | `136 + 25 + 10` | `VALKYRIE-07` Cyberpunk Mecha (`100` parts, `36f` in `21.7 s` / `0.60 s/f`, **`805 KiB`** WebP) + Hypercar 30f side-by-side tracking A/B vs Blender 5.3.1 (`16.6 s` / `0.55 s/f`, **`795 KiB`** WebP) |
-| **`v2.3.10`** | `bary-lite` CPU PT & Docs Overhaul | `898 KiB` · `3.82 MiB` · `53.05 MiB` | `136 + 25 + 10` | Upgraded `bary-lite` CPU Path Tracer with Tent AA + multi-sample aux normals (`6.92 s` Chronometer, zero byte growth); embedded all animated WebPs & updated `v2.3.x` plates across bilingual READMEs |
-| **`v2.4.0`** | **Grand Consolidation Release** | **`898 KiB` · `3.82 MiB` · `53.05 MiB`** | **`171` total (0 warn)** | Verified **10/10 Dirty GLB Suite** (`Hero Textured Studio`: `PSNR 26.57 dB` `+1.50 dB`, `SSIM 0.9207`, `3.72×` faster than Cycles), verified self-contained `< 54 MiB` `bary-pro` bundle, full historical retrospective & release packaging |
+| **`v0.1.0` → `v1.0.0`** | 8-Crate GUI Prototype → Production 1.0 | `18.86 MiB` (`bary-studio`) | `30 → 103` | Core `wgpu` Metal PBR + first WGSL path tracer, Half-Edge, `f64` CSG, glTF/USD/OBJ, 72 MCP tools, zero-warning Clippy, chaos & adversarial JSON-RPC tests |
+| **`v2.0.0` → `v2.2.0`** | Headless-First, Sub-1MB `bary-lite` & `bary-pro` OIDN | `898 KiB` · `3.83 MiB` · `53.05 MiB` | `136+` | Dropped desktop GUI (`-80%` size), dual MIT/Apache-2.0 license, `Bary-Pipe` DSL, ISO STEP AP214, True TLAS/BLAS, ReSTIR DI, 5×5 SVGF, multi-core CPU Path Tracer inside `< 1 MiB` `bary-lite`, Apache-2.0 Intel OIDN 2.5.1 in `bary-pro` |
+| **`v2.3.1` → `v2.4.0`** | 10-Version Sharpness, Optics & Speed Consolidation | `898 KiB` · `3.82 MiB` · `53.05 MiB` | `171` | Tent AA, multi-sample normal G-buffer, OIDN `cleanAux = true`, exact Nishita azimuth (`Villa +4.56 dB`), wet asphalt & Fresnel clearcoat (`Hypercar +2.35 dB`), O(1) Alias Table, unified TLAS/BLAS, adaptive sampling (`BMW27 6.54 s`, `30.79 dB / 0.9716 SSIM`) |
+| **`v2.4.1` → `v2.4.7`** | Color Science, Volumetric RIS & Khronos GLB Parity | `898 KiB` · `3.82 MiB` · `53.05 MiB` | `136+` | M=8 Equi-Angular fog RIS (`Hypercar -22%` worst-tile RMSE), exact Veach Sky MIS (`BMW27 +1.09 dB`, `Villa +2.11 dB`), linear-display AgX outset (`2.5×` lower RMSE), `KHR_materials_volume`/`dispersion`/`sheen`, `512 MiB` 4K texture auto-guard + bilinear HDRI, `20 µm` `offset_ray` (`GlassHurricane +8.13 dB` → `35.31 dB`!) |
+| **`v2.4.8` → `v2.4.13`** | Full glTF 2.0 Optics, Skinning & Official Blender Sanitizer | `898 KiB` · `3.85 MiB` · `53.05 MiB` | `138` | `256×128` area-averaged HDRI CDF + bitangent fix (`BoomBox +12.12 dB`, `WaterBottle 43.20 dB`), skeletal LBS skinning (`BrainStem +5.28 dB`), UV-tangent `anisotropy` & Belcour-Barla `iridescence` (`BarnLamp +12.55 dB` → `40.97 dB`), dielectric-only transmission + Kutz F82-Tint (`bronze_shark +10.22 dB` → `41.29 dB`), `KHR_lights_punctual` + `EXT_mesh_gpu_instancing`, Blender 5.x `texCoord:-1` sanitizer + Random-Walk SSS |
+| **`v2.4.14` → `v2.4.19`** | Multi-Million-Triangle GPU & OIDN Metal Breakthrough | `898 KiB` · `3.86 MiB` · `53.05 MiB` | `140` | 48B Hot/Cold SoA `tri_data` (`-57%` cache footprint), parallel BLAS (`4×` faster), cached Metal OIDN + zero-copy unified memory (**OIDN `391 → 51 ms` = `7.7×` faster!**, `ABeautifulGame` 1.5M tris in `0.67 s` = **`12.40×` faster than Cycles!**), stateful Beer-Lambert (`MosquitoInAmber +4.13 dB` → `38.86 dB`), glTF `default_scene()` (`Barcelona +13.15 dB` → `24.85 dB`), ReSTIR SSS bypass, **1 GiB buffer/Metal scaling** (**8.73M-tri Blender 3.3 Splash!**) |
+| **`v2.4.20` → `v2.4.30`** | `bary-lite` CPU Engine Overhaul, Industrial CAD & Diet #1–#3 | `898 KiB` · `3.74 MiB` · `53.05 MiB` | `141` | `inv_dir + stack_t` BVH2, `CpuTlas`, Heitz GGX VNDF, work-stealing CPU PT; deflate-compressed WGSL (`-80.6 KiB`) & MCP schema (`-50 KiB`) + typed `Bary-Pipe` dispatch (`-33.4 KiB`); Bishop-frame `tube()`/`pipe()`, concave beveled `extrude2d()`, manifold CSG T-junction stitching (`genus-6`), auto Ø/PCD SVG blueprints, DFM 3D-print critique, OIDN `cleanAux` & 96-SPP AA albedo/normal refinement |
+| **`v2.4.31` → `v2.4.42`** | CSG Watertightness, Single-Pass Shadows, CPU MIS & Diet #4 | `865 KiB` · `3.69 MiB` · `53.05 MiB` | `142` | Submesh group propagation, monotonic `scene.version` GPU cache fix, CSG triplanar UVs, `38°` crease normals, dynamic `anim_time` skeletal video playback, `1.70×` faster curved crystal glass, `genus-7` manifold-guarded CSG, sort/`serde_json` dedup (`bary-lite 865 KiB`, `bary 3.69 MiB`), packed opacity bits, single-pass transparent shadows, CPU PT area-light MIS + QMC stratification + adaptive sampling, CLI `--help`/`-p` & JSON stdout fix |
+| **`v2.4.43` → `v2.4.47`** | Physical `near`/Shift Lens, Deep TLAS, Sub-850 KiB Diet #5 & 53+10 Showcase | **`849 KiB` · `3.67 MiB` · `53.05 MiB`** | **`144` (0 warn)** | Physical camera `near`/`far` & architectural `shift_x`/`shift_y` (fixed `Lone Monk`), depth-15 SAH TLAS + stack-36 + instance-silhouette adaptive sampling (`Splash 3.3` 8.73M tris **`1.12×` faster than Cycles!**, `Classroom` **`1.13×`**), Diet #5 smashing **`bary-lite` to `849.05 KiB` (48 pages!)** and **`bary` to `3.67 MiB`**, pole-sliver elimination + **`100/100` watertight official examples**, and complete **53-plate (`51/53` faster, median `4.38×`) + 10-video (`10/10` faster, `1.24×–10.49×`)** open-source gallery |
 
 ---
 
 ## 2. Quantitative Progression Across Key Dimensions
 
-### A. Binary Size Discipline (Feature Explosion While *Shrinking* Binaries)
+### A. Binary Size Discipline (Massive Feature Expansion While Continuously *Shrinking* Binaries)
 
-| Binary Tier | `v1.0.0` | `v2.0.0` | `v2.1.0` | `v2.2.0` | **`v2.4.0`** | Net Change vs First Release |
+| Binary Tier | `v1.0.0` | `v2.0.0` | `v2.2.0` | `v2.4.0` | **`v2.4.47`** | Net Change |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`bary-lite`** (Zero-GPU CAD + CPU PT + STEP) | — | `2.18 MiB` | `2.24 MiB` | `898 KiB` | **`898.08 KiB`** (`919,632 B`) | **`-59.8%`** (added CPU PT + STEP!) |
-| **`bary`** (Headless Metal/Vulkan/DX12 GPU Engine) | `18.86 MiB` *(GUI)* | `3.74 MiB` *(no HTTP)* | `3.83 MiB` | `3.83 MiB` | **`3.817 MiB`** (`4,002,672 B`) | **`-79.8%` vs v1.0** (`-16.6 KiB` vs v2.1 despite ReSTIR/Sky CDF/Adaptive/OIDN!) |
-| **`bary-pro`** (Self-Contained Cinema + OIDN 2.5) | — | — | — | `53.05 MiB` | **`53.05 MiB`** (`< 100 MiB`) | **`24.5×` smaller than Blender 5.3.1 (`~1.3 GB`)** |
+| **`bary-lite`** (Zero-GPU CAD + CPU PT + STEP + PCD SVG) | — | `2.18 MiB` | `898.1 KiB` | `898.1 KiB` | **`849.05 KiB`** (`869,424 B`, 48 pages) | **`-62.0%` vs v2.0** (`-49.0 KiB` vs v2.4.0 while adding `CpuTlas`, GGX VNDF, MIS, `tube()`, `extrude2d()`, DFM audit, Auto-PCD SVG, `near`/`shift`!) |
+| **`bary`** (Headless Metal/Vulkan/DX12 GPU Engine) | `18.86 MiB` *(GUI)* | `3.74 MiB` *(no HTTP)* | `3.83 MiB` | `3.82 MiB` | **`3.67 MiB`** (`3,853,232 B`) | **`-80.5%` vs v1.0** (`-146.0 KiB` vs v2.4.0 despite adding full glTF skinning, KHR optics, 48B SoA, Single-Pass Shadows, Depth-15 TLAS, `near`/`shift`!) |
+| **`bary-pro`** (Self-Contained Cinema + OIDN 2.5) | — | — | `53.05 MiB` | `53.05 MiB` | **`53.05 MiB`** (`6.37 MiB` bin + OIDN) | **`24.5×` smaller than Blender 5.3.1 (`~1.30 GiB`)** |
 
-### B. Optical Parity & Render Speed vs Blender 5.3.1 Cycles (`1280×720 @ 96 SPP`, Apple M5 Metal)
+### B. Optical Parity & Render Speed Leap (`v2.2.0` → `v2.4.0` → `v2.4.47`, Apple M5 Metal)
 
-| Benchmark Scene | Metric | `v2.1.0 / v2.2.0` | **`v2.4.0` (`bary-pro`)** | Blender 5.3.1 Cycles | Improvement (`v2.2 → v2.4`) |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **Official `BMW27`** *(699,578 tris)* | Render Time | `6.49 s` | **`6.54 s`** *(std `6.28 s`)* | `7.65 s` | `1.17×–1.22×` faster than Cycles (192 SPP `-2.95 s`) |
-| | PSNR / SSIM vs 512 GT | `28.62 dB` / `0.9596` | **`30.79 dB` / `0.9716`** | `44.97 dB` / `0.9958` | **`+2.17 dB` PSNR · `+0.0120` SSIM** |
-| | HF Noise (`hf_med`) | `0.00055` | **`0.00042`** | `0.00154` | **`3.67×` cleaner than Cycles** |
-| **Glass Villa Poolside** *(109 ents)* | Render Time | `12.25 s` | **`10.20 s`** | `22.36 s` | **`-2.05 s` (`2.19×` faster than Cycles)** |
-| | PSNR / SSIM vs Cycles | `15.40 dB` / `0.6436` | **`19.96 dB` / `0.7924`** | *(ref)* | **`+4.56 dB` PSNR · `+0.1488` SSIM** |
-| **Rainy Neon Hypercar** *(32 lights)* | Render Time | `7.60 s` | **`5.91 s`** | `16.98 s` | **`-1.69 s` (`2.87×` faster than Cycles)** |
-| | PSNR / SSIM vs Cycles | `17.34 dB` / `0.7447` | **`19.69 dB` / `0.8149`** | *(ref)* | **`+2.35 dB` PSNR · `+0.0702` SSIM** |
-| **15-Texture Hero Studio** *(Dirty GLB)* | Render Time | `2.39 s` | **`2.40 s`** | `8.94 s` | **`3.72×` faster than Cycles** |
-| | PSNR / SSIM vs Cycles | `25.07 dB` / `0.9077` | **`26.57 dB` / `0.9207`** | *(ref)* | **`+1.50 dB` PSNR · `+0.0130` SSIM** |
+| Benchmark Scene | Metric | `v2.2.0` | `v2.4.0` | **`v2.4.47` (`bary-pro`)** | Blender 5.3.1 Cycles | Total Gain |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **Official `BMW27`** *(699,578 tris)* | Render Time | `6.49 s` | `6.54 s` | **`4.25 s`** | `7.65 s` | **`1.80×` faster than Cycles** (`-2.29 s` since v2.4.0) |
+| | PSNR / SSIM | `28.62 dB` / `0.9596` | `30.79 dB` / `0.9716` | **`31.07 dB` / `0.9774`** | *(ref)* | **`+2.45 dB` PSNR · `+0.0178` SSIM** |
+| **Glass Villa Poolside** *(60.8k tris)* | Render Time | `12.25 s` | `10.20 s` | **`5.35 s`** | `22.36 s` | **`4.18×` faster than Cycles** (`-6.90 s` since v2.2!) |
+| | PSNR / SSIM | `15.40 dB` / `0.6436` | `19.96 dB` / `0.7924` | **`22.45 dB` / `0.8231`** | *(ref)* | **`+7.05 dB` PSNR · `+0.1795` SSIM** |
+| **Rainy Neon Hypercar** *(32 lights)* | Render Time | `7.60 s` | `5.91 s` | **`4.85 s`** | `16.98 s` | **`3.50×` faster than Cycles** (`-2.75 s` since v2.2!) |
+| | PSNR / SSIM | `17.34 dB` / `0.7447` | `19.69 dB` / `0.8149` | **`21.03 dB` / `0.8321`** | *(ref)* | **`+3.69 dB` PSNR · `+0.0874` SSIM** |
+| **26-Asset Khronos + Poly Haven** | Mean Parity | — | — | **`38.45 dB` / `0.9895` SSIM** | *(ref)* | **`2.54×–12.40×` faster than Cycles** |
+| **53-Plate / 10-Video Open-Source Suite** | Win Rate | — | — | **`51/53` plates · `10/10` videos** | *(ref)* | **Median `4.38×` plates · `1.24×–10.49×` videos** |
 
 ---
 
-## 3. Core Architectural Lessons Learned (`v0.1` → `v2.4`)
+## 3. Core Architectural Lessons Learned (`v0.1` → `v2.4.47`)
 
-1. **Headless-First Architecture Unlocked Everything**: Dropping `egui`/`winit` in `v2.1.0` shrank the binary by `5×` (`18.86 → 3.82 MiB`), eliminated cross-platform GUI CI friction, and positioned Bary cleanly as an AI-first 3D engine paired with `bary-web` for human review.
-2. **Every Visual Gap Had an Exact Physical Root Cause**:
-   - *Soft fine detail* came from box AA jitter + single-sample normal G-buffer (`s == 0u`) + OIDN `cleanAux = false` (`v2.3.1`).
-   - *Villa lighting mismatch* came from a single flipped `-cos(az)` horizontal sign in Nishita sun azimuth (`v2.3.2`, instant `+4.59 dB` PSNR).
-   - *Hypercar tarmac sparkles & car-paint variance* came from un-normalized procedural bump gradients + fixed `0.28` clearcoat sampling probability (`v2.3.3`, `+2.33 dB` Hypercar & `+2.23 dB` BMW27!).
-3. **Metal SIMD-32 Occupancy Matters More Than Micro-Tactics**: Flattening the dual-stack nested TLAS/BLAS loops into a single unified flat `while` loop (`v2.3.5`) delivered an instant **`1.29×–1.31×` bit-exact GPU speedup** on complex multi-instance scenes (`Villa -3.16 s`, `Hypercar -1.80 s`) while *reducing* shader code length.
-4. **Honest 3-Tier Packaging Beats Compromising Either Extreme**: Rather than bloating `bary-lite` with GPU/OIDN or starving `bary-pro` of neural denoising, keeping **`bary-lite` (`898 KiB`)**, **`bary` (`3.82 MiB`)**, and **`bary-pro` (`53 MiB`)** cleanly separated from one Rust workspace lets users choose the exact footprint while showcasing transparent, reproducible `bary-pro` quality.
+1. **Test on Real Dirty Open-Source Assets Early and Often**: Nearly every high-impact breakthrough in `v2.4.1–v2.4.46` (`+12.55 dB` anisotropy, `+12.12 dB` sub-mm normals, `+13.15 dB` multi-scene glTF, `+10.22 dB` dielectric-only transmission, `+8.13 dB` 20-micron ray offsets, `near`/`shift` camera clipping, 1 GiB Metal storage, `genus-7` CSG T-junction stitching) was uncovered by testing against real Khronos, Poly Haven, Blender Foundation, Bob, and Sculta assets rather than synthetic spheres.
+2. **Rust Binary Footprint Is Won by Controlling Monomorphization & Metadata, Not Cutting Features**: Across 47 releases we added `CpuTlas`, GGX VNDF, area-light MIS, `tube()`, `extrude2d()`, DFM critique, auto-PCD SVG blueprints, glTF skinning, KHR optics, and physical `near`/`shift` cameras while **shrinking `bary-lite` by `-49 KiB` (`898 → 849 KiB`) and `bary` by `-146 KiB` (`3.82 → 3.67 MiB`)** via deflate-compressed WGSL/schemas, direct typed DSL dispatch, and eliminating redundant `DriftSort`/`BTreeMap`/`serde_json` generic instantiations.
+3. **Cache-Line Discipline & Single-Pass Traversal Beat Micro-Tweaks**: Splitting `GpuTri` into 48B hot/cold SoA, caching Metal OIDN buffers (`391 → 51 ms`), packing static opacity bits into `GpuInstance::info.w`, single-pass transparent shadows, and depth-15 SAH TLAS let pure-WGSL software ray tracing beat Apple M5 Hardware RT in Blender Cycles on **`51 / 53` plates** (including **8.73M-triangle** Blender 3.3 Splash!) and **`10 / 10` videos**.
+4. **Honest Measurement Prevents Regressions**: Every patch was gated on real measured metrics (PSNR/SSIM/speed/bytes/144 unit tests/dual Clippy); experiments that regressed VGPR occupancy or crossed a Mach-O page boundary were immediately reverted or reworked.
 
 ---
 
 ## 4. Next-Generation Roadmap (`v2.5+`)
 
-- **Hardware RT Pipeline (`ray_query` / Metal 3 Acceleration Structures)** as an optional fast-path when exposed through `wgpu` for an additional `2×–4×` traversal speedup on 1M+ triangle scenes.
-- **Multi-Bounce Specular & Path Guiding (ReSTIR GI)** for caustics and heavily occluded architectural interiors.
-- **Native ACES 2.0 & OpenColorIO LUT Loader** alongside the built-in 25-stop Blender 5.3.1 AgX curve.
-- **Live Streaming WebRTC / Shared-Memory Framebuffer Bridge** into `bary-web` for sub-50ms interactive AI co-authoring.
+- **Hardware RT Pipeline (`ray_query` / Metal 3 Acceleration Structures)** once exposed stably in `wgpu` for an additional `2×–4×` speedup on extreme overlap foliage/cloister scenes (`30_blender_splash_40`, `32_blender_lone_monk`).
+- **Multi-Bounce Path Guiding (ReSTIR GI)** for caustics and deeply occluded interiors.
+- **Native OpenColorIO LUT & ACES 2.0 Loader** alongside the calibrated Blender 5.3.1 AgX curve.
+- **Live Shared-Memory / WebRTC Framebuffer Bridge** into `bary-web` for sub-50ms interactive AI co-authoring.

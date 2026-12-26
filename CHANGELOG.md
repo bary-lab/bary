@@ -7,6 +7,290 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.47] - 2026-12-27
+
+### Added & Published — 53-Plate & 10-Video Open-Source Showcase Milestone
+- **Curated Open-Source Visual Showcase (`docs/SHOWCASE_50_GALLERY.md`, `docs/assets/showcase_v24/`)**:
+  - Published the complete machine-verified **53-Plate & 10-Video 4-Engine Benchmark Gallery** (100% mature open-source assets: Khronos `glTF-Sample-Assets`, Poly Haven 2K CC0, Official Blender `.blend` demos & splash screens up to **8.73M tris**, `a1studmuffin/SpaceshipGenerator`, Official `Bndrwe/bob` `.pipe`, Official `wrong-nebula/sculta` CAD benchmarks, and Native `Bary-Pipe` Genus-7 PCD Blueprints).
+  - Embedded all **10 animated comparison `.webp` videos (`10/10` faster than Blender 5.3.1 Cycles at `1.24×–10.49×`)** and **19 curated hero comparison `.webp` plates** directly in-repo (`51/53` plates faster than Cycles, median `4.38×`, up to `14.91×`; 26-asset Khronos+Poly Haven mean `38.45 dB` PSNR / `0.9895` SSIM).
+  - Refreshed `docs/assets/v3_bary_lite_cpu_pt.png` with fresh `v2.4.46+` `849 KiB` pure-CPU renders of `100/100` watertight `showcase_chronometer.bary` (`4,562 ms`) & `cad_bracket.bary` (`755 ms`), and synchronized all READMEs, `BENCHMARK_REPORT.md`, `EVOLUTION_v0.1_to_v2.4.md`, `install.sh`, `cli.rs`, and MCP config templates to verified **`849 KiB` / `3.67 MiB` / `53 MiB`** footprints.
+
+---
+
+## [2.4.46] - 2026-12-27
+
+### Fixed
+- **Zero-Area Pole Sliver Elimination (`bary-geo/src/assets.rs`)**: Fixed `revolve_profile` emitting collapsed zero-area pole triangles (`r == 0`), removing `1,408` degenerate triangles on `FlutedBackdrop` plus pole slivers on `SculptedVase`, `JadeBowl`, and `PerfumeFlacon` (`144` unit tests).
+- **Audit Sky/Floor False Positives & `100/100` Watertight Official Examples (`bary-mcp/src/audit.rs`, `examples/`)**: Skipped `camera_near_clip` false positives on thin ground planes below the camera, recognized `StudioSoftboxDome`/`NishitaPhysical` (`ambient >= 0.15`) as primary lighting, and fixed genuine bolt/bore geometry in `examples/cad_bracket.bary` & floor/backdrop tags in `examples/showcase_chronometer.bary` — both score `100 / 100` (`passed: true`, `watertight: true`). New all-time record binary low: **`bary-lite` `869,424 B` (`849.05 KiB`, 48 Mach-O pages)**, **`bary` `3,853,232 B` (`3.67 MiB`)**.
+
+---
+
+## [2.4.45] - 2026-12-27
+
+### Improved
+- **Binary Size Diet Part 5 (`bary-lite` Sub-850 KiB / 48 Pages, `bary` `3.67 MiB`, Zero Feature Cuts)**: Replaced `BTreeMap::from_iter` DriftSort/QuickSort & 5 `BarySceneIR::sort_deterministically` sort monomorphizations with a compact shared heapsort, factored shared helpers across `audit.rs`, `tools.rs`, `svg_blueprint.rs`, `gltf_io.rs`, `cli.rs`, and `dsl.rs`, and gated unreachable lite-only arms. Shrank `bary-lite` by **`-16.3 KiB`** (`865.3 → 849.06 KiB`) and `bary` by **`-32.5 KiB`** (`3.70 → 3.67 MiB`).
+
+---
+
+## [2.4.44] - 2026-12-27
+
+### Improved
+- **Deep SAH TLAS (`depth 11 → 15`, `stack 32 → 36`) & Instance-Silhouette Adaptive Sampling (`pathtracer.rs`, `pathtrace.wgsl`)**: Kept full 16-bin + exact object-sweep SAH active to single-instance leaves on `1,000–2,000+` instance scenes and replaced shading-normal coherence with exact `same_inst` + geometric-normal + dark-converged guards. **`32_blender_lone_monk` `13.76 → 11.66 s` (`1.18×`)**, **`31_blender_splash_33` (8.73M tris) `22.14 → 20.75 s` (`1.12×` faster than Cycles!)**, **`33_blender_classroom` `7.93 → 7.77 s` (`1.13×` faster than Cycles!)**.
+
+---
+
+## [2.4.43] - 2026-12-27
+
+### Added & Fixed
+- **Physical Camera Near-Plane Clipping (`near`/`far`) & Architectural Lens Shift (`shift_x`/`shift_y`)**: Wired across `Camera`, off-axis `proj_matrix`, `PtParams::cam_clip`, `cs_pathtrace`/`cs_restir_init`, `cpu_pathtrace.rs`, `bary_ir.rs`, `UpdateCamera`, MCP `camera_update`/`pathtrace_render`, and `Bary-Pipe` `cam(...)`; lowered default `near` `0.05 → 0.005` for macro scenes. Fixed **`32_blender_lone_monk`** from 100% rear-wall occlusion to subpixel-aligned Blender Cycles parity (`near=1.12, shift_y=0.071`).
+
+---
+
+## [2.4.42] - 2026-12-27
+
+### Fixed
+- **CLI Ergonomics & `5.6 MB` JSON Stdout Blowup (`bary-mcp/src/cli.rs`, `dsl.rs`)**: Added `--help` & `-p`/`--project` flags on `render`/`export`, fixed `bary.json` echoing megabytes of embedded base64/mesh payloads to stdout, and aligned CLI metadata.
+
+---
+
+## [2.4.41] - 2026-12-27
+
+### Improved
+- **CPU Path Tracer Upgrade (`bary-io/src/cpu_pathtrace.rs`)**: Added Area-Light MIS, deterministic glass Fresnel splitting, QMC light stratification, and adaptive sky/matte sampling inside `865.3 KiB` `bary-lite` (`2×–10×` faster pure-CPU renders beating `bob` GPU on all 8 official `.pipe` scenes).
+
+---
+
+## [2.4.40] - 2026-12-27
+
+### Improved
+- **Single-Pass Any-Hit Transparent Shadows, Depth-Budget Balanced BVH & Stratified Sky-CDF MIS (`bary-geo/src/bvh.rs`, `pathtrace.wgsl`)**: Replaced 4-restart shadow loops with single-pass any-hit transparent shadow traversal (preserving exact stateful Beer-Lambert fallback on colored volumes), added depth-budget balanced BVH splits for multi-million-triangle meshes, and stratified Sky-CDF NEE when analytic lights are present.
+
+---
+
+## [2.4.39] - 2026-12-27
+
+### Improved
+- **Packed Instance Opacity Bits, Thin-Pane Exit Reflection Cache & ReSTIR Adaptive Sync (`pathtracer.rs`, `pathtrace.wgsl`)**: Packed static opacity/alpha/volume-absorption flags into `GpuInstance::info.w` (zero VRAM material lookup in opaque shadow hits), cached thin parallel window exit reflections, and synchronized `cs_restir_init` with converged pixel flags.
+
+---
+
+## [2.4.38] - 2026-12-27
+
+### Improved
+- **Binary Size Diet Part 4 (`bary-lite` `865.4 KiB` `-32.6 KiB`, `bary` `3.69 MiB` `-97.5 KiB`)**: Deduplicated generic sort monomorphizations and `serde_json` deserializers across workspace crates with zero feature reductions.
+
+---
+
+## [2.4.37] - 2026-12-27
+
+### Fixed
+- **Manifold-Guarded CSG T-Junction Stitching & `10 µm` / `1e-18` Topology Audit (`bary-geo/src/csg.rs`, `audit.rs`)**: Fixed non-manifold edge flips during coplanar CSG T-junction stitching; verified watertight `genus-7` bolted flanges.
+
+---
+
+## [2.4.36] - 2026-12-27
+
+### Improved
+- **`1.70×` Faster Refractive Glass, Post-Glass Sky-CDF NEE & Curvature-Aware Virtual G-Buffer (`pathtrace.wgsl`)**: Replaced expensive exit-face deterministic splitting on thick curved crystals with unbiased stochastic reflection, unlocked Sky-CDF NEE on opaque surfaces seen through smooth glass, and preserved outer crystal normals in OIDN G-buffers (`DragonDispersion` `1.70×` faster + sharper scales).
+
+---
+
+## [2.4.35] - 2026-12-27
+
+### Added
+- **Dynamic `anim_time` on `io_import` & `Bary-Pipe` `import()`**: Zero-restart skeletal animation playback across frames (`BrainStem` 57-bone mech 48-frame video at `4.45×` Cycles speed).
+
+---
+
+## [2.4.34] - 2026-12-27
+
+### Fixed
+- **`SweptTube` Outward Winding/Normals & `38°` Crease Normals on STL/OBJ/`Extrude2D` (`bary-geo`, `bary-io`)**: Fixed inverted Bishop-frame tube winding and eliminated faceting/shading bleed on imported CAD meshes.
+
+---
+
+## [2.4.33] - 2026-12-27
+
+### Fixed
+- **CSG Triplanar UVs, Sharp `SweptTube` End Caps & Metal Preset Aliases (`bary-geo`, `bary-mcp`)**: Eliminated stretched anisotropic streaks on CSG cut faces, split hard normal seams on swept tube caps, and added ergonomic material aliases.
+
+---
+
+## [2.4.32] - 2026-12-27
+
+### Fixed
+- **Stale GPU BVH/Mesh Cache Collision Across `scene_clear` (`bary-scene`, `bary-render`, `bary-command`)**: Enforced monotonic `scene.version` and geometry-fingerprinted `BlasKey` so clearing and re-importing scenes in long-lived MCP sessions never renders stale GPU geometry.
+
+---
+
+## [2.4.31] - 2026-12-27
+
+### Fixed
+- **Multi-Primitive Imported Submesh Group Propagation (`bary-mcp/src/dsl.rs`)**: Propagated transforms and materials across ALL submeshes returned by `Bary-Pipe` `import()` rather than only the first child.
+
+---
+
+## [2.4.30] - 2026-12-27
+
+### Fixed
+- **Deterministic Manifold-Safe Coplanar CSG Simplification & `Vec<bool>` T-Junction Stitching (`bary-geo/src/csg.rs`)**: Eliminated hash-order non-determinism and sped up CSG T-junction stitching.
+
+---
+
+## [2.4.29] - 2026-12-27
+
+### Improved
+- **Binary Size Diet Part 3 — Deflate-Compressed Cached MCP Schema Catalog (`-50 KiB` `bary`, `-182 KiB` `bary-pro`)**: Compressed embedded `tools_full.json` at build time via `miniz_oxide` with `OnceLock` runtime cache and zero-alloc `is_known_tool`.
+
+---
+
+## [2.4.28] - 2026-12-27
+
+### Fixed
+- **OIDN `cleanAux` Contract, 96-SPP AA Albedo Refinement, Glass G-Buffer Lock & Unclipped Pre-OIDN HDR (`pathtracer.rs`, `pathtrace.wgsl`, `oidn.rs`)**: Fixed albedo/normal AA mismatch across chunks and removed premature HDR clipping before OIDN denoising.
+
+---
+
+## [2.4.27] - 2026-12-27
+
+### Added
+- **Deterministic 3D-Printing & DFM Manufacturing Critique (`bary-mcp/src/audit.rs`)**: Added wall-thickness, overhang, manifoldness, build-volume, and clearance checks matching & surpassing Sculta CAD critique inside `bary-lite`.
+
+---
+
+## [2.4.26] - 2026-12-27
+
+### Added
+- **Metrology-Grade Auto Ø Bore & Bolt-Circle PCD SVG Blueprints (`bary-io/src/svg_blueprint.rs`)**: Automatic cylindrical bore detection, center crosshairs, Ø diameter callouts, bolt-circle PCD rings, and ISO engineering title blocks.
+
+---
+
+## [2.4.25] - 2026-12-27
+
+### Fixed
+- **CSG T-Junction Sliver-Hole Bug (`genus-6` Watertight) & Group-Aware `array`/`radial` (`bary-geo/src/csg.rs`, `dsl.rs`)**: Stitched collinear split vertices on CSG boundaries to guarantee manifold watertight STL/STEP exports.
+
+---
+
+## [2.4.24] - 2026-12-27
+
+### Added
+- **Watertight Bishop-Frame `tube()`/`pipe()` Spline Sweep & Concave Beveled `extrude2d()` (`bary-geo`, `bary-mcp`)**: Added industrial CAD pipe sweeps and beveled 2D profile extrusion to `Bary-Pipe`.
+
+---
+
+## [2.4.23] - 2026-12-27
+
+### Improved
+- **Binary Size Diet Part 2 — Direct Typed `Bary-Pipe` Command Dispatch (`-33.4 KiB` → `bary-lite` `881.7 KiB`)**: Replaced JSON round-tripping in `dsl.rs` with direct typed `Command` construction.
+
+---
+
+## [2.4.22] - 2026-12-27
+
+### Improved
+- **Binary Size Diet Part 1 — Deflate-Compressed WGSL Shaders (`-80.6 KiB` `bary`), Command Label Diet & Nishita Rig Fix (`bary-render/build.rs`, `bary-command`)**: Build-time minified + raw-deflate compressed WGSL shaders and fixed Nishita environment rig handling.
+
+---
+
+## [2.4.21] - 2026-12-27
+
+### Improved
+- **CPU Path Tracer Optics Parity (`bary-io/src/cpu_pathtrace.rs`)**: Added Heitz GGX VNDF importance sampling, `O(log N)` `CpuTlas`, Nishita sun parity, and specular-preserving À-Trous denoiser.
+
+---
+
+## [2.4.20] - 2026-12-27
+
+### Improved
+- **CPU Path Tracer Engine Acceleration (`bary-geo/src/bvh.rs`, `bary-io/src/cpu_pathtrace.rs`)**: Fast `inv_dir + stack_t` BVH2, any-hit shadows, work-stealing `std::thread::scope`, and parallel denoiser (`3×–5×` faster `bary-lite` CPU renders).
+
+---
+
+## [2.4.19] - 2026-12-26
+
+### Improved
+- **1 GiB glTF Buffer & Metal GPU Storage Scaling (`bary-io/src/gltf_io.rs`, `bary-render/src/renderer.rs`)**: Raised buffer limits from `256 MiB / 512 MiB` to `1 GiB` (adapter-clamped), unlocking **8.73M-triangle** official Blender 3.3 Splash & **1.14M-triangle** Blender 4.0 Splash scenes.
+
+---
+
+## [2.4.18] - 2026-12-26
+
+### Fixed
+- **Chromatic `sss_radius` SSS, ReSTIR DI SSS Bypass, Full `material_update` & Area-Light `up` Roll (`pathtrace.wgsl`, `bary-mcp`)**: Bypassed ReSTIR DI on SSS surfaces, wired chromatic `sss_radius` attenuation & full cinema PBR fields into `material_update`, and honored explicit area-light `up` roll.
+
+---
+
+## [2.4.17] - 2026-12-26
+
+### Fixed
+- **glTF 2.0 §3.5 Multi-Scene Import (`bary-io/src/gltf_io.rs`)**: Imported `default_scene()` only instead of stacking all scenes in multi-scene Blender exports — **`Barcelona Pavilion` jumped `+13.15 dB` (`11.70 → 24.85 dB`, `2.47×` faster)** and unblocked `Classroom`.
+
+---
+
+## [2.4.16] - 2026-12-26
+
+### Fixed
+- **Stateful Beer-Lambert Interior Medium Absorption & Back-Side Random-Walk SSS Direct NEE (`pathtrace.wgsl`)**: Tracked per-ray `in_dielectric`/`medium_sigma_a` across embedded opaque geometry & shadow rays — **`MosquitoInAmber` jumped `+4.13 dB` (`34.73 → 38.86 dB`, `0.9800` SSIM, `3.54×` faster than Cycles)**.
+
+---
+
+## [2.4.15] - 2026-12-26
+
+### Improved
+- **Cached OIDN 2.x Buffers/Filters, Auto-Metal Priority & Persistent GPU Staging (`oidn.rs`, `pathtracer.rs`)**: Eliminated per-frame 44 MiB OIDN/staging reallocations and prioritized Metal GPU OIDN with zero-copy unified memory — **OIDN dropped `391 → 51 ms` (`7.7×` faster!)**, **`ABeautifulGame` (1.5M tris) `0.67 s` (`12.40×` faster than Cycles!)**.
+
+---
+
+## [2.4.14] - 2026-12-26
+
+### Improved
+- **Hot/Cold 48B SoA Triangle Buffer, Zero-Spill BVH Pop Culling, Parallel BLAS & Exact-Sweep TLAS SAH (`pathtracer.rs`, `pathtrace.wgsl`)**: Split triangle traversal geometry (48B) from cold shading attributes (48B) (`-57%` cache footprint, `-14.3%` VRAM), added zero-register pop culling & `order_key` enclosing-box ordering, and parallelized BLAS builds (`4.0×` faster cold BVH).
+
+---
+
+## [2.4.13] - 2026-12-26
+
+### Fixed
+- **Blender 5.x `texCoord: -1` glTF Sanitizer & Volumetric Chromatic Random-Walk SSS (`gltf_io.rs`, `pathtrace.wgsl`)**: Auto-sanitized invalid negative `texCoord` indices emitted by Blender 5.x glTF exports and upgraded SSS to chromatic Random-Walk attenuation.
+
+---
+
+## [2.4.12] - 2026-12-26
+
+### Added
+- **glTF 2.0 `KHR_lights_punctual` Import/Export & `EXT_mesh_gpu_instancing` Shared-BLAS Import (`bary-io/src/gltf_io.rs`)**: Full lossless roundtrip of punctual lights and shared-`MeshId` GPU instancing.
+
+---
+
+## [2.4.11] - 2026-12-26
+
+### Fixed
+- **Dielectric-Only `(1 - metallic)` Transmission, `KHR_materials_specular` + Kutz F82-Tint & `normalTexture.scale` (`gltf_io.rs`, `pathtrace.wgsl`)**: Stopped solid metals with `transmissionFactor=1` from turning translucent and added Kutz et al. (2021) conductor F82-Tint — **`bronze_shark` jumped `+10.22 dB` (`31.07 → 41.29 dB`, `0.9921` SSIM)** and **`Lantern_01` `+4.67 dB` (`2.1×` faster)**.
+
+---
+
+## [2.4.10] - 2026-12-26
+
+### Added & Fixed
+- **UV-Tangent `KHR_materials_anisotropy` Texture/Rotation & Belcour-Barla `KHR_materials_iridescence` (`gltf_io.rs`, `pathtrace.wgsl`)**: Implemented exact UV-tangent anisotropic brushing and thin-film Airy interference with zero `GpuPtMaterial` struct bloat — **`AnisotropyBarnLamp` jumped `+12.55 dB` (`28.42 → 40.97 dB`, `0.9937` SSIM, `5.83×` faster than Cycles)**.
+
+---
+
+## [2.4.9] - 2026-12-26
+
+### Added
+- **glTF 2.0 Skeletal Linear Blend Skinning (`JOINTS_0`/`WEIGHTS_0`/`inverseBindMatrices`) & Keyframe Animation Pose (`bary-io/src/gltf_io.rs`)**: Unlocked rigged glTF characters — **`BrainStem` jumped `+5.28 dB` (`27.51 → 32.79 dB`, `0.9822` SSIM)** and **`IridescentDish` `+6.84 dB`**.
+
+---
+
+## [2.4.8] - 2026-12-26
+
+### Fixed
+- **Scale-Invariant `safe_normalize`, `256×128` Area-Averaged HDRI CDF & glTF Bitangent Sign (`pathtracer.rs`, `pathtrace.wgsl`)**: Fixed sub-mm geometric normal collapse, point-sampled HDRI energy loss on sharp lights, and inverted `+V` glTF normal-map bitangents — **`BoomBox` `+12.12 dB` (`26.04 → 38.16 dB`)**, **`Lantern` `+6.95 dB` (`40.02 dB`)**, **`DamagedHelmet` `+4.28 dB` (`36.01 dB`)**, **`ABeautifulGame` `39.57 dB`**, **`WaterBottle` `43.20 dB`**.
+
+---
+
 ## [2.4.7] - 2026-12-26
 
 ### Fixed

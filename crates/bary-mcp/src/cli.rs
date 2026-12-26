@@ -1,4 +1,4 @@
-//! Unified zero-bloat CLI runner shared by `bary` (3.69 MiB GPU Cinema + CAD + Slim MCP),
+//! Unified zero-bloat CLI runner shared by `bary` (3.67 MiB GPU Cinema + CAD + Slim MCP),
 //! `bary-pro` (53 MiB self-contained Cinema Pro + Apache-2.0 OIDN 2.5), and `bary-lite` (849 KiB Zero-GPU Pure-CPU CAD + CPU PT).
 
 use crate::dsl::{PipeOptions, execute_bary_pipe_with_options};
@@ -19,6 +19,7 @@ pub struct CliBrand {
     pub neural_denoiser_default: bool,
 }
 
+#[inline(never)]
 fn print_help(brand: &CliBrand) {
     let bin = brand.bin_name;
     println!(
@@ -40,6 +41,7 @@ fn print_help(brand: &CliBrand) {
     );
 }
 
+#[inline(never)]
 fn make_shared(
     project: Option<&str>,
     prefer_cpu: bool,
@@ -73,6 +75,7 @@ fn make_shared(
 /// Resolve a script from `-f <path>`, a file path ending in `.bary`/`.pipe` (or existing file),
 /// an inline script string, or stdin when empty (returning empty immediately when a `--project`
 /// was loaded and no inline/stdin script is supplied so `-p scene.barys` never hangs on stdin!).
+#[inline(never)]
 fn read_script_arg(args: &[String], has_project: bool) -> Result<String, String> {
     if args.is_empty() {
         if has_project {
@@ -92,9 +95,11 @@ fn read_script_arg(args: &[String], has_project: bool) -> Result<String, String>
     }
     if args.len() == 1 {
         let candidate = &args[0];
-        let lower = candidate.to_ascii_lowercase();
         let p = std::path::Path::new(candidate);
-        if p.is_file() || lower.ends_with(".bary") || lower.ends_with(".pipe") {
+        let is_script = p.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("bary") || e.eq_ignore_ascii_case("pipe")
+        });
+        if p.is_file() || is_script {
             return std::fs::read_to_string(p)
                 .map_err(|e| format!("error reading '{candidate}': {e}"));
         }
@@ -119,7 +124,7 @@ fn next_arg(args: &[String], idx: usize, flag: &str) -> String {
 fn print_json_exit(res: &serde_json::Value) -> ! {
     println!(
         "{}",
-        serde_json::to_string_pretty(res).unwrap_or_else(|_| res.to_string())
+        serde_json::to_string_pretty(res).unwrap_or_default()
     );
     std::process::exit(0);
 }

@@ -5,14 +5,14 @@
       "args": [
         "mcp"
       ],
-      "description": "3.7 MiB AI-Native GPU Cinema Path Tracer, CAD Engine & Slim MCP Server (< 1,000 tokens)."
+      "description": "3.67 MiB AI-Native GPU Cinema Path Tracer, CAD Engine & Slim MCP Server (< 1,000 tokens)."
     },
     "bary-lite": {
       "command": "bary-lite",
       "args": [
         "mcp"
       ],
-      "description": "865 KiB Sub-1MB Zero-GPU Pure-CPU CAD, Multi-Core CPU Path Tracer & Slim MCP Server (STEP/STL/3MF/GLB/SVG — ideal for containers & CI)."
+      "description": "849 KiB Sub-1MB Zero-GPU Pure-CPU CAD, Multi-Core CPU Path Tracer & Slim MCP Server (STEP/STL/3MF/GLB/SVG — ideal for containers & CI)."
     }
   }
 }
