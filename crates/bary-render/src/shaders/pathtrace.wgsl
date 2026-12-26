@@ -368,8 +368,44 @@ fn sample_pt_texture(tex_id: u32, uv: vec2<f32>, is_srgb: bool) -> vec4<f32> {
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
-/// Perturb shading normal using tangent-space normal map and analytical world-space TBN
-/// derived from world-transformed triangle edge & UV differentials (falls back to ONB on degenerate UVs).
+/// Analytical world-space TBN derived from world-transformed triangle edges & UV differentials
+/// (OpenGL / glTF 2.0 right-handed convention: +T = +U, +B = -V = cross(N, T) * tangent.w).
+fn compute_surface_tbn(
+    tri_idx: u32,
+    inst_l2w: mat4x4<f32>,
+    base_n: vec3<f32>,
+) -> mat3x3<f32> {
+    let onb_fb = make_onb(base_n);
+    if (tri_idx >= arrayLength(&triangles)) {
+        return onb_fb;
+    }
+    let tri = triangles[tri_idx];
+    let e1 = (inst_l2w * vec4<f32>(tri.e1.xyz, 0.0)).xyz;
+    let e2 = (inst_l2w * vec4<f32>(tri.e2.xyz, 0.0)).xyz;
+    let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
+    let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
+    let uv2 = tri.uv2.xy;
+    let duv1 = uv1 - uv0;
+    let duv2 = uv2 - uv0;
+
+    let det = duv1.x * duv2.y - duv2.x * duv1.y;
+    if (is_finite_f32(det) && abs(det) > 1e-12) {
+        let inv_det = 1.0 / det;
+        let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
+        let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
+        let t_proj = t_raw - base_n * dot(base_n, t_raw);
+        let t_m = max(abs(t_proj.x), max(abs(t_proj.y), abs(t_proj.z)));
+        if (is_finite_f32(t_m) && t_m > 1e-18) {
+            let t_vec = safe_normalize(t_proj, onb_fb[0]);
+            let hand = select(-1.0, 1.0, dot(cross(base_n, t_vec), b_raw) < 0.0);
+            let b_vec = safe_normalize(cross(base_n, t_vec), onb_fb[1]) * hand;
+            return mat3x3<f32>(t_vec, b_vec, base_n);
+        }
+    }
+    return onb_fb;
+}
+
+/// Perturb shading normal using tangent-space normal map and analytical world-space TBN.
 fn apply_normal_map(
     tri_idx: u32,
     inst_l2w: mat4x4<f32>,
@@ -381,45 +417,70 @@ fn apply_normal_map(
     if (tex_id == INVALID_TEX_ID || tri_idx >= arrayLength(&triangles)) {
         return base_n;
     }
-    let tri = triangles[tri_idx];
-    let e1 = (inst_l2w * vec4<f32>(tri.e1.xyz, 0.0)).xyz;
-    let e2 = (inst_l2w * vec4<f32>(tri.e2.xyz, 0.0)).xyz;
-    let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
-    let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
-    let uv2 = tri.uv2.xy;
-    let duv1 = uv1 - uv0;
-    let duv2 = uv2 - uv0;
-
-    let onb_fb = make_onb(base_n);
-    var t_vec = onb_fb[0];
-    var b_vec = onb_fb[1];
-
-    let det = duv1.x * duv2.y - duv2.x * duv1.y;
-    if (is_finite_f32(det) && abs(det) > 1e-12) {
-        let inv_det = 1.0 / det;
-        let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
-        let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
-        let t_proj = t_raw - base_n * dot(base_n, t_raw);
-        let t_m = max(abs(t_proj.x), max(abs(t_proj.y), abs(t_proj.z)));
-        if (is_finite_f32(t_m) && t_m > 1e-18) {
-            t_vec = safe_normalize(t_proj, onb_fb[0]);
-            // OpenGL / glTF 2.0 tangent-space normal maps use +Y = UP in texture = -V in top-down UV space
-            // (so B = cross(N, T) * tangent.w aligns with -b_raw on standard right-handed glTF meshes!)
-            let hand = select(-1.0, 1.0, dot(cross(base_n, t_vec), b_raw) < 0.0);
-            b_vec = safe_normalize(cross(base_n, t_vec), onb_fb[1]) * hand;
-        }
-    }
-
+    let tbn = compute_surface_tbn(tri_idx, inst_l2w, base_n);
     let nm = sample_pt_texture(tex_id, uv, false).xyz;
     var map_n = nm * 2.0 - vec3<f32>(1.0);
     map_n.z = max(map_n.z, 0.05);
     map_n = safe_normalize(map_n, vec3<f32>(0.0, 0.0, 1.0));
-    let perturbed = safe_normalize(t_vec * map_n.x + b_vec * map_n.y + base_n * map_n.z, base_n);
+    let perturbed = safe_normalize(tbn[0] * map_n.x + tbn[1] * map_n.y + base_n * map_n.z, base_n);
 
     if (dot(perturbed, geom_n) < 0.05) {
         return safe_normalize(mix(geom_n, perturbed, 0.25), geom_n);
     }
     return perturbed;
+}
+
+/// Belcour & Barla (2017) / Khronos `KHR_materials_iridescence` analytical thin-film Airy interference!
+fn eval_irid_sensitivity(opd_nm: f32, shift: vec3<f32>) -> vec3<f32> {
+    let ph = TWO_PI * opd_nm * 0.001;
+    let ph2 = ph * ph;
+    let amp = vec3<f32>(0.846590, 1.000222, 1.001122);
+    let pos_u = vec3<f32>(1.6810, 1.7953, 2.2084);
+    let vr_u = vec3<f32>(0.0043278, 0.0093046, 0.0066121);
+    var xyz = amp * cos(pos_u * ph + shift) * exp(-ph2 * vr_u);
+    xyz.x += 0.153868 * cos(2.2399 * ph + shift.x) * exp(-0.0045282 * ph2);
+    return vec3<f32>(
+         3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z,
+        -0.9692660 * xyz.x + 1.8760108 * xyz.y + 0.0415560 * xyz.z,
+         0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z,
+    );
+}
+
+fn eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thick_nm: f32, base_f0: vec3<f32>) -> vec3<f32> {
+    let irid_ior = mix(outside_ior, max(eta2, 1.01), smoothstep(0.0, 30.0, thick_nm));
+    let sin2_t2 = (outside_ior / irid_ior) * (outside_ior / irid_ior) * max(1.0 - cos_theta1 * cos_theta1, 0.0);
+    let cos2_t2 = 1.0 - sin2_t2;
+    if (cos2_t2 <= 0.0) {
+        return vec3<f32>(1.0);
+    }
+    let cos_t2 = sqrt(cos2_t2);
+
+    let r0 = ((irid_ior - outside_ior) / (irid_ior + outside_ior)) * ((irid_ior - outside_ior) / (irid_ior + outside_ior));
+    let r12 = r0 + (1.0 - r0) * pow(clamp(1.0 - cos_theta1, 0.0, 1.0), 5.0);
+    let t121 = 1.0 - r12;
+    let phi12 = select(0.0, PI, irid_ior < outside_ior);
+    let phi21 = PI - phi12;
+
+    let sf0 = sqrt(clamp(base_f0, vec3<f32>(0.0), vec3<f32>(0.995)));
+    let base_ior = (vec3<f32>(1.0) + sf0) / max(vec3<f32>(1.0) - sf0, vec3<f32>(0.005));
+    let r1_ratio = (base_ior - vec3<f32>(irid_ior)) / (base_ior + vec3<f32>(irid_ior));
+    let r1 = r1_ratio * r1_ratio;
+    let r23 = r1 + (vec3<f32>(1.0) - r1) * pow(clamp(1.0 - cos_t2, 0.0, 1.0), 5.0);
+    let phi23 = select(vec3<f32>(0.0), vec3<f32>(PI), base_ior < vec3<f32>(irid_ior));
+
+    let opd = 2.0 * irid_ior * thick_nm * cos_t2;
+    let phi = vec3<f32>(phi21) + phi23;
+    let r123 = clamp(r12 * r23, vec3<f32>(1e-5), vec3<f32>(0.9999));
+    let r123_s = sqrt(r123);
+    let rs = (t121 * t121) * r23 / max(vec3<f32>(1.0) - r123, vec3<f32>(1e-4));
+    let c0 = vec3<f32>(r12) + rs;
+    var refl = c0;
+    var cm = rs - vec3<f32>(t121);
+    cm *= r123_s;
+    refl += 2.0 * cm * eval_irid_sensitivity(opd, phi);
+    cm *= r123_s;
+    refl += 2.0 * cm * eval_irid_sensitivity(2.0 * opd, 2.0 * phi);
+    return clamp(refl, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // ============================================================================
@@ -2035,10 +2096,15 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cc_rough = clamp(mat.emissive.w, 0.01, 0.8);
             let subsurface = mat.sss_params.w;
             let sss_color = mat.sss_params.rgb;
-            let anisotropy = mat.sss_radius.w;
+            var anisotropy = mat.sss_radius.w;
             let sheen = mat.optics.w;
             let sheen_tint = mat.optics.rgb;
             let dispersion = mat.proc_extra2.x;
+            let packed_ia = mat.alpha_meta.w;
+            let irid_factor = f32(packed_ia & 0xFFu) * (1.0 / 255.0);
+            let irid_ior = 1.0 + f32((packed_ia >> 8u) & 0xFFu) * (1.5 / 255.0);
+            let irid_thick_nm = f32((packed_ia >> 16u) & 0xFFu) * (1200.0 / 255.0);
+            let aniso_rot = f32((packed_ia >> 24u) & 0xFFu) * (TWO_PI / 255.0);
 
             var shade_n = surf.normal;
             if (mat.tex_ids.y != INVALID_TEX_ID) {
@@ -2047,7 +2113,28 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (dot(shade_n, hit.geom_normal) < 0.05) {
                 shade_n = safe_normalize(mix(hit.geom_normal, shade_n, 0.25), hit.geom_normal);
             }
-            let onb = make_onb(shade_n);
+            var onb = make_onb(shade_n);
+            if (anisotropy > 0.005) {
+                let tbn = compute_surface_tbn(hit.tri_idx, inst.local_to_world, shade_n);
+                var ax_dir = vec2<f32>(cos(aniso_rot), sin(aniso_rot));
+                if (mat.alpha_meta.z != INVALID_TEX_ID) {
+                    let aniso_s = sample_pt_texture(mat.alpha_meta.z, hit.uv, false);
+                    anisotropy = clamp(anisotropy * aniso_s.b, 0.0, 0.98);
+                    let tv = aniso_s.rg * 2.0 - vec2<f32>(1.0);
+                    let tv_len = length(tv);
+                    if (tv_len > 1e-4) {
+                        let td = tv / tv_len;
+                        // Rotate tangent-space direction by anisotropyRotation (KHR_materials_anisotropy)
+                        ax_dir = vec2<f32>(
+                            td.x * ax_dir.x - td.y * ax_dir.y,
+                            td.x * ax_dir.y + td.y * ax_dir.x,
+                        );
+                    }
+                }
+                let t_aniso = safe_normalize(tbn[0] * ax_dir.x + tbn[1] * ax_dir.y, tbn[0]);
+                let b_aniso = safe_normalize(cross(shade_n, t_aniso), tbn[1]);
+                onb = mat3x3<f32>(t_aniso, b_aniso, shade_n);
+            }
 
             var emit_rgb = mat.emissive.rgb;
             if (mat.tex_ids.w != INVALID_TEX_ID) {
@@ -2327,11 +2414,18 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let sin2_t_base = eta_base * eta_base * max(0.0, 1.0 - cos_i * cos_i);
                 let is_tir_base = sin2_t_base >= 1.0;
                 let fr = select(fresnel_dielectric_exact(cos_i, eta_base), 1.0, is_tir_base);
+                let f0_glass = ((base_eff_ior - 1.0) / (base_eff_ior + 1.0)) * ((base_eff_ior - 1.0) / (base_eff_ior + 1.0));
+                let fr_rgb = select(
+                    vec3<f32>(fr),
+                    mix(vec3<f32>(fr), eval_iridescence(1.0, irid_ior, cos_i, irid_thick_nm, vec3<f32>(f0_glass)), irid_factor),
+                    hit.front_face && irid_factor > 0.005 && !is_tir_base,
+                );
+                let fr_prob = select(fr, clamp(max(luma(fr_rgb), fr), 0.01, 0.99), hit.front_face && irid_factor > 0.005 && !is_tir_base);
 
                 // SIGGRAPH-grade Deterministic Glass Fresnel Splitting on BOTH entry face and thin-pane exit face!
                 // Eliminates Fresnel reflection stipple on sapphire domes, crystal bottles & grazing glass doors!
                 let do_det_split = (is_primary || (!gbuf_recorded && glass_passes <= 2u && !hit.front_face))
-                    && !is_tir_base && transmission > 0.5 && fr > 0.002 && fr < 0.995;
+                    && !is_tir_base && transmission > 0.5 && fr_prob > 0.002 && fr_prob < 0.995;
                 if (do_det_split) {
                     let r_rd = safe_normalize(reflect(-wo, micro_n), shade_n);
                     var r_ro = offset_ray(hit.pos, hit.geom_normal);
@@ -2414,17 +2508,23 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         refl_col += r_w * b2_rad;
                         let _unused_onb2 = r_onb2[0];
                     }
-                    radiance += clamp_fireflies(throughput * fr * sanitize_radiance(refl_col), 28.0);
-                    throughput *= (1.0 - fr);
+                    radiance += clamp_fireflies(throughput * fr_rgb * sanitize_radiance(refl_col), 48.0);
+                    throughput *= max(vec3<f32>(1.0) - fr_rgb, vec3<f32>(0.02));
                 }
 
                 // Physical dielectric reflection is achromatic (theta_r == theta_i):
                 // ONLY split RGB spectral dispersion channels on REFRACTION!
                 let u_fresnel = select(rand_f32(&seed), qmc_r1(sample_idx, fract(cp_vol + 0.371)), is_primary);
-                if (!do_det_split && (is_tir_base || u_fresnel < fr)) {
+                if (!do_det_split && (is_tir_base || u_fresnel < fr_prob)) {
+                    if (!is_tir_base && irid_factor > 0.005 && hit.front_face) {
+                        throughput *= fr_rgb / max(fr_prob, 1e-4);
+                    }
                     rd = safe_normalize(reflect(-wo, micro_n), shade_n);
                     ro = offset_ray(hit.pos, hit.geom_normal);
                 } else {
+                    if (!do_det_split && irid_factor > 0.005 && hit.front_face) {
+                        throughput *= max(vec3<f32>(1.0) - fr_rgb, vec3<f32>(0.02)) / max(1.0 - fr_prob, 1e-4);
+                    }
                     var eff_ior = base_eff_ior;
                     if (dispersion > 0.001 && spectral_channel < 0) {
                         // Exact cyclic stratified RGB selection: every pixel at 3*k SPP gets
@@ -2496,7 +2596,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         break;
                     }
                     let l_l = transpose(onb) * wi;
-                    let f_h = fresnel_schlick(max(dot(wo, h_w), 0.0), f0);
+                    let vdoth_s = max(dot(wo, h_w), 0.0);
+                    var f_h = fresnel_schlick(vdoth_s, f0);
+                    if (irid_factor > 0.005) {
+                        f_h = mix(f_h, eval_iridescence(1.0, irid_ior, vdoth_s, irid_thick_nm, f0), irid_factor);
+                    }
                     let g_ratio = ggx_g2_aniso(v_l, l_l, aa.x, aa.y) / max(ggx_g1_aniso(v_l, aa.x, aa.y), 1e-4);
                     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
                     let eff_p = (1.0 - cc_prob) * spec_prob;

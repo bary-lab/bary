@@ -2816,6 +2816,7 @@ fn pack_pt_textures(
         collect(m.normal_texture);
         collect(m.metallic_roughness_texture);
         collect(m.emissive_texture);
+        collect(m.anisotropy_texture);
     }
 
     let max_texels = (max_binding_bytes / 4).saturating_sub(16_384).max(4096);
@@ -3098,8 +3099,28 @@ fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPt
             resolve_tex(m.metallic_roughness_texture),
             resolve_tex(m.emissive_texture),
         ],
-        alpha_meta: [alpha_mode, 0, 0, 0],
+        alpha_meta: [
+            alpha_mode,
+            0,
+            resolve_tex(m.anisotropy_texture),
+            pack_irid_aniso_meta(
+                m.iridescence,
+                m.iridescence_ior,
+                m.iridescence_thickness_nm,
+                m.anisotropy_rotation,
+            ),
+        ],
     }
+}
+
+#[inline]
+fn pack_irid_aniso_meta(irid: f32, irid_ior: f32, thick_nm: f32, aniso_rot: f32) -> u32 {
+    let b0 = (irid.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b1 = (((irid_ior.clamp(1.0, 2.5) - 1.0) / 1.5) * 255.0).round() as u32;
+    let b2 = ((thick_nm.clamp(0.0, 1200.0) / 1200.0) * 255.0).round() as u32;
+    let rot_norm = aniso_rot.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+    let b3 = (rot_norm.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24)
 }
 
 #[cfg(feature = "oidn")]

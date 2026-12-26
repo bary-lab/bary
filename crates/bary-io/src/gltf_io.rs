@@ -237,6 +237,11 @@ pub fn import_gltf_bytes(
         let mut clearcoat = 0.0f32;
         let mut clearcoat_roughness = 0.1f32;
         let mut anisotropy = 0.0f32;
+        let mut anisotropy_rotation = 0.0f32;
+        let mut anisotropy_texture: Option<TextureId> = None;
+        let mut iridescence = 0.0f32;
+        let mut iridescence_ior = 1.3f32;
+        let mut iridescence_thickness_nm = 400.0f32;
         let mut sheen = 0.0f32;
         let mut sheen_tint = [1.0f32; 3];
         let mut absorption_color = [1.0f32; 3];
@@ -299,13 +304,60 @@ pub fn import_gltf_bytes(
                         .map(|v| (v as f32).clamp(0.0, 1.0))
                         .unwrap_or(0.0);
                 }
-                if let Some(aniso) = exts
+                if let Some(aniso_ext) = exts
                     .get("KHR_materials_anisotropy")
-                    .and_then(|e| e.get("anisotropyStrength"))
-                    .and_then(|v| v.as_f64())
-                    && aniso.is_finite()
+                    .and_then(|v| v.as_object())
                 {
-                    anisotropy = (aniso as f32).clamp(0.0, 1.0);
+                    if let Some(a) = aniso_ext.get("anisotropyStrength").and_then(|v| v.as_f64())
+                        && a.is_finite()
+                    {
+                        anisotropy = (a as f32).clamp(0.0, 1.0);
+                    }
+                    if let Some(rot) = aniso_ext.get("anisotropyRotation").and_then(|v| v.as_f64())
+                        && rot.is_finite()
+                    {
+                        anisotropy_rotation = rot as f32;
+                    }
+                    if let Some(tex_idx) = aniso_ext
+                        .get("anisotropyTexture")
+                        .and_then(|t| t.get("index"))
+                        .and_then(|v| v.as_u64())
+                        && let Some(tex) = gltf_doc.textures().nth(tex_idx as usize)
+                    {
+                        anisotropy_texture = resolve_tex(scene, tex.source().index(), false);
+                    }
+                }
+                if let Some(irid_ext) = exts
+                    .get("KHR_materials_iridescence")
+                    .and_then(|v| v.as_object())
+                {
+                    if let Some(f) = irid_ext.get("iridescenceFactor").and_then(|v| v.as_f64())
+                        && f.is_finite()
+                    {
+                        iridescence = (f as f32).clamp(0.0, 1.0);
+                    }
+                    if let Some(ii) = irid_ext.get("iridescenceIor").and_then(|v| v.as_f64())
+                        && ii.is_finite()
+                    {
+                        iridescence_ior = (ii as f32).clamp(1.0, 2.5);
+                    }
+                    let t_min = irid_ext
+                        .get("iridescenceThicknessMinimum")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(100.0) as f32;
+                    let t_max = irid_ext
+                        .get("iridescenceThicknessMaximum")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(400.0) as f32;
+                    let has_thick_tex = irid_ext.get("iridescenceThicknessTexture").is_some();
+                    iridescence_thickness_nm = if has_thick_tex {
+                        0.5 * (t_min + t_max)
+                    } else {
+                        t_max
+                    }
+                    .clamp(0.0, 1200.0);
                 }
                 if let Some(sheen_arr) = exts
                     .get("KHR_materials_sheen")
@@ -406,6 +458,11 @@ pub fn import_gltf_bytes(
             emissive_texture,
             shader_graph: None,
             anisotropy,
+            anisotropy_rotation,
+            anisotropy_texture,
+            iridescence,
+            iridescence_ior,
+            iridescence_thickness_nm,
             sheen,
             sheen_tint,
             absorption_color,
@@ -1954,6 +2011,31 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                         srgb_to_lin(mat.absorption_color[1]),
                         srgb_to_lin(mat.absorption_color[2]),
                     ],
+                }),
+            );
+        }
+        if mat.anisotropy > 1e-5 {
+            extensions_used.insert("KHR_materials_anisotropy");
+            let mut aobj = serde_json::Map::new();
+            aobj.insert("anisotropyStrength".into(), json!(mat.anisotropy.clamp(0.0, 1.0)));
+            if mat.anisotropy_rotation.abs() > 1e-5 {
+                aobj.insert("anisotropyRotation".into(), json!(mat.anisotropy_rotation));
+            }
+            if let Some(tid) = mat.anisotropy_texture
+                && let Some(&t_idx) = tex_idx_map.get(&tid)
+            {
+                aobj.insert("anisotropyTexture".into(), json!({ "index": t_idx }));
+            }
+            ext_map.insert("KHR_materials_anisotropy".into(), Value::Object(aobj));
+        }
+        if mat.iridescence > 1e-5 {
+            extensions_used.insert("KHR_materials_iridescence");
+            ext_map.insert(
+                "KHR_materials_iridescence".into(),
+                json!({
+                    "iridescenceFactor": mat.iridescence.clamp(0.0, 1.0),
+                    "iridescenceIor": mat.iridescence_ior.clamp(1.0, 2.5),
+                    "iridescenceThicknessMaximum": mat.iridescence_thickness_nm.clamp(0.0, 1200.0),
                 }),
             );
         }

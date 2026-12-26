@@ -30,6 +30,14 @@ impl TextureData {
     }
 }
 
+fn default_irid_ior() -> f32 {
+    1.3
+}
+
+fn default_irid_thickness() -> f32 {
+    400.0
+}
+
 /// GPU-native infinite-resolution 3D procedural micro-surface evaluated directly inside
 /// the path tracer (with analytical 3D gradient normal bump + roughness variation), and
 /// cleanly translatable 1:1 into Blender Principled Shader Nodes for A/B benchmarking.
@@ -220,6 +228,21 @@ pub struct PbrMaterial {
     /// Specular anisotropy (`0..=1`, brushed titanium/gold/satin).
     #[serde(default)]
     pub anisotropy: f32,
+    /// Tangent-space anisotropy rotation angle in radians (`KHR_materials_anisotropy`).
+    #[serde(default)]
+    pub anisotropy_rotation: f32,
+    /// Optional linear anisotropy map (`RG` = tangent direction, `B` = strength mask).
+    #[serde(default)]
+    pub anisotropy_texture: Option<TextureId>,
+    /// Thin-film iridescence factor (`0..=1`, `KHR_materials_iridescence`).
+    #[serde(default)]
+    pub iridescence: f32,
+    /// Thin-film refractive index (default `1.3`).
+    #[serde(default = "default_irid_ior")]
+    pub iridescence_ior: f32,
+    /// Thin-film thickness in nanometers (default `400.0`).
+    #[serde(default = "default_irid_thickness")]
+    pub iridescence_thickness_nm: f32,
     /// Grazing microfiber sheen (`0..=1`, velvet/linen/fabric).
     #[serde(default)]
     pub sheen: f32,
@@ -265,6 +288,11 @@ impl PbrMaterial {
             subsurface_radius: default_sss_radius(),
             subsurface_color: default_sss_color(),
             anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            anisotropy_texture: None,
+            iridescence: 0.0,
+            iridescence_ior: default_irid_ior(),
+            iridescence_thickness_nm: default_irid_thickness(),
             sheen: 0.0,
             sheen_tint: [1.0, 1.0, 1.0],
             absorption_color: [1.0, 1.0, 1.0],
