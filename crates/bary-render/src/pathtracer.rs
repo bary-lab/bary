@@ -316,6 +316,12 @@ struct GpuAccumBuffers {
     bloom_b: wgpu::Buffer,
     output_texture: wgpu::Texture,
     output_view: wgpu::TextureView,
+    output_staging: wgpu::Buffer,
+    output_padded_bpr: u32,
+    #[cfg(feature = "oidn")]
+    oidn_staging: wgpu::Buffer,
+    #[cfg(feature = "oidn")]
+    oidn_out_hdr: Vec<[f32; 4]>,
     history_slot: usize,
     has_temporal_history: bool,
     has_restir_history: bool,
@@ -1143,6 +1149,23 @@ impl GpuPathTracer {
             })
         };
 
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let output_padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let output_staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PT Persistent Readback Staging"),
+            size: (output_padded_bpr * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        #[cfg(feature = "oidn")]
+        let oidn_staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OIDN Persistent Batched AOV Staging"),
+            size: byte_size * 3,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
         self.accum = Some(GpuAccumBuffers {
             width: w,
             height: h,
@@ -1166,6 +1189,12 @@ impl GpuPathTracer {
             bloom_b: mk_buf("Cinema Bloom B"),
             output_texture,
             output_view,
+            output_staging,
+            output_padded_bpr,
+            #[cfg(feature = "oidn")]
+            oidn_staging,
+            #[cfg(feature = "oidn")]
+            oidn_out_hdr: Vec::with_capacity(pixels as usize),
             history_slot: 0,
             has_temporal_history: false,
             has_restir_history: false,
@@ -1463,15 +1492,9 @@ impl GpuPathTracer {
     fn readback_output_texture(&self, w: u32, h: u32) -> Result<Vec<u8>, RenderError> {
         let accum = self.accum.as_ref().unwrap();
         let unpadded_bpr = w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let padded_bpr = accum.output_padded_bpr;
+        let staging = &accum.output_staging;
 
-        let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("PT Readback Staging"),
-            size: (padded_bpr * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
         let mut encoder = self
             .ctx
             .device
@@ -1486,7 +1509,7 @@ impl GpuPathTracer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
+                buffer: staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bpr),
@@ -1515,9 +1538,13 @@ impl GpuPathTracer {
             .get_mapped_range()
             .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
         let mut rgba = Vec::with_capacity((unpadded_bpr * h) as usize);
-        for row in 0..h as usize {
-            let off = row * padded_bpr as usize;
-            rgba.extend_from_slice(&data[off..off + unpadded_bpr as usize]);
+        if padded_bpr == unpadded_bpr {
+            rgba.extend_from_slice(&data[..(unpadded_bpr * h) as usize]);
+        } else {
+            for row in 0..h as usize {
+                let off = row * padded_bpr as usize;
+                rgba.extend_from_slice(&data[off..off + unpadded_bpr as usize]);
+            }
         }
         drop(data);
         staging.unmap();
@@ -2072,31 +2099,78 @@ impl GpuPathTracer {
         frame_index: u32,
         total_samples: u32,
     ) -> Result<(), RenderError> {
-        let acc = self.accum.as_ref().unwrap();
-        let (mut hdr, alb, nrm) = readback_three_vec4_buffers(
-            &self.ctx,
-            &acc.hdr_buf,
-            &acc.gbuf_albedo,
-            &acc.gbuf_normal,
-            w,
-            h,
-        )?;
+        let byte_size = (w as u64) * (h as u64) * 16;
+        let count = (w as usize) * (h as usize);
         let prefilter_aux = total_samples < 24;
 
-        match crate::oidn::OidnDenoiser::global()
-            .and_then(|d| d.denoise_hdr_rgba4(w, h, &mut hdr, &alb, &nrm, prefilter_aux))
-        {
-            Ok(label) => {
-                self.last_denoiser_label = label;
+        let denoise_res = {
+            let acc = self.accum.as_mut().unwrap();
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("OIDN Batched AOV Readback"),
+                });
+            enc.copy_buffer_to_buffer(&acc.hdr_buf, 0, &acc.oidn_staging, 0, byte_size);
+            enc.copy_buffer_to_buffer(&acc.gbuf_albedo, 0, &acc.oidn_staging, byte_size, byte_size);
+            enc.copy_buffer_to_buffer(
+                &acc.gbuf_normal,
+                0,
+                &acc.oidn_staging,
+                byte_size * 2,
+                byte_size,
+            );
+            self.ctx.queue.submit(Some(enc.finish()));
+
+            let slice = acc.oidn_staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv()
+                .map_err(|e| RenderError::BufferMap(e.to_string()))?
+                .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
+
+            let res = {
+                let data = slice
+                    .get_mapped_range()
+                    .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
+                let floats: &[[f32; 4]] = bytemuck::cast_slice(&data);
+                let hdr_s = &floats[..count];
+                let alb_s = &floats[count..count * 2];
+                let nrm_s = &floats[count * 2..count * 3];
+                crate::oidn::OidnDenoiser::global().and_then(|d| {
+                    d.denoise_hdr_slices(
+                        w,
+                        h,
+                        hdr_s,
+                        alb_s,
+                        nrm_s,
+                        &mut acc.oidn_out_hdr,
+                        prefilter_aux,
+                    )
+                })
+            };
+            acc.oidn_staging.unmap();
+            if res.is_ok() {
                 self.ctx
                     .queue
-                    .write_buffer(&acc.hdr_buf, 0, bytemuck::cast_slice(&hdr));
+                    .write_buffer(&acc.hdr_buf, 0, bytemuck::cast_slice(&acc.oidn_out_hdr));
+            }
+            res
+        };
+
+        match denoise_res {
+            Ok(label) => {
+                self.last_denoiser_label = label;
             }
             Err(err) => {
                 eprintln!("[bary-pro] OIDN denoise warning ({err}); keeping raw HDR");
                 self.last_denoiser_label = "raw_oidn_fallback";
             }
         }
+        let acc = self.accum.as_ref().unwrap();
 
         let tone_mode = match scene.environment.tone_mapper {
             ToneMapper::AgxPunchy => 0,
@@ -3246,57 +3320,6 @@ fn pack_irid_aniso_meta(irid: f32, irid_ior: f32, thick_nm: f32, aniso_rot: f32)
     let rot_norm = aniso_rot.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
     let b3 = (rot_norm.clamp(0.0, 1.0) * 255.0).round() as u32;
     (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24)
-}
-
-#[cfg(feature = "oidn")]
-#[allow(clippy::type_complexity)]
-fn readback_three_vec4_buffers(
-    ctx: &GpuContext,
-    src_a: &wgpu::Buffer,
-    src_b: &wgpu::Buffer,
-    src_c: &wgpu::Buffer,
-    w: u32,
-    h: u32,
-) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), RenderError> {
-    let byte_size = (w as u64) * (h as u64) * 16;
-    let total_bytes = byte_size * 3;
-    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("OIDN Batched AOV Staging"),
-        size: total_bytes,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("OIDN Batched AOV Readback"),
-        });
-    enc.copy_buffer_to_buffer(src_a, 0, &staging, 0, byte_size);
-    enc.copy_buffer_to_buffer(src_b, 0, &staging, byte_size, byte_size);
-    enc.copy_buffer_to_buffer(src_c, 0, &staging, byte_size * 2, byte_size);
-    ctx.queue.submit(Some(enc.finish()));
-
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
-    rx.recv()
-        .map_err(|e| RenderError::BufferMap(e.to_string()))?
-        .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
-
-    let data = slice
-        .get_mapped_range()
-        .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
-    let floats: &[[f32; 4]] = bytemuck::cast_slice(&data);
-    let count = (w as usize) * (h as usize);
-    let a = floats[..count].to_vec();
-    let b = floats[count..count * 2].to_vec();
-    let c = floats[count * 2..count * 3].to_vec();
-    drop(data);
-    staging.unmap();
-    Ok((a, b, c))
 }
 
 fn readback_vec4_buffer(

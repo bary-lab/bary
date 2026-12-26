@@ -25,6 +25,7 @@ type FnGetDeviceError = unsafe extern "C" fn(OidnDevice, *mut *const c_char) -> 
 type FnGetDeviceInt = unsafe extern "C" fn(OidnDevice, *const c_char) -> c_int;
 
 type FnNewBuffer = unsafe extern "C" fn(OidnDevice, usize) -> OidnBuffer;
+type FnGetBufferData = unsafe extern "C" fn(OidnBuffer) -> *mut c_void;
 type FnWriteBuffer = unsafe extern "C" fn(OidnBuffer, usize, usize, *const c_void);
 type FnReadBuffer = unsafe extern "C" fn(OidnBuffer, usize, usize, *mut c_void);
 type FnReleaseBuffer = unsafe extern "C" fn(OidnBuffer);
@@ -66,6 +67,7 @@ struct OidnVtable {
     get_device_error: FnGetDeviceError,
     get_device_int: FnGetDeviceInt,
     new_buffer: FnNewBuffer,
+    get_buffer_data: Option<FnGetBufferData>,
     write_buffer: FnWriteBuffer,
     read_buffer: FnReadBuffer,
     release_buffer: FnReleaseBuffer,
@@ -78,15 +80,40 @@ struct OidnVtable {
     release_filter: FnReleaseFilter,
 }
 
+/// Resolution-keyed cached OIDN 2.x buffers and pre-committed neural filter pipelines.
+/// Reused across consecutive frames to eliminate repeated Metal/MPSGraph compilation and
+/// 44 MiB buffer reallocation overhead!
+struct CachedOidnSession {
+    width: usize,
+    height: usize,
+    buf_col: OidnBuffer,
+    buf_alb: OidnBuffer,
+    buf_nrm: OidnBuffer,
+    buf_out: OidnBuffer,
+    beauty_filter: OidnFilter,
+    alb_filter: Option<OidnFilter>,
+    nrm_filter: Option<OidnFilter>,
+    // Fallback host staging vectors (only populated if oidnGetBufferData returns NULL on discrete GPUs)
+    col_rgb: Vec<f32>,
+    alb_rgb: Vec<f32>,
+    nrm_rgb: Vec<f32>,
+    out_rgb: Vec<f32>,
+}
+
+struct OidnState {
+    device: OidnDevice,
+    session: Option<CachedOidnSession>,
+}
+
 /// Process-wide cached Intel OIDN 2.x neural denoiser handle (safe across threads via internal Mutex).
 pub struct OidnDenoiser {
     vt: OidnVtable,
-    device: Mutex<OidnDevice>,
+    state: Mutex<OidnState>,
     device_label: &'static str,
     lib_path: String,
 }
 
-// SAFETY: `OidnDevice` is exclusively accessed while holding `self.device` Mutex.
+// SAFETY: `OidnDevice` and cached buffers/filters are exclusively accessed while holding `self.state` Mutex.
 unsafe impl Send for OidnDenoiser {}
 unsafe impl Sync for OidnDenoiser {}
 
@@ -144,13 +171,41 @@ impl OidnDenoiser {
         }
         #[cfg(target_os = "macos")]
         {
-            candidates.push(PathBuf::from(
-                "/opt/homebrew/opt/open-image-denoise/lib/libOpenImageDenoise.dylib",
-            ));
-            candidates.push(PathBuf::from(
-                "/opt/homebrew/lib/libOpenImageDenoise.dylib",
-            ));
-            candidates.push(PathBuf::from("/usr/local/lib/libOpenImageDenoise.dylib"));
+            // Collect system candidates and prefer any installation bundling the Apple Metal
+            // GPU device plugin (`libOpenImageDenoise_device_metal*.dylib`, ~7.7x faster than CPU!).
+            let sys_candidates = [
+                PathBuf::from("/opt/homebrew/opt/open-image-denoise/lib/libOpenImageDenoise.dylib"),
+                PathBuf::from("/opt/homebrew/lib/libOpenImageDenoise.dylib"),
+                PathBuf::from("/usr/local/lib/libOpenImageDenoise.dylib"),
+                PathBuf::from(
+                    "/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib",
+                ),
+            ];
+            let has_metal_plugin = |lib_path: &Path| -> bool {
+                let Some(dir) = lib_path.parent() else {
+                    return false;
+                };
+                if dir.join("libOpenImageDenoise_device_metal.dylib").exists() {
+                    return true;
+                }
+                std::fs::read_dir(dir).ok().is_some_and(|entries| {
+                    entries.flatten().any(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("libOpenImageDenoise_device_metal.")
+                    })
+                })
+            };
+            for c in &sys_candidates {
+                if c.exists() && has_metal_plugin(c) {
+                    candidates.push(c.clone());
+                }
+            }
+            for c in &sys_candidates {
+                if c.exists() && !has_metal_plugin(c) {
+                    candidates.push(c.clone());
+                }
+            }
             candidates.push(PathBuf::from("libOpenImageDenoise.dylib"));
         }
         #[cfg(not(target_os = "macos"))]
@@ -203,6 +258,7 @@ impl OidnDenoiser {
                 get_device_error: load_sym(handle, "oidnGetDeviceError")?,
                 get_device_int: load_sym(handle, "oidnGetDeviceInt")?,
                 new_buffer: load_sym(handle, "oidnNewBuffer")?,
+                get_buffer_data: load_sym(handle, "oidnGetBufferData").ok(),
                 write_buffer: load_sym(handle, "oidnWriteBuffer")?,
                 read_buffer: load_sym(handle, "oidnReadBuffer")?,
                 release_buffer: load_sym(handle, "oidnReleaseBuffer")?,
@@ -247,72 +303,40 @@ impl OidnDenoiser {
 
         Ok(Self {
             vt,
-            device: Mutex::new(device),
+            state: Mutex::new(OidnState {
+                device,
+                session: None,
+            }),
             device_label,
             lib_path: loaded_path,
         })
     }
 
-    /// Denoise linear HDR Beauty `[r, g, b, _]` in-place using auxiliary Albedo `[r, g, b, _]`
-    /// and World Normal `[nx, ny, nz, _]` AOVs with Intel OIDN 2.x `RT` High-Quality neural filter.
-    ///
-    /// When `prefilter_aux` is `true` (recommended for low SPP < 24), Albedo & Normal are prefiltered
-    /// in-place before the main `cleanAux = true` beauty pass. At higher SPP (>= 24), Bary's GPU
-    /// path tracer already accumulates crisp multi-sample anti-aliased Albedo & Normal AOVs so
-    /// direct `cleanAux = true` preserves razor-sharp edges without redundant prefilter latency.
-    pub fn denoise_hdr_rgba4(
-        &self,
-        width: u32,
-        height: u32,
-        color_hdr: &mut [[f32; 4]],
-        albedo: &[[f32; 4]],
-        normal: &[[f32; 4]],
-        prefilter_aux: bool,
-    ) -> Result<&'static str, String> {
-        let w = width as usize;
-        let h = height as usize;
-        let n = w.saturating_mul(h);
-        if n == 0 || color_hdr.len() < n || albedo.len() < n || normal.len() < n {
-            return Err("OIDN input buffer dimensions mismatch".to_string());
-        }
-
-        // Pack tightly into contiguous RGB float3 buffers (sanitized against NaN/Inf!)
-        let mut col_rgb = vec![0.0f32; n * 3];
-        let mut alb_rgb = vec![0.0f32; n * 3];
-        let mut nrm_rgb = vec![0.0f32; n * 3];
-        for i in 0..n {
-            let c = color_hdr[i];
-            let a = albedo[i];
-            let nv = normal[i];
-            let base = i * 3;
-            col_rgb[base] = if c[0].is_finite() { c[0].max(0.0) } else { 0.0 };
-            col_rgb[base + 1] = if c[1].is_finite() { c[1].max(0.0) } else { 0.0 };
-            col_rgb[base + 2] = if c[2].is_finite() { c[2].max(0.0) } else { 0.0 };
-
-            alb_rgb[base] = if a[0].is_finite() { a[0].clamp(0.0, 1.0) } else { 0.5 };
-            alb_rgb[base + 1] = if a[1].is_finite() { a[1].clamp(0.0, 1.0) } else { 0.5 };
-            alb_rgb[base + 2] = if a[2].is_finite() { a[2].clamp(0.0, 1.0) } else { 0.5 };
-
-            let nx = if nv[0].is_finite() { nv[0] } else { 0.0 };
-            let ny = if nv[1].is_finite() { nv[1] } else { 1.0 };
-            let nz = if nv[2].is_finite() { nv[2] } else { 0.0 };
-            let len = (nx * nx + ny * ny + nz * nz).sqrt();
-            if len > 1e-5 {
-                nrm_rgb[base] = nx / len;
-                nrm_rgb[base + 1] = ny / len;
-                nrm_rgb[base + 2] = nz / len;
-            } else {
-                nrm_rgb[base] = 0.0;
-                nrm_rgb[base + 1] = 1.0;
-                nrm_rgb[base + 2] = 0.0;
+    unsafe fn release_session(&self, s: CachedOidnSession) {
+        unsafe {
+            if let Some(f) = s.alb_filter {
+                (self.vt.release_filter)(f);
             }
+            if let Some(f) = s.nrm_filter {
+                (self.vt.release_filter)(f);
+            }
+            (self.vt.release_filter)(s.beauty_filter);
+            (self.vt.release_buffer)(s.buf_col);
+            (self.vt.release_buffer)(s.buf_alb);
+            (self.vt.release_buffer)(s.buf_nrm);
+            (self.vt.release_buffer)(s.buf_out);
         }
+    }
 
-        let byte_size = n * 3 * std::mem::size_of::<f32>();
-        let dev_guard = self.device.lock().map_err(|e| e.to_string())?;
-        let dev = *dev_guard;
-
-        // SAFETY: All buffers, strides, and lifetimes are strictly scoped and released before return.
+    unsafe fn create_session(
+        &self,
+        dev: OidnDevice,
+        w: usize,
+        h: usize,
+    ) -> Result<CachedOidnSession, String> {
+        let byte_size = w * h * 3 * std::mem::size_of::<f32>();
+        let pixel_stride = 3 * std::mem::size_of::<f32>();
+        let row_stride = w * pixel_stride;
         unsafe {
             let buf_col = (self.vt.new_buffer)(dev, byte_size);
             let buf_alb = (self.vt.new_buffer)(dev, byte_size);
@@ -326,12 +350,8 @@ impl OidnDenoiser {
                 return Err("oidnNewBuffer allocation failed".to_string());
             }
 
-            (self.vt.write_buffer)(buf_col, 0, byte_size, col_rgb.as_ptr().cast());
-            (self.vt.write_buffer)(buf_alb, 0, byte_size, alb_rgb.as_ptr().cast());
-            (self.vt.write_buffer)(buf_nrm, 0, byte_size, nrm_rgb.as_ptr().cast());
-
-            let filter = (self.vt.new_filter)(dev, c"RT".as_ptr());
-            if filter.is_null() {
+            let beauty_filter = (self.vt.new_filter)(dev, c"RT".as_ptr());
+            if beauty_filter.is_null() {
                 (self.vt.release_buffer)(buf_col);
                 (self.vt.release_buffer)(buf_alb);
                 (self.vt.release_buffer)(buf_nrm);
@@ -339,67 +359,233 @@ impl OidnDenoiser {
                 return Err("oidnNewFilter(\"RT\") returned NULL".to_string());
             }
 
-            let pixel_stride = 3 * std::mem::size_of::<f32>();
-            let row_stride = w * pixel_stride;
+            (self.vt.set_filter_image)(beauty_filter, c"color".as_ptr(), buf_col, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+            (self.vt.set_filter_image)(beauty_filter, c"albedo".as_ptr(), buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+            (self.vt.set_filter_image)(beauty_filter, c"normal".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+            (self.vt.set_filter_image)(beauty_filter, c"output".as_ptr(), buf_out, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+            (self.vt.set_filter_bool)(beauty_filter, c"hdr".as_ptr(), true);
+            (self.vt.set_filter_bool)(beauty_filter, c"cleanAux".as_ptr(), true);
+            (self.vt.set_filter_int)(beauty_filter, c"quality".as_ptr(), OIDN_QUALITY_HIGH);
+            (self.vt.commit_filter)(beauty_filter);
 
-            // Optional low-SPP aux prefilter (for < 24 SPP renders); at >= 24 SPP Bary's multi-sample
-            // `sum_alb` + `sum_nrm` AOVs are already anti-aliased & noise-free for direct `cleanAux = true`!
-            if prefilter_aux {
-                let alb_filter = (self.vt.new_filter)(dev, c"RT".as_ptr());
-                if !alb_filter.is_null() {
-                    (self.vt.set_filter_image)(alb_filter, c"albedo".as_ptr(), buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-                    (self.vt.set_filter_image)(alb_filter, c"output".as_ptr(), buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-                    (self.vt.set_filter_int)(alb_filter, c"quality".as_ptr(), OIDN_QUALITY_BALANCED);
-                    (self.vt.commit_filter)(alb_filter);
-                    (self.vt.execute_filter)(alb_filter);
-                    (self.vt.release_filter)(alb_filter);
+            Ok(CachedOidnSession {
+                width: w,
+                height: h,
+                buf_col,
+                buf_alb,
+                buf_nrm,
+                buf_out,
+                beauty_filter,
+                alb_filter: None,
+                nrm_filter: None,
+                col_rgb: Vec::new(),
+                alb_rgb: Vec::new(),
+                nrm_rgb: Vec::new(),
+                out_rgb: Vec::new(),
+            })
+        }
+    }
+
+    #[inline]
+    fn pack_sanitized_aovs(
+        n: usize,
+        color_hdr: &[[f32; 4]],
+        albedo: &[[f32; 4]],
+        normal: &[[f32; 4]],
+        col_dst: &mut [f32],
+        alb_dst: &mut [f32],
+        nrm_dst: &mut [f32],
+    ) {
+        for i in 0..n {
+            let c = color_hdr[i];
+            let a = albedo[i];
+            let nv = normal[i];
+            let base = i * 3;
+            col_dst[base] = if c[0].is_finite() { c[0].max(0.0) } else { 0.0 };
+            col_dst[base + 1] = if c[1].is_finite() { c[1].max(0.0) } else { 0.0 };
+            col_dst[base + 2] = if c[2].is_finite() { c[2].max(0.0) } else { 0.0 };
+
+            alb_dst[base] = if a[0].is_finite() { a[0].clamp(0.0, 1.0) } else { 0.5 };
+            alb_dst[base + 1] = if a[1].is_finite() { a[1].clamp(0.0, 1.0) } else { 0.5 };
+            alb_dst[base + 2] = if a[2].is_finite() { a[2].clamp(0.0, 1.0) } else { 0.5 };
+
+            let nx = if nv[0].is_finite() { nv[0] } else { 0.0 };
+            let ny = if nv[1].is_finite() { nv[1] } else { 1.0 };
+            let nz = if nv[2].is_finite() { nv[2] } else { 0.0 };
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len > 1e-5 {
+                let inv = 1.0 / len;
+                nrm_dst[base] = nx * inv;
+                nrm_dst[base + 1] = ny * inv;
+                nrm_dst[base + 2] = nz * inv;
+            } else {
+                nrm_dst[base] = 0.0;
+                nrm_dst[base + 1] = 1.0;
+                nrm_dst[base + 2] = 0.0;
+            }
+        }
+    }
+
+    /// Zero-copy slice-based OIDN 2.x neural denoising using cached buffers and pre-committed filters.
+    /// Writes denoised `[r, g, b, 1.0]` pixels into `out_hdr` (reusing its allocation across frames).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_hdr_slices(
+        &self,
+        width: u32,
+        height: u32,
+        color_hdr: &[[f32; 4]],
+        albedo: &[[f32; 4]],
+        normal: &[[f32; 4]],
+        out_hdr: &mut Vec<[f32; 4]>,
+        prefilter_aux: bool,
+    ) -> Result<&'static str, String> {
+        let w = width as usize;
+        let h = height as usize;
+        let n = w.saturating_mul(h);
+        if n == 0 || color_hdr.len() < n || albedo.len() < n || normal.len() < n {
+            return Err("OIDN input buffer dimensions mismatch".to_string());
+        }
+
+        let floats_n = n * 3;
+        let byte_size = floats_n * std::mem::size_of::<f32>();
+        let mut guard = self.state.lock().map_err(|e| e.to_string())?;
+        let dev = guard.device;
+
+        // SAFETY: All OIDN handles live under `guard` and are released cleanly on resize.
+        unsafe {
+            let need_new = match &guard.session {
+                Some(s) => s.width != w || s.height != h,
+                None => true,
+            };
+            if need_new {
+                if let Some(old) = guard.session.take() {
+                    self.release_session(old);
                 }
-                let nrm_filter = (self.vt.new_filter)(dev, c"RT".as_ptr());
-                if !nrm_filter.is_null() {
-                    (self.vt.set_filter_image)(nrm_filter, c"normal".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-                    (self.vt.set_filter_image)(nrm_filter, c"output".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-                    (self.vt.set_filter_int)(nrm_filter, c"quality".as_ptr(), OIDN_QUALITY_BALANCED);
-                    (self.vt.commit_filter)(nrm_filter);
-                    (self.vt.execute_filter)(nrm_filter);
-                    (self.vt.release_filter)(nrm_filter);
+                guard.session = Some(self.create_session(dev, w, h)?);
+            }
+            let session = guard.session.as_mut().unwrap();
+
+            // Direct unified-memory fast path (Apple Silicon Metal / CPU): zero intermediate copies!
+            let direct_ptrs = self.vt.get_buffer_data.and_then(|get_data| {
+                let p_col = get_data(session.buf_col) as *mut f32;
+                let p_alb = get_data(session.buf_alb) as *mut f32;
+                let p_nrm = get_data(session.buf_nrm) as *mut f32;
+                let p_out = get_data(session.buf_out) as *const f32;
+                if !p_col.is_null() && !p_alb.is_null() && !p_nrm.is_null() && !p_out.is_null() {
+                    Some((p_col, p_alb, p_nrm, p_out))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((p_col, p_alb, p_nrm, _)) = direct_ptrs {
+                let col_s = std::slice::from_raw_parts_mut(p_col, floats_n);
+                let alb_s = std::slice::from_raw_parts_mut(p_alb, floats_n);
+                let nrm_s = std::slice::from_raw_parts_mut(p_nrm, floats_n);
+                Self::pack_sanitized_aovs(n, color_hdr, albedo, normal, col_s, alb_s, nrm_s);
+            } else {
+                session.col_rgb.resize(floats_n, 0.0);
+                session.alb_rgb.resize(floats_n, 0.0);
+                session.nrm_rgb.resize(floats_n, 0.0);
+                Self::pack_sanitized_aovs(
+                    n,
+                    color_hdr,
+                    albedo,
+                    normal,
+                    &mut session.col_rgb,
+                    &mut session.alb_rgb,
+                    &mut session.nrm_rgb,
+                );
+                (self.vt.write_buffer)(session.buf_col, 0, byte_size, session.col_rgb.as_ptr().cast());
+                (self.vt.write_buffer)(session.buf_alb, 0, byte_size, session.alb_rgb.as_ptr().cast());
+                (self.vt.write_buffer)(session.buf_nrm, 0, byte_size, session.nrm_rgb.as_ptr().cast());
+            }
+
+            // Optional low-SPP aux prefilter (for < 24 SPP renders): lazily created & committed ONCE!
+            if prefilter_aux {
+                let pixel_stride = 3 * std::mem::size_of::<f32>();
+                let row_stride = w * pixel_stride;
+                if session.alb_filter.is_none() {
+                    let f = (self.vt.new_filter)(dev, c"RT".as_ptr());
+                    if !f.is_null() {
+                        (self.vt.set_filter_image)(f, c"albedo".as_ptr(), session.buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                        (self.vt.set_filter_image)(f, c"output".as_ptr(), session.buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                        (self.vt.set_filter_int)(f, c"quality".as_ptr(), OIDN_QUALITY_BALANCED);
+                        (self.vt.commit_filter)(f);
+                        session.alb_filter = Some(f);
+                    }
+                }
+                if let Some(f) = session.alb_filter {
+                    (self.vt.execute_filter)(f);
+                }
+                if session.nrm_filter.is_none() {
+                    let f = (self.vt.new_filter)(dev, c"RT".as_ptr());
+                    if !f.is_null() {
+                        (self.vt.set_filter_image)(f, c"normal".as_ptr(), session.buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                        (self.vt.set_filter_image)(f, c"output".as_ptr(), session.buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                        (self.vt.set_filter_int)(f, c"quality".as_ptr(), OIDN_QUALITY_BALANCED);
+                        (self.vt.commit_filter)(f);
+                        session.nrm_filter = Some(f);
+                    }
+                }
+                if let Some(f) = session.nrm_filter {
+                    (self.vt.execute_filter)(f);
                 }
             }
 
-            (self.vt.set_filter_image)(filter, c"color".as_ptr(), buf_col, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-            (self.vt.set_filter_image)(filter, c"albedo".as_ptr(), buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-            (self.vt.set_filter_image)(filter, c"normal".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-            (self.vt.set_filter_image)(filter, c"output".as_ptr(), buf_out, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
-            (self.vt.set_filter_bool)(filter, c"hdr".as_ptr(), true);
-            (self.vt.set_filter_bool)(filter, c"cleanAux".as_ptr(), true);
-            (self.vt.set_filter_int)(filter, c"quality".as_ptr(), OIDN_QUALITY_HIGH);
-
-            (self.vt.commit_filter)(filter);
-            (self.vt.execute_filter)(filter);
+            (self.vt.execute_filter)(session.beauty_filter);
 
             let mut msg_ptr: *const c_char = std::ptr::null();
             let err = (self.vt.get_device_error)(dev, &mut msg_ptr);
-            let mut result = Ok(self.device_label);
             if err != OIDN_ERROR_NONE {
                 let msg = if !msg_ptr.is_null() {
                     CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
                 } else {
                     format!("OIDN error {err}")
                 };
-                result = Err(msg);
+                return Err(msg);
+            }
+
+            out_hdr.resize(n, [0.0; 4]);
+            if let Some((_, _, _, p_out)) = direct_ptrs {
+                let out_s = std::slice::from_raw_parts(p_out, floats_n);
+                for (px, rgb) in out_hdr.iter_mut().take(n).zip(out_s.chunks_exact(3)) {
+                    *px = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0), 1.0];
+                }
             } else {
-                let mut out_rgb = vec![0.0f32; n * 3];
-                (self.vt.read_buffer)(buf_out, 0, byte_size, out_rgb.as_mut_ptr().cast());
-                for (px, rgb) in color_hdr.iter_mut().take(n).zip(out_rgb.chunks_exact(3)) {
+                session.out_rgb.resize(floats_n, 0.0);
+                (self.vt.read_buffer)(session.buf_out, 0, byte_size, session.out_rgb.as_mut_ptr().cast());
+                for (px, rgb) in out_hdr.iter_mut().take(n).zip(session.out_rgb.chunks_exact(3)) {
                     *px = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0), 1.0];
                 }
             }
-
-            (self.vt.release_filter)(filter);
-            (self.vt.release_buffer)(buf_col);
-            (self.vt.release_buffer)(buf_alb);
-            (self.vt.release_buffer)(buf_nrm);
-            (self.vt.release_buffer)(buf_out);
-            result
+            Ok(self.device_label)
         }
+    }
+
+    /// Denoise linear HDR Beauty `[r, g, b, _]` in-place using auxiliary Albedo `[r, g, b, _]`
+    /// and World Normal `[nx, ny, nz, _]` AOVs with Intel OIDN 2.x `RT` High-Quality neural filter.
+    pub fn denoise_hdr_rgba4(
+        &self,
+        width: u32,
+        height: u32,
+        color_hdr: &mut [[f32; 4]],
+        albedo: &[[f32; 4]],
+        normal: &[[f32; 4]],
+        prefilter_aux: bool,
+    ) -> Result<&'static str, String> {
+        let mut out_hdr = Vec::with_capacity(color_hdr.len());
+        let label = self.denoise_hdr_slices(
+            width,
+            height,
+            color_hdr,
+            albedo,
+            normal,
+            &mut out_hdr,
+            prefilter_aux,
+        )?;
+        let n = (width as usize).saturating_mul(height as usize).min(color_hdr.len());
+        color_hdr[..n].copy_from_slice(&out_hdr[..n]);
+        Ok(label)
     }
 }
