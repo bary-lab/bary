@@ -74,10 +74,10 @@ impl GpuContext {
                     .min(16),
                 max_storage_buffer_binding_size: adapter_limits
                     .max_storage_buffer_binding_size
-                    .min(512 * 1024 * 1024),
+                    .min(1024 * 1024 * 1024),
                 max_buffer_size: adapter_limits
                     .max_buffer_size
-                    .min(512 * 1024 * 1024),
+                    .min(1024 * 1024 * 1024),
                 ..wgpu::Limits::default()
             };
             match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

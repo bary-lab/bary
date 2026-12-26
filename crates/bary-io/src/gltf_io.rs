@@ -32,9 +32,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 #[cfg(feature = "full-io")]
-const MAX_ACCESSOR_ELEMENTS: usize = 10_000_000;
+const MAX_ACCESSOR_ELEMENTS: usize = 25_000_000;
 #[cfg(feature = "full-io")]
-const MAX_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+const MAX_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
