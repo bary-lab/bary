@@ -215,52 +215,28 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("fast");
-            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
-            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(540) as u32;
-            let include_image = args
-                .get("include_image")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let save_path = args.get("save_path").and_then(|v| v.as_str());
-            match mode {
+            let mut fwd = serde_json::Map::new();
+            fwd.insert("width".into(), json!(args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32));
+            fwd.insert("height".into(), json!(args.get("height").and_then(|v| v.as_u64()).unwrap_or(540) as u32));
+            fwd.insert("include_image".into(), json!(args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(true)));
+            if let Some(p) = args.get("save_path").and_then(|v| v.as_str()) {
+                fwd.insert("save_path".into(), json!(p));
+            }
+            let target = match mode {
                 "quad" | "cpu" | "pbr" => {
-                    let mut fwd = json!({
-                        "width": width,
-                        "height": height,
-                        "shading": "pbr",
-                        "quad_view": mode == "quad",
-                        "include_image": include_image
-                    });
-                    if let Some(p) = save_path {
-                        fwd["save_path"] = json!(p);
-                    }
-                    dispatch_tool(shared, "viewport_render", fwd)
+                    fwd.insert("shading".into(), json!("pbr"));
+                    fwd.insert("quad_view".into(), json!(mode == "quad"));
+                    "viewport_render"
                 }
                 _ => {
-                    let default_spp = if mode == "fast" { 16 } else { 64 };
-                    let default_bounces = if mode == "fast" { 4 } else { 8 };
-                    let samples = args
-                        .get("samples")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(default_spp) as u32;
-                    let bounces = args
-                        .get("bounces")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(default_bounces) as u32;
-                    let mut fwd = json!({
-                        "width": width,
-                        "height": height,
-                        "samples": samples,
-                        "max_bounces": bounces,
-                        "denoise": true,
-                        "include_image": include_image
-                    });
-                    if let Some(p) = save_path {
-                        fwd["save_path"] = json!(p);
-                    }
-                    dispatch_tool(shared, "pathtrace_render", fwd)
+                    let (def_spp, def_b) = if mode == "fast" { (16, 4) } else { (64, 8) };
+                    fwd.insert("samples".into(), json!(args.get("samples").and_then(|v| v.as_u64()).unwrap_or(def_spp) as u32));
+                    fwd.insert("max_bounces".into(), json!(args.get("bounces").and_then(|v| v.as_u64()).unwrap_or(def_b) as u32));
+                    fwd.insert("denoise".into(), json!(true));
+                    "pathtrace_render"
                 }
-            }
+            };
+            dispatch_tool(shared, target, Value::Object(fwd))
         }
         "bary_scene" => {
             let action = req_str(&args, "action")?;
@@ -996,28 +972,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 eng.scene().clone()
             };
 
-            let camera_override = if opt_vec3(&args, "camera_position").is_some()
-                || opt_vec3(&args, "camera_target").is_some()
-                || opt_f32(&args, "fov_y_deg").is_some()
-                || opt_f32(&args, "camera_near").is_some()
-            {
-                let mut cam: Camera = scene_snapshot.active_camera().clone();
-                if let Some(p) = opt_vec3(&args, "camera_position") {
-                    cam.position = Vec3::from_array(p);
-                }
-                if let Some(t) = opt_vec3(&args, "camera_target") {
-                    cam.target = Vec3::from_array(t);
-                }
-                if let Some(f) = opt_f32(&args, "fov_y_deg") {
-                    cam.fov_y_deg = f.clamp(5.0, 140.0);
-                }
-                if let Some(n) = opt_f32(&args, "camera_near") {
-                    cam.near = n.clamp(1e-4, 1e4);
-                }
-                Some(cam)
-            } else {
-                None
-            };
+            let camera_override = build_camera_override(&args, &scene_snapshot);
 
             let req = OffscreenRenderRequest {
                 width,
@@ -1031,15 +986,6 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
 
             let frame = shared.viewport.render_offscreen(&scene_snapshot, &req)?;
-            let png_bytes = frame.to_png_bytes()?;
-            if let Some(ref path) = save_path {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
-            }
-
             let meta = json!({
                 "width": frame.width,
                 "height": frame.height,
@@ -1049,16 +995,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 "draw_calls": frame.draw_calls,
                 "triangles": frame.triangles,
                 "mean_luminance": frame.mean_luminance(),
-                "png_bytes": png_bytes.len(),
-                "saved_path": save_path.map(|p| p.display().to_string()),
             });
-
-            if include_image {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-                Ok(ToolCallOutput::text_and_image(meta, b64))
-            } else {
-                Ok(ToolCallOutput::text(meta))
-            }
+            finalize_render_output(&frame, save_path, include_image, meta)
         }
         #[cfg(feature = "full-tools")]
         "io_import" => {
@@ -1267,28 +1205,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 eng.scene().clone()
             };
-            let camera_override = if opt_vec3(&args, "camera_position").is_some()
-                || opt_vec3(&args, "camera_target").is_some()
-                || opt_f32(&args, "fov_y_deg").is_some()
-                || opt_f32(&args, "camera_near").is_some()
-            {
-                let mut cam = scene_snapshot.active_camera().clone();
-                if let Some(p) = opt_vec3(&args, "camera_position") {
-                    cam.position = Vec3::from_array(p);
-                }
-                if let Some(t) = opt_vec3(&args, "camera_target") {
-                    cam.target = Vec3::from_array(t);
-                }
-                if let Some(f) = opt_f32(&args, "fov_y_deg") {
-                    cam.fov_y_deg = f.clamp(5.0, 140.0);
-                }
-                if let Some(n) = opt_f32(&args, "camera_near") {
-                    cam.near = n.clamp(1e-4, 1e4);
-                }
-                Some(cam)
-            } else {
-                None
-            };
+            let camera_override = build_camera_override(&args, &scene_snapshot);
 
             let cfg = PathTraceConfig {
                 width,
@@ -1308,14 +1225,6 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     .unwrap_or(false),
             };
             let frame = shared.viewport.render_pathtrace(&scene_snapshot, &cfg)?;
-            let png_bytes = frame.to_png_bytes()?;
-            if let Some(ref path) = save_path {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
-            }
             let meta = json!({
                 "renderer": shared.viewport.renderer_label(),
                 "width": frame.width,
@@ -1326,15 +1235,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 "render_ms": frame.render_ms,
                 "triangles": frame.triangles,
                 "mean_luminance": frame.mean_luminance(),
-                "png_bytes": png_bytes.len(),
-                "saved_path": save_path.map(|p| p.display().to_string()),
             });
-            if include_image {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-                Ok(ToolCallOutput::text_and_image(meta, b64))
-            } else {
-                Ok(ToolCallOutput::text(meta))
-            }
+            finalize_render_output(&frame, save_path, include_image, meta)
         }
         #[cfg(feature = "full-tools")]
         "shader_graph_preset" => {
@@ -2339,6 +2241,65 @@ fn opt_usize_vec(args: &Value, key: &str) -> Option<Vec<usize>> {
             .filter_map(|v| v.as_u64().map(|x| x as usize))
             .collect(),
     )
+}
+
+#[inline(never)]
+fn build_camera_override(args: &Value, scene: &bary_scene::Scene) -> Option<Camera> {
+    let p = opt_vec3(args, "camera_position");
+    let t = opt_vec3(args, "camera_target");
+    let f = opt_f32(args, "fov_y_deg");
+    let n = opt_f32(args, "camera_near");
+    if p.is_none() && t.is_none() && f.is_none() && n.is_none() {
+        return None;
+    }
+    let mut cam = scene.active_camera().clone();
+    if let Some(p) = p {
+        cam.position = Vec3::from_array(p);
+    }
+    if let Some(t) = t {
+        cam.target = Vec3::from_array(t);
+    }
+    if let Some(f) = f {
+        cam.fov_y_deg = f.clamp(5.0, 140.0);
+    }
+    if let Some(n) = n {
+        cam.near = n.clamp(1e-4, 1e4);
+    }
+    Some(cam)
+}
+
+#[inline(never)]
+fn finalize_render_output(
+    frame: &crate::render_types::RenderFrameOutput,
+    save_path: Option<PathBuf>,
+    include_image: bool,
+    mut meta: Value,
+) -> Result<ToolCallOutput, String> {
+    let png_bytes = frame.to_png_bytes()?;
+    if let Some(ref path) = save_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
+    }
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("png_bytes".into(), json!(png_bytes.len()));
+        obj.insert(
+            "saved_path".into(),
+            match save_path {
+                Some(p) => json!(p.display().to_string()),
+                None => Value::Null,
+            },
+        );
+    }
+    if include_image {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        Ok(ToolCallOutput::text_and_image(meta, b64))
+    } else {
+        Ok(ToolCallOutput::text(meta))
+    }
 }
 
 #[cfg(feature = "full-tools")]

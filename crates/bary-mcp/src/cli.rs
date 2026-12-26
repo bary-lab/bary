@@ -1,5 +1,5 @@
-//! Unified zero-bloat CLI runner shared by `bary` (3.71 MiB GPU Cinema + CAD + Slim MCP),
-//! `bary-pro` (53 MiB self-contained Cinema Pro + Apache-2.0 OIDN 2.5), and `bary-lite` (865 KiB Zero-GPU Pure-CPU CAD + CPU PT).
+//! Unified zero-bloat CLI runner shared by `bary` (3.69 MiB GPU Cinema + CAD + Slim MCP),
+//! `bary-pro` (53 MiB self-contained Cinema Pro + Apache-2.0 OIDN 2.5), and `bary-lite` (849 KiB Zero-GPU Pure-CPU CAD + CPU PT).
 
 use crate::dsl::{PipeOptions, execute_bary_pipe_with_options};
 use crate::eval::{BARY_PIPE_SPEC, eval_scene_json};
@@ -102,6 +102,66 @@ fn read_script_arg(args: &[String], has_project: bool) -> Result<String, String>
     Ok(args.join(" "))
 }
 
+#[inline(never)]
+fn die_fmt(code: i32, args: std::fmt::Arguments<'_>) -> ! {
+    eprintln!("{args}");
+    std::process::exit(code);
+}
+
+#[inline(never)]
+fn next_arg(args: &[String], idx: usize, flag: &str) -> String {
+    args.get(idx + 1)
+        .cloned()
+        .unwrap_or_else(|| die_fmt(2, format_args!("error: {flag} requires a value")))
+}
+
+#[inline(never)]
+fn print_json_exit(res: &serde_json::Value) -> ! {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(res).unwrap_or_else(|_| res.to_string())
+    );
+    std::process::exit(0);
+}
+
+#[inline(never)]
+fn finish_tool_output(out: crate::protocol::ToolCallOutput, label: &str) -> ! {
+    if out.is_error == Some(true) {
+        die_fmt(1, format_args!("{label} error: {:?}", out.content));
+    }
+    if let Some(crate::protocol::ToolContent::Text { text }) = out.content.first() {
+        println!("{text}");
+    }
+    std::process::exit(0);
+}
+
+#[inline(never)]
+fn init_with_optional_script(
+    rest: &[String],
+    project: Option<&str>,
+    prefer_cpu: bool,
+    gpu_capable: bool,
+    neural_denoiser: bool,
+) -> SharedEngine {
+    let script = read_script_arg(rest, project.is_some())
+        .unwrap_or_else(|e| die_fmt(1, format_args!("{e}")));
+    let shared = make_shared(project, prefer_cpu, gpu_capable, neural_denoiser)
+        .unwrap_or_else(|e| die_fmt(1, format_args!("error initializing engine: {e}")));
+    if !script.trim().is_empty()
+        && let Err(e) = execute_bary_pipe_with_options(
+            &shared,
+            &script,
+            PipeOptions {
+                skip_renders: true,
+                skip_exports: true,
+            },
+        )
+    {
+        die_fmt(1, format_args!("Bary-Pipe error: {e}"));
+    }
+    shared
+}
+
 pub fn run_cli(brand: CliBrand) -> ! {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut project: Option<String> = None;
@@ -145,22 +205,13 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 full_tools = false;
                 i += 1;
             }
-            "--stdio" => {
-                explicit_mcp = true;
-                i += 1;
-            }
-            "mcp" => {
+            "--stdio" | "mcp" => {
                 explicit_mcp = true;
                 i += 1;
             }
             "--project" | "-p" => {
-                if let Some(p) = args.get(i + 1) {
-                    project = Some(p.clone());
-                    i += 2;
-                } else {
-                    eprintln!("error: --project requires a path");
-                    std::process::exit(2);
-                }
+                project = Some(next_arg(&args, i, "--project"));
+                i += 2;
             }
             "run" => {
                 let mut rest = Vec::new();
@@ -184,13 +235,8 @@ pub fn run_cli(brand: CliBrand) -> ! {
                             j += 1;
                         }
                         "--project" | "-p" => {
-                            if let Some(p) = args.get(j + 1) {
-                                project = Some(p.clone());
-                                j += 2;
-                            } else {
-                                eprintln!("error: --project requires a path");
-                                std::process::exit(2);
-                            }
+                            project = Some(next_arg(&args, j, "--project"));
+                            j += 2;
                         }
                         _ => {
                             rest.push(args[j].clone());
@@ -198,33 +244,13 @@ pub fn run_cli(brand: CliBrand) -> ! {
                         }
                     }
                 }
-                let script = match read_script_arg(&rest, project.is_some()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(1);
-                    }
-                };
-                let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error initializing engine: {e}");
-                        std::process::exit(1);
-                    }
-                };
-                match execute_bary_pipe_with_options(&shared, &script, PipeOptions::default()) {
-                    Ok(res) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
-                        );
-                        std::process::exit(0);
-                    }
-                    Err(e) => {
-                        eprintln!("Bary-Pipe error: {e}");
-                        std::process::exit(1);
-                    }
-                }
+                let script = read_script_arg(&rest, project.is_some())
+                    .unwrap_or_else(|e| die_fmt(1, format_args!("{e}")));
+                let shared = make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser)
+                    .unwrap_or_else(|e| die_fmt(1, format_args!("error initializing engine: {e}")));
+                let res = execute_bary_pipe_with_options(&shared, &script, PipeOptions::default())
+                    .unwrap_or_else(|e| die_fmt(1, format_args!("Bary-Pipe error: {e}")));
+                print_json_exit(&res);
             }
             "eval" => {
                 let mut autofix = false;
@@ -244,13 +270,8 @@ pub fn run_cli(brand: CliBrand) -> ! {
                             j += 1;
                         }
                         "--project" | "-p" => {
-                            if let Some(p) = args.get(j + 1) {
-                                project = Some(p.clone());
-                                j += 2;
-                            } else {
-                                eprintln!("error: --project requires a path");
-                                std::process::exit(2);
-                            }
+                            project = Some(next_arg(&args, j, "--project"));
+                            j += 2;
                         }
                         _ => {
                             rest.push(args[j].clone());
@@ -258,47 +279,10 @@ pub fn run_cli(brand: CliBrand) -> ! {
                         }
                     }
                 }
-                let script = match read_script_arg(&rest, project.is_some()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(1);
-                    }
-                };
-                // Pure CPU: zero GPU initialization overhead!
-                let shared = match make_shared(project.as_deref(), true, false, false) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error initializing engine: {e}");
-                        std::process::exit(1);
-                    }
-                };
-                if !script.trim().is_empty()
-                    && let Err(e) = execute_bary_pipe_with_options(
-                        &shared,
-                        &script,
-                        PipeOptions {
-                            skip_renders: true,
-                            skip_exports: true,
-                        },
-                    )
-                {
-                    eprintln!("Bary-Pipe error: {e}");
-                    std::process::exit(1);
-                }
-                match eval_scene_json(&shared, autofix) {
-                    Ok(res) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
-                        );
-                        std::process::exit(0);
-                    }
-                    Err(e) => {
-                        eprintln!("eval error: {e}");
-                        std::process::exit(1);
-                    }
-                }
+                let shared = init_with_optional_script(&rest, project.as_deref(), true, false, false);
+                let res = eval_scene_json(&shared, autofix)
+                    .unwrap_or_else(|e| die_fmt(1, format_args!("eval error: {e}")));
+                print_json_exit(&res);
             }
             "render" => {
                 let mut out_path = String::from("bary_render.png");
@@ -318,22 +302,12 @@ pub fn run_cli(brand: CliBrand) -> ! {
                             std::process::exit(0);
                         }
                         "--project" | "-p" => {
-                            if let Some(p) = args.get(j + 1) {
-                                project = Some(p.clone());
-                                j += 2;
-                            } else {
-                                eprintln!("error: --project requires a path");
-                                std::process::exit(2);
-                            }
+                            project = Some(next_arg(&args, j, "--project"));
+                            j += 2;
                         }
                         "-o" | "--out" | "--output" => {
-                            if let Some(p) = args.get(j + 1) {
-                                out_path = p.clone();
-                                j += 2;
-                            } else {
-                                eprintln!("error: -o requires output PNG path");
-                                std::process::exit(2);
-                            }
+                            out_path = next_arg(&args, j, "-o");
+                            j += 2;
                         }
                         "--w" | "--width" => {
                             w = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(w);
@@ -348,10 +322,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                             j += 2;
                         }
                         "--bounces" => {
-                            bounces = args
-                                .get(j + 1)
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(bounces);
+                            bounces = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(bounces);
                             j += 2;
                         }
                         "--fast" => {
@@ -388,33 +359,13 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     spp = spp.min(16);
                     bounces = bounces.min(4);
                 }
-                let script = match read_script_arg(&rest, project.is_some()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(1);
-                    }
-                };
-                let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error initializing engine: {e}");
-                        std::process::exit(1);
-                    }
-                };
-                if !script.trim().is_empty()
-                    && let Err(e) = execute_bary_pipe_with_options(
-                        &shared,
-                        &script,
-                        PipeOptions {
-                            skip_renders: true,
-                            skip_exports: true,
-                        },
-                    )
-                {
-                    eprintln!("Bary-Pipe error: {e}");
-                    std::process::exit(1);
-                }
+                let shared = init_with_optional_script(
+                    &rest,
+                    project.as_deref(),
+                    prefer_cpu,
+                    brand.gpu_capable,
+                    neural_denoiser,
+                );
                 let mode = if quad {
                     "quad"
                 } else if preview {
@@ -437,14 +388,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                         "include_image": false
                     }),
                 );
-                if out.is_error == Some(true) {
-                    eprintln!("render error: {:?}", out.content);
-                    std::process::exit(1);
-                }
-                if let Some(crate::protocol::ToolContent::Text { text }) = out.content.first() {
-                    println!("{text}");
-                }
-                std::process::exit(0);
+                finish_tool_output(out, "render");
             }
             "export" => {
                 let mut out_path: Option<String> = None;
@@ -457,13 +401,8 @@ pub fn run_cli(brand: CliBrand) -> ! {
                             std::process::exit(0);
                         }
                         "--project" | "-p" => {
-                            if let Some(p) = args.get(j + 1) {
-                                project = Some(p.clone());
-                                j += 2;
-                            } else {
-                                eprintln!("error: --project requires a path");
-                                std::process::exit(2);
-                            }
+                            project = Some(next_arg(&args, j, "--project"));
+                            j += 2;
                         }
                         "-o" | "--out" | "--output" => {
                             out_path = args.get(j + 1).cloned();
@@ -476,57 +415,18 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     }
                 }
                 let Some(out_path) = out_path else {
-                    eprintln!("error: export requires -o <output.stl|.3mf|.step|.svg|.glb|.obj|.usda|.html|.bary.json>");
-                    std::process::exit(2);
+                    die_fmt(2, format_args!("error: export requires -o <output.stl|.3mf|.step|.svg|.glb|.obj|.usda|.html|.bary.json>"));
                 };
-                let script = match read_script_arg(&rest, project.is_some()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(1);
-                    }
-                };
-                // Pure CPU: zero GPU initialization overhead!
-                let shared = match make_shared(project.as_deref(), true, false, false) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error initializing engine: {e}");
-                        std::process::exit(1);
-                    }
-                };
-                if !script.trim().is_empty()
-                    && let Err(e) = execute_bary_pipe_with_options(
-                        &shared,
-                        &script,
-                        PipeOptions {
-                            skip_renders: true,
-                            skip_exports: true,
-                        },
-                    )
-                {
-                    eprintln!("Bary-Pipe error: {e}");
-                    std::process::exit(1);
-                }
+                let shared = init_with_optional_script(&rest, project.as_deref(), true, false, false);
                 let out = crate::tools::call_tool(
                     &shared,
                     "bary_scene",
                     json!({ "action": "export", "path": out_path }),
                 );
-                if out.is_error == Some(true) {
-                    eprintln!("export error: {:?}", out.content);
-                    std::process::exit(1);
-                }
-                if let Some(crate::protocol::ToolContent::Text { text }) = out.content.first() {
-                    println!("{text}");
-                }
-                std::process::exit(0);
+                finish_tool_output(out, "export");
             }
             other => {
-                eprintln!(
-                    "unknown argument '{other}'. Run `{} --help`.",
-                    brand.bin_name
-                );
-                std::process::exit(2);
+                die_fmt(2, format_args!("unknown argument '{other}'. Run `{} --help`.", brand.bin_name));
             }
         }
     }
@@ -537,21 +437,15 @@ pub fn run_cli(brand: CliBrand) -> ! {
         std::process::exit(0);
     }
 
-    let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error initializing {}: {e}", brand.bin_name);
-            std::process::exit(1);
-        }
-    };
+    let shared = make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser)
+        .unwrap_or_else(|e| die_fmt(1, format_args!("error initializing {}: {e}", brand.bin_name)));
     let profile = if full_tools {
         McpToolProfile::Full
     } else {
         McpToolProfile::Slim
     };
     if let Err(e) = serve_stdio(McpDispatcher::with_profile(shared, profile)) {
-        eprintln!("{} stdio error: {e}", brand.bin_name);
-        std::process::exit(1);
+        die_fmt(1, format_args!("{} stdio error: {e}", brand.bin_name));
     }
     std::process::exit(0);
 }

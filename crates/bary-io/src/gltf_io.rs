@@ -2205,6 +2205,50 @@ fn import_node(
 /// PBR materials (including all 4 core textures, `alphaMode`, `alphaCutoff`, `doubleSided`,
 /// `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`,
 /// and `KHR_materials_clearcoat`), and embedded PNG textures to a self-contained `.glb` buffer.
+#[inline(never)]
+fn gltf_srgb3_to_lin(rgb: [f32; 3], scale: f32) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let x = rgb[i].clamp(0.0, 1.0);
+        let l = if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        };
+        out[i] = l * scale;
+    }
+    out
+}
+
+#[inline(never)]
+fn gltf_tex_ref(idx: usize) -> Value {
+    json!({ "index": idx })
+}
+
+#[inline(never)]
+fn push_gltf_ext(
+    exts: &mut BTreeSet<&'static str>,
+    map: &mut serde_json::Map<String, Value>,
+    name: &'static str,
+    val: Value,
+) {
+    exts.insert(name);
+    map.insert(name.into(), val);
+}
+
+#[inline(never)]
+fn push_gltf_ext_f32(
+    exts: &mut BTreeSet<&'static str>,
+    map: &mut serde_json::Map<String, Value>,
+    ext: &'static str,
+    key: &'static str,
+    val: f32,
+) {
+    let mut obj = serde_json::Map::new();
+    obj.insert(key.into(), json!(val));
+    push_gltf_ext(exts, map, ext, Value::Object(obj));
+}
+
 pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views = Vec::new();
@@ -2261,24 +2305,11 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         }
     }
 
-    let srgb_to_lin = |c: f32| -> f32 {
-        let x = c.clamp(0.0, 1.0);
-        if x <= 0.04045 {
-            x / 12.92
-        } else {
-            ((x + 0.055) / 1.055).powf(2.4)
-        }
-    };
-
     // 2. Pack PBR materials + all 4 core texture slots + KHR_* extensions
     let mut mat_idx_map: HashMap<MaterialId, usize> = HashMap::new();
     for (&mid, mat) in &scene.materials {
-        let base_color_linear = [
-            srgb_to_lin(mat.base_color[0]),
-            srgb_to_lin(mat.base_color[1]),
-            srgb_to_lin(mat.base_color[2]),
-            mat.base_color[3].clamp(0.0, 1.0),
-        ];
+        let bc3 = gltf_srgb3_to_lin([mat.base_color[0], mat.base_color[1], mat.base_color[2]], 1.0);
+        let base_color_linear = [bc3[0], bc3[1], bc3[2], mat.base_color[3].clamp(0.0, 1.0)];
         let mut pbr = json!({
             "baseColorFactor": base_color_linear,
             "metallicFactor": mat.metallic.clamp(0.0, 1.0),
@@ -2287,12 +2318,12 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         if let Some(tid) = mat.albedo_texture
             && let Some(&t_idx) = tex_idx_map.get(&tid)
         {
-            pbr["baseColorTexture"] = json!({ "index": t_idx });
+            pbr["baseColorTexture"] = gltf_tex_ref(t_idx);
         }
         if let Some(tid) = mat.metallic_roughness_texture
             && let Some(&t_idx) = tex_idx_map.get(&tid)
         {
-            pbr["metallicRoughnessTexture"] = json!({ "index": t_idx });
+            pbr["metallicRoughnessTexture"] = gltf_tex_ref(t_idx);
         }
 
         let has_emissive_color =
@@ -2300,11 +2331,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         let has_emissive = mat.emissive_strength > 0.0
             && (has_emissive_color || mat.emissive_texture.is_some());
         let emissive_factor = if has_emissive_color && mat.emissive_strength > 0.0 {
-            [
-                srgb_to_lin(mat.emissive[0]),
-                srgb_to_lin(mat.emissive[1]),
-                srgb_to_lin(mat.emissive[2]),
-            ]
+            gltf_srgb3_to_lin(mat.emissive, 1.0)
         } else if mat.emissive_texture.is_some() && mat.emissive_strength > 0.0 {
             [1.0, 1.0, 1.0]
         } else {
@@ -2330,82 +2357,49 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         if let Some(tid) = mat.normal_texture
             && let Some(&t_idx) = tex_idx_map.get(&tid)
         {
-            if (mat.normal_scale - 1.0).abs() > 1e-4 {
-                mat_obj["normalTexture"] = json!({ "index": t_idx, "scale": mat.normal_scale });
+            mat_obj["normalTexture"] = if (mat.normal_scale - 1.0).abs() > 1e-4 {
+                json!({ "index": t_idx, "scale": mat.normal_scale })
             } else {
-                mat_obj["normalTexture"] = json!({ "index": t_idx });
-            }
+                gltf_tex_ref(t_idx)
+            };
         }
         if let Some(tid) = mat.emissive_texture
             && let Some(&t_idx) = tex_idx_map.get(&tid)
         {
-            mat_obj["emissiveTexture"] = json!({ "index": t_idx });
+            mat_obj["emissiveTexture"] = gltf_tex_ref(t_idx);
         }
 
         let mut ext_map = serde_json::Map::new();
         if has_emissive && (mat.emissive_strength - 1.0).abs() > 1e-4 {
-            extensions_used.insert("KHR_materials_emissive_strength");
-            ext_map.insert(
-                "KHR_materials_emissive_strength".into(),
-                json!({ "emissiveStrength": mat.emissive_strength.max(0.0) }),
-            );
+            push_gltf_ext_f32(&mut extensions_used, &mut ext_map, "KHR_materials_emissive_strength", "emissiveStrength", mat.emissive_strength.max(0.0));
         }
         if mat.transmission > 1e-5 {
-            extensions_used.insert("KHR_materials_transmission");
-            ext_map.insert(
-                "KHR_materials_transmission".into(),
-                json!({ "transmissionFactor": mat.transmission.clamp(0.0, 1.0) }),
-            );
+            push_gltf_ext_f32(&mut extensions_used, &mut ext_map, "KHR_materials_transmission", "transmissionFactor", mat.transmission.clamp(0.0, 1.0));
         }
         if (mat.ior - 1.5).abs() > 1e-4 {
-            extensions_used.insert("KHR_materials_ior");
-            ext_map.insert(
-                "KHR_materials_ior".into(),
-                json!({ "ior": mat.ior.clamp(1.0, 4.0) }),
-            );
+            push_gltf_ext_f32(&mut extensions_used, &mut ext_map, "KHR_materials_ior", "ior", mat.ior.clamp(1.0, 4.0));
         }
         if mat.clearcoat > 1e-5 {
-            extensions_used.insert("KHR_materials_clearcoat");
-            ext_map.insert(
-                "KHR_materials_clearcoat".into(),
-                json!({
-                    "clearcoatFactor": mat.clearcoat.clamp(0.0, 1.0),
-                    "clearcoatRoughnessFactor": mat.clearcoat_roughness.clamp(0.0, 1.0),
-                }),
-            );
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_clearcoat", json!({
+                "clearcoatFactor": mat.clearcoat.clamp(0.0, 1.0),
+                "clearcoatRoughnessFactor": mat.clearcoat_roughness.clamp(0.0, 1.0),
+            }));
         }
         if mat.sheen > 1e-5 {
-            extensions_used.insert("KHR_materials_sheen");
             let s = mat.sheen.clamp(0.0, 1.0);
-            ext_map.insert(
-                "KHR_materials_sheen".into(),
-                json!({
-                    "sheenColorFactor": [
-                        srgb_to_lin(mat.sheen_tint[0]) * s,
-                        srgb_to_lin(mat.sheen_tint[1]) * s,
-                        srgb_to_lin(mat.sheen_tint[2]) * s,
-                    ],
-                }),
-            );
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_sheen", json!({
+                "sheenColorFactor": gltf_srgb3_to_lin(mat.sheen_tint, s),
+            }));
         }
         let abs_min = mat.absorption_color[0].min(mat.absorption_color[1]).min(mat.absorption_color[2]);
         if mat.transmission > 1e-5 && abs_min < 0.995 && mat.absorption_distance < 50.0 {
-            extensions_used.insert("KHR_materials_volume");
-            ext_map.insert(
-                "KHR_materials_volume".into(),
-                json!({
-                    "thicknessFactor": 1.0,
-                    "attenuationDistance": mat.absorption_distance.clamp(0.001, 1000.0),
-                    "attenuationColor": [
-                        srgb_to_lin(mat.absorption_color[0]),
-                        srgb_to_lin(mat.absorption_color[1]),
-                        srgb_to_lin(mat.absorption_color[2]),
-                    ],
-                }),
-            );
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_volume", json!({
+                "thicknessFactor": 1.0,
+                "attenuationDistance": mat.absorption_distance.clamp(0.001, 1000.0),
+                "attenuationColor": gltf_srgb3_to_lin(mat.absorption_color, 1.0),
+            }));
         }
         if mat.anisotropy > 1e-5 {
-            extensions_used.insert("KHR_materials_anisotropy");
             let mut aobj = serde_json::Map::new();
             aobj.insert("anisotropyStrength".into(), json!(mat.anisotropy.clamp(0.0, 1.0)));
             if mat.anisotropy_rotation.abs() > 1e-5 {
@@ -2414,26 +2408,21 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             if let Some(tid) = mat.anisotropy_texture
                 && let Some(&t_idx) = tex_idx_map.get(&tid)
             {
-                aobj.insert("anisotropyTexture".into(), json!({ "index": t_idx }));
+                aobj.insert("anisotropyTexture".into(), gltf_tex_ref(t_idx));
             }
-            ext_map.insert("KHR_materials_anisotropy".into(), Value::Object(aobj));
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_anisotropy", Value::Object(aobj));
         }
         if mat.iridescence > 1e-5 {
-            extensions_used.insert("KHR_materials_iridescence");
-            ext_map.insert(
-                "KHR_materials_iridescence".into(),
-                json!({
-                    "iridescenceFactor": mat.iridescence.clamp(0.0, 1.0),
-                    "iridescenceIor": mat.iridescence_ior.clamp(1.0, 2.5),
-                    "iridescenceThicknessMaximum": mat.iridescence_thickness_nm.clamp(0.0, 1200.0),
-                }),
-            );
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_iridescence", json!({
+                "iridescenceFactor": mat.iridescence.clamp(0.0, 1.0),
+                "iridescenceIor": mat.iridescence_ior.clamp(1.0, 2.5),
+                "iridescenceThicknessMaximum": mat.iridescence_thickness_nm.clamp(0.0, 1200.0),
+            }));
         }
         let spec_min = mat.specular_color[0]
             .min(mat.specular_color[1])
             .min(mat.specular_color[2]);
         if (mat.specular_factor - 1.0).abs() > 1e-4 || spec_min < 0.995 {
-            extensions_used.insert("KHR_materials_specular");
             let mut sobj = serde_json::Map::new();
             if (mat.specular_factor - 1.0).abs() > 1e-4 {
                 sobj.insert(
@@ -2444,22 +2433,14 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             if spec_min < 0.995 {
                 sobj.insert(
                     "specularColorFactor".into(),
-                    json!([
-                        srgb_to_lin(mat.specular_color[0]),
-                        srgb_to_lin(mat.specular_color[1]),
-                        srgb_to_lin(mat.specular_color[2]),
-                    ]),
+                    json!(gltf_srgb3_to_lin(mat.specular_color, 1.0)),
                 );
             }
-            ext_map.insert("KHR_materials_specular".into(), Value::Object(sobj));
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_specular", Value::Object(sobj));
         }
         if mat.dispersion > 1e-5 {
-            extensions_used.insert("KHR_materials_dispersion");
             let gltf_disp = (40.0 * mat.dispersion / (mat.ior - 1.0).max(0.05)).clamp(0.0, 20.0);
-            ext_map.insert(
-                "KHR_materials_dispersion".into(),
-                json!({ "dispersion": gltf_disp }),
-            );
+            push_gltf_ext_f32(&mut extensions_used, &mut ext_map, "KHR_materials_dispersion", "dispersion", gltf_disp);
         }
         if !ext_map.is_empty() {
             mat_obj["extensions"] = Value::Object(ext_map);
@@ -2530,11 +2511,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         let mut lobj = json!({
             "name": light.name,
             "type": ltype,
-            "color": [
-                srgb_to_lin(light.color[0]),
-                srgb_to_lin(light.color[1]),
-                srgb_to_lin(light.color[2]),
-            ],
+            "color": gltf_srgb3_to_lin(light.color, 1.0),
             "intensity": light.intensity.max(0.0),
         });
         if matches!(light.kind, LightKind::Point | LightKind::Spot) && light.range > 0.0 {
@@ -2673,6 +2650,40 @@ impl GlbExportContext<'_> {
         }
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_bv_accessor(
+        &mut self,
+        byte_offset: usize,
+        byte_length: usize,
+        target: u32,
+        comp_type: u32,
+        count: usize,
+        acc_type: &'static str,
+        minmax: Option<([f32; 3], [f32; 3])>,
+    ) -> usize {
+        let bv = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": byte_offset,
+            "byteLength": byte_length,
+            "target": target,
+        }));
+        let acc_idx = self.accessors.len();
+        let mut acc = json!({
+            "bufferView": bv,
+            "componentType": comp_type,
+            "count": count,
+            "type": acc_type,
+        });
+        if let Some((mn, mx)) = minmax {
+            acc["min"] = json!(mn);
+            acc["max"] = json!(mx);
+        }
+        self.accessors.push(acc);
+        acc_idx
+    }
+
     fn pack_mesh(
         &mut self,
         mid: MeshId,
@@ -2715,22 +2726,15 @@ impl GlbExportContext<'_> {
             }
             self.bin.extend_from_slice(bytemuck::bytes_of(&p));
         }
-        let pos_bv = self.buffer_views.len();
-        self.buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": pos_off,
-            "byteLength": dedup_verts.len() * 12,
-            "target": 34962
-        }));
-        let pos_acc = self.accessors.len();
-        self.accessors.push(json!({
-            "bufferView": pos_bv,
-            "componentType": 5126,
-            "count": dedup_verts.len(),
-            "type": "VEC3",
-            "min": pos_min,
-            "max": pos_max,
-        }));
+        let pos_acc = self.push_bv_accessor(
+            pos_off,
+            dedup_verts.len() * 12,
+            34962,
+            5126,
+            dedup_verts.len(),
+            "VEC3",
+            Some((pos_min, pos_max)),
+        );
 
         // Normals
         self.align4();
@@ -2739,20 +2743,15 @@ impl GlbExportContext<'_> {
             let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
             self.bin.extend_from_slice(bytemuck::bytes_of(&n));
         }
-        let norm_bv = self.buffer_views.len();
-        self.buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": norm_off,
-            "byteLength": dedup_verts.len() * 12,
-            "target": 34962
-        }));
-        let norm_acc = self.accessors.len();
-        self.accessors.push(json!({
-            "bufferView": norm_bv,
-            "componentType": 5126,
-            "count": dedup_verts.len(),
-            "type": "VEC3",
-        }));
+        let norm_acc = self.push_bv_accessor(
+            norm_off,
+            dedup_verts.len() * 12,
+            34962,
+            5126,
+            dedup_verts.len(),
+            "VEC3",
+            None,
+        );
 
         // UVs
         self.align4();
@@ -2764,20 +2763,15 @@ impl GlbExportContext<'_> {
             ];
             self.bin.extend_from_slice(bytemuck::bytes_of(&uv));
         }
-        let uv_bv = self.buffer_views.len();
-        self.buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": uv_off,
-            "byteLength": dedup_verts.len() * 8,
-            "target": 34962
-        }));
-        let uv_acc = self.accessors.len();
-        self.accessors.push(json!({
-            "bufferView": uv_bv,
-            "componentType": 5126,
-            "count": dedup_verts.len(),
-            "type": "VEC2",
-        }));
+        let uv_acc = self.push_bv_accessor(
+            uv_off,
+            dedup_verts.len() * 8,
+            34962,
+            5126,
+            dedup_verts.len(),
+            "VEC2",
+            None,
+        );
 
         // Indices: compact u16 (componentType 5123) whenever <= 65535 vertices, else u32 (5125)
         self.align4();
@@ -2791,20 +2785,15 @@ impl GlbExportContext<'_> {
             self.bin.extend_from_slice(bytemuck::cast_slice(&dedup_indices));
             (5125u32, dedup_indices.len() * 4)
         };
-        let idx_bv = self.buffer_views.len();
-        self.buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": idx_off,
-            "byteLength": idx_byte_len,
-            "target": 34963
-        }));
-        let idx_acc = self.accessors.len();
-        self.accessors.push(json!({
-            "bufferView": idx_bv,
-            "componentType": idx_comp_type,
-            "count": dedup_indices.len(),
-            "type": "SCALAR",
-        }));
+        let idx_acc = self.push_bv_accessor(
+            idx_off,
+            idx_byte_len,
+            34963,
+            idx_comp_type,
+            dedup_indices.len(),
+            "SCALAR",
+            None,
+        );
 
         let mut prim = json!({
             "attributes": {

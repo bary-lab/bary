@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
+#[inline(never)]
 fn exec_cmd(shared: &SharedEngine, cmd: Command) -> Result<CommandResult, String> {
     let res = {
         let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -28,6 +29,29 @@ fn exec_cmd(shared: &SharedEngine, cmd: Command) -> Result<CommandResult, String
     Ok(res)
 }
 
+#[inline(never)]
+fn xform_entity(
+    shared: &SharedEngine,
+    entity_id: EntityId,
+    translation: Option<[f32; 3]>,
+    rotation_deg: Option<[f32; 3]>,
+    scale: Option<[f32; 3]>,
+    relative: bool,
+) -> Result<EntityId, String> {
+    exec_cmd(
+        shared,
+        Command::TransformEntity {
+            entity_id,
+            translation,
+            rotation_deg,
+            scale,
+            relative,
+        },
+    )?;
+    Ok(entity_id)
+}
+
+#[inline(never)]
 fn create_prim(shared: &SharedEngine, name: String, primitive: PrimitiveSpec) -> Result<Option<EntityId>, String> {
     let res = exec_cmd(
         shared,
@@ -46,6 +70,7 @@ fn create_prim(shared: &SharedEngine, name: String, primitive: PrimitiveSpec) ->
     Ok(res.entity_id)
 }
 
+#[inline(never)]
 fn create_asset(shared: &SharedEngine, name: String, asset: CinemaAssetSpec) -> Result<Option<EntityId>, String> {
     let res = exec_cmd(
         shared,
@@ -641,6 +666,7 @@ impl CallExpr {
         None
     }
 
+    #[inline(never)]
     fn opt_num(&self, state: &ExecState, idx: usize, keys: &[&str]) -> Option<f32> {
         let expr = self.kw_val(keys).or_else(|| self.pos.get(idx))?;
         eval_scalar(state, expr)
@@ -650,14 +676,17 @@ impl CallExpr {
             .map(|n| n as f32)
     }
 
+    #[inline(never)]
     fn num(&self, state: &ExecState, idx: usize, keys: &[&str], default: f32) -> f32 {
         self.opt_num(state, idx, keys).unwrap_or(default)
     }
 
+    #[inline(never)]
     fn u32_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: u32) -> u32 {
         self.num(state, idx, keys, default as f32).max(0.0).round() as u32
     }
 
+    #[inline(never)]
     fn bool_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: bool) -> bool {
         let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx)) else {
             return default;
@@ -668,6 +697,7 @@ impl CallExpr {
         }
     }
 
+    #[inline(never)]
     fn str_arg(&self, state: &ExecState, idx: usize, keys: &[&str]) -> Option<String> {
         let expr = self.kw_val(keys).or_else(|| self.pos.get(idx))?;
         match expr {
@@ -686,6 +716,7 @@ impl CallExpr {
         }
     }
 
+    #[inline(never)]
     fn vec3_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: [f32; 3]) -> [f32; 3] {
         if let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx))
             && let Some(arr) = expr_to_vec3(state, expr)
@@ -704,6 +735,7 @@ impl CallExpr {
         default
     }
 
+    #[inline(never)]
     fn vec2_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: [f32; 2]) -> [f32; 2] {
         if let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx))
             && let Some(ScalarVal::List(items)) = eval_scalar(state, expr).ok().flatten()
@@ -953,6 +985,11 @@ fn run_inline_chain_group(
     Ok(group)
 }
 
+#[inline(never)]
+fn resolve_creator_name(name_opt: &Option<String>, st: &mut ExecState, pfx: &str) -> String {
+    name_opt.clone().unwrap_or_else(|| st.auto_name(pfx))
+}
+
 fn run_creator(
     shared: &SharedEngine,
     state: &mut ExecState,
@@ -962,7 +999,7 @@ fn run_creator(
     let name_opt = stage
         .str_arg(state, 99, &["name"])
         .or_else(|| preferred_name.map(String::from));
-    let make_name = |st: &mut ExecState, pfx: &str| name_opt.clone().unwrap_or_else(|| st.auto_name(pfx));
+    let make_name = |st: &mut ExecState, pfx: &str| resolve_creator_name(&name_opt, st, pfx);
 
     match stage.name.as_str() {
         "__ref" => {
@@ -1649,6 +1686,7 @@ fn run_creator(
                 .push(json!({ "path": path, "mode": mode, "result": res }));
             Ok(None)
         }
+        #[cfg(feature = "full-tools")]
         "render_video" => {
             if state.opts.skip_renders {
                 return Ok(None);
@@ -1679,6 +1717,8 @@ fn run_creator(
             );
             Ok(None)
         }
+        #[cfg(not(feature = "full-tools"))]
+        "render_video" => Err("render_video() requires bary or bary-pro".to_string()),
         other => Err(format!("unknown Bary-Pipe command '{other}'")),
     }
 }
@@ -1826,18 +1866,15 @@ fn apply_pipe_modifier(
         }
         "pos" | "at" => {
             let p = stage.vec3_arg(state, 0, &["pos", "p"], [0.0, 0.0, 0.0]);
-            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some(p), rotation_deg: None, scale: None, relative: false })?;
-            Ok(current)
+            xform_entity(shared, current, Some(p), None, None, false)
         }
         "move" | "translate" => {
             let d = stage.vec3_arg(state, 0, &["delta", "d"], [0.0, 0.0, 0.0]);
-            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some(d), rotation_deg: None, scale: None, relative: true })?;
-            Ok(current)
+            xform_entity(shared, current, Some(d), None, None, true)
         }
         "rot" | "rotate" => {
             let r = stage.vec3_arg(state, 0, &["deg", "rot"], [0.0, 0.0, 0.0]);
-            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: None, rotation_deg: Some(r), scale: None, relative: false })?;
-            Ok(current)
+            xform_entity(shared, current, None, Some(r), None, false)
         }
         "scale" => {
             let s = if stage.pos.len() == 1
@@ -1847,8 +1884,7 @@ fn apply_pipe_modifier(
             } else {
                 stage.vec3_arg(state, 0, &["s", "scale"], [1.0, 1.0, 1.0])
             };
-            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: None, rotation_deg: None, scale: Some(s), relative: false })?;
-            Ok(current)
+            xform_entity(shared, current, None, None, Some(s), false)
         }
         "ground" => {
             let (min_y, cur) = {
@@ -1858,8 +1894,7 @@ fn apply_pipe_modifier(
                 (my, c)
             };
             let gap = stage.num(state, 0, &["gap", "y"], 0.0);
-            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some([cur[0], cur[1] - min_y + gap, cur[2]]), rotation_deg: None, scale: None, relative: false })?;
-            Ok(current)
+            xform_entity(shared, current, Some([cur[0], cur[1] - min_y + gap, cur[2]]), None, None, false)
         }
         "place" => {
             let spec = stage.str_arg(state, 0, &["on", "target", "at"]).ok_or_else(|| {
@@ -1910,8 +1945,7 @@ fn apply_pipe_modifier(
                 cur_pos.y + delta.y + dy,
                 cur_pos.z + delta.z + dz,
             ];
-            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some(next_pos), rotation_deg: None, scale: None, relative: false })?;
-            Ok(current)
+            xform_entity(shared, current, Some(next_pos), None, None, false)
         }
         "cut" | "sub" | "diff" | "union" | "add" | "intersect" => {
             let boolean_op = match stage.name.as_str() {
@@ -2383,16 +2417,14 @@ pub fn execute_bary_pipe_with_options(
     };
     shared.notify_changed();
 
-    let bindings: Map<String, Value> = state
-        .vars
-        .into_iter()
-        .map(|(k, v)| (k, json!(v.0)))
-        .collect();
-    let params: Map<String, Value> = state
-        .scalars
-        .into_iter()
-        .map(|(k, v)| (k, v.to_json()))
-        .collect();
+    let mut bindings = Map::new();
+    for (k, v) in state.vars {
+        bindings.insert(k, Value::from(v.0));
+    }
+    let mut params = Map::new();
+    for (k, v) in state.scalars {
+        params.insert(k, v.to_json());
+    }
 
     let mut out = json!({
         "ok": true,

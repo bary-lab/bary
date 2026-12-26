@@ -231,12 +231,48 @@ pub struct BaryNode {
 
 impl BarySceneIR {
     /// Normalize ordering across all collections for deterministic Git-friendly serialization.
+    /// Sort every collection deterministically by its string ID using a compact in-place heapsort
+    /// (avoids 5 separate ~2.5 KiB driftsort monomorphizations across camera/light/tex/mat/node types).
     pub fn sort_deterministically(&mut self) {
-        self.cameras.sort_by(|a, b| a.id.cmp(&b.id));
-        self.lights.sort_by(|a, b| a.id.cmp(&b.id));
-        self.textures.sort_by(|a, b| a.id.cmp(&b.id));
-        self.materials.sort_by(|a, b| a.id.cmp(&b.id));
-        self.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        fn sort_by_id<T>(arr: &mut [T], id: fn(&T) -> &str) {
+            let n = arr.len();
+            if n <= 1 {
+                return;
+            }
+            let sift = |a: &mut [T], mut root: usize, end: usize| {
+                loop {
+                    let left = root * 2 + 1;
+                    if left >= end {
+                        break;
+                    }
+                    let mut best = root;
+                    if id(&a[left]) > id(&a[best]) {
+                        best = left;
+                    }
+                    let right = left + 1;
+                    if right < end && id(&a[right]) > id(&a[best]) {
+                        best = right;
+                    }
+                    if best == root {
+                        break;
+                    }
+                    a.swap(root, best);
+                    root = best;
+                }
+            };
+            for start in (0..n / 2).rev() {
+                sift(arr, start, n);
+            }
+            for end in (1..n).rev() {
+                arr.swap(0, end);
+                sift(arr, 0, end);
+            }
+        }
+        sort_by_id(&mut self.cameras, |c| &c.id);
+        sort_by_id(&mut self.lights, |l| &l.id);
+        sort_by_id(&mut self.textures, |t| &t.id);
+        sort_by_id(&mut self.materials, |m| &m.id);
+        sort_by_id(&mut self.nodes, |n| &n.id);
     }
 
     /// Serialize to canonical pretty-printed JSON with deterministic field and collection ordering.

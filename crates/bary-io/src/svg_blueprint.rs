@@ -327,6 +327,19 @@ fn svg_escape(s: &str) -> String {
 
 /// Generate a crisp 1400×920 4-view dimensioned CAD SVG blueprint string with
 /// automatic Ø bore & bolt-circle PCD callouts, centerlines, and topological title block.
+#[inline(never)]
+fn push_svg_line(svg: &mut String, x1: f32, y1: f32, x2: f32, y2: f32, extra: &str) {
+    let _ = writeln!(
+        svg,
+        "    <line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\"{extra}/>"
+    );
+}
+
+#[inline(never)]
+fn push_svg_text(svg: &mut String, x: f32, y: f32, attrs: &str, body: &str) {
+    let _ = writeln!(svg, "    <text x=\"{x:.1}\" y=\"{y:.1}\"{attrs}>{body}</text>");
+}
+
 pub fn export_svg_blueprint_string(scene: &Scene) -> String {
     let (tris, bounds, metrics) = collect_world_scene(scene);
     let bores = detect_vertical_bores(&tris);
@@ -389,11 +402,12 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
     let scale = 250.0 / max_dim;
 
     for (title, cx, cy, right, up, view_dir, dim_w, dim_h) in views {
-        let _ = writeln!(
-            svg,
-            "  <text x=\"{:.0}\" y=\"{:.0}\" fill=\"#7DD3FC\" font-family=\"monospace\" font-size=\"13\" font-weight=\"bold\">{title}</text>",
+        push_svg_text(
+            &mut svg,
             cx - 320.0,
-            cy - 175.0
+            cy - 175.0,
+            " fill=\"#7DD3FC\" font-family=\"monospace\" font-size=\"13\" font-weight=\"bold\"",
+            title,
         );
         let edges = extract_feature_edges(&tris, view_dir);
         svg.push_str("  <g stroke=\"#E0F2FE\" stroke-width=\"1.05\" stroke-linecap=\"round\" fill=\"none\" opacity=\"0.92\">\n");
@@ -408,10 +422,7 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
             if (x1 - x2).hypot(y1 - y2) < 0.35 {
                 continue;
             }
-            let _ = writeln!(
-                svg,
-                "    <line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\"/>"
-            );
+            push_svg_line(&mut svg, x1, y1, x2, y2, "");
         }
         svg.push_str("  </g>\n");
 
@@ -422,27 +433,16 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
         let dim_x = cx + hw + 26.0;
         let w_lbl = fmt_dim(dim_w);
         let h_lbl = fmt_dim(dim_h);
-        let _ = writeln!(
-            svg,
-            "  <g stroke=\"#38BDF8\" stroke-width=\"1\" fill=\"#38BDF8\" font-family=\"monospace\" font-size=\"11\">\n\
-             \x20   <line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\"/>\n\
-             \x20   <line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" opacity=\"0.55\"/>\n\
-             \x20   <line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" opacity=\"0.55\"/>\n\
-             \x20   <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" stroke=\"none\">{w_lbl}</text>\n\
-             \x20   <line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\"/>\n\
-             \x20   <line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" opacity=\"0.55\"/>\n\
-             \x20   <line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" opacity=\"0.55\"/>\n\
-             \x20   <text x=\"{:.1}\" y=\"{:.1}\" stroke=\"none\">{h_lbl}</text>\n\
-             \x20 </g>",
-            cx - hw, dim_y, cx + hw, dim_y,
-            cx - hw, dim_y - 6.0, cx - hw, dim_y + 4.0,
-            cx + hw, dim_y - 6.0, cx + hw, dim_y + 4.0,
-            cx, dim_y + 15.0,
-            dim_x, cy - hh, dim_x, cy + hh,
-            dim_x - 6.0, cy - hh, dim_x + 4.0, cy - hh,
-            dim_x - 6.0, cy + hh, dim_x + 4.0, cy + hh,
-            dim_x + 6.0, cy + 4.0
-        );
+        svg.push_str("  <g stroke=\"#38BDF8\" stroke-width=\"1\" fill=\"#38BDF8\" font-family=\"monospace\" font-size=\"11\">\n");
+        push_svg_line(&mut svg, cx - hw, dim_y, cx + hw, dim_y, "");
+        push_svg_line(&mut svg, cx - hw, dim_y - 6.0, cx - hw, dim_y + 4.0, " opacity=\"0.55\"");
+        push_svg_line(&mut svg, cx + hw, dim_y - 6.0, cx + hw, dim_y + 4.0, " opacity=\"0.55\"");
+        push_svg_text(&mut svg, cx, dim_y + 15.0, " text-anchor=\"middle\" stroke=\"none\"", &w_lbl);
+        push_svg_line(&mut svg, dim_x, cy - hh, dim_x, cy + hh, "");
+        push_svg_line(&mut svg, dim_x - 6.0, cy - hh, dim_x + 4.0, cy - hh, " opacity=\"0.55\"");
+        push_svg_line(&mut svg, dim_x - 6.0, cy + hh, dim_x + 4.0, cy + hh, " opacity=\"0.55\"");
+        push_svg_text(&mut svg, dim_x + 6.0, cy + 4.0, " stroke=\"none\"", &h_lbl);
+        svg.push_str("  </g>\n");
     }
 
     // TOP PLAN (XZ) Engineering Overlays: dashed bolt-circle PCD rings, bore crosshairs & Ø callouts
@@ -463,22 +463,13 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
             let bx = top_cx + (b.cx - center.x) * scale;
             let by = top_cy + (b.cz - center.z) * scale;
             let tick = (b.diameter * 0.35 * scale).clamp(3.0, 9.0);
-            let _ = writeln!(
-                svg,
-                "    <line x1=\"{:.1}\" y1=\"{by:.1}\" x2=\"{:.1}\" y2=\"{by:.1}\" stroke=\"#38BDF8\"/>\n\
-                 \x20   <line x1=\"{bx:.1}\" y1=\"{:.1}\" x2=\"{bx:.1}\" y2=\"{:.1}\" stroke=\"#38BDF8\"/>",
-                bx - tick, bx + tick, by - tick, by + tick
-            );
+            push_svg_line(&mut svg, bx - tick, by, bx + tick, by, " stroke=\"#38BDF8\"");
+            push_svg_line(&mut svg, bx, by - tick, bx, by + tick, " stroke=\"#38BDF8\"");
         }
         svg.push_str("  </g>\n");
         svg.push_str("  <g font-family=\"monospace\" font-size=\"11\" fill=\"#FBBF24\">\n");
         for (idx, note) in bore_notes.iter().take(5).enumerate() {
-            let ny = 466.0 + idx as f32 * 16.0;
-            let _ = writeln!(
-                svg,
-                "    <text x=\"684\" y=\"{ny:.1}\" text-anchor=\"end\">{}</text>",
-                svg_escape(note)
-            );
+            push_svg_text(&mut svg, 684.0, 466.0 + idx as f32 * 16.0, " text-anchor=\"end\"", &svg_escape(note));
         }
         svg.push_str("  </g>\n");
     }
@@ -492,9 +483,12 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
     let iso_scale = 230.0 / max_dim;
     let light_dir = Vec3::new(0.45, 0.80, 0.38).normalize();
 
-    let _ = writeln!(
-        svg,
-        "  <text x=\"720\" y=\"445\" fill=\"#FBBF24\" font-family=\"monospace\" font-size=\"13\" font-weight=\"bold\">ISOMETRIC 3D SHADED</text>"
+    push_svg_text(
+        &mut svg,
+        720.0,
+        445.0,
+        " fill=\"#FBBF24\" font-family=\"monospace\" font-size=\"13\" font-weight=\"bold\"",
+        "ISOMETRIC 3D SHADED",
     );
 
     let mut iso_tris: Vec<(f32, &WorldTri)> = tris
@@ -565,15 +559,11 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
     let title = svg_escape(&scene.name);
     let wt_color = if metrics.watertight_all { "#10B981" } else { "#F59E0B" };
     let wt_badge = if metrics.watertight_all { "WATERTIGHT (NM=0)" } else { "OPEN / SHELL" };
-    let genus_str = match metrics.total_genus {
-        Some(g) => format!("GENUS: {g}"),
-        None => "GENUS: N/A".to_string(),
-    };
     let _ = writeln!(
         svg,
         "  <g font-family=\"monospace\" fill=\"#E2E8F0\">\n\
          \x20   <text x=\"38\" y=\"855\" font-size=\"18\" font-weight=\"bold\" fill=\"#38BDF8\">BARY STUDIO · CAD BLUEPRINT</text>\n\
-         \x20   <text x=\"38\" y=\"882\" font-size=\"12\" fill=\"#94A3B8\">SCENE: {title}  |  PARTS: {}  |  TRIS: {}  |  VOL: {:.4} m³  |  AREA: {:.3} m²  |  {genus_str}</text>\n\
+         \x20   <text x=\"38\" y=\"882\" font-size=\"12\" fill=\"#94A3B8\">SCENE: {title}  |  PARTS: {}  |  TRIS: {}  |  VOL: {:.4} m³  |  AREA: {:.3} m²  |  GENUS: {}</text>\n\
          \x20   <text x=\"860\" y=\"855\" font-size=\"13\" fill=\"#FBBF24\">ENVELOPE (W × H × D): {} × {} × {}</text>\n\
          \x20   <text x=\"860\" y=\"882\" font-size=\"12\" font-weight=\"bold\" fill=\"{wt_color}\">{wt_badge}</text>\n\
          \x20   <text x=\"1040\" y=\"882\" font-size=\"11\" fill=\"#64748B\">THIRD-ANGLE ORTHO + ISO · PURE-RUST</text>\n\
@@ -582,6 +572,7 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
         tris.len(),
         metrics.total_volume,
         metrics.total_area,
+        metrics.total_genus.map_or_else(|| "N/A".to_string(), |g| g.to_string()),
         fmt_dim(size.x),
         fmt_dim(size.y),
         fmt_dim(size.z)

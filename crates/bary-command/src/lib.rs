@@ -1175,6 +1175,7 @@ fn command_label(cmd: &Command) -> String {
         Command::PlaceRelative { entity_id, .. } => lbl_id("PlaceRelative", entity_id.0),
         #[cfg(feature = "full")]
         Command::CreateMaterial { name, .. } => lbl_str("CreateMaterial", name),
+        #[cfg(feature = "full")]
         Command::UpdateMaterial { material_id, .. } => lbl_id("UpdateMaterial", material_id.0),
         Command::AssignMaterial { entity_id, .. } => lbl_id("AssignMaterial", entity_id.0),
         #[cfg(feature = "full")]
@@ -1192,6 +1193,7 @@ fn command_label(cmd: &Command) -> String {
         Command::ClearScene { reset_studio } => {
             if *reset_studio { "Reset Studio Scene".into() } else { "Clear Scene".into() }
         }
+        #[cfg(feature = "full")]
         Command::ReplaceMesh { entity_id, .. } => lbl_id("EditMesh", entity_id.0),
         Command::MeshExtrude { entity_id, .. } => lbl_id("Extrude", entity_id.0),
         Command::MeshInset { entity_id, .. } => lbl_id("Inset", entity_id.0),
@@ -1555,6 +1557,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::UpdateMaterial {
             material_id,
             name,
@@ -1886,6 +1889,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::ReplaceMesh { entity_id, mesh } => {
             let had_mesh = scene
                 .entities

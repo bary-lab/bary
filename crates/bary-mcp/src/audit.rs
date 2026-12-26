@@ -69,39 +69,75 @@ pub struct AutofixAction {
     pub description: String,
 }
 
+const ASM_TAGS: &[&str] = &[
+    "assembly",
+    "mechanical",
+    "horology",
+    "architecture",
+    "structure",
+    "column",
+    "dome",
+    "gear",
+    "ring",
+    "orbit",
+    "planet",
+    "celestial",
+    "orrery",
+    "glass",
+    "liquid",
+    "nested",
+    "trim",
+    "window",
+    "blind",
+    "lamp",
+];
+
+const GROUND_ONLY_EXEMPT_TAGS: &[&str] = &[
+    "environment",
+    "floor",
+    "floating",
+    "light",
+    "ceiling",
+    "hanging",
+    "curtain",
+];
+
+#[inline(never)]
+fn has_any_tag(tags: &[String], set: &[&str]) -> bool {
+    for t in tags {
+        for &s in set {
+            if t == s {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn push_issue(
+    issues: &mut Vec<AuditIssue>,
+    severity: &'static str,
+    category: &'static str,
+    entity_id: Option<u64>,
+    message: String,
+    metrics: Option<Value>,
+    suggestion: String,
+) {
+    issues.push(AuditIssue {
+        severity,
+        category,
+        message,
+        entity_id,
+        mtv: None,
+        drop_delta: None,
+        metrics,
+        suggestion,
+    });
+}
+
 fn is_env_or_ground_exempt(tags: &[String]) -> bool {
-    tags.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "environment"
-                | "floor"
-                | "floating"
-                | "light"
-                | "assembly"
-                | "mechanical"
-                | "horology"
-                | "architecture"
-                | "structure"
-                | "column"
-                | "dome"
-                | "gear"
-                | "ring"
-                | "orbit"
-                | "planet"
-                | "celestial"
-                | "orrery"
-                | "glass"
-                | "liquid"
-                | "nested"
-                | "trim"
-                | "ceiling"
-                | "hanging"
-                | "lamp"
-                | "window"
-                | "blind"
-                | "curtain"
-        )
-    })
+    has_any_tag(tags, ASM_TAGS) || has_any_tag(tags, GROUND_ONLY_EXEMPT_TAGS)
 }
 
 fn is_ancestor(scene: &Scene, ancestor: EntityId, mut node: EntityId) -> bool {
@@ -120,9 +156,18 @@ fn is_ancestor(scene: &Scene, ancestor: EntityId, mut node: EntityId) -> bool {
     false
 }
 
+#[inline(never)]
+fn contains_any_keyword(haystack: &str, keywords: &[&str]) -> bool {
+    for &kw in keywords {
+        if haystack.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_ceiling_or_pendant_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
+    const KEYWORDS: &[&str] = &[
         "pendant",
         "chandelier",
         "ceiling",
@@ -142,9 +187,9 @@ fn is_ceiling_or_pendant_name(name: &str) -> bool {
         "beam",
         "rafter",
         "roof",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    ];
+    let lower = name.to_ascii_lowercase();
+    contains_any_keyword(&lower, KEYWORDS)
 }
 
 struct CachedMeshBvh {
@@ -219,34 +264,7 @@ fn is_assembly_contact_exempt(scene: &Scene, ea: EntityId, eb: EntityId) -> bool
         }
     }
     // 3. Explicit mechanical / architectural / celestial assembly tags
-    let is_asm_tag = |tags: &[String]| {
-        tags.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "assembly"
-                    | "mechanical"
-                    | "horology"
-                    | "architecture"
-                    | "structure"
-                    | "column"
-                    | "dome"
-                    | "gear"
-                    | "ring"
-                    | "orbit"
-                    | "planet"
-                    | "celestial"
-                    | "orrery"
-                    | "glass"
-                    | "liquid"
-                    | "nested"
-                    | "trim"
-                    | "window"
-                    | "blind"
-                    | "lamp"
-            )
-        })
-    };
-    is_asm_tag(&a.tags) || is_asm_tag(&b.tags)
+    has_any_tag(&a.tags, ASM_TAGS) || has_any_tag(&b.tags, ASM_TAGS)
 }
 
 fn is_env_or_floor(tags: &[String]) -> bool {
@@ -550,50 +568,31 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         if t.has_degenerate_scale() {
             score -= 15;
             has_error = true;
-            issues.push(AuditIssue {
-                severity: "error",
-                category: "transform_degenerate_scale",
-                message: format!(
-                    "'{}' (#{}) has zero or near-zero scale {:?}",
-                    ent.name,
-                    ent.id,
-                    t.scale.to_array()
-                ),
-                entity_id: Some(ent.id.0),
-                mtv: None,
-                drop_delta: None,
-                metrics: Some(json!({ "scale": t.scale.to_array() })),
-                suggestion: format!(
-                    "Normalize scale on entity {} away from zero (e.g. via ai_autofix_scene)",
-                    ent.id
-                ),
-            });
+            push_issue(
+                &mut issues,
+                "error",
+                "transform_degenerate_scale",
+                Some(ent.id.0),
+                format!("'{}' (#{}) has zero or near-zero scale {:?}", ent.name, ent.id, t.scale.to_array()),
+                Some(json!({ "scale": t.scale.to_array() })),
+                format!("Normalize scale on entity {} away from zero (e.g. via ai_autofix_scene)", ent.id),
+            );
         }
         let world_det = scene.world_matrix(ent.id).determinant();
         if t.has_negative_scale() || world_det < 0.0 {
             score -= 10;
-            issues.push(AuditIssue {
-                severity: "warning",
-                category: "negative_scale",
-                message: format!(
+            push_issue(
+                &mut issues,
+                "warning",
+                "negative_scale",
+                Some(ent.id.0),
+                format!(
                     "'{}' (#{}) has negative-determinant scale (det={:.4}, scale={:?})",
-                    ent.name,
-                    ent.id,
-                    world_det,
-                    t.scale.to_array()
+                    ent.name, ent.id, world_det, t.scale.to_array()
                 ),
-                entity_id: Some(ent.id.0),
-                mtv: None,
-                drop_delta: None,
-                metrics: Some(json!({
-                    "determinant": world_det,
-                    "scale": t.scale.to_array(),
-                })),
-                suggestion: format!(
-                    "Use positive scale on entity {} or mirror geometry cleanly via mesh_mirror",
-                    ent.id
-                ),
-            });
+                Some(json!({ "determinant": world_det, "scale": t.scale.to_array() })),
+                format!("Use positive scale on entity {} or mirror geometry cleanly via mesh_mirror", ent.id),
+            );
         }
     }
 
@@ -741,22 +740,21 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 }
                 if stats.degenerate_triangles > 0 {
                     score -= 10;
-                    issues.push(AuditIssue {
-                        severity: "warning",
-                        category: "topology_degenerate_triangles",
-                        message: format!(
+                    push_issue(
+                        &mut issues,
+                        "warning",
+                        "topology_degenerate_triangles",
+                        Some(ent.id.0),
+                        format!(
                             "'{}' (#{}) has {} degenerate zero-area triangles",
                             ent.name, ent.id, stats.degenerate_triangles
                         ),
-                        entity_id: Some(ent.id.0),
-                        mtv: None,
-                        drop_delta: None,
-                        metrics: Some(json!({
+                        Some(json!({
                             "degenerate_triangles": stats.degenerate_triangles,
                             "triangle_count": stats.triangle_count,
                         })),
-                        suggestion: "Run ai_autofix_scene to strip zero-area triangles and recompute normals".into(),
-                    });
+                        "Run ai_autofix_scene to strip zero-area triangles and recompute normals".into(),
+                    );
                 }
                 if !is_env_or_floor(&ent.tags) && stats.triangle_count >= 4 {
                     run_dfm_checks(
@@ -769,19 +767,15 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                     );
                 }
                 if stats.triangle_count > 250_000 {
-                    issues.push(AuditIssue {
-                        severity: "info",
-                        category: "performance",
-                        message: format!(
-                            "'{}' (#{}) is very dense ({} triangles)",
-                            ent.name, ent.id, stats.triangle_count
-                        ),
-                        entity_id: Some(ent.id.0),
-                        mtv: None,
-                        drop_delta: None,
-                        metrics: Some(json!({ "triangle_count": stats.triangle_count })),
-                        suggestion: "Consider keeping realtime assets under 250k triangles or enabling LOD".into(),
-                    });
+                    push_issue(
+                        &mut issues,
+                        "info",
+                        "performance",
+                        Some(ent.id.0),
+                        format!("'{}' (#{}) is very dense ({} triangles)", ent.name, ent.id, stats.triangle_count),
+                        Some(json!({ "triangle_count": stats.triangle_count })),
+                        "Consider keeping realtime assets under 250k triangles or enabling LOD".into(),
+                    );
                 }
         }
     }
@@ -795,40 +789,27 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         match classify_aabb_in_frustum(vp, b) {
             FrustumStatus::OutOfView => {
                 score -= 6;
-                issues.push(AuditIssue {
-                    severity: "warning",
-                    category: "camera_out_of_view",
-                    message: format!(
-                        "'{}' (#{}) lies completely outside the active camera frustum",
-                        name, eid
-                    ),
-                    entity_id: Some(eid.0),
-                    mtv: None,
-                    drop_delta: None,
-                    metrics: Some(json!({
-                        "aabb_min": b.min.to_array(),
-                        "aabb_max": b.max.to_array(),
-                    })),
-                    suggestion: "Call camera_frame_targets or ai_autofix_scene to frame visible hero entities".into(),
-                });
+                push_issue(
+                    &mut issues,
+                    "warning",
+                    "camera_out_of_view",
+                    Some(eid.0),
+                    format!("'{name}' (#{eid}) lies completely outside the active camera frustum"),
+                    Some(json!({ "aabb_min": b.min.to_array(), "aabb_max": b.max.to_array() })),
+                    "Call camera_frame_targets or ai_autofix_scene to frame visible hero entities".into(),
+                );
             }
             FrustumStatus::NearClipped => {
                 score -= 8;
-                issues.push(AuditIssue {
-                    severity: "warning",
-                    category: "camera_near_clip",
-                    message: format!(
-                        "'{}' (#{}) intersects the active camera near clipping plane",
-                        name, eid
-                    ),
-                    entity_id: Some(eid.0),
-                    mtv: None,
-                    drop_delta: None,
-                    metrics: Some(json!({
-                        "camera_near": scene.active_camera().near,
-                    })),
-                    suggestion: "Pull active camera back or call camera_frame_targets".into(),
-                });
+                push_issue(
+                    &mut issues,
+                    "warning",
+                    "camera_near_clip",
+                    Some(eid.0),
+                    format!("'{name}' (#{eid}) intersects the active camera near clipping plane"),
+                    Some(json!({ "camera_near": scene.active_camera().near })),
+                    "Pull active camera back or call camera_frame_targets".into(),
+                );
             }
             FrustumStatus::Visible => {}
         }
@@ -843,82 +824,77 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
     let total_light_intensity: f32 = active_lights.iter().map(|l| l.intensity).sum();
     if active_lights.is_empty() {
         score -= 15;
-        issues.push(AuditIssue {
-            severity: "warning",
-            category: "lighting",
-            message: "Scene has zero enabled lights".into(),
-            entity_id: None,
-            mtv: None,
-            drop_delta: None,
-            metrics: Some(json!({ "active_lights": 0 })),
-            suggestion: "Add a directional key light via light_create or run ai_autofix_scene".into(),
-        });
+        push_issue(
+            &mut issues,
+            "warning",
+            "lighting",
+            None,
+            "Scene has zero enabled lights".into(),
+            Some(json!({ "active_lights": 0 })),
+            "Add a directional key light via light_create or run ai_autofix_scene".into(),
+        );
     } else if scene.environment.exposure < 0.2
         || (total_light_intensity < 0.15 && scene.environment.ambient_intensity < 0.1)
     {
         score -= 10;
-        issues.push(AuditIssue {
-            severity: "warning",
-            category: "lighting_dark",
-            message: format!(
+        push_issue(
+            &mut issues,
+            "warning",
+            "lighting_dark",
+            None,
+            format!(
                 "Scene lighting/exposure is severely dark (exposure={:.2}, total_intensity={:.2})",
                 scene.environment.exposure, total_light_intensity
             ),
-            entity_id: None,
-            mtv: None,
-            drop_delta: None,
-            metrics: Some(json!({
+            Some(json!({
                 "exposure": scene.environment.exposure,
                 "total_light_intensity": total_light_intensity,
                 "ambient_intensity": scene.environment.ambient_intensity,
             })),
-            suggestion: "Raise environment exposure or light intensity".into(),
-        });
+            "Raise environment exposure or light intensity".into(),
+        );
     } else if scene.environment.exposure > 4.0 || total_light_intensity > 500.0 {
         score -= 10;
-        issues.push(AuditIssue {
-            severity: "warning",
-            category: "lighting_overexposed",
-            message: format!(
+        push_issue(
+            &mut issues,
+            "warning",
+            "lighting_overexposed",
+            None,
+            format!(
                 "Scene lighting/exposure is severely overexposed (exposure={:.2}, total_intensity={:.2})",
                 scene.environment.exposure, total_light_intensity
             ),
-            entity_id: None,
-            mtv: None,
-            drop_delta: None,
-            metrics: Some(json!({
+            Some(json!({
                 "exposure": scene.environment.exposure,
                 "total_light_intensity": total_light_intensity,
             })),
-            suggestion: "Lower environment exposure or light intensity".into(),
-        });
+            "Lower environment exposure or light intensity".into(),
+        );
     }
 
     if let Some(lum) = exposure_lum {
         if lum < 0.08 {
             score -= 15;
-            issues.push(AuditIssue {
-                severity: "warning",
-                category: "exposure",
-                message: format!("Rendered viewport is severely underexposed (mean luminance={lum:.3})"),
-                entity_id: None,
-                mtv: None,
-                drop_delta: None,
-                metrics: Some(json!({ "mean_luminance": lum })),
-                suggestion: "Increase light intensity or environment exposure".into(),
-            });
+            push_issue(
+                &mut issues,
+                "warning",
+                "exposure",
+                None,
+                format!("Rendered viewport is severely underexposed (mean luminance={lum:.3})"),
+                Some(json!({ "mean_luminance": lum })),
+                "Increase light intensity or environment exposure".into(),
+            );
         } else if lum > 0.88 {
             score -= 10;
-            issues.push(AuditIssue {
-                severity: "warning",
-                category: "exposure",
-                message: format!("Rendered viewport is overexposed/clipped (mean luminance={lum:.3})"),
-                entity_id: None,
-                mtv: None,
-                drop_delta: None,
-                metrics: Some(json!({ "mean_luminance": lum })),
-                suggestion: "Lower environment exposure or directional light intensity".into(),
-            });
+            push_issue(
+                &mut issues,
+                "warning",
+                "exposure",
+                None,
+                format!("Rendered viewport is overexposed/clipped (mean luminance={lum:.3})"),
+                Some(json!({ "mean_luminance": lum })),
+                "Lower environment exposure or directional light intensity".into(),
+            );
         }
     }
 
@@ -1339,16 +1315,7 @@ fn run_dfm_checks(
     issues: &mut Vec<AuditIssue>,
 ) {
     let mut push_dfm = |category: &'static str, msg: String, sug: &'static str| {
-        issues.push(AuditIssue {
-            severity: "info",
-            category,
-            message: msg,
-            entity_id: Some(eid.0),
-            mtv: None,
-            drop_delta: None,
-            metrics: None,
-            suggestion: sug.into(),
-        });
+        push_issue(issues, "info", category, Some(eid.0), msg, None, sug.into());
     };
 
     let shells = mesh.connected_component_count();
