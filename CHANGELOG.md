@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.9] - 2026-12-26
+
+### Added
+- **Sci-Fi Animated WebP Showcase #2 — Cyberpunk Recon Mecha `VALKYRIE-07` (`examples/scifi_cyber_mech.py`, `docs/assets/v24_cyber_mech_pro.webp`)**:
+  - Built 100% natively through Bary Studio MCP (`100` articulated parts, `67,650` tris built in `114 ms`): pearl-ceramic & carbon-fiber exo-armor, counter-rotating dual rose-gold involute-gear gyro chest reactor, scanning crimson panoramic visor, swept dorsal wings, twin-rail plasma cannon, and dispersive sapphire hexagonal energy buckler shield inside a rain-slicked neon cyber-corridor.
+  - Rendered **36 seamless loop frames (`720×405 @ 36 SPP`)** via `bary-pro` in **`21.7 s` (`0.60 s/frame`)**, encoded to **`805.0 KiB`** animated WebP.
+- **Side-by-Side Animated Tracking Comparison WebP vs Blender 5.3.1 (`examples/compose_hypercar_comparison_webp.py`, `docs/assets/v24_hypercar_vs_blender.webp`)**:
+  - Rendered **30 exact camera- & wheel-synced Hypercar tracking frames (`640×360 @ 32 SPP` + Intel OIDN 2.5.1)** with `bary-pro` in **`16.6 s` (`0.55 s/frame`)** and composed side-by-side (`1280×360`) against Blender 5.3.1 Cycles (`794.7 KiB` animated WebP).
+
+---
+
 ## [2.3.8] - 2026-12-26
 
 ### Added
