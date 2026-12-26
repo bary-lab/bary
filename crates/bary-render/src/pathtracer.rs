@@ -3294,7 +3294,7 @@ fn build_sky_cdf(scene: &Scene, hdri: &GpuHdri) -> Vec<f32> {
                 match scene.environment.sky_model {
                     SkyModel::NishitaPhysical => {
                         if dir_y < -0.02 {
-                            0.18
+                            0.04
                         } else {
                             let cos_g = dir.dot(sun_to_light).clamp(-1.0, 1.0);
                             let hor_glow = (-dir_y.max(0.01) * 5.0).exp();

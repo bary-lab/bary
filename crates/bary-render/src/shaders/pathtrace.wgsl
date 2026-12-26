@@ -492,9 +492,9 @@ fn eval_proc_height(kind: u32, p: vec3<f32>, scale: f32, detail: f32, extra: f32
         // PlasterStucco Venetian trowel
         return fbm3d(p * scale, min(oct, 3u));
     } else if (kind == 6u) {
-        // FabricWeave
+        // Fine Woven Linen FabricWeave (subtle warp/weft thread micro-relief without moire zebra banding)
         let u = sin(p.x * scale * PI) * sin(p.z * scale * PI + p.y * scale * 0.5);
-        return clamp(0.5 + 0.35 * u + (noise3d(p * scale * 0.25) - 0.5) * 0.2, 0.0, 1.0);
+        return clamp(0.5 + 0.14 * u + (noise3d(p * scale * 0.35) - 0.5) * 0.22, 0.0, 1.0);
     } else if (kind == 7u) {
         // MicroScratches
         return fbm3d(p * scale * 0.5, min(oct, 2u));
@@ -622,14 +622,16 @@ fn eval_procedural_surface(
     }
 
     // Only compute 3D bump-normal finite differences on primary camera hits (massive 4x GI speedup!)
+    // Scale-normalize gradient so high-frequency scales (30..50) match Blender Bump node without harsh aliasing!
     if (is_primary && bump > 0.002) {
         let eps = 0.0035;
         let gx = eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 2u) - h0;
         let gy = eval_proc_height(kind, p + vec3<f32>(0.0, eps, 0.0), scale, detail, extra2, 2u) - h0;
         let gz = eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 2u) - h0;
-        let grad = vec3<f32>(gx, gy, gz) / eps;
+        let inv_s = 1.0 / max(scale * 0.35, 1.0);
+        let grad = vec3<f32>(gx, gy, gz) * (inv_s / eps);
         let surf_grad = grad - base_n * dot(grad, base_n);
-        res.normal = normalize(base_n - surf_grad * bump * 0.055);
+        res.normal = safe_normalize(base_n - surf_grad * bump * 0.055, base_n);
     }
     return res;
 }
@@ -680,22 +682,23 @@ fn eval_nishita_sky(dir: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
     // matching Blender 5.x Multiple-Scattering Nishita Sky across daylight & golden hour!
     let ext_total = max(beta_r + beta_m + beta_o, vec3<f32>(1e-4));
     let inscatter_f = (vec3<f32>(1.0) - tau_view) / ext_total;
-    let direct_sky = (beta_r * phase_r * 1.35 + beta_m * phase_m * 0.95) * inscatter_f * tau_sun * 14.5;
-    let multi_scatter = vec3<f32>(0.42, 0.74, 1.38) * (0.38 + 0.62 * pow(y_clamped, 0.35)) * (0.30 + 0.70 * clamp(sun_elev * 2.4 + 0.15, 0.08, 1.0));
+    let direct_sky = (beta_r * phase_r * 1.45 + beta_m * phase_m * 0.95) * inscatter_f * tau_sun * 15.5;
+    let multi_scatter = vec3<f32>(0.48, 0.88, 1.62) * (0.42 + 0.58 * pow(y_clamped, 0.35)) * (0.32 + 0.68 * clamp(sun_elev * 2.4 + 0.15, 0.08, 1.0));
     var sky = direct_sky + multi_scatter;
 
     let sunset_factor = clamp(1.0 - sun_elev * 2.2, 0.0, 1.0);
     let horizon_band = exp(-y_clamped * 5.8);
     // Luminous Rayleigh+Mie silvery-warm atmospheric horizon glow matching Blender 5.3.1
-    let mie_horizon = vec3<f32>(1.35, 1.18, 0.98) * horizon_band * (0.55 + 0.45 * clamp(sun_elev * 3.0, 0.15, 1.0));
+    let mie_horizon = vec3<f32>(1.38, 1.22, 1.00) * horizon_band * (0.55 + 0.45 * clamp(sun_elev * 3.0, 0.15, 1.0));
     sky += mie_horizon + vec3<f32>(1.55, 0.86, 0.40) * sunset_factor * horizon_band * (0.30 + 0.70 * max(cos_gamma, 0.0)) * 1.25;
-    sky *= sky_scale * 2.05;
+    sky *= sky_scale * 2.38;
 
     if (cos_theta < 0.0) {
-        // Smooth atmospheric ground-albedo fade with zero hard horizon step discontinuity!
-        let g_fade = smoothstep(0.0, 0.28, -cos_theta);
-        let ground_base = vec3<f32>(0.36, 0.39, 0.44) * sky_scale * (0.50 + 0.50 * sun_y);
-        return mix(sky * 0.82, ground_base, g_fade);
+        // Crisp atmospheric horizon transitioning to physically calibrated dark earth/ocean albedo
+        // matching Blender 5.x Multiple-Scattering Nishita lower hemisphere!
+        let g_fade = smoothstep(0.0, 0.065, -cos_theta);
+        let ground_base = vec3<f32>(0.085, 0.105, 0.145) * sky_scale * (0.45 + 0.55 * sun_y);
+        return mix(sky * 0.52, ground_base, g_fade);
     }
 
     if (include_sun_disk) {
@@ -1880,6 +1883,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var sample_nrm = -rd;
         var prev_bsdf_pdf = 1.0;
         var prev_was_specular = true;
+        var prev_sky_nee_active = false;
         var spectral_channel = -1;
         var opaque_bounces = 0u;
         var glass_passes = 0u;
@@ -1950,9 +1954,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         first_flags = 1.0;
                     }
                 } else {
-                    // Unbiased Veach MIS: Sky 2D CDF NEE runs on primary hits (opaque_bounces == 0)
-                    let sky_nee_was_active = (opaque_bounces == 0u) && sky_cdf_active();
-                    let sky_pdf = select(0.0, eval_sky_cdf_pdf(rd), sky_nee_was_active);
+                    // Exact Unbiased Veach MIS: ONLY apply Sky CDF MIS weight when Sky CDF NEE
+                    // actually ran on the immediately preceding vertex (fixes ~1.5x double-counting!)
+                    let sky_pdf = select(0.0, eval_sky_cdf_pdf(rd), prev_sky_nee_active);
                     let sky_mis = select(mis_power_heuristic(prev_bsdf_pdf, sky_pdf), 1.0, prev_was_specular || sky_pdf <= 1e-6);
                     radiance += clamp_fireflies_spectral(throughput * sky * sky_mis, INDIRECT_FIREFLY_CLAMP, spectral_channel);
                 }
@@ -2103,10 +2107,13 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             // ----------------------------------------------------------------
             // Ultra-Fast Direct Lighting: ReSTIR DI (handled by cs_restir_* on primary hits
-            // when use_restir_di && n_lights > 2), Exact NEE (<=2 lights), or Fast RIS!
+            // when use_restir_di && n_lights > 2 && transmission < 0.85), Exact NEE, or Fast RIS!
+            // Evaluates exact (1 - transmission) opaque lobe direct lighting up to T < 0.995
+            // (matching Cycles Principled BSDF on architectural glazing & tinted glass canopies!).
             // ----------------------------------------------------------------
-            let skip_primary_nee = use_restir_di && is_primary && n_lights > 2u;
-            if (!skip_primary_nee && transmission < 0.85 && n_lights > 0u) {
+            let eval_opaque_lobe = (transmission < 0.995) && (hit.front_face || transmission < 0.5);
+            let skip_primary_nee = use_restir_di && is_primary && n_lights > 2u && transmission < 0.85;
+            if (!skip_primary_nee && eval_opaque_lobe && n_lights > 0u) {
                 let opaque_weight = 1.0 - transmission;
                 if (n_lights <= 2u) {
                     for (var li = 0u; li < n_lights; li++) {
@@ -2194,9 +2201,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
 
-            // Direct Sky / HDRI 2D CDF Importance Sampling on primary opaque hits
+            // Direct Sky / HDRI 2D CDF Importance Sampling on primary opaque / partial-transmission hits
             // (exact Veach MIS parity with BSDF sky hits; zero extra shadow rays on indirect bounces!)
-            if (is_primary && opaque_bounces == 0u && transmission < 0.85 && sky_cdf_active()) {
+            prev_sky_nee_active = false;
+            if (is_primary && opaque_bounces == 0u && eval_opaque_lobe && sky_cdf_active()) {
+                prev_sky_nee_active = true;
                 let opaque_weight = 1.0 - transmission;
                 let sk = sample_sky_cdf(rand_f32(&seed), rand_f32(&seed));
                 if (sk.valid) {

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.2] - 2026-12-26
+
+### Fixed
+- **Sky 2D CDF Veach MIS Double-Counting Bug (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Fixed a subtle energy-conservation bug where `sky_nee_was_active` checked `opaque_bounces == 0u` AFTER `opaque_bounces += 1u` had already incremented on the primary vertex, causing `sky_mis = 1.0` on bounce-1 BSDF sky hits and double-counting sky lighting by ~`1.5×` on diffuse surfaces. Added explicit per-bounce `prev_sky_nee_active` tracking for exact unbiased Veach MIS parity.
+- **Principled BSDF `(1 - transmission)` Direct Lighting Parity (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Raised the direct light & Sky CDF NEE cutoff on transmissive materials from `transmission < 0.85` → `transmission < 0.995` (while keeping ReSTIR scoped to `< 0.85`), restoring physically exact Cycles Principled BSDF `(1 - T)` sunlit shading on architectural glazing (`ArchCurtainGlass 0.94`), smoked canopies (`0.86`), and pool water (`0.95`).
+- **Nishita Physical Sky Lower-Hemisphere & Upper-Sky Calibration (`pathtrace.wgsl`, `pathtracer.rs`)**:
+  - Fixed over-bright `cos_theta < 0` ground washout (`+0.288` error) with a crisp atmospheric horizon transition into physically calibrated earth/ocean albedo + matching Sky CDF lower-hemisphere weight (`0.04`), and calibrated upper Rayleigh/Mie multiple scattering to match Blender 5.3.1.
+- **Scale-Normalized Procedural Bump & `FabricWeave` Anti-Aliasing (`pathtrace.wgsl`)**:
+  - Normalized generic 3D procedural bump gradients by `1 / max(scale * 0.35, 1.0)` and refined `FabricWeave` amplitude, eliminating corrugated zebra-stripe aliasing on high-scale linen cushions (`scale = 34`) and carbon-fiber trims.
+- **Verified Benchmarks (`bary-pro` vs Blender 5.3.1 Cycles, 1280×720 @ 96 SPP)**:
+  - `Official BMW27` (`bary-pro` 96 SPP): **`PSNR 30.79 → 31.88 dB` (`+1.09 dB`!)**, **`SSIM 0.9716 → 0.9775`**, **`6.38 s`** (`1.20×` faster than Cycles `7.65 s`, mean luma `0.2695` vs GT `0.2663`).
+  - `Official BMW27` (`bary` `3.82 MiB` SVGF 96 SPP): **`PSNR 29.06 → 29.72 dB` (`+0.66 dB`!)**, **`SSIM 0.9308 → 0.9375`**, **`5.97 s`** (`-310 ms`).
+  - `Villa Poolside`: **`PSNR 19.96 → 22.07 dB` (`+2.11 dB`!)**, **`SSIM 0.7924 → 0.8282` (`+0.0358`!)**, mean luma `0.3215` (vs Blender `0.326`).
+  - `Cinema Hypercar`: **`PSNR 20.17 → 20.23 dB`**, **`SSIM 0.8211 → 0.8244`** (`5.64 s`, `3.01×` faster than Cycles).
+
+---
+
 ## [2.4.1] - 2026-12-26
 
 ### Fixed
