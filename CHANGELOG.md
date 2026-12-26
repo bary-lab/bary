@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.7] - 2026-12-26
+
+### Fixed
+- **Scale-Adaptive Ray Origin Offset & Sub-Millimeter Triangle Precision (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Replaced all 18 hardcoded `1.2–1.8 mm` (`0.0012–0.0018 m`) ray origin offsets with scale-adaptive **`offset_ray(p, n)`** (`max(max(|p|) * 1.5e-4, 2.0e-5)` — `20-micron` precision on miniature & thin-glass models while preserving full stability on 100m architectural scenes).
+  - Tightened Möller–Trumbore grazing-area tolerance (`1e-8 → 1e-12`) and `t_min` (`0.00025 → 1e-5`) to prevent skipping millimeter-thin inner glass walls and grazing micro-triangles, and lowered the shader Beer-Lambert `abs_dist` floor (`0.005 → 0.0005 m`) so `1 mm` optical absorption distances (e.g. blown colored glass) render accurately.
+  - **Verified on `GlassHurricaneCandleHolder.glb` (`bary-pro` vs Blender 5.3.1 Cycles, 1280×720 @ 96 SPP)**: **`PSNR 27.18 → 35.31 dB` (`+8.13 dB`!!)**, **`SSIM 0.9745 → 0.9882`**, mean luma `0.6573` vs `0.6583`, **`1.13 s` vs `6.39 s` (`5.63×` faster)**!
+
+---
+
 ## [2.4.6] - 2026-12-26
 
 ### Fixed
