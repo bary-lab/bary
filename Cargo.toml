@@ -8,7 +8,6 @@ members = [
     "crates/bary-io",
     "crates/bary-render",
     "crates/bary-mcp",
-    "crates/bary-app",
 ]
 
 [workspace.package]
@@ -17,7 +16,6 @@ edition = "2024"
 authors = ["Bary Contributors"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/bary-lab/bary"
-homepage = "https://github.com/bary-lab/bary"
 
 [workspace.dependencies]
 bary-math = { path = "crates/bary-math" }
@@ -26,7 +24,6 @@ bary-scene = { path = "crates/bary-scene" }
 bary-command = { path = "crates/bary-command" }
 bary-io = { path = "crates/bary-io" }
 bary-render = { path = "crates/bary-render" }
-bary-mcp = { path = "crates/bary-mcp" }
 
 glam = { version = "0.34", features = ["serde", "bytemuck"] }
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -39,18 +36,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 gltf = { version = "1.4", features = ["import", "utils", "names", "extras"] }
 base64 = "0.22"
 wgpu = "30"
-winit = "0.30"
-egui = { version = "0.38.1", features = ["default_fonts"] }
-egui-wgpu = "0.38.1"
-egui-winit = "0.38.1"
-egui_dock = "0.23.0"
 pollster = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 axum = "0.8"
-clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rand = "0.9"
 noise = "0.9"
 flate2 = "1.1"
 

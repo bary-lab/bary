@@ -1,9 +1,8 @@
 #!/usr/bin/env sh
-# One-line zero-friction installer for Bary (bary, bary-lite, bary-studio)
+# One-line zero-friction installer for Bary (bary, bary-lite)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
-#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier studio
 
 set -eu
 
@@ -22,11 +21,10 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install.sh [--tier bary|lite|studio|all] [--dir /path/to/bin]"
+      echo "Usage: install.sh [--tier bary|lite|all] [--dir /path/to/bin]"
       echo "  bary   : Headless GPU Cinema Path Tracer + CAD + Slim MCP (~3.7 MiB, default)"
       echo "  lite   : Zero-GPU pure-CPU CAD + Bary-Pipe + STL/3MF/GLB/SVG (~2.2 MiB)"
-      echo "  studio : Optional native Desktop 3D Workbench + Cinema Engine (~12.5 MiB)"
-      echo "  all    : Install bary, bary-lite, and bary-studio"
+      echo "  all    : Install bary and bary-lite"
       exit 0
       ;;
     *)
@@ -81,14 +79,12 @@ install_one() {
 case "$TIER" in
   lite)      install_one "bary-lite" ;;
   bary|mcp)  install_one "bary" ;;
-  studio)    install_one "bary-studio" ;;
   all)
     install_one "bary"
     install_one "bary-lite"
-    install_one "bary-studio"
     ;;
   *)
-    echo "Unknown tier: $TIER (expected bary, lite, studio, or all)"
+    echo "Unknown tier: $TIER (expected bary, lite, or all)"
     exit 1
     ;;
 esac

@@ -1,21 +1,20 @@
-# Bary Studio `v2.0.0`
+# Bary `v2.1.0`
 
-**`2.2 MiB` Zero-GPU Pure-Rust CAD · `3.7 MiB` Headless GPU Cinema Path-Tracer & MCP Server (`2×–6×` faster than Blender 5.3.1 Cycles) · `12.5 MiB` Full Native Desktop 3D Workbench.**
+**`2.2 MiB` Zero-GPU Pure-Rust CAD · `3.8 MiB` Headless GPU Cinema Path-Tracer & Slim MCP Server (`< 1k` tokens, `2×–6×` faster than Blender 5.3.1 Cycles). Headless-first: AI authors, humans review in [`bary-web`](https://github.com/bary-lab/bary-web).**
 
-*One pure-Rust codebase. Zero Python, zero C++, zero 1.3 GB runtime bloat. Author CAD parts, CSG assemblies, 2D-textured PBR scenes, 60-frame path-traced cinema videos, 3D-printable `STL`/`3MF`, dimensioned 4-view `SVG` blueprints, and `< 40 KB` interactive Web HTML in a single `Bary-Pipe` command or via 73 deterministic MCP tools.*
+*One pure-Rust codebase. Zero Python, zero C++, zero desktop GUI bloat, zero 1.3 GB runtime. Author CAD parts, CSG assemblies, 2D-textured PBR scenes, 60-frame path-traced cinema videos, 3D-printable `STL`/`3MF`, dimensioned 4-view `SVG` blueprints, and `< 40 KB` interactive Web HTML in a single `Bary-Pipe` command or via Slim MCP (5 tools, `< 2 KB` schema; `--full-tools` for all 78 tools).*
 
-[简体中文](./README.zh-CN.md) · [`v2.0.0` Release Notes](./docs/RELEASE_NOTES_v2.0.0.md) · [Architecture & Governance](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Commercial License](./LICENSE-COMMERCIAL.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
+[简体中文](./README.zh-CN.md) · [`v2.0.0` Release Notes](./docs/RELEASE_NOTES_v2.0.0.md) · [Architecture & Governance](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Licensing & Monetization](./LICENSE-COMMERCIAL.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
 
 ---
 
-## 3-Tier Ultra-Light Native Binaries (Verified on macOS arm64, `fat LTO + strip`)
+## 2-Tier Ultra-Light Native Binaries (Verified on macOS arm64, `fat LTO + strip`)
 
 | Binary Tier | Measured Binary Size | GPU Required? | What's Included | Ideal For |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** | **`2.18 MiB`** *(2.28 MB)* | **No (Pure CPU)** | Full CAD + `f64` CSG + Half-Edge + `Bary-Pipe` DSL + 73 MCP tools + **STL / 3MF / GLB / OBJ / OpenUSD / 4-View SVG Blueprint / HTML / CPU Studio PNG** | Containers, CI/CD, SSH servers, 3D printing, ultra-light AI CAD agents |
-| **`bary-mcp`** *(default)* | **`3.74 MiB`** *(3.92 MB)* | **Metal / Vulkan / DX12** *(auto CPU fallback)* | Everything in `bary-lite` **+ Native WGSL Compute Cinema Path Tracer** (2D PBR textures, Principled BSDF v2, SVGF denoiser, AgX Punchy, 6-ch AOVs, 60fps video sequences) | **Claude Code, Cursor, Codex, Antigravity**, headless cinema render farms |
-| **`bary-studio`** | **`12.45 MiB`** *(13.06 MB)* | **Metal / Vulkan / DX12** | Everything in `bary-mcp` **+ Native `egui_dock` Desktop 3D Workbench**, live viewport path tracing, visual Geometry & Shader Nodes, physics, rigging & HTTP MCP bridge | Interactive 3D artists & hybrid Human + AI live co-creation |
-| *Blender 5.3.1 (reference)* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *Full DCC suite (~350× larger than `bary-mcp`)* | *Traditional desktop DCC* |
+| **`bary-lite`** | **`~2.2 MiB`** | **No (Pure CPU)** | Full CAD + `f64` CSG + Half-Edge + `Bary-Pipe v2.1` DSL + Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 4-View SVG Blueprint / HTML / CPU Studio PNG** | Containers, CI/CD, SSH servers, 3D printing, ultra-light AI CAD agents |
+| **`bary`** *(default)* | **`~3.8 MiB`** | **Metal / Vulkan / DX12** *(lazy init + CPU fallback)* | Everything in `bary-lite` **+ Native WGSL Compute Cinema Path Tracer** (2D PBR textures, Principled BSDF v2, SVGF denoiser, AgX Punchy, 6-ch AOVs, 60fps video sequences) | **Claude Code, Cursor, Codex, Antigravity**, headless cinema render farms |
+| *Blender 5.3.1 (reference)* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *Full DCC suite (~350× larger than `bary`)* | *Traditional desktop DCC* |
 
 ---
 
@@ -24,33 +23,32 @@
 ### Install Prebuilt Binaries (macOS Apple Silicon & Linux x86_64)
 
 ```bash
-# Default: install bary-mcp (3.74 MiB GPU Cinema Path Tracer + 73 MCP Tools)
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh
+# Default: install bary (~3.8 MiB GPU Cinema Path Tracer + Slim MCP)
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
-# Or install the zero-GPU 2.18 MiB CAD engine / full 12.45 MiB desktop workbench / all 3 tiers:
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier lite
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier studio
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier all
+# Or install the zero-GPU ~2.2 MiB CAD engine / both tiers:
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier all   # bary + bary-lite
 ```
 
 ### Connect to Claude Code / Cursor / Antigravity in 1 Line
 
 ```bash
-claude mcp add bary -- ~/.local/bin/bary-mcp
+claude mcp add bary -- ~/.local/bin/bary mcp
 ```
 
-*(See [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json) for JSON config including `bary-lite` and live Desktop Bridge mode.)*
+*(Default Slim MCP advertises 5 compact tools (`< 2 KB` / `< 1k` tokens); pass `--full-tools` to advertise all 78 tools. See [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json) for JSON config including `bary-lite`; for human review use the Web HTML exporter / [`bary-web`](https://github.com/bary-lab/bary-web).)*
 
 ---
 
 ## `Bary-Pipe`: Declarative 1-Command 3D, CAD & Cinema DSL
 
-Run the **exact same `.bary` pipe script** via `bary-mcp run` (Metal/Vulkan/DX12 GPU Cinema Path Tracer), `bary-lite run` (zero-GPU pure CPU in `0.12 s`), or the **`bary_run`** MCP tool (#73):
+Run the **exact same `.bary` pipe script** via `bary run` (Metal/Vulkan/DX12 GPU Cinema Path Tracer), `bary-lite run` (zero-GPU pure CPU in `0.12 s`), or the **`bary_run`** MCP tool:
 
 ```bash
 # 25-line Swiss Chronometer Pedestal -> CSG + Involute Gears + Hairspring + Lathe Bezel
 # Exports STL + 3MF + 4-View SVG Blueprint + GLB + HTML + 1280x720 @ 96 SPP Metal GPU Hero PNG (~2.7s!)
-bary-mcp run -f examples/showcase_chronometer.bary
+bary run -f examples/showcase_chronometer.bary
 
 # 12-line CNC Servo Mounting Flange -> Pure CPU in 0.12s (zero GPU!) -> STL + 3MF + SVG Blueprint + Quad PNG
 bary-lite run -f examples/cad_bracket.bary
@@ -129,19 +127,18 @@ All benchmarks run on the **exact same Apple M5 (10-Core Metal GPU, macOS arm64)
 
 ---
 
-## 8-Crate Acyclic Rust Workspace (126 Automated Tests · 0 Warnings)
+## 7-Crate Acyclic Rust Workspace (0 Warnings)
 
-See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the complete dependency graph and Three-Layer Open-Core governance boundary.
+See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the complete dependency graph and licensing boundaries.
 
 ```text
-bary-math     -> SIMD vectors/matrices/quaternions, finite/TRS guards, AABB, Ray, wgpu [0,1] projections (6 tests)
-bary-geo      -> Primitives, 5 industrial CAD generators, 12-Bin SAH BVH2, HalfEdgeMesh, f64 CSG, sculpt, GeoNodes, physics (33 tests)
-bary-scene    -> Stable-ID cycle-safe Scene graph, Principled BSDF v2 + 2D PBR textures + procedural materials, Animation & Rig (6 tests)
-bary-command  -> Single Command Bus, CoW snapshot pool, $alias atomic batching, bounded Undo/Redo, gzip .barys I/O (15 tests)
-bary-io       -> STL, 3MF, 4-View SVG Blueprint, CPU Studio Rasterizer, glTF 2.0 (4-slot PBR), OpenUSD, OBJ, BarySceneIR v1, Web HTML (28 tests)
-bary-render   -> wgpu 4x MSAA PBR viewport, WGSL Compute Cinema Path Tracer (2D textures + SVGF + AgX), 9 Naga-verified shaders (21 tests)
-bary-mcp      -> JSON-RPC 2.0 MCP Server (stdio + optional HTTP), 73 tools, Bary-Pipe DSL, bary-lite (2.18 MiB) & bary-mcp (3.74 MiB) (17 tests)
-bary-app      -> winit + egui_dock native desktop workbench (bary-studio, 12.45 MiB), embedded MCP HTTP server & headless CLI
+bary-math     -> SIMD vectors/matrices/quaternions, finite/TRS guards, AABB, Ray, wgpu [0,1] projections
+bary-geo      -> Primitives, 5 industrial CAD generators, 12-Bin SAH BVH2, HalfEdgeMesh, f64 CSG, sculpt, GeoNodes, physics
+bary-scene    -> Stable-ID cycle-safe Scene graph, Principled BSDF v2 + 2D PBR textures + procedural materials, Animation & Rig
+bary-command  -> Single Command Bus, CoW snapshot pool, $alias atomic batching, bounded Undo/Redo, .barys I/O
+bary-io       -> STL, 3MF, 4-View SVG Blueprint, CPU Studio Rasterizer, glTF 2.0 (4-slot PBR), OpenUSD, OBJ, BarySceneIR v1, Web HTML
+bary-render   -> wgpu 4x MSAA PBR viewport, WGSL Compute Cinema Path Tracer (2D textures + SVGF + AgX), 9 Naga-verified shaders
+bary-mcp      -> JSON-RPC 2.0 MCP Server (Slim 5-tool default / 78 full tools), Bary-Pipe v2.1 DSL, bary-lite & bary binaries
 ```
 
 ---
@@ -149,18 +146,14 @@ bary-app      -> winit + egui_dock native desktop workbench (bary-studio, 12.45 
 ## Building From Source & Verification
 
 ```bash
-# Build all 3 optimized release tiers
+# Build both optimized release tiers
 cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
-cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary-mcp
-cargo build --release --bin bary-studio
+cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
 
-# Run zero-GPU CPU tests + full workspace GPU/Naga tests (126 tests total, 0 warnings)
+# Run zero-GPU CPU tests + full workspace GPU/Naga tests (0 warnings)
 RUSTFLAGS="-D warnings" cargo test -p bary-mcp --no-default-features
 RUSTFLAGS="-D warnings" cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-
-# Launch Native Desktop Workbench with Live MCP Server
-./target/release/bary-studio --mcp-port 3721
 
 # Run reproducible 30-second end-to-end killer demo
 cargo run --release --example killer_demo_30s
@@ -168,8 +161,8 @@ cargo run --release --example killer_demo_30s
 
 ---
 
-## License & Open-Core Governance
+## License
 
-Bary Studio uses a **Three-Layer Open-Core & Dual-License** model (see [`ARCHITECTURE.md`](./ARCHITECTURE.md)):
-- **Open-Core Engine & Standards** (`bary-math`, `bary-geo`, `bary-scene`, `bary-command`, `bary-io`, `bary-mcp`): Dual-licensed under permissive **[MIT](./LICENSE) OR Apache-2.0**.
-- **Commercial / OEM Licensing & Enterprise Extensions**: See [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md).
+Everything in this repository is dual-licensed under **[MIT](./LICENSE) OR [Apache-2.0](./LICENSE-APACHE)** — all crates, including the `bary-render` GPU path tracer. No copyleft, no CLA, no feature gating in the open crates.
+
+Bary Lab sustains the project through optional paid **services** built *on top of* the open engine (hosted Cloud GPU Render API, Web 3D hosting & review, enterprise private clusters, support/SLA). See [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md).

@@ -219,7 +219,7 @@ impl ViewportTarget {
     }
 }
 
-/// Interactive viewport pass options passed per frame from `bary-app`.
+/// Interactive viewport pass options passed per frame by the embedding host.
 #[derive(Debug, Clone)]
 pub struct ViewportDrawOptions {
     pub shading: ShadingMode,
@@ -900,7 +900,7 @@ impl BaryRenderer {
         }
     }
 
-    /// Render the scene into an existing `ViewportTarget` (used both by the live `egui_dock` viewport and offscreen renders).
+    /// Render the scene into an existing `ViewportTarget` (used for offscreen and host-embedded viewport renders).
     pub fn render_into_target(
         &mut self,
         scene: &Scene,

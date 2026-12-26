@@ -2,6 +2,9 @@
 name = "bary-mcp"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["gpu", "http"]
@@ -32,3 +35,20 @@ axum = { workspace = true, optional = true }
 base64.workspace = true
 thiserror.workspace = true
 tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow.workspace = true
+pollster.workspace = true
+bary-render.workspace = true
+
+[[example]]
+name = "cinema_benchmarks"
+required-features = ["gpu"]
+
+[[example]]
+name = "killer_demo_30s"
+required-features = ["gpu"]
+
+[[example]]
+name = "rust_sdk_pathtrace"
+required-features = ["gpu"]

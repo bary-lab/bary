@@ -36,9 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev \
-            libxi-dev libwayland-dev libvulkan-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libvulkan-dev
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -49,20 +47,15 @@ jobs:
       - name: Build bary (Headless GPU Cinema Engine & Slim MCP ~3.7 MiB)
         run: cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
 
-      - name: Build bary-studio (Optional Desktop Workbench)
-        run: cargo build --release --bin bary-studio
-
       - name: Package tarballs & checksums
         run: |
           mkdir -p dist
           cp target/release-lite/bary-lite dist/
           cp target/release-lite/bary dist/
-          cp target/release/bary-studio dist/
           ls -lh dist/
           tar -czf "dist/bary-lite-${{ matrix.target_label }}.tar.gz" -C dist bary-lite
           tar -czf "dist/bary-${{ matrix.target_label }}.tar.gz" -C dist bary
-          tar -czf "dist/bary-studio-${{ matrix.target_label }}.tar.gz" -C dist bary-studio
-          rm -f dist/bary-lite dist/bary dist/bary-studio
+          rm -f dist/bary-lite dist/bary
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

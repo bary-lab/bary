@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Bary Studio Zero-Dependency Python MCP Client
+Bary Zero-Dependency Python MCP Client
 Supports both:
-  1. BaryStdioClient: headless Metal GPU MCP over stdin/stdout (`bary-studio mcp --stdio`)
-  2. BaryLiveClient:  drives a live running Bary Studio Desktop Workbench (`http://127.0.0.1:3721/mcp`)
+  1. BaryStdioClient: headless GPU MCP over stdin/stdout (`bary mcp --stdio`)
+  2. BaryLiveClient:  drives a running headless Bary HTTP MCP server (`http://127.0.0.1:3721/mcp`)
 """
 
 import base64
@@ -20,14 +20,21 @@ class BaryMcpError(RuntimeError):
 
 
 class BaryStdioClient:
-    """Connect to a headless Bary Studio GPU MCP server over JSON-RPC 2.0 stdio."""
+    """Connect to a headless Bary GPU MCP server over JSON-RPC 2.0 stdio."""
 
     def __init__(self, binary_path: Optional[str] = None, project: Optional[str] = None):
         if binary_path is None:
             root = Path(__file__).resolve().parent.parent
-            rel = root / "target" / "release" / "bary-studio"
-            dbg = root / "target" / "debug" / "bary-studio"
-            binary_path = str(rel if rel.exists() else dbg)
+            for candidate in (
+                root / "target" / "release" / "bary",
+                root / "target" / "release-lite" / "bary",
+                root / "target" / "debug" / "bary",
+            ):
+                if candidate.exists():
+                    binary_path = str(candidate)
+                    break
+            else:
+                binary_path = str(root / "target" / "release" / "bary")
 
         cmd = [binary_path, "mcp", "--stdio"]
         if project:

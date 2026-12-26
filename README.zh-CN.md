@@ -1,21 +1,20 @@
-# Bary Studio `v2.0.0`
+# Bary `v2.1.0`
 
-**`2.2 MiB` 零 GPU 纯 Rust CAD 引擎 · `3.7 MiB` 无头 GPU 电影级光追与 MCP 服务（Apple M5 实测比 Blender 5.3.1 Cycles 快 `2×–6×`）· `12.5 MiB` 完整原生桌面 3D 工作台。**
+**`2.2 MiB` 零 GPU 纯 Rust CAD 引擎 · `3.8 MiB` 无头 GPU 电影级光追与极简 MCP 服务（`< 1k` Token，Apple M5 实测比 Blender 5.3.1 Cycles 快 `2×–6×`）。无头优先：AI 负责创作，人在 [`bary-web`](https://github.com/bary-lab/bary-web) 浏览器里审片。**
 
-*一套纯 Rust 代码库。零 Python、零 C++、告别 1.3 GB 庞然大物。用一条 `Bary-Pipe` 声明式管道或 73 个确定性 MCP 工具，即可完成参数化 CAD 建模、精密 CSG 布尔装配、2D PBR 纹理光追、60 帧电影级运镜视频、3D 打印 `STL`/`3MF`、带标注四视图 `SVG` 工程蓝图以及 `< 40 KB` 单文件交互式 Web HTML 交付。*
+*一套纯 Rust 代码库。零 Python、零 C++、零桌面 GUI 包袱、告别 1.3 GB 庞然大物。用一条 `Bary-Pipe v2.1` 声明式管道或极简 Slim MCP（默认仅暴露 5 个工具，`< 2 KB` Schema；`--full-tools` 开启全量 78 工具），即可完成参数化 CAD 建模、精密 CSG 布尔装配、2D PBR 纹理光追、60 帧电影级运镜视频、3D 打印 `STL`/`3MF`、带标注四视图 `SVG` 工程蓝图以及 `< 40 KB` 单文件交互式 Web HTML 交付。*
 
-[English README](./README.md) · [`v2.0.0` 发布说明](./docs/RELEASE_NOTES_v2.0.0.md) · [架构与 Open-Core 治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md) · [商业许可](./LICENSE-COMMERCIAL.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
+[English README](./README.md) · [`v2.0.0` 发布说明](./docs/RELEASE_NOTES_v2.0.0.md) · [架构与治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md) · [许可与商业化](./LICENSE-COMMERCIAL.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
 
 ---
 
-## 三档极致轻量化原生二进制（macOS arm64 `fat LTO + strip` 实测）
+## 两档极致轻量化原生二进制（macOS arm64 `fat LTO + strip` 实测）
 
 | 发布档位 | 实测二进制体积 | 需要 GPU？ | 内置核心能力 | 最佳适用场景 |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** | **`2.18 MiB`** *(2.28 MB)* | **不需要（纯 CPU）** | 完整 CAD + `f64` CSG + Half-Edge + `Bary-Pipe` DSL + 73 MCP 工具 + **STL / 3MF / GLB / OBJ / OpenUSD / 四视图 SVG 蓝图 / HTML / CPU 棚拍 PNG** | Docker 容器、CI/CD、无显卡云端服务器、3D 打印、极致轻量 AI CAD Agent |
-| **`bary-mcp`** *（默认推荐）* | **`3.74 MiB`** *(3.92 MB)* | **Metal / Vulkan / DX12** *（无显卡自动回退 CPU）* | 包含 `bary-lite` 全部能力 **+ 原生 WGSL Compute 电影级路径追踪器**（2D PBR 纹理、Principled BSDF v2、SVGF 时空降噪、AgX Punchy、6 通道 AOV、60fps 视频） | **Claude Code、Cursor、Codex、Antigravity**，以及无头电影渲染管线 |
-| **`bary-studio`** | **`12.45 MiB`** *(13.06 MB)* | **Metal / Vulkan / DX12** | 包含 `bary-mcp` 全部能力 **+ 原生 `egui_dock` 桌面 3D 工作台**、视口实时光追、可视化几何/着色器节点、物理仿真、骨骼蒙皮与实时 HTTP MCP 桥接 | 交互式 3D 设计师与「人机实时协同创作」 |
-| *Blender 5.3.1（参照）* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *传统桌面 DCC 套件（体积约为 `bary-mcp` 的 350 倍）* | *传统桌面 DCC 制作* |
+| **`bary-lite`** | **`~2.2 MiB`** | **不需要（纯 CPU）** | 完整 CAD + `f64` CSG + Half-Edge + `Bary-Pipe v2.1` DSL + Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 四视图 SVG 蓝图 / HTML / CPU 棚拍 PNG** | Docker 容器、CI/CD、无显卡云端服务器、3D 打印、极致轻量 AI CAD Agent |
+| **`bary`** *（默认推荐）* | **`~3.8 MiB`** | **Metal / Vulkan / DX12** *（懒初始化 + 自动回退 CPU）* | 包含 `bary-lite` 全部能力 **+ 原生 WGSL Compute 电影级路径追踪器**（2D PBR 纹理、Principled BSDF v2、SVGF 时空降噪、AgX Punchy、6 通道 AOV、60fps 视频） | **Claude Code、Cursor、Codex、Antigravity**，以及无头电影渲染管线 |
+| *Blender 5.3.1（参照）* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *传统桌面 DCC 套件（体积约为 `bary` 的 350 倍）* | *传统桌面 DCC 制作* |
 
 ---
 
@@ -24,33 +23,32 @@
 ### 一键安装预编译二进制（macOS Apple Silicon & Linux x86_64）
 
 ```bash
-# 默认安装 bary-mcp（3.74 MiB GPU 电影光追 + 73 个 MCP 工具）
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh
+# 默认安装 bary（~3.8 MiB GPU 电影光追 + Slim MCP）
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
-# 或按需安装 2.18 MiB 纯 CPU CAD 引擎 / 12.45 MiB 完整桌面工作台 / 全套三档：
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier lite
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier studio
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier all
+# 或按需安装 ~2.2 MiB 纯 CPU CAD 引擎 / 全套两档：
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier all   # 同时安装 bary + bary-lite
 ```
 
 ### 一行接入 Claude Code / Cursor / Antigravity
 
 ```bash
-claude mcp add bary -- ~/.local/bin/bary-mcp
+claude mcp add bary -- ~/.local/bin/bary mcp
 ```
 
-*（完整 JSON 配置（含 `bary-lite` 与桌面实时联动模式）见 [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json)。）*
+*（默认 Slim MCP 仅暴露 5 个高频工具，`< 1,000` Tokens；传入 `--full-tools` 可展开全部 78 个底层工具。完整 JSON 配置见 [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json)；人工审片请用 Web HTML 导出 / [`bary-web`](https://github.com/bary-lab/bary-web)。）*
 
 ---
 
 ## `Bary-Pipe`：一行声明式 3D / CAD / 电影渲染管道 DSL
 
-**同一份 `.bary` 脚本**既可交给 `bary-mcp run`（Metal/Vulkan/DX12 GPU 电影级光追），也可交给 `bary-lite run`（零 GPU 纯 CPU `0.12 秒` 极速出图出蓝图），还可通过第 73 号 MCP 工具 **`bary_run`** 直接供 AI Agent 单步调用：
+**同一份 `.bary` 脚本**既可交给 `bary run`（Metal/Vulkan/DX12 GPU 电影级光追），也可交给 `bary-lite run`（零 GPU 纯 CPU `0.12 秒` 极速出图出蓝图），还可通过 MCP 工具 **`bary_run`** 直接供 AI Agent 单步调用：
 
 ```bash
 # 25 行瑞士精密计时表底座 -> CSG 镂空 + 40 齿渐开线齿轮 + 游丝 + 钱币纹车削表圈
 # 一键输出 STL + 3MF + 四视图 SVG 工程蓝图 + GLB + HTML + 1280x720 96 SPP Metal GPU 渲染图（~2.7s！）
-bary-mcp run -f examples/showcase_chronometer.bary
+bary run -f examples/showcase_chronometer.bary
 
 # 12 行 CNC 伺服电机安装法兰 -> 零 GPU 纯 CPU 仅需 0.12 秒 -> STL + 3MF + SVG 蓝图 + 四视图 PNG
 bary-lite run -f examples/cad_bracket.bary
@@ -129,19 +127,18 @@ render("chronometer_hero.png", w=1280, h=720, spp=96)
 
 ---
 
-## 8 Crate 无环 Rust 工作区（126 项自动化测试 · 零警告）
+## 7 Crate 无环 Rust 工作区（零警告）
 
-完整依赖拓扑与三层 Open-Core 治理边界详见 [`ARCHITECTURE.md`](./ARCHITECTURE.md)。
+完整依赖拓扑与许可边界详见 [`ARCHITECTURE.md`](./ARCHITECTURE.md)。
 
 ```text
-bary-math     -> SIMD 向量/矩阵/四元数、有限值/TRS 守卫、AABB、Ray、wgpu [0,1] 投影（6 项测试）
-bary-geo      -> 基础图元、5 大工业 CAD 原语、12-Bin SAH BVH2、HalfEdgeMesh、f64 CSG、雕刻、几何节点、物理（33 项测试）
-bary-scene    -> 稳定 ID 防环场景图、Principled BSDF v2 + 2D PBR 纹理 + 程序材质、动画与骨骼（6 项测试）
-bary-command  -> 单一命令总线、CoW 快照池、$alias 原子批处理、有界 Undo/Redo、gzip .barys 持久化（15 项测试）
-bary-io       -> STL、3MF、四视图 SVG 蓝图、CPU 棚拍渲染器、glTF 2.0（4 槽 PBR）、OpenUSD、OBJ、BarySceneIR v1、Web HTML（28 项测试）
-bary-render   -> wgpu 4x MSAA PBR 视口、WGSL Compute 电影级路径追踪器（2D 纹理 + SVGF + AgX）、9 着色器 Naga 校验（21 项测试）
-bary-mcp      -> JSON-RPC 2.0 MCP 服务（stdio + 可选 HTTP）、73 工具、Bary-Pipe DSL、bary-lite (2.18 MiB) & bary-mcp (3.74 MiB)（17 项测试）
-bary-app      -> winit + egui_dock 原生桌面工作台（bary-studio，12.45 MiB）、内置 MCP HTTP 服务与无头 CLI
+bary-math     -> SIMD 向量/矩阵/四元数、有限值/TRS 守卫、AABB、Ray、wgpu [0,1] 投影
+bary-geo      -> 基础图元、5 大工业 CAD 原语、12-Bin SAH BVH2、HalfEdgeMesh、f64 CSG、雕刻、几何节点、物理
+bary-scene    -> 稳定 ID 防环场景图、Principled BSDF v2 + 2D PBR 纹理 + 程序材质、动画与骨骼
+bary-command  -> 单一命令总线、CoW 快照池、$alias 原子批处理、有界 Undo/Redo、.barys 持久化
+bary-io       -> STL、3MF、四视图 SVG 蓝图、CPU 棚拍渲染器、glTF 2.0（4 槽 PBR）、OpenUSD、OBJ、BarySceneIR v1、Web HTML
+bary-render   -> wgpu 4x MSAA PBR 视口、WGSL Compute 电影级路径追踪器（2D 纹理 + SVGF + AgX）、9 着色器 Naga 校验
+bary-mcp      -> JSON-RPC 2.0 MCP 服务（默认 Slim 5 工具 / 全量 78 工具）、Bary-Pipe v2.1 DSL、bary-lite & bary 二进制
 ```
 
 ---
@@ -149,18 +146,15 @@ bary-app      -> winit + egui_dock 原生桌面工作台（bary-studio，12.45 M
 ## 从源码构建与验证
 
 ```bash
-# 构建三档极致优化 Release 二进制
+# 构建两档极致优化 Release 二进制
 cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
-cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary-mcp
-cargo build --release --bin bary-studio
+cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
 
-# 运行零 GPU 纯 CPU 测试 + 全工作区 GPU/Naga 测试（共 126 项，0 警告）
+# 运行零 GPU 纯 CPU 测试 + 全工作区 GPU/Naga 测试（0 警告）
 RUSTFLAGS="-D warnings" cargo test -p bary-mcp --no-default-features
 RUSTFLAGS="-D warnings" cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 启动原生桌面工作台（含实时 MCP 服务）
-./target/release/bary-studio --mcp-port 3721
 
 # 复现 30 秒端到端杀手级演示
 cargo run --release --example killer_demo_30s
@@ -168,8 +162,8 @@ cargo run --release --example killer_demo_30s
 
 ---
 
-## 开源许可与三层 Open-Core 治理
+## 开源许可
 
-Bary Studio 采用**三层 Open-Core 与双许可**体系（详见 [`ARCHITECTURE.md`](./ARCHITECTURE.md)）：
-- **第一层 Open-Core 核心引擎与协议标准**（`bary-math`、`bary-geo`、`bary-scene`、`bary-command`、`bary-io`、`bary-mcp`）：永久采用宽松的 **[MIT](./LICENSE) OR Apache-2.0** 双许可。
-- **商业 / OEM 许可与企业级扩展**：详见 [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md)。
+本仓库所有 crate（包括 `bary-render` GPU 路径追踪器）统一采用 **[MIT](./LICENSE) OR [Apache-2.0](./LICENSE-APACHE)** 双许可：无 copyleft、无 CLA、开源 crate 不做功能阉割。
+
+Bary Lab 通过构建在开源引擎之上的可选付费**服务**来维持项目（云端 GPU 渲染 API、Web 3D 托管与审片、企业私有集群、支持与 SLA），详见 [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md)。

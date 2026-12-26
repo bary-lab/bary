@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Removed
+- **Desktop workbench**: removed the `bary-app` crate (`bary-studio` binary) and the `winit`, `egui`, `egui-wgpu`, `egui-winit`, `egui_dock` dependencies. The project is now headless-first: AI authors via `bary` / `bary-lite`, humans review through the Web HTML exporter and `bary-web`.
+- Release tier `bary-studio` from CI, `release.yml`, and `install.sh` (`--tier studio`); Linux windowing headers no longer installed in CI.
+- `examples/02_live_workbench_director.py` and the `bary-studio-live` MCP config entry.
+
+### Changed
+- **Licensing unified to MIT OR Apache-2.0 for all crates**, including `bary-render`; added `LICENSE-APACHE`. The previous AGPLv3 / commercial dual-license wording is removed. `LICENSE-COMMERCIAL.md` now describes paid services (cloud render, web hosting, enterprise cluster, support) instead of code licensing.
+- Examples `cinema_benchmarks`, `killer_demo_30s`, `rust_sdk_pathtrace` moved to `crates/bary-mcp/examples` (require the `gpu` feature).
+
 ## [2.0.0] - 2026-12-26
 
 ### Added

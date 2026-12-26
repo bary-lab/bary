@@ -4,17 +4,17 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `0.2.x` | Yes |
-| `< 0.2.0` | No — please upgrade to `0.2.0+` |
+| `2.x` | Yes |
+| `< 2.0.0` | No — please upgrade to `2.x` |
 
 ---
 
 ## Security & Hardening Architecture
 
-Bary Studio is built to run both interactively on local workstations and autonomously under AI Agent control via the Model Context Protocol (MCP). The following safeguards are enforced by default:
+Bary is built to run headless, autonomously under AI Agent control via the Model Context Protocol (MCP). The following safeguards are enforced by default:
 
 1. **Localhost-Only MCP Binding**:
-   - The embedded desktop MCP Streamable HTTP server binds exclusively to `127.0.0.1` (loopback) by default. Do **not** expose the unauthenticated HTTP MCP endpoint directly to public networks without an Enterprise Layer-3 auth proxy (TLS + OIDC/JWT + RBAC).
+   - The MCP Streamable HTTP server (`http` feature) binds exclusively to `127.0.0.1` (loopback) by default. Do **not** expose the unauthenticated HTTP MCP endpoint directly to public networks without an Enterprise Layer-3 auth proxy (TLS + OIDC/JWT + RBAC).
 2. **Anti-DoS Graph & Numeric Guards**:
    - **Hierarchy Cycle Guard**: `Scene::set_parent` rejects self-parenting and multi-node cycles (`A -> B -> ... -> A`), and world-transform evaluation breaks corrupted cycles safely using visited-set tracking.
    - **Transform Finite/NaN Guard**: Non-finite (`NaN`/`Inf`) coordinates, scales, and zero-length quaternions are rejected at the command bus and `BarySceneIR` import boundary.
@@ -33,7 +33,7 @@ Please **do not** report security vulnerabilities through public GitHub issues.
 
 Instead, report them confidentially:
 - **Email**: `security@bary-lab.dev`
-- **GitHub**: Use **GitHub Private Vulnerability Reporting** under the Security tab of `bary-lab/bary-studio`.
+- **GitHub**: Use **GitHub Private Vulnerability Reporting** under the Security tab of `bary-lab/bary`.
 
 Please include:
 - A clear description of the vulnerability and affected crate(s) / MCP tool(s)

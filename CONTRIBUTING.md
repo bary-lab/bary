@@ -14,15 +14,15 @@ Thank you for contributing to **Bary Studio**! We welcome bug reports, performan
 
 ## Workspace Architecture Rules
 
-Before opening a PR, ensure your changes preserve our **8-crate acyclic dependency boundary** (see [`ARCHITECTURE.md`](./ARCHITECTURE.md)):
+Before opening a PR, ensure your changes preserve our **7-crate acyclic dependency boundary** (see [`ARCHITECTURE.md`](./ARCHITECTURE.md)):
 
 ```text
-bary-math -> bary-geo -> bary-scene -> bary-command -> bary-io -> bary-render -> bary-mcp -> bary-app
+bary-math -> bary-geo -> bary-scene -> bary-command -> bary-io -> bary-render -> bary-mcp
 ```
 
 1. **No circular or upward dependencies**: e.g., `bary-scene` and `bary-command` must never depend on `bary-io`, `bary-render`, or `bary-mcp`.
 2. **Headless-first core**: `bary-math`, `bary-geo`, `bary-scene`, `bary-command`, and `bary-io` must compile and pass all tests without a GPU or windowing context.
-3. **Single Command Bus**: Any state-mutating UI action or MCP tool must execute through `bary_command::CommandEngine` so it participates in atomic batch rollback, bounded Undo/Redo history, and command logging.
+3. **Single Command Bus**: Any state-mutating MCP tool or API call must execute through `bary_command::CommandEngine` so it participates in atomic batch rollback, bounded Undo/Redo history, and command logging.
 4. **Safety Invariants**:
    - All hierarchy reparenting must go through `Scene::set_parent` (cycle & existence checks).
    - All transforms must pass `Transform::validate()` (no `NaN`/`Inf` values or zero-length quaternions).
@@ -58,4 +58,4 @@ cargo clippy --workspace --all-targets
 
 ## Licensing & Contributor Agreement
 
-By submitting a contribution to Open-Core crates (`bary-math`, `bary-geo`, `bary-scene`, `bary-command`, `bary-io`, `bary-mcp`), you agree that your contribution is licensed under the repository's dual **MIT OR Apache-2.0** license (see [`LICENSE`](./LICENSE)). Contributions to dual-licensed Layer-2 components (`bary-render`, `bary-app`) follow the governance policy documented in [`ARCHITECTURE.md`](./ARCHITECTURE.md) and [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md).
+By submitting a contribution, you agree that it is licensed under the repository's dual **MIT OR Apache-2.0** license (see [`LICENSE`](./LICENSE) and [`LICENSE-APACHE`](./LICENSE-APACHE)). This applies to every crate, including `bary-render`. No CLA is required.
