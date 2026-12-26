@@ -1,5 +1,5 @@
-//! Unified zero-bloat CLI runner shared by `bary` (3.7 MiB GPU Cinema + CAD + Slim MCP)
-//! and `bary-lite` (2.2 MiB Zero-GPU Pure-CPU CAD + Slim MCP).
+//! Unified zero-bloat CLI runner shared by `bary` (3.82 MiB GPU Cinema + CAD + Slim MCP),
+//! `bary-pro` (53 MiB self-contained Cinema Pro + Apache-2.0 OIDN 2.5), and `bary-lite` (898 KiB Zero-GPU Pure-CPU CAD + CPU PT).
 
 use crate::dsl::{PipeOptions, execute_bary_pipe_with_options};
 use crate::eval::{BARY_PIPE_SPEC, eval_scene_json};

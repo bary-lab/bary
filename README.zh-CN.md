@@ -1,10 +1,10 @@
-# Bary `v2.3.10`
+# Bary `v2.4.0`
 
 **最低仅 `898 KiB`（`bary-lite` 零 GPU CAD 与 CPU 光追）· `3.82 MiB` 零依赖无头 GPU 光追引擎（`bary`）· `53 MiB` 电影级神经降噪专业版（`bary-pro`，`< 100 MB`）。无头优先：AI 负责创作，人在 [`bary-web`](https://github.com/bary-lab/bary-web) 浏览器里审片。**
 
 *一套纯 Rust 代码库。零 Python、零桌面 GUI 包袱、告别 1.3 GB 庞然大物。三档精准定位透明标注：极速轻量版 **`bary-lite`（`898 KiB`）** 体积比 `bob`（~1.1 MB）与 `sculta`（~1.2–1.7 MB）更轻，却自带**多核 SAH-BVH2 CPU 路径追踪器 + ISO STEP AP214 工业 CAD 导出**；正式版 **`bary`（`3.82 MiB`）** 零外部依赖集成无偏时空 **ReSTIR DI + 单循环统一栈 TLAS/BLAS + 方差自适应采样 + 5×5 SVGF**；专业版 **`bary-pro`（`53.05 MiB` 自包含）** 内置 Apache-2.0 **Intel OpenImageDenoise 2.5.1**，在 **Blender 官方 `BMW27`**（699,578 面）上达到 **`SSIM 0.9716` / `PSNR 30.79 dB` / `6.54 s`**（比 Blender 5.3.1 的 `7.65 s` 更快、噪点低 `3.67×`、资产导入快 `4.8×`），在泳池别墅与雨夜超跑上最高实现 **`2.19×–2.87×` 渲染提速**。*
 
-[English README](./README.md) · [权威基准报告](./benchmarks/BENCHMARK_REPORT.md) · [架构与治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md) · [许可与商业化](./LICENSE-COMMERCIAL.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
+[English README](./README.md) · [全版本演进分析 v0.1→v2.4](./docs/EVOLUTION_v0.1_to_v2.4.md) · [v2.4.0 发布说明](./docs/RELEASE_NOTES_v2.4.0.md) · [权威基准报告](./benchmarks/BENCHMARK_REPORT.md) · [架构与治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md) · [许可说明](./LICENSE-COMMERCIAL.md)
 
 ---
 

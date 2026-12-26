@@ -1,10 +1,10 @@
-# Bary `v2.3.10`
+# Bary `v2.4.0`
 
 **Starts at `898 KiB` (`bary-lite` Zero-GPU CAD + CPU Path Tracer) · `3.82 MiB` Standalone GPU Path Tracer (`bary`) · `53 MiB` Cycles-Class Neural-Denoised Cinema Pro (`bary-pro`, `< 100 MB`). Headless-first: AI authors, humans review in [`bary-web`](https://github.com/bary-lab/bary-web).**
 
 *One pure-Rust codebase. Zero Python, zero desktop GUI bloat, zero 1.3 GB runtime. Pick the exact tier for your workflow: beat `bob` (~1.1 MB) & `sculta` (~1.2–1.7 MB) in **both** binary footprint (`898 KiB`) and built-in path-traced output with `bary-lite`, run zero-dependency Metal/Vulkan/DX12 ReSTIR DI + Unified TLAS/BLAS + Adaptive Sampling in `3.82 MiB` with `bary`, or match/beat Blender 5.3.1 Cycles directly on official Blender demo scenes (`BMW27`: **`SSIM 0.9716` · `PSNR 30.79 dB` · `6.54 s` vs `7.65 s`**) in a self-contained `53 MiB` bundle with `bary-pro`.*
 
-[简体中文](./README.zh-CN.md) · [Benchmark Report](./benchmarks/BENCHMARK_REPORT.md) · [Architecture & Governance](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Licensing & Monetization](./LICENSE-COMMERCIAL.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
+[简体中文](./README.zh-CN.md) · [Evolution v0.1 → v2.4](./docs/EVOLUTION_v0.1_to_v2.4.md) · [Release Notes v2.4.0](./docs/RELEASE_NOTES_v2.4.0.md) · [Benchmark Report](./benchmarks/BENCHMARK_REPORT.md) · [Architecture & Governance](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Licensing](./LICENSE-COMMERCIAL.md)
 
 ---
 

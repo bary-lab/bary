@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.0] - 2026-12-26
+
+### Summary — Grand Consolidation Milestone (`v2.3.1 → v2.3.10 → v2.4.0`)
+Consolidates the 10-version sharpness, optical-parity, GPU-acceleration, binary-diet, and animated sci-fi showcase campaign into the official **`v2.4.0`** release, verified end-to-end across all 3 native tiers (`bary-lite` `898 KiB` · `bary` `3.82 MiB` · `bary-pro` `53.05 MiB` portable bundle).
+
+### Added & Consolidated
+- **Complete Historical Retrospective & Release Docs (`docs/EVOLUTION_v0.1_to_v2.4.md`, `docs/RELEASE_NOTES_v2.4.0.md`)**:
+  - Full 18-release quantitative audit from `v0.1.0` (`18.86 MiB`, 30 tests) through `v2.4.0` (`898 KiB` / `3.82 MiB` / `53.05 MiB`, 171 zero-warning tests).
+- **10-Asset Dirty GLB QA & Self-Contained Bundle Verification**:
+  - Verified **`10/10 (100%)`** pass rate on the real-world dirty GLB stress suite (`10_hero_textured_studio.glb`: **`PSNR 26.57 dB`** `+1.50 dB`, **`SSIM 0.9207`**, **`2.40 s` vs Blender 5.3.1 Cycles `8.94 s` = `3.72×` faster**, `2.20×` cleaner).
+  - Synchronized tier footprint copy across `install.sh`, `README.md`, `README.zh-CN.md`, `benchmarks/BENCHMARK_REPORT.md`, and CLI docstrings; verified self-contained `< 54 MiB` `./scripts/package_pro.sh` bundle and all feature-matrix Clippy targets (`--workspace`, `--no-default-features`, `--features gpu`, `--features pro`).
+
+---
+
 ## [2.3.10] - 2026-12-26
 
 ### Improved

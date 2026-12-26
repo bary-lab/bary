@@ -1,4 +1,4 @@
-//! `bary-lite` — 2.2 MiB Zero-GPU Pure-Rust Headless 3D/CAD Engine & Slim MCP Server.
+//! `bary-lite` — 898 KiB Sub-1MB Zero-GPU Pure-Rust Headless 3D/CAD Engine, CPU Path Tracer & Slim MCP Server.
 //! Zero `wgpu`, zero `egui`, zero `tokio`, zero GPU drivers required: runs in any Linux container,
 //! CI runner, SSH server, or Mac/Windows terminal.
 

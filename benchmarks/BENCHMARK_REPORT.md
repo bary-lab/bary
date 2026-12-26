@@ -1,4 +1,4 @@
-# Bary `v2.3.10+` 3-Tier (`bary-lite` / `bary` / `bary-pro`) vs Blender 5.3.1 Cycles — Same-Machine Benchmark Report (Apple M5 Metal GPU)
+# Bary `v2.4.0` 3-Tier (`bary-lite` / `bary` / `bary-pro`) vs Blender 5.3.1 Cycles — Same-Machine Benchmark Report (Apple M5 Metal GPU)
 
 > **Test Hardware**: Apple M5 (10-Core Metal GPU, macOS arm64, Unified Memory), Blender 5.3.1 (`/opt/homebrew/bin/blender`).
 > **Fairness Protocol**: Identical geometry (including official Blender demo scene `BMW27` exported with realized collection instances), identical camera pose/FOV, identical `1280×720` resolution, identical sample count (`96 SPP`), Blender 5.3.1 calibrated **AgX Punchy**, and native denoisers (Blender Cycles Metal + OIDN vs `bary` 5×5 B3-Spline SVGF vs `bary-pro` bundled Apache-2.0 OIDN 2.5.1). All Blender timings exclude first-run Metal shader compilation warm-up.

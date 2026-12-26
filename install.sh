@@ -24,8 +24,8 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo "Usage: install.sh [--tier lite|standard|bary|pro|all] [--dir /path/to/bin]"
       echo "  lite     : Sub-1MB (~898 KiB) Zero-GPU CAD + Multi-Core CPU Path Tracer + STEP/STL/3MF/GLB/SVG + Slim MCP"
-      echo "  standard : Headless GPU Compute Path Tracer + ReSTIR DI + 5x5 SVGF + CAD + MCP (~3.9 MiB, default)"
-      echo "  pro      : Cinema GPU Path Tracer + ReSTIR DI + Bundled Apache-2.0 Intel OIDN 2.x (~54 MiB, < 100 MB)"
+      echo "  standard : Headless GPU Compute Path Tracer + ReSTIR DI + 5x5 SVGF + CAD + MCP (~3.82 MiB, default)"
+      echo "  pro      : Cinema GPU Path Tracer + ReSTIR DI + Bundled Apache-2.0 Intel OIDN 2.5 (~53 MiB, < 100 MB)"
       echo "  all      : Install bary-lite, bary, and bary-pro"
       exit 0
       ;;
@@ -82,7 +82,7 @@ install_pro() {
   ASSET="bary-pro-${TARGET}.tar.gz"
   URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
   TMP_DIR="$(mktemp -d)"
-  echo "Downloading bary-pro bundle (${TARGET}, ~54 MiB with Apache-2.0 OIDN) from ${URL}..."
+  echo "Downloading bary-pro bundle (${TARGET}, ~53 MiB with Apache-2.0 OIDN) from ${URL}..."
   if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
     tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
     mv "${TMP_DIR}/bary-pro" "${INSTALL_DIR}/bary-pro"
