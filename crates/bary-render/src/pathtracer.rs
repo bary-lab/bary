@@ -2702,7 +2702,7 @@ fn pack_pt_lights_and_emissive(
         let v_axis = dir.cross(u_axis).normalize_or(Vec3::Y);
 
         let (kind_f, area_or_r, hw, hh, power, cos_outer, cos_inner) = match l.kind {
-            LightKind::Directional => (0.0, 1.0, 0.0, 0.0, (lum * 14.0).max(0.1), -1.0, 1.0),
+            LightKind::Directional => (0.0, 1.0, 0.0, 0.0, (lum * 45.0).max(0.1), -1.0, 1.0),
             LightKind::Point => {
                 let r = l.size[0].max(0.05);
                 (1.0, r, r, r, (lum * 4.0 * std::f32::consts::PI).max(0.05), -1.0, 1.0)

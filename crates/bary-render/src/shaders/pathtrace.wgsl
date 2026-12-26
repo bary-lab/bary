@@ -1602,16 +1602,26 @@ fn eval_principled_bsdf(
     sheen_tint: vec3<f32>,
     subsurface: f32,
     sss_color: vec3<f32>,
+    sss_radius: vec3<f32>,
     spec_tint: vec3<f32>,
 ) -> BsdfEval {
     let n = onb[2];
     let ndotl = dot(n, wi);
     let ndotv = max(dot(n, wo), 1e-4);
+    let max_mfp = max(sss_radius.r, max(sss_radius.g, sss_radius.b));
+    let mfp_rel = select(
+        vec3<f32>(1.0),
+        clamp(sss_radius / max(max_mfp, 1e-4), vec3<f32>(0.05), vec3<f32>(1.0)),
+        max_mfp > 1e-4,
+    );
 
     if (ndotl <= 0.0) {
         if (subsurface > 0.05) {
-            let wrap = clamp((ndotl + 0.55) / 1.55, 0.0, 1.0);
-            return BsdfEval(sss_color * albedo * subsurface * wrap * INV_PI * 0.42, 0.01);
+            // Chromatic Christensen-Burley shadow terminator wrap: channels with longer mean free path
+            // (e.g. red > green > blue) scatter further past the geometric terminator!
+            let w_span = 0.12 + 0.65 * mfp_rel;
+            let wrap_rgb = clamp((vec3<f32>(ndotl) + w_span) / (vec3<f32>(1.0) + w_span), vec3<f32>(0.0), vec3<f32>(1.0));
+            return BsdfEval(mix(albedo, sss_color, 0.5) * subsurface * wrap_rgb * mfp_rel * INV_PI * 0.55, 0.01);
         }
         return BsdfEval(vec3<f32>(0.0), 0.0);
     }
@@ -1632,7 +1642,13 @@ fn eval_principled_bsdf(
     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
     let spec = ((d_ggx * g2 * f_spec) / max(4.0 * ndotv * ndotl, 1e-4)) * ms_comp;
 
-    let diff_col = mix(albedo, mix(albedo, sss_color, 0.40), subsurface);
+    var diff_col = mix(albedo, mix(albedo, sss_color, 0.40), subsurface);
+    if (subsurface > 0.05 && max_mfp > 1e-4) {
+        // Shallow chromatic multi-scatter diffusion: channels with shorter mfp absorb faster at grazing/curved regions
+        let scatter_w = clamp(subsurface * (0.28 + 0.52 * (1.0 - ndotl * ndotv)), 0.0, 0.85);
+        let chroma_shift = mix(vec3<f32>(1.0), 0.22 + 1.25 * mfp_rel, scatter_w);
+        diff_col *= chroma_shift;
+    }
     var diff = (vec3<f32>(1.0) - f_spec) * (1.0 - metallic) * diff_col * INV_PI;
 
     if (sheen > 0.01) {
@@ -2324,7 +2340,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (matching Cycles Principled BSDF on architectural glazing & tinted glass canopies!).
             // ----------------------------------------------------------------
             let eval_opaque_lobe = (transmission < 0.995) && (hit.front_face || transmission < 0.5);
-            let skip_primary_nee = use_restir_di && is_primary && n_lights > 2u && transmission < 0.85;
+            let skip_primary_nee = use_restir_di && is_primary && n_lights > 2u && transmission < 0.85 && subsurface <= 0.05;
             if (!skip_primary_nee && eval_opaque_lobe && n_lights > 0u) {
                 let opaque_weight = 1.0 - transmission;
                 if (n_lights <= 2u) {
@@ -2335,7 +2351,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                             if (ndotl > 0.0) {
                                 let bsdf = eval_principled_bsdf(
                                     onb, wo, ls.wi, albedo, metallic, roughness,
-                                    clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, spec_tint
+                                    clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
                                 );
                                 if (luma(bsdf.f) > 1e-6) {
                                     let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(ls.wi, hit.geom_normal) >= 0.0);
@@ -2350,9 +2366,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     }
                 } else {
-                    // Ultra-fast proxy RIS (M=4 on primary hits & specularly viewed surfaces; M=2 on diffuse GI)
+                    // Proxy RIS (M=6 on primary & specular hits; M=4 on diffuse GI to eliminate multi-light starvation!)
                     let high_q_ris = is_primary || (bounce <= 2u && prev_was_specular);
-                    let m_cands = select(min(n_lights, 2u), min(n_lights, 4u), high_q_ris);
+                    let m_cands = select(min(n_lights, 4u), min(n_lights, 6u), high_q_ris);
                     var r_wsum = 0.0;
                     var r_ls: LightSample;
                     r_ls.valid = false;
@@ -2396,7 +2412,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (r_ls.valid && r_phat > 1e-7) {
                         let bsdf = eval_principled_bsdf(
                             onb, wo, r_ls.wi, albedo, metallic, roughness,
-                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, spec_tint
+                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
                         );
                         if (luma(bsdf.f) > 1e-6) {
                             let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(r_ls.wi, hit.geom_normal) >= 0.0);
@@ -2425,7 +2441,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (ndotl_s > 1e-4) {
                         let bsdf_s = eval_principled_bsdf(
                             onb, wo, sk.dir, albedo, metallic, roughness,
-                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, spec_tint
+                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
                         );
                         if (luma(bsdf_s.f) > 1e-6) {
                             let sh_off_s = select(-hit.geom_normal, hit.geom_normal, dot(sk.dir, hit.geom_normal) >= 0.0);
@@ -2570,7 +2586,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                         let r_bsdf = eval_principled_bsdf(
                                             r_onb, -r_rd, r_ls.wi, r_albedo, r_metal, r_rough,
                                             r_surf.clearcoat, clamp(r_mat.emissive.w, 0.01, 0.8), r_mat.sss_radius.w,
-                                            r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb, vec3<f32>(1.0)
+                                            r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb, r_mat.sss_radius.rgb, vec3<f32>(1.0)
                                         );
                                         refl_col += (r_bsdf.f * r_ls.radiance_div_pdf * r_vis * r_ndotl) / p_pick;
                                     }
@@ -2716,17 +2732,20 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     ro = offset_ray(hit.pos, hit.geom_normal);
                 } else {
                     let eff_p = max((1.0 - cc_prob) * (1.0 - spec_prob), 0.05);
-                    if (subsurface > 0.05 && rand_f32(&seed) < subsurface * 0.60) {
+                    if (subsurface > 0.05 && rand_f32(&seed) < subsurface * 0.72) {
                         // Volumetric Chromatic Random-Walk Subsurface Scattering:
-                        // probes interior thickness along -N, attenuates chromatically by RGB mean free path
-                        // `sss_radius` (red transmits deeper than green/blue), and exits out the back face!
+                        // probes interior thickness along -N, attenuates chromatically by diffusive
+                        // multi-scatter optical depth `ratio*(0.75+0.35*ratio)` and relative channel
+                        // mean-free-path `mfp_rel` (red penetrates deep, blue absorbs rapidly!).
                         let mfp = max(mat.sss_radius.rgb, vec3<f32>(0.004));
                         let max_mfp = max(mfp.r, max(mfp.g, mfp.b));
+                        let mfp_rel = clamp(mfp / max(max_mfp, 1e-4), vec3<f32>(0.05), vec3<f32>(1.0));
                         let in_rd = sample_cosine_hemisphere(-shade_n, &seed);
                         let in_ro = offset_ray(hit.pos, -hit.geom_normal);
                         let sss_exit = trace_ray(in_ro, in_rd, max_mfp * 5.0, false);
                         if (sss_exit.hit) {
-                            let sss_att = exp(-sss_exit.t / (mfp * 1.4));
+                            let ratio = vec3<f32>(sss_exit.t) / mfp;
+                            let sss_att = exp(-ratio * (vec3<f32>(0.75) + 0.35 * ratio)) * (0.28 + 0.88 * mfp_rel);
                             let out_n = -sss_exit.geom_normal;
                             let exit_ro = offset_ray(sss_exit.pos, out_n);
                             let sss_tp = sanitize_radiance(
@@ -2906,7 +2925,7 @@ fn restir_eval_target(
     let onb = make_onb(surf_nrm);
     let bsdf = eval_principled_bsdf(
         onb, wo, ls.wi, surf_alb, metallic, roughness,
-        clearcoat, cc_rough, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(1.0)
+        clearcoat, cc_rough, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0)
     );
     let ph = luma(bsdf.f * ls.radiance_div_pdf * ndotl);
     return select(0.0, ph, is_finite_f32(ph) && ph > 1e-7);
@@ -3002,7 +3021,7 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let local_pos = (inst.world_to_local * vec4<f32>(hit.pos, 1.0)).xyz;
     let mat = materials[min(hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
     let transmission = mat.params.z;
-    if (transmission >= 0.85) {
+    if (transmission >= 0.85 || mat.sss_params.w > 0.05) {
         res_dst[pixel_idx] = empty_reservoir();
         return;
     }
@@ -3284,7 +3303,7 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let onb = make_onb(q_nrm);
                     let bsdf = eval_principled_bsdf(
                         onb, wo, ls.wi, q_alb, q_metal, q_rough,
-                        q_cc, q_ccr, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(1.0)
+                        q_cc, q_ccr, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0)
                     );
                     if (luma(bsdf.f) > 1e-6) {
                         let p_pick = max(lights[best_l].color_int.w / max(pt.fog_params.w, 1e-6), 1e-6);

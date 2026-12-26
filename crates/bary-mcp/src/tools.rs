@@ -237,7 +237,17 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "emissive_strength": { "type": "number" },
                     "ior": { "type": "number" },
                     "transmission": { "type": "number" },
-                    "clearcoat": { "type": "number" }
+                    "clearcoat": { "type": "number" },
+                    "clearcoat_roughness": { "type": "number" },
+                    "subsurface": { "type": "number" },
+                    "subsurface_color": { "type": "array", "items": { "type": "number" } },
+                    "subsurface_radius": { "type": "array", "items": { "type": "number" } },
+                    "sheen": { "type": "number" },
+                    "sheen_tint": { "type": "array", "items": { "type": "number" } },
+                    "anisotropy": { "type": "number" },
+                    "absorption_color": { "type": "array", "items": { "type": "number" } },
+                    "absorption_distance": { "type": "number" },
+                    "dispersion": { "type": "number" }
                 }
             }),
         },
@@ -257,7 +267,17 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "emissive_strength": { "type": "number" },
                     "ior": { "type": "number" },
                     "transmission": { "type": "number" },
-                    "clearcoat": { "type": "number" }
+                    "clearcoat": { "type": "number" },
+                    "clearcoat_roughness": { "type": "number" },
+                    "subsurface": { "type": "number" },
+                    "subsurface_color": { "type": "array", "items": { "type": "number" } },
+                    "subsurface_radius": { "type": "array", "items": { "type": "number" } },
+                    "sheen": { "type": "number" },
+                    "sheen_tint": { "type": "array", "items": { "type": "number" } },
+                    "anisotropy": { "type": "number" },
+                    "absorption_color": { "type": "array", "items": { "type": "number" } },
+                    "absorption_distance": { "type": "number" },
+                    "dispersion": { "type": "number" }
                 }
             }),
         },
@@ -943,8 +963,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "name": { "type": "string" },
                     "is_disk": { "type": "boolean", "default": false },
+                    "shape": { "type": "string", "enum": ["rect", "disk"] },
                     "position": { "type": "array", "items": { "type": "number" } },
                     "target": { "type": "array", "items": { "type": "number" } },
+                    "up": { "type": "array", "items": { "type": "number" } },
                     "size": { "type": "array", "items": { "type": "number" }, "default": [2.0, 2.0] },
                     "color": { "type": "array", "items": { "type": "number" }, "default": [1.0, 1.0, 1.0] },
                     "intensity": { "type": "number", "default": 10.0 },
@@ -1771,8 +1793,9 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
         "material_update" => {
+            let mid = MaterialId(req_u64(&args, "material_id")?);
             let cmd = Command::UpdateMaterial {
-                material_id: MaterialId(req_u64(&args, "material_id")?),
+                material_id: mid,
                 name: args.get("name").and_then(|v| v.as_str()).map(String::from),
                 base_color: opt_vec4(&args, "base_color"),
                 metallic: opt_f32(&args, "metallic"),
@@ -1783,7 +1806,44 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 transmission: opt_f32(&args, "transmission"),
                 clearcoat: opt_f32(&args, "clearcoat"),
             };
-            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+            let res = exec_one(shared, cmd)?;
+            let ccr = opt_f32(&args, "clearcoat_roughness");
+            let sss = opt_f32(&args, "subsurface");
+            let sss_col = opt_vec3(&args, "subsurface_color");
+            let sss_rad = opt_vec3(&args, "subsurface_radius");
+            let sheen = opt_f32(&args, "sheen");
+            let sheen_tint = opt_vec3(&args, "sheen_tint");
+            let aniso = opt_f32(&args, "anisotropy");
+            let abs_col = opt_vec3(&args, "absorption_color");
+            let abs_dist = opt_f32(&args, "absorption_distance");
+            let disp = opt_f32(&args, "dispersion");
+            if (ccr.is_some()
+                || sss.is_some()
+                || sss_col.is_some()
+                || sss_rad.is_some()
+                || sheen.is_some()
+                || sheen_tint.is_some()
+                || aniso.is_some()
+                || abs_col.is_some()
+                || abs_dist.is_some()
+                || disp.is_some())
+                && let Ok(mut eng) = shared.engine.lock()
+            {
+                if let Some(m) = eng.scene_mut().materials.get_mut(&mid) {
+                    if let Some(v) = ccr { m.clearcoat_roughness = v.clamp(0.0, 1.0); }
+                    if let Some(v) = sss { m.subsurface = v.clamp(0.0, 1.0); }
+                    if let Some(v) = sss_col { m.subsurface_color = v; }
+                    if let Some(v) = sss_rad { m.subsurface_radius = [v[0].max(0.001), v[1].max(0.001), v[2].max(0.001)]; }
+                    if let Some(v) = sheen { m.sheen = v.clamp(0.0, 1.0); }
+                    if let Some(v) = sheen_tint { m.sheen_tint = v; }
+                    if let Some(v) = aniso { m.anisotropy = v.clamp(0.0, 1.0); }
+                    if let Some(v) = abs_col { m.absorption_color = v; }
+                    if let Some(v) = abs_dist { m.absorption_distance = v.max(0.0005); }
+                    if let Some(v) = disp { m.dispersion = v.clamp(0.0, 0.25); }
+                }
+                eng.scene_mut().bump_version();
+            }
+            Ok(ToolCallOutput::text(res))
         }
         "material_assign" => {
             let cmd = Command::AssignMaterial {
@@ -2885,11 +2945,16 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     }
                 })
                 .unwrap_or([2.0, 2.0]);
-            Ok(ToolCallOutput::text(exec_one(
+            let is_disk = args
+                .get("is_disk")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| args.get("shape").and_then(|v| v.as_str()) == Some("disk"));
+            let up_override = opt_vec3(&args, "up");
+            let out_res = exec_one(
                 shared,
                 Command::CreateAreaLight {
                     name: req_str(&args, "name")?.to_string(),
-                    is_disk: args.get("is_disk").and_then(|v| v.as_bool()).unwrap_or(false),
+                    is_disk,
                     position,
                     target,
                     size,
@@ -2901,7 +2966,19 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true),
                 },
-            )?))
+            )?;
+            if let (Some(up_arr), Some(lid)) = (up_override, out_res.light_id) {
+                let up_v = Vec3::from_array(up_arr);
+                if up_v.is_finite() && up_v.length_squared() > 1e-8
+                    && let Ok(mut eng) = shared.engine.lock()
+                {
+                    if let Some(l) = eng.scene_mut().lights.get_mut(&lid) {
+                        l.up = up_v.normalize();
+                    }
+                    eng.scene_mut().bump_version();
+                }
+            }
+            Ok(ToolCallOutput::text(out_res))
         }
         "cinema_set_environment" => {
             let sky_model: Option<SkyModel> = args
