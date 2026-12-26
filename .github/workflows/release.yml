@@ -1,0 +1,94 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target_label: macos-arm64
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev \
+            libxi-dev libwayland-dev libvulkan-dev
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build bary-lite (Zero-GPU Pure-CPU ~2 MB)
+        run: cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
+
+      - name: Build bary-mcp (Headless GPU Cinema MCP < 10 MB)
+        run: cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary-mcp
+
+      - name: Build bary-studio (Full Desktop Workbench)
+        run: cargo build --release --bin bary-studio
+
+      - name: Package tarballs & checksums
+        run: |
+          mkdir -p dist
+          cp target/release-lite/bary-lite dist/
+          cp target/release-lite/bary-mcp dist/
+          cp target/release/bary-studio dist/
+          ls -lh dist/
+          tar -czf "dist/bary-lite-${{ matrix.target_label }}.tar.gz" -C dist bary-lite
+          tar -czf "dist/bary-mcp-${{ matrix.target_label }}.tar.gz" -C dist bary-mcp
+          tar -czf "dist/bary-studio-${{ matrix.target_label }}.tar.gz" -C dist bary-studio
+          rm -f dist/bary-lite dist/bary-mcp dist/bary-studio
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target_label }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

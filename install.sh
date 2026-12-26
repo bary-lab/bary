@@ -1,0 +1,102 @@
+#!/usr/bin/env sh
+# One-line zero-friction installer for Bary Studio (bary-lite, bary-mcp, bary-studio)
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier lite
+#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier studio
+
+set -eu
+
+REPO="bary-lab/bary-studio"
+TIER="mcp"
+INSTALL_DIR="${BARY_INSTALL_DIR:-$HOME/.local/bin}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tier)
+      TIER="$2"
+      shift 2
+      ;;
+    --dir)
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: install.sh [--tier lite|mcp|studio|all] [--dir /path/to/bin]"
+      echo "  lite   : Zero-GPU pure-CPU CAD + Bary-Pipe + STL/3MF/GLB/SVG (~2.2 MiB)"
+      echo "  mcp    : Headless GPU Cinema Path Tracer + 73 MCP Tools (~3.7 MiB, default)"
+      echo "  studio : Full native Desktop 3D Workbench + Cinema Engine (~12.5 MiB)"
+      echo "  all    : Install bary-lite, bary-mcp, and bary-studio"
+      exit 0
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "$OS" in
+  Darwin) OS_TAG="macos" ;;
+  Linux)  OS_TAG="linux" ;;
+  *)
+    echo "Unsupported OS: $OS (build from source with: cargo build --release)"
+    exit 1
+    ;;
+esac
+
+case "$ARCH" in
+  arm64|aarch64) ARCH_TAG="arm64" ;;
+  x86_64|amd64)  ARCH_TAG="x86_64" ;;
+  *)
+    echo "Unsupported architecture: $ARCH"
+    exit 1
+    ;;
+esac
+
+TARGET="${OS_TAG}-${ARCH_TAG}"
+mkdir -p "$INSTALL_DIR"
+
+install_one() {
+  BIN_NAME="$1"
+  ASSET="${BIN_NAME}-${TARGET}.tar.gz"
+  URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+  TMP_DIR="$(mktemp -d)"
+  echo "Downloading ${BIN_NAME} (${TARGET}) from ${URL}..."
+  if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
+    tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
+    mv "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+    chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+    rm -rf "$TMP_DIR"
+    echo "Installed ${BIN_NAME} -> ${INSTALL_DIR}/${BIN_NAME}"
+  else
+    rm -rf "$TMP_DIR"
+    echo "Failed to download ${URL}. Check https://github.com/${REPO}/releases"
+    return 1
+  fi
+}
+
+case "$TIER" in
+  lite)   install_one "bary-lite" ;;
+  mcp)    install_one "bary-mcp" ;;
+  studio) install_one "bary-studio" ;;
+  all)
+    install_one "bary-lite"
+    install_one "bary-mcp"
+    install_one "bary-studio"
+    ;;
+  *)
+    echo "Unknown tier: $TIER (expected lite, mcp, studio, or all)"
+    exit 1
+    ;;
+esac
+
+echo ""
+echo "Ready! Ensure ${INSTALL_DIR} is in your PATH."
+echo "Try Bary-Pipe in 1 line:"
+echo "  bary-mcp run 'clear(); \$p = bevel_box(2,0.25,2) | ground() | mat(\"nero_marble\"); gear(36,0.6,0.08) | place(on=\"\$p.top\") | mat(\"rose_gold\"); env(\"luxury_studio\"); export(\"gear.stl\"); export(\"gear.svg\"); render(\"hero.png\", w=1280, h=720, spp=64)'"
+echo ""
+echo "Claude Code MCP one-liner:"
+echo "  claude mcp add bary -- ${INSTALL_DIR}/bary-mcp"

@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0] - 2026-12-26
+
+### Added
+- **3-Tier Ultra-Light Native Binaries & LTO Slimming Profiles**:
+  - `bary-lite` (`2.18 MiB`, `--no-default-features --profile release-lite`): Pure-CPU zero-GPU headless CAD, `Bary-Pipe` DSL, 73 MCP tools, Binary/ASCII STL, 3MF, 4-view dimensioned SVG blueprints, GLB/OBJ/OpenUSD/HTML, and CPU Studio Rasterizer (zero `wgpu`/`naga`/`egui`/`winit`/`tokio`/`axum`).
+  - `bary-mcp` (`3.74 MiB`, `--no-default-features --features gpu --profile release-lite`): Headless Metal/Vulkan/DX12 GPU Cinema Path Tracer + 73 MCP tools + `Bary-Pipe` CLI with automatic CPU fallback when no GPU is available.
+  - `bary-studio` (`12.45 MiB`, `-34%` vs `18.86 MiB` in `v1.0.0`): Full native `egui_dock` Desktop 3D Workbench compiled with `lto = "fat"`, `strip = "symbols"`, `panic = "abort"`, plus `bary-studio run` CLI command.
+- **`Bary-Pipe` Declarative One-Line 3D/CAD/Cinema Pipe DSL (`crates/bary-mcp/src/dsl.rs`)**:
+  - Added MCP tool #73 **`bary_run`** and CLI `run` subcommand across `bary-lite`, `bary-mcp`, and `bary-studio` supporting primitives, 5 industrial CAD generators (`lathe`, `gear`, `spring`, `blade`, `fluted_wall`, `vase`, `bowl`, `cyclorama`), inline & named CSG (`| cut(...)`, `| union(...)`, `| intersect(...)`), semantic bounding-box placement (`| place(on="$target.top"|".bottom"|".center"|".front"|".back"|".left"|".right")`), `| array(...)`, `| radial(...)`, 23+ material presets + `#RRGGBB` hex colors, `env(...)`, `light(...)`, `cam(...)`, `orbit(...)`, `audit(...)`, `export(...)`, `render(...)`, and `render_video(...)`.
+  - Added reproducible showcase scripts [`examples/showcase_chronometer.bary`](./examples/showcase_chronometer.bary) and [`examples/cad_bracket.bary`](./examples/cad_bracket.bary).
+- **Industrial 3D Printing, CAD Blueprint & Zero-GPU Preview (`crates/bary-io/`)**:
+  - Binary & ASCII **STL** importer/exporter (`stl.rs`).
+  - **3MF** Core Spec 1.2.3 OPC/ZIP exporter (`threemf.rs`) with zero-dep Deflate PKZIP writer, `<basematerials>` sRGB colors, and millimeter Z-up slicer scaling.
+  - Pure-CPU **4-View Dimensioned SVG CAD Blueprint** exporter (`svg_blueprint.rs`: Front, Right, Top feature linework + shaded Isometric 3D + dimensions + title block).
+  - Pure-Rust **Zero-GPU CPU Studio Rasterizer** (`cpu_preview.rs`) with single-view & 2×2 quad-view rendering, smooth normals, 3-point studio lighting, and filmic tonemapping.
+- **2D PBR Image Texture Pipeline, CoW Undo Pool & `$alias` Atomic Batching**:
+  - Full 4-slot 2D PBR image texture sampling in WGSL Compute Path Tracer (`albedo` sRGB→linear, tangent-space `normal`, `metallic_roughness`, `emissive`) + `AlphaMode::Mask`/`Blend` cutout & transparency, with full glTF 2.0 (`.glb`/`.gltf`) and `BarySceneIR v1` round-trip.
+  - Copy-on-Write (`snapshot_pool.rs`) Undo/Redo snapshot pool and cross-command `$alias` referencing (`batch_alias.rs`) inside atomic `scene_batch` transactions.
+- **5 Native Industrial CAD Primitives & 3 GPU 3D Procedural Materials**:
+  - Added `Lathe` (with knurling/fluting), `SplineLoft` (Catmull-Rom G2), `InvoluteGear`, `HelicalSpring`, and `FacetedBlade` in `bary-geo/src/assets.rs` and `cinema_create_asset`.
+  - Added `CarbonFiber` (2×2 twill), `WaterRipples` (5-wave Gerstner/capillary), and `GenevaStripes` procedural GPU shaders.
+- **Zero-Friction Distribution**:
+  - Added one-line [`install.sh`](./install.sh), cross-platform release workflow [`.github/workflows/release.yml`](./.github/workflows/release.yml), upgraded [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) to verify all 3 build tiers, and published [`docs/RELEASE_NOTES_v2.0.0.md`](./docs/RELEASE_NOTES_v2.0.0.md).
+
+### Changed & Improved (8-Iteration Cinema Optics, CSG & Metal GPU Evolution)
+- **Physical Optics & Color Management (`pathtrace.wgsl`, `pathtracer.rs`, `postprocess.wgsl`, `svgf.wgsl`)**:
+  - Calibrated AgX Punchy and `Rec.1886 → sRGB` curve against Blender 5.3.1 OCIO; fixed dielectric reflection dispersion bug (wavelength splitting now strictly on refraction); added Kulla-Conty/Turquin multi-scatter GGX, deterministic primary glass Fresnel reflection/refraction split, dedicated `+4` transparent bounce budget, medium-aware Beer-Lambert shadow transmittance, flux-conserving area-light `spread`, 1:1 Nishita physical sky calibration, R2 QMC sampling, volumetric fog routed through 5-level SVGF À-Trous denoising with albedo edge-stopping (`w_alb`), and Salvi `1.75σ` temporal clamping.
+- **Metal/Vulkan GPU Throughput & BVH2 (`bvh.rs`, `pathtracer.rs`, `pathtrace.wgsl`)**:
+  - Upgraded to 12-Bin SAH BVH2 with exact leaf-cost termination, single-CommandEncoder GPU batching for all 11 post/SVGF passes, FMA register-spill-free traversal, and 48B half-bandwidth triangle fetches (`1.93×–4.42×` faster than Blender 5.3.1 Cycles on still renders and `4.81×–6.02×` faster on 60-frame videos on Apple M5 Metal).
+- **CSG Engine & Asset Compression (`boolean.rs`, `assets.rs`, `bary-command`, `gltf_io.rs`, `audit.rs`)**:
+  - Rewrote CSG engine with read-only BSP classification, AABB spatial isolation, T-junction boundary stitching, and ear-clipped coplanar simplification (`-49.6%` vertex count, `36%` faster).
+  - Fixed anisotropic distortion in `build_beveled_box` on thin/wide panels; added transparent `flate2` gzip compression to `.barys` (`23.4×` smaller, backward-compatible); added mesh instancing + vertex dedup + `u16` indices in glTF export (`2.07×` smaller); upgraded `ai_audit_scene` with assembly & transparent shell awareness.
+- **Test Coverage**: Expanded workspace test suite from **103 → 126 passing tests** (plus 17/17 zero-GPU `--no-default-features` tests), all passing with `RUSTFLAGS="-D warnings"`.
+
+---
+
 ## [1.0.0] - 2026-12-25
 
 ### Added
