@@ -1311,4 +1311,44 @@ mod tests {
         assert_eq!(&npy[0..8], b"\x93NUMPY\x01\x00");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn bary_pipe_import_propagates_all_submeshes_through_rot_and_mat() {
+        let d = test_dispatcher();
+        let obj_path = std::env::temp_dir().join("bary_v2431_multi_obj.obj");
+        let obj_src = "\
+o part_a
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+o part_b
+v 2 0 0
+v 3 0 0
+v 2 1 0
+f 4 5 6
+";
+        std::fs::write(&obj_path, obj_src).unwrap();
+        let script = format!(
+            "clear()\n$asm = import(\"{}\") | rot(-90, 0, 0) | mat(\"brass\")\n",
+            obj_path.display()
+        );
+        let res = dsl::execute_bary_pipe(d.shared(), &script)
+            .expect("multi-part OBJ import pipe");
+        assert_eq!(res["entities"].as_u64(), Some(2));
+        let eng = d.shared().engine.lock().unwrap();
+        for ent in eng.scene().entities.values() {
+            assert!(
+                ent.material_id.is_some(),
+                "entity '{}' missed mat() from multi-part import() group",
+                ent.name
+            );
+            assert!(
+                (ent.transform.rotation * bary_math::Vec3::Y).z.abs() > 0.95,
+                "entity '{}' missed rot(-90,0,0) from multi-part import() group",
+                ent.name
+            );
+        }
+        let _ = std::fs::remove_file(&obj_path);
+    }
 }

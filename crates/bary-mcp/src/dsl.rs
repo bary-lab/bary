@@ -839,6 +839,7 @@ fn face_selector_to_normal(state: &ExecState, stage: &CallExpr, idx: usize) -> O
 struct ExecState {
     vars: HashMap<String, EntityId>,
     groups: HashMap<String, Vec<EntityId>>,
+    created_group: Vec<EntityId>,
     scalars: HashMap<String, ScalarVal>,
     mat_cache: HashMap<String, u64>,
     exports: Vec<Value>,
@@ -854,6 +855,7 @@ impl ExecState {
         Self {
             vars: HashMap::new(),
             groups: HashMap::new(),
+            created_group: Vec::new(),
             scalars: HashMap::new(),
             mat_cache: HashMap::new(),
             exports: Vec::new(),
@@ -936,9 +938,14 @@ fn run_inline_chain_group(
     {
         state.resolve_group(shared, v)?
     } else {
+        state.created_group.clear();
         let first_id = run_creator(shared, state, first, None)?
             .ok_or_else(|| format!("inline operand '{}()' did not create an entity", first.name))?;
-        vec![first_id]
+        let mut g = std::mem::take(&mut state.created_group);
+        if g.is_empty() {
+            g.push(first_id);
+        }
+        g
     };
     for mod_stage in chain.iter().skip(1) {
         group = apply_pipe_group(shared, state, group, mod_stage)?;
@@ -1330,7 +1337,9 @@ fn run_creator(
                 .map_err(|e| e.to_string())?;
             }
             shared.notify_changed();
-            Ok(imported.first().copied())
+            let first = imported.first().copied();
+            state.created_group = imported;
+            Ok(first)
         }
         "env" | "sky" | "studio" => {
             let preset = stage
@@ -2311,10 +2320,15 @@ pub fn execute_bary_pipe_with_options(
                 {
                     state.resolve_group(shared, v)?
                 } else {
-                    match run_creator(shared, &mut state, first, bind.as_deref())? {
-                        Some(id) => vec![id],
-                        None => Vec::new(),
+                    state.created_group.clear();
+                    let first_opt = run_creator(shared, &mut state, first, bind.as_deref())?;
+                    let mut g = std::mem::take(&mut state.created_group);
+                    if g.is_empty()
+                        && let Some(id) = first_opt
+                    {
+                        g.push(id);
                     }
+                    g
                 };
                 if cur_group.is_empty() && chain.len() > 1 {
                     cur_group = last_group.clone();
