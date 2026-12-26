@@ -811,7 +811,7 @@ mod tests {
             assert!(!t.name.is_empty());
             assert!(!t.description.is_empty());
             assert!(
-                names.insert(t.name),
+                names.insert(t.name.as_ref()),
                 "duplicate MCP tool name detected: {}",
                 t.name
             );
@@ -820,7 +820,7 @@ mod tests {
                 "tool {} schema must be object",
                 t.name
             );
-            assert!(tools::is_known_tool(t.name));
+            assert!(tools::is_known_tool(&t.name));
         }
         assert!(!tools::is_known_tool("definitely_not_a_real_tool"));
     }

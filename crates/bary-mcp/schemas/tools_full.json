@@ -1,0 +1,2376 @@
+[
+  {
+    "description": "Return a complete structured summary of the 3D scene: entities (IDs, names, parents, transforms, world AABBs, materials, tags), materials, lights, cameras, triangle/vertex counts, and undo stack depth.",
+    "inputSchema": {
+      "properties": {
+        "tag_filter": {
+          "description": "Optional tag filter to return only matching entities.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "scene_summary"
+  },
+  {
+    "description": "Inspect detailed properties of a specific entity by entity_id or exact name, including local/world transforms, world AABB, mesh stats, topology health, and assigned material.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "scene_inspect"
+  },
+  {
+    "description": "Execute an atomic list of Bary Studio Command objects in one transaction. Supports dry_run=true for pre-flight validation without mutation. Any failure rolls back the entire batch; commits appear as a single Undo step.",
+    "inputSchema": {
+      "properties": {
+        "commands": {
+          "description": "Ordered array of Command JSON objects (each tagged with 'op').",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "dry_run": {
+          "default": false,
+          "type": "boolean"
+        },
+        "label": {
+          "description": "Human-readable Undo label for this batch.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commands"
+      ],
+      "type": "object"
+    },
+    "name": "scene_batch"
+  },
+  {
+    "description": "Undo the last committed command or atomic batch.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "scene_undo"
+  },
+  {
+    "description": "Redo the previously undone command or batch.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "scene_redo"
+  },
+  {
+    "description": "Save a named in-memory checkpoint of the entire scene so you can explore variations and restore cleanly.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "scene_snapshot"
+  },
+  {
+    "description": "Restore the scene to a previously saved named snapshot (undoable).",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "scene_restore"
+  },
+  {
+    "description": "Save the full Bary Studio project (.barys JSON) to disk.",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "scene_save"
+  },
+  {
+    "description": "Load a Bary Studio project (.barys JSON) from disk.",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "scene_load"
+  },
+  {
+    "description": "Clear the scene to empty or reset back to the default studio scene.",
+    "inputSchema": {
+      "properties": {
+        "reset_studio": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "scene_clear"
+  },
+  {
+    "description": "Create a parametric 3D primitive entity (cube, uv_sphere, ico_sphere, cylinder, cone, torus, plane, capsule) with explicit transform, material, parent, and semantic tags.",
+    "inputSchema": {
+      "properties": {
+        "material_id": {
+          "type": "integer"
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "integer"
+        },
+        "primitive": {
+          "description": "Tagged PrimitiveSpec, e.g. {\"kind\":\"cube\",\"size\":[1,1,1]} or {\"kind\":\"uv_sphere\",\"radius\":0.5,\"segments\":32,\"rings\":16}",
+          "type": "object"
+        },
+        "rotation_deg": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "scale": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "translation": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "primitive"
+      ],
+      "type": "object"
+    },
+    "name": "entity_create_primitive"
+  },
+  {
+    "description": "Set or offset an entity's translation, Euler XYZ rotation (degrees), and scale.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "relative": {
+          "default": false,
+          "type": "boolean"
+        },
+        "rotation_deg": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "scale": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "translation": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "entity_transform"
+  },
+  {
+    "description": "Duplicate an existing entity (cloning its mesh) with an optional name and position offset.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "new_name": {
+          "type": "string"
+        },
+        "offset": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "entity_duplicate"
+  },
+  {
+    "description": "Delete an entity (and optionally its descendants).",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "recursive": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "entity_delete"
+  },
+  {
+    "description": "Set or clear an entity's parent (validated against hierarchy cycles).",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "parent": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "entity_set_parent"
+  },
+  {
+    "description": "Replace semantic tags on an entity (useful for grouping, filtering, and AI audits).",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity_id",
+        "tags"
+      ],
+      "type": "object"
+    },
+    "name": "entity_set_tags"
+  },
+  {
+    "description": "Show or hide an entity in viewport and offscreen renders.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "visible": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entity_id",
+        "visible"
+      ],
+      "type": "object"
+    },
+    "name": "entity_set_visibility"
+  },
+  {
+    "description": "Create a PBR Metallic-Roughness / Dielectric material (supports clearcoat, glass transmission, IOR, and emission).",
+    "inputSchema": {
+      "properties": {
+        "absorption_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "absorption_distance": {
+          "type": "number"
+        },
+        "anisotropy": {
+          "type": "number"
+        },
+        "base_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "clearcoat": {
+          "type": "number"
+        },
+        "clearcoat_roughness": {
+          "type": "number"
+        },
+        "dispersion": {
+          "type": "number"
+        },
+        "emissive": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "emissive_strength": {
+          "type": "number"
+        },
+        "ior": {
+          "type": "number"
+        },
+        "metallic": {
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "roughness": {
+          "type": "number"
+        },
+        "sheen": {
+          "type": "number"
+        },
+        "sheen_tint": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "subsurface": {
+          "type": "number"
+        },
+        "subsurface_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "subsurface_radius": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "transmission": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "material_create"
+  },
+  {
+    "description": "Modify properties of an existing PBR material.",
+    "inputSchema": {
+      "properties": {
+        "absorption_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "absorption_distance": {
+          "type": "number"
+        },
+        "anisotropy": {
+          "type": "number"
+        },
+        "base_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "clearcoat": {
+          "type": "number"
+        },
+        "clearcoat_roughness": {
+          "type": "number"
+        },
+        "dispersion": {
+          "type": "number"
+        },
+        "emissive": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "emissive_strength": {
+          "type": "number"
+        },
+        "ior": {
+          "type": "number"
+        },
+        "material_id": {
+          "type": "integer"
+        },
+        "metallic": {
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "roughness": {
+          "type": "number"
+        },
+        "sheen": {
+          "type": "number"
+        },
+        "sheen_tint": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "subsurface": {
+          "type": "number"
+        },
+        "subsurface_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "subsurface_radius": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "transmission": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "material_id"
+      ],
+      "type": "object"
+    },
+    "name": "material_update"
+  },
+  {
+    "description": "Assign an existing material to an entity.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "material_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_id",
+        "material_id"
+      ],
+      "type": "object"
+    },
+    "name": "material_assign"
+  },
+  {
+    "description": "Create a Directional, Point, or Spot light in the scene.",
+    "inputSchema": {
+      "properties": {
+        "cast_shadows": {
+          "type": "boolean"
+        },
+        "color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "direction": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "kind": {
+          "enum": [
+            "directional",
+            "point",
+            "spot"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "range": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "name": "light_create"
+  },
+  {
+    "description": "Update an existing light's position, direction, color, intensity, range, shadows, or enabled state.",
+    "inputSchema": {
+      "properties": {
+        "cast_shadows": {
+          "type": "boolean"
+        },
+        "color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "direction": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "light_id": {
+          "type": "integer"
+        },
+        "position": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "range": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "light_id"
+      ],
+      "type": "object"
+    },
+    "name": "light_update"
+  },
+  {
+    "description": "Remove a light by light_id.",
+    "inputSchema": {
+      "properties": {
+        "light_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "light_id"
+      ],
+      "type": "object"
+    },
+    "name": "light_delete"
+  },
+  {
+    "description": "Create a new perspective camera and optionally set it as active.",
+    "inputSchema": {
+      "properties": {
+        "fov_y_deg": {
+          "default": 45.0,
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "set_active": {
+          "default": true,
+          "type": "boolean"
+        },
+        "target": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "position",
+        "target"
+      ],
+      "type": "object"
+    },
+    "name": "camera_create"
+  },
+  {
+    "description": "Move or update the active camera (or a specific camera_id).",
+    "inputSchema": {
+      "properties": {
+        "camera_id": {
+          "type": "integer"
+        },
+        "fov_y_deg": {
+          "type": "number"
+        },
+        "position": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "set_active": {
+          "default": false,
+          "type": "boolean"
+        },
+        "target": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "name": "camera_update"
+  },
+  {
+    "description": "Automatically frame the camera to fit specified entity_ids (or the entire hero scene if empty) cleanly in view.",
+    "inputSchema": {
+      "properties": {
+        "camera_id": {
+          "type": "integer"
+        },
+        "entity_ids": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "padding": {
+          "default": 1.35,
+          "type": "number"
+        },
+        "view_direction": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "name": "camera_frame_targets"
+  },
+  {
+    "description": "Update procedural sky colors, sun direction/color, ambient IBL intensity, exposure, or grid visibility.",
+    "inputSchema": {
+      "properties": {
+        "ambient_intensity": {
+          "type": "number"
+        },
+        "exposure": {
+          "type": "number"
+        },
+        "ground_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "show_grid": {
+          "type": "boolean"
+        },
+        "sky_horizon": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "sky_zenith": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "sun_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "sun_direction": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "name": "environment_update"
+  },
+  {
+    "description": "Query exact world-space AABB (min, max, center, size) for an entity or for the entire scene.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "spatial_bounds"
+  },
+  {
+    "description": "Measure center-to-center distance, surface AABB gap distance, and overlap status between two entities.",
+    "inputSchema": {
+      "properties": {
+        "entity_a": {
+          "type": "integer"
+        },
+        "entity_b": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_a",
+        "entity_b"
+      ],
+      "type": "object"
+    },
+    "name": "spatial_measure"
+  },
+  {
+    "description": "Declaratively place entity_id relative to target_id using exact world bounding boxes (eliminating floating & clipping): on_top_of, under, left_of, right_of, in_front_of, behind, center_on, align_ground.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "gap": {
+          "default": 0.0,
+          "type": "number"
+        },
+        "relation": {
+          "enum": [
+            "on_top_of",
+            "under",
+            "left_of",
+            "right_of",
+            "in_front_of",
+            "behind",
+            "center_on",
+            "align_ground"
+          ],
+          "type": "string"
+        },
+        "target_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_id",
+        "relation"
+      ],
+      "type": "object"
+    },
+    "name": "spatial_place_relative"
+  },
+  {
+    "description": "Cast an exact BVH-accelerated 3D ray through the scene and return the closest mesh hit (entity_id, distance, world point, normal, triangle_index).",
+    "inputSchema": {
+      "properties": {
+        "direction": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "max_distance": {
+          "default": 200.0,
+          "type": "number"
+        },
+        "origin": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "origin",
+        "direction"
+      ],
+      "type": "object"
+    },
+    "name": "spatial_raycast"
+  },
+  {
+    "description": "Scan all visible mesh entities for interpenetration/clipping pairs, reporting overlap dimensions and volumes.",
+    "inputSchema": {
+      "properties": {
+        "epsilon": {
+          "default": 0.002,
+          "type": "number"
+        },
+        "ignore_environment": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "spatial_check_overlap"
+  },
+  {
+    "description": "Render the scene on the real GPU (PBR, wireframe, normals, depth, entity_id, unlit) as a single camera view or a 2x2 quad-view contact sheet (Perspective/Front/Right/Top). Returns both telemetry JSON and an MCP PNG image block for direct multimodal vision feedback!",
+    "inputSchema": {
+      "properties": {
+        "camera_position": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "camera_target": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "fov_y_deg": {
+          "type": "number"
+        },
+        "height": {
+          "default": 600,
+          "type": "integer"
+        },
+        "include_image": {
+          "default": true,
+          "type": "boolean"
+        },
+        "quad_view": {
+          "default": false,
+          "type": "boolean"
+        },
+        "save_path": {
+          "description": "Optional file path to also save the rendered PNG.",
+          "type": "string"
+        },
+        "shading": {
+          "default": "pbr",
+          "enum": [
+            "pbr",
+            "wireframe",
+            "normals",
+            "depth",
+            "entity_id",
+            "unlit"
+          ],
+          "type": "string"
+        },
+        "show_grid": {
+          "default": true,
+          "type": "boolean"
+        },
+        "show_wireframe_overlay": {
+          "default": false,
+          "type": "boolean"
+        },
+        "width": {
+          "default": 800,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "viewport_render"
+  },
+  {
+    "description": "Import a 3D asset (.glb, .gltf, .obj, .usda OpenUSD) into the scene (undoable).",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "io_import"
+  },
+  {
+    "description": "Export the visible scene to glTF 2.0 binary (.glb), Wavefront (.obj), or Pixar OpenUSD (.usda).",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "io_export"
+  },
+  {
+    "description": "Extrude selected faces on an entity's Half-Edge mesh along their normals or custom direction (supports face_indices or semantic normal_filter e.g. [0,1,0] for top faces).",
+    "inputSchema": {
+      "properties": {
+        "direction": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "distance": {
+          "type": "number"
+        },
+        "entity_id": {
+          "type": "integer"
+        },
+        "face_indices": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "min_dot": {
+          "default": 0.85,
+          "type": "number"
+        },
+        "normal_filter": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity_id",
+        "distance"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_extrude_faces"
+  },
+  {
+    "description": "Inset selected faces inward on an entity's Half-Edge mesh with optional depth offset.",
+    "inputSchema": {
+      "properties": {
+        "depth": {
+          "default": 0.0,
+          "type": "number"
+        },
+        "entity_id": {
+          "type": "integer"
+        },
+        "face_indices": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "min_dot": {
+          "default": 0.85,
+          "type": "number"
+        },
+        "normal_filter": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "thickness": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "entity_id",
+        "thickness"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_inset_faces"
+  },
+  {
+    "description": "Chamfer or round hard-surface edges on an entity's Half-Edge mesh.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "segments": {
+          "default": 1,
+          "type": "integer"
+        },
+        "width": {
+          "default": 0.14,
+          "type": "number"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_bevel"
+  },
+  {
+    "description": "Apply Catmull-Clark Subdivision Surface smoothing to an entity's mesh.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "iterations": {
+          "default": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_subdivide"
+  },
+  {
+    "description": "Apply volume-preserving Taubin smoothing to an entity's mesh.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "factor": {
+          "default": 0.4,
+          "type": "number"
+        },
+        "iterations": {
+          "default": 3,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_smooth"
+  },
+  {
+    "description": "Mirror an entity's mesh across X (0), Y (1), or Z (2) axis.",
+    "inputSchema": {
+      "properties": {
+        "axis": {
+          "enum": [
+            0,
+            1,
+            2
+          ],
+          "type": "integer"
+        },
+        "entity_id": {
+          "type": "integer"
+        },
+        "keep_original": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entity_id",
+        "axis"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_mirror"
+  },
+  {
+    "description": "Perform exact solid CSG Boolean (union, difference, intersection) between target_entity_id and cutter_entity_id in world space.",
+    "inputSchema": {
+      "properties": {
+        "cutter_entity_id": {
+          "type": "integer"
+        },
+        "delete_cutter": {
+          "default": false,
+          "type": "boolean"
+        },
+        "op": {
+          "enum": [
+            "union",
+            "difference",
+            "intersection"
+          ],
+          "type": "string"
+        },
+        "target_entity_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target_entity_id",
+        "cutter_entity_id",
+        "op"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_boolean"
+  },
+  {
+    "description": "Apply a high-poly parallel sculpting brush stroke (draw, clay, smooth, grab, inflate, pinch, crease) with optional X/Y/Z symmetry.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "stroke": {
+          "description": "{\"brush\":\"draw\",\"points\":[[0,0.5,0.5]],\"radius\":0.3,\"strength\":0.1,\"symmetry_x\":true}",
+          "type": "object"
+        }
+      },
+      "required": [
+        "entity_id",
+        "stroke"
+      ],
+      "type": "object"
+    },
+    "name": "sculpt_stroke"
+  },
+  {
+    "description": "Attach and immediately evaluate a non-destructive procedural Geometry Node Graph DAG on an entity.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "graph": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "entity_id",
+        "graph"
+      ],
+      "type": "object"
+    },
+    "name": "geo_node_graph_set"
+  },
+  {
+    "description": "Apply a built-in procedural Geometry Node Graph preset (terrain, radial_temple, scattered_crystals) onto an entity.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "preset": {
+          "enum": [
+            "terrain",
+            "radial_temple",
+            "scattered_crystals"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity_id",
+        "preset"
+      ],
+      "type": "object"
+    },
+    "name": "geo_node_graph_preset"
+  },
+  {
+    "description": "Read the current procedural Geometry Node Graph JSON attached to an entity.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "geo_node_graph_inspect"
+  },
+  {
+    "description": "Render the scene using Bary Studio's Cycles-class native GPU Compute Path Tracer with GGX reflections, glass refraction, global illumination, soft shadows, Depth-of-Field, and \u00c0-Trous edge-avoiding wavelet denoising. Returns telemetry + native MCP PNG image.",
+    "inputSchema": {
+      "properties": {
+        "aperture": {
+          "default": 0.0,
+          "type": "number"
+        },
+        "camera_position": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "camera_target": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "denoise": {
+          "default": true,
+          "type": "boolean"
+        },
+        "focus_distance": {
+          "default": 6.0,
+          "type": "number"
+        },
+        "height": {
+          "default": 600,
+          "type": "integer"
+        },
+        "include_image": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_bounces": {
+          "default": 5,
+          "type": "integer"
+        },
+        "samples": {
+          "default": 48,
+          "type": "integer"
+        },
+        "save_path": {
+          "type": "string"
+        },
+        "width": {
+          "default": 800,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "pathtrace_render"
+  },
+  {
+    "description": "Bake and bind a procedural PBR Shader Node Graph preset (marble, wood, checker, cyber_grid, brushed_metal) generating Albedo, Normal, and Metallic-Roughness maps on a material.",
+    "inputSchema": {
+      "properties": {
+        "material_id": {
+          "type": "integer"
+        },
+        "preset": {
+          "enum": [
+            "marble",
+            "wood",
+            "checker",
+            "cyber_grid",
+            "brushed_metal"
+          ],
+          "type": "string"
+        },
+        "resolution": {
+          "default": 256,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "material_id",
+        "preset"
+      ],
+      "type": "object"
+    },
+    "name": "shader_graph_preset"
+  },
+  {
+    "description": "Bake and bind a custom JSON ShaderNodeGraph onto an existing material.",
+    "inputSchema": {
+      "properties": {
+        "graph": {
+          "type": "object"
+        },
+        "material_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "material_id",
+        "graph"
+      ],
+      "type": "object"
+    },
+    "name": "shader_graph_set"
+  },
+  {
+    "description": "Insert a keyframe (step, linear, or cubic_bezier) onto an animation track for entity transform, material, light, camera, or skeletal bone pose.",
+    "inputSchema": {
+      "properties": {
+        "interpolation": {
+          "default": "cubic_bezier",
+          "enum": [
+            "step",
+            "linear",
+            "cubic_bezier"
+          ],
+          "type": "string"
+        },
+        "target": {
+          "description": "e.g. {\"kind\":\"entity_translation\",\"entity_id\":12} or {\"kind\":\"bone_rotation_euler\",\"entity_id\":12,\"bone_index\":1}",
+          "type": "object"
+        },
+        "time": {
+          "type": "number"
+        },
+        "value": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "target",
+        "time",
+        "value"
+      ],
+      "type": "object"
+    },
+    "name": "anim_add_keyframe"
+  },
+  {
+    "description": "Evaluate all animation tracks & skeletal rigs at a given timestamp in seconds.",
+    "inputSchema": {
+      "properties": {
+        "time": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "time"
+      ],
+      "type": "object"
+    },
+    "name": "anim_set_time"
+  },
+  {
+    "description": "Configure timeline FPS, duration (seconds), and looping.",
+    "inputSchema": {
+      "properties": {
+        "duration": {
+          "type": "number"
+        },
+        "fps": {
+          "type": "number"
+        },
+        "looping": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "anim_configure"
+  },
+  {
+    "description": "Render a full animation frame sequence (frame_0000.png .. frame_NNNN.png) on the GPU (PBR or PathTrace) into output_dir for video creation.",
+    "inputSchema": {
+      "properties": {
+        "frames": {
+          "default": 60,
+          "type": "integer"
+        },
+        "height": {
+          "default": 540,
+          "type": "integer"
+        },
+        "output_dir": {
+          "type": "string"
+        },
+        "pathtrace": {
+          "default": false,
+          "type": "boolean"
+        },
+        "samples": {
+          "default": 16,
+          "type": "integer"
+        },
+        "width": {
+          "default": 960,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "output_dir",
+        "frames"
+      ],
+      "type": "object"
+    },
+    "name": "anim_render_sequence"
+  },
+  {
+    "description": "Attach an auto-weighted hierarchical bone chain to a mesh entity for Linear Blend Skinning deformation.",
+    "inputSchema": {
+      "properties": {
+        "bones": {
+          "description": "Array of {\"name\":\"Root\",\"position\":[0,-1,0]} objects in local mesh space",
+          "items": {
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "position": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "position"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "entity_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_id",
+        "bones"
+      ],
+      "type": "object"
+    },
+    "name": "rig_attach_chain"
+  },
+  {
+    "description": "Pose a specific bone in an entity's skeletal rig and immediately deform its skinned mesh.",
+    "inputSchema": {
+      "properties": {
+        "bone_index": {
+          "type": "integer"
+        },
+        "entity_id": {
+          "type": "integer"
+        },
+        "rotation_deg": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "translation": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity_id",
+        "bone_index"
+      ],
+      "type": "object"
+    },
+    "name": "rig_pose_bone"
+  },
+  {
+    "description": "Attach or remove a Rigid Body collider (sphere/box, static/dynamic, mass, restitution, friction, initial velocity) on an entity.",
+    "inputSchema": {
+      "properties": {
+        "body": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "entity_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "physics_set_rigid_body"
+  },
+  {
+    "description": "Convert a mesh entity (e.g. subdivided Plane) into a real-time XPBD Cloth simulation with wind, stiffness, and optional pinned vertices.",
+    "inputSchema": {
+      "properties": {
+        "entity_id": {
+          "type": "integer"
+        },
+        "pinned_vertices": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "stiffness": {
+          "default": 0.92,
+          "type": "number"
+        },
+        "wind": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "physics_attach_cloth"
+  },
+  {
+    "description": "Advance all Rigid Bodies and XPBD Cloth simulations by N steps.",
+    "inputSchema": {
+      "properties": {
+        "dt": {
+          "default": 0.0166667,
+          "type": "number"
+        },
+        "steps": {
+          "default": 30,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "physics_step"
+  },
+  {
+    "description": "Simulate physics for N frames and bake rigid body motion directly into animation keyframes.",
+    "inputSchema": {
+      "properties": {
+        "fps": {
+          "default": 30.0,
+          "type": "number"
+        },
+        "frames": {
+          "default": 90,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "physics_bake_to_keyframes"
+  },
+  {
+    "description": "Run an autonomous verify-3d QA audit of the 3D scene: detects mesh penetrations with MTV vectors, floating ungrounded entities with exact drop delta, non-manifold edges & degenerate zero-area triangles per entity, negative-determinant or non-finite transforms, camera frustum clipping/out-of-view entities, and lighting/exposure luminance.",
+    "inputSchema": {
+      "properties": {
+        "check_render_exposure": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ai_audit_scene"
+  },
+  {
+    "description": "Deterministically repair floating objects, separate mild penetrations using MTV, normalize degenerate/non-finite/negative-scale transforms, strip degenerate zero-area triangles, fix missing lighting/camera framing, and re-run audit as a single undoable transaction, returning before/after quality scores.",
+    "inputSchema": {
+      "properties": {
+        "check_render_exposure": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fix_camera": {
+          "default": true,
+          "type": "boolean"
+        },
+        "fix_degenerate_triangles": {
+          "default": true,
+          "type": "boolean"
+        },
+        "fix_floating": {
+          "default": true,
+          "type": "boolean"
+        },
+        "fix_lighting": {
+          "default": true,
+          "type": "boolean"
+        },
+        "fix_overlaps": {
+          "default": true,
+          "type": "boolean"
+        },
+        "fix_transforms": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_penetration_separation": {
+          "default": 2.0,
+          "type": "number"
+        },
+        "recompute_normals": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ai_autofix_scene"
+  },
+  {
+    "description": "Export the live scene to the canonical bi-directional BarySceneIR v1 ('bary.scene.v1') format with deterministic Git-friendly key and node ordering. Returns the canonical JSON string and optionally writes a .bary.json file to disk.",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "description": "Optional output file path (e.g. scene.bary.json).",
+          "type": "string"
+        },
+        "pretty": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "export_bary_ir"
+  },
+  {
+    "description": "Import a canonical BarySceneIR v1 ('bary.scene.v1') scene from an inline JSON string, JSON object, or .bary.json file into the live scene through the transactional command bus (fully undoable via scene_undo).",
+    "inputSchema": {
+      "properties": {
+        "ir": {
+          "description": "Canonical bary.scene.v1 JSON object.",
+          "type": "object"
+        },
+        "json": {
+          "description": "Canonical bary.scene.v1 JSON string.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path to a .bary.json file on disk.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "import_bary_ir"
+  },
+  {
+    "description": "Export a zero-external-dependency, < 40 KB self-contained interactive Bary Web HTML showcase embedding canonical bary.scene.v1 JSON, an interactive 3D orbit preview, and a live Scene IR inspector.",
+    "inputSchema": {
+      "properties": {
+        "include_html": {
+          "default": true,
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Optional output .html file path.",
+          "type": "string"
+        },
+        "title": {
+          "description": "HTML page title (defaults to scene name).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "export_bary_web_html"
+  },
+  {
+    "description": "Render a 360-degree camera turntable image sequence into output_dir (supports PBR or GPU PathTrace) ready for MP4 showcase encoding.",
+    "inputSchema": {
+      "properties": {
+        "frames": {
+          "default": 60,
+          "type": "integer"
+        },
+        "height": {
+          "default": 540,
+          "type": "integer"
+        },
+        "output_dir": {
+          "type": "string"
+        },
+        "pathtrace": {
+          "default": false,
+          "type": "boolean"
+        },
+        "samples": {
+          "default": 24,
+          "type": "integer"
+        },
+        "width": {
+          "default": 960,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "output_dir"
+      ],
+      "type": "object"
+    },
+    "name": "viewport_render_turntable"
+  },
+  {
+    "description": "Create a high-precision micro-beveled cinema or industrial CAD 3D asset (studio_cyclorama, beveled_box, fluted_backdrop, perfume_flacon_glass/liquid/collar/cap, arch_window_wall/mullions, sculpted_vase, jade_bowl, draped_curtain, cyber_facade, lathe, spline_loft, involute_gear, helical_spring, faceted_blade).",
+    "inputSchema": {
+      "properties": {
+        "asset": {
+          "description": "Tagged CinemaAssetSpec, e.g. {\"asset\":\"beveled_box\",\"size\":[1.4,0.4,1.4],\"bevel\":0.03} or {\"asset\":\"involute_gear\",\"teeth\":36,\"pitch_radius\":0.5,\"spokes\":5}",
+          "type": "object"
+        },
+        "material_id": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "integer"
+        },
+        "rotation_deg": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "scale": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "translation": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "asset"
+      ],
+      "type": "object"
+    },
+    "name": "cinema_create_asset"
+  },
+  {
+    "description": "Create a Principled BSDF v2 Cinema Material with presets (crystal_glass, amber_perfume, rose_perfume, brushed_gold, brushed_titanium, obsidian, carrara_marble, nero_marble, travertine, oak_wood, walnut_wood, plaster, jade_sss, terracotta_sss, velvet, linen_fabric, wet_asphalt, wet_concrete, dark_bronze, carbon_fiber, pool_water, ocean_water, geneva_rhodium) and GPU 3D micro-surface (marble_veins, oak_wood, brushed_metal, wet_asphalt, plaster_stucco, fabric_weave, micro_scratches, carbon_fiber, water_ripples, geneva_stripes), SSS, Beer-Lambert absorption, and glass dispersion overrides.",
+    "inputSchema": {
+      "properties": {
+        "absorption_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "absorption_distance": {
+          "type": "number"
+        },
+        "anisotropy": {
+          "type": "number"
+        },
+        "base_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "clearcoat": {
+          "type": "number"
+        },
+        "dispersion": {
+          "type": "number"
+        },
+        "ior": {
+          "type": "number"
+        },
+        "metallic": {
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "preset": {
+          "type": "string"
+        },
+        "procedural_surface": {
+          "type": "object"
+        },
+        "roughness": {
+          "type": "number"
+        },
+        "sheen": {
+          "type": "number"
+        },
+        "subsurface": {
+          "type": "number"
+        },
+        "subsurface_color": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "transmission": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "cinema_create_material"
+  },
+  {
+    "description": "Add an oriented physical RectArea softbox / neon sign or DiskArea beauty dish light aimed cleanly at target, with physical beam spread and optional camera/reflection visibility.",
+    "inputSchema": {
+      "properties": {
+        "color": {
+          "default": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "intensity": {
+          "default": 10.0,
+          "type": "number"
+        },
+        "is_disk": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "shape": {
+          "enum": [
+            "rect",
+            "disk"
+          ],
+          "type": "string"
+        },
+        "size": {
+          "default": [
+            2.0,
+            2.0
+          ],
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "spread_deg": {
+          "default": 150.0,
+          "type": "number"
+        },
+        "target": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "up": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "visible_to_camera": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "position",
+        "target"
+      ],
+      "type": "object"
+    },
+    "name": "cinema_add_area_light"
+  },
+  {
+    "description": "Configure Nishita physical sky, HDRI (.hdr), heterogeneous volumetric God-Ray fog, Blender AgX Punchy/Base/ACES color management, physical lens bloom, vignette, chromatic aberration, bokeh blades, and 180-degree shutter motion blur.",
+    "inputSchema": {
+      "properties": {
+        "ambient_intensity": {
+          "type": "number"
+        },
+        "bloom_intensity": {
+          "type": "number"
+        },
+        "bloom_threshold": {
+          "type": "number"
+        },
+        "bokeh_blades": {
+          "type": "integer"
+        },
+        "chromatic_aberration": {
+          "type": "number"
+        },
+        "exposure": {
+          "type": "number"
+        },
+        "film_grain": {
+          "type": "number"
+        },
+        "fog_albedo": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "fog_anisotropy": {
+          "type": "number"
+        },
+        "fog_density": {
+          "type": "number"
+        },
+        "fog_height_falloff": {
+          "type": "number"
+        },
+        "hdri_path": {
+          "type": "string"
+        },
+        "ozone": {
+          "type": "number"
+        },
+        "shutter_angle": {
+          "type": "number"
+        },
+        "sky_model": {
+          "enum": [
+            "studio_gradient",
+            "nishita_physical",
+            "studio_softbox_dome",
+            "night_city_glow",
+            "black_studio"
+          ],
+          "type": "string"
+        },
+        "sun_azimuth_deg": {
+          "type": "number"
+        },
+        "sun_elevation_deg": {
+          "type": "number"
+        },
+        "tone_mapper": {
+          "enum": [
+            "agx_punchy",
+            "agx_base",
+            "aces_filmic",
+            "neutral"
+          ],
+          "type": "string"
+        },
+        "turbidity": {
+          "type": "number"
+        },
+        "vignette": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "name": "cinema_set_environment"
+  },
+  {
+    "description": "Apply a one-click cinematography lighting preset (luxury_studio, golden_hour, rembrandt, neon_noir) aimed at target.",
+    "inputSchema": {
+      "properties": {
+        "preset": {
+          "enum": [
+            "luxury_studio",
+            "golden_hour",
+            "rembrandt",
+            "neon_noir"
+          ],
+          "type": "string"
+        },
+        "scale": {
+          "default": 1.0,
+          "type": "number"
+        },
+        "target": {
+          "default": [
+            0.0,
+            0.5,
+            0.0
+          ],
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "preset"
+      ],
+      "type": "object"
+    },
+    "name": "cinema_apply_lighting_rig"
+  },
+  {
+    "description": "Render Cinema GPU PathTraced Beauty + full pixel-aligned AOV channels (albedo, normal, depth, motion_flow, entity_id) into output_dir. Supports format='png' (default 8-bit preview), 'exr' (lossless float32 OpenEXR + unified multilayer aovs_float32.exr), 'npy' (IEEE-754 float32/uint32 NumPy tensors), or 'all' (PNG + EXR + NPY).",
+    "inputSchema": {
+      "properties": {
+        "aperture": {
+          "default": 0.0,
+          "type": "number"
+        },
+        "focus_distance": {
+          "default": 4.0,
+          "type": "number"
+        },
+        "format": {
+          "default": "png",
+          "enum": [
+            "png",
+            "exr",
+            "npy",
+            "all"
+          ],
+          "type": "string"
+        },
+        "height": {
+          "default": 720,
+          "type": "integer"
+        },
+        "include_image": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_bounces": {
+          "default": 6,
+          "type": "integer"
+        },
+        "output_dir": {
+          "type": "string"
+        },
+        "samples": {
+          "default": 64,
+          "type": "integer"
+        },
+        "width": {
+          "default": 1280,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "output_dir"
+      ],
+      "type": "object"
+    },
+    "name": "cinema_render_aov"
+  },
+  {
+    "description": "Render a cinema GPU path-traced video sequence with TLAS zero-rebuild, power-weighted RIS multi-light sampling, SVGF cross-frame temporal denoising, and 3D motion blur.",
+    "inputSchema": {
+      "properties": {
+        "aperture": {
+          "default": 0.0,
+          "type": "number"
+        },
+        "focus_distance": {
+          "default": 5.0,
+          "type": "number"
+        },
+        "frames": {
+          "default": 60,
+          "type": "integer"
+        },
+        "height": {
+          "default": 720,
+          "type": "integer"
+        },
+        "max_bounces": {
+          "default": 5,
+          "type": "integer"
+        },
+        "output_dir": {
+          "type": "string"
+        },
+        "samples": {
+          "default": 24,
+          "type": "integer"
+        },
+        "temporal_reuse": {
+          "default": true,
+          "type": "boolean"
+        },
+        "width": {
+          "default": 1280,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "output_dir"
+      ],
+      "type": "object"
+    },
+    "name": "cinema_render_sequence"
+  },
+  {
+    "description": "Weld duplicate vertices, remove degenerate zero-area triangles, compact vertices, and enforce outward normals on an entity's mesh.",
+    "inputSchema": {
+      "properties": {
+        "area_eps": {
+          "default": 1e-10,
+          "type": "number"
+        },
+        "entity_id": {
+          "type": "integer"
+        },
+        "weld_eps": {
+          "default": 0.0001,
+          "type": "number"
+        }
+      },
+      "required": [
+        "entity_id"
+      ],
+      "type": "object"
+    },
+    "name": "mesh_cleanup"
+  },
+  {
+    "description": "Execute a Bary-Pipe declarative 3D/CAD/Cinema script in a single fast call! Supports parametric math variables, chained primitives & industrial CAD (`box`, `bevel_box`, `capsule`, `lathe`, `gear`, `spring`, `blade`, `loft`), inline piped CSG (`| cut(cyl(0.4, 2) | pos([0.5,0,0]))`), Half-Edge CAD (`| bevel`, `| shell`, `| extrude`, `| inset`, `| mirror`, `| subdiv`, `| smooth`, `| weld`), semantic placement (`| place(on=\"$base.top\")`, `| ground()`), arrays (`| array`, `| radial`), PBR materials, lighting, `cam(\"auto\")`, `audit(autofix=true)`, multi-format export (`STL`/`3MF`/`SVG`/`GLB`/`USD`/`HTML`), and GPU path tracing.",
+    "inputSchema": {
+      "properties": {
+        "script": {
+          "description": "Bary-Pipe declarative script (single-line or multi-line).",
+          "type": "string"
+        },
+        "skip_exports": {
+          "default": false,
+          "description": "Skip export() file writes.",
+          "type": "boolean"
+        },
+        "skip_renders": {
+          "default": false,
+          "description": "Skip render()/render_video() for instant geometry evaluation.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "script"
+      ],
+      "type": "object"
+    },
+    "name": "bary_run"
+  },
+  {
+    "description": "Zero-GPU millisecond geometry, topology, volume, surface-area, watertightness, shell-count, bounds, and verify-3d audit (optionally running a Bary-Pipe script first and/or auto-fixing penetration & floating issues).",
+    "inputSchema": {
+      "properties": {
+        "autofix": {
+          "default": false,
+          "description": "Deterministically repair floating, penetration, NaN, and framing issues.",
+          "type": "boolean"
+        },
+        "script": {
+          "description": "Optional Bary-Pipe script to execute (renders skipped) before evaluating.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "bary_eval"
+  },
+  {
+    "description": "Render the active scene via GPU Compute path tracing (`pathtrace`/`fast`), 2x2 orthographic+perspective (`quad`), or pure-CPU (`cpu`) and return an inline PNG image + timing telemetry.",
+    "inputSchema": {
+      "properties": {
+        "bounces": {
+          "default": 6,
+          "type": "integer"
+        },
+        "height": {
+          "default": 540,
+          "type": "integer"
+        },
+        "include_image": {
+          "default": true,
+          "type": "boolean"
+        },
+        "mode": {
+          "default": "fast",
+          "enum": [
+            "pathtrace",
+            "fast",
+            "quad",
+            "cpu",
+            "pbr"
+          ],
+          "type": "string"
+        },
+        "samples": {
+          "default": 32,
+          "type": "integer"
+        },
+        "save_path": {
+          "type": "string"
+        },
+        "width": {
+          "default": 960,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "bary_render"
+  },
+  {
+    "description": "Compact scene control: summary, inspect entity, undo, redo, snapshot, restore, clear, or export (.stl/.3mf/.svg/.glb/.obj/.usda/.html/.bary.json).",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "summary",
+            "inspect",
+            "undo",
+            "redo",
+            "snapshot",
+            "restore",
+            "clear",
+            "export"
+          ],
+          "type": "string"
+        },
+        "entity_id": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "bary_scene"
+  },
+  {
+    "description": "Return the compact Bary-Pipe DSL grammar, CAD modifiers, material presets, and lighting/export cheat sheet (~850 tokens).",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "bary_spec"
+  }
+]

@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["gpu", "http", "full-tools"]
-full-tools = ["bary-geo/full", "bary-command/full", "bary-io/full-io"]
+full-tools = ["bary-geo/full", "bary-command/full", "bary-io/full-io", "dep:miniz_oxide"]
 gpu = ["dep:bary-render", "full-tools"]
 pro = ["gpu", "bary-render/oidn"]
 http = ["dep:tokio", "dep:axum", "full-tools"]
@@ -38,8 +38,13 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
+miniz_oxide = { workspace = true, optional = true }
 base64.workspace = true
 thiserror.workspace = true
+
+[build-dependencies]
+miniz_oxide.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
