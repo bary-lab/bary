@@ -696,6 +696,9 @@ mod tests {
             emissive_strength: 0.0,
             ior: 1.62,
             transmission: 0.94,
+            absorption_color: [0.42, 0.85, 0.78],
+            absorption_distance: 0.25,
+            dispersion: 0.035,
             alpha_mode: AlphaMode::Blend,
             alpha_cutoff: 0.5,
             double_sided: true,
@@ -707,6 +710,8 @@ mod tests {
             base_color: [0.85, 0.7, 0.3, 1.0],
             metallic: 1.0,
             roughness: 0.2,
+            sheen: 0.65,
+            sheen_tint: [1.0, 0.75, 0.55],
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             ..PbrMaterial::default_clay(MaterialId(0), "")
@@ -739,10 +744,14 @@ mod tests {
         assert!(r_glass.double_sided);
         assert!((r_glass.transmission - 0.94).abs() < 1e-3);
         assert!((r_glass.ior - 1.62).abs() < 1e-3);
+        assert!((r_glass.absorption_distance - 0.25).abs() < 1e-3);
+        assert!((r_glass.absorption_color[0] - 0.42).abs() < 0.02);
+        assert!((r_glass.dispersion - 0.035).abs() < 1e-3);
 
         let r_opaque = find_mat("MetalOpaque");
         assert_eq!(r_opaque.alpha_mode, AlphaMode::Opaque);
         assert!(!r_opaque.double_sided);
+        assert!((r_opaque.sheen - 0.65).abs() < 0.05);
     }
 
     #[test]

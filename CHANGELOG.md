@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.4] - 2026-12-26
+
+### Fixed
+- **Full Khronos glTF 2.0 Optical Extensions (`KHR_materials_volume`, `KHR_materials_dispersion`, `KHR_materials_sheen` sRGB) (`crates/bary-io/src/gltf_io.rs`)**:
+  - Audited 15 real-world Khronos museum-grade GLBs (`DragonDispersion`, `MosquitoInAmber`, `ABeautifulGame`, `GlamVelvetSofa`, `SheenChair`, `GlassHurricaneCandleHolder`) and implemented lossless import & export of **`KHR_materials_volume`** (`attenuationColor` linear↔sRGB + `attenuationDistance` down to `0.001 m`) and **`KHR_materials_dispersion`** (`dispersion = 20 / V_d` ↔ spectral `delta_ior = (ior - 1) * dispersion / 40`).
+  - Fixed a double-gamma darkening bug in **`KHR_materials_sheen`** where linear `sheenColorFactor` was stored raw without `lin_to_srgb`, and added lossless `KHR_materials_sheen` export.
+- **glTF Transmissive Glass `baseColor` Tint Fix (`pathtrace.wgsl`, `pathtracer.rs`)**:
+  - Fixed a subtle interaction where `PbrMaterial::default_clay`'s default `absorption_distance = 1.0` + white `absorption_color = [1, 1, 1]` caused `mat.sheen_abs.w > 15.0` to evaluate false on all imported glTF transmissive materials, silently stripping `baseColorFactor` / `baseColorTexture` glass tinting. Now checks white/inactive volume absorption properly (`min(sheen_abs.rgb) > 0.985 || sheen_abs.w > 15.0`) and lowers `absorption_distance` floor from `0.005 → 0.001 m` for miniature amber/gemstone volumes.
+
+---
+
 ## [2.4.3] - 2026-12-26
 
 ### Fixed

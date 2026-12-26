@@ -210,6 +210,17 @@ pub fn import_gltf_bytes(
         let mut anisotropy = 0.0f32;
         let mut sheen = 0.0f32;
         let mut sheen_tint = [1.0f32; 3];
+        let mut absorption_color = [1.0f32; 3];
+        let mut absorption_distance = 100.0f32;
+        let mut dispersion = 0.0f32;
+        let lin_to_srgb = |c: f32| -> f32 {
+            let x = c.clamp(0.0, 1.0);
+            if x <= 0.0031308 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            }
+        };
 
         // Parse KHR_materials_* and KHR_texture_transform from raw JSON
         if let Some(mat_idx) = mat.index()
@@ -281,12 +292,40 @@ pub fn import_gltf_bytes(
                         if max_c > 1e-5 {
                             sheen = max_c;
                             sheen_tint = [
-                                (r / max_c).clamp(0.0, 1.0),
-                                (g / max_c).clamp(0.0, 1.0),
-                                (b / max_c).clamp(0.0, 1.0),
+                                lin_to_srgb((r / max_c).clamp(0.0, 1.0)),
+                                lin_to_srgb((g / max_c).clamp(0.0, 1.0)),
+                                lin_to_srgb((b / max_c).clamp(0.0, 1.0)),
                             ];
                         }
                     }
+                }
+                if let Some(vol_ext) = exts.get("KHR_materials_volume").and_then(|v| v.as_object()) {
+                    if let Some(att_arr) = vol_ext.get("attenuationColor").and_then(|v| v.as_array())
+                        && att_arr.len() >= 3
+                    {
+                        let r = att_arr[0].as_f64().unwrap_or(1.0) as f32;
+                        let g = att_arr[1].as_f64().unwrap_or(1.0) as f32;
+                        let b = att_arr[2].as_f64().unwrap_or(1.0) as f32;
+                        if r.is_finite() && g.is_finite() && b.is_finite() {
+                            absorption_color = [lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b)];
+                        }
+                    }
+                    if let Some(ad) = vol_ext.get("attenuationDistance").and_then(|v| v.as_f64())
+                        && ad.is_finite()
+                        && ad > 0.0
+                    {
+                        absorption_distance = (ad as f32).clamp(0.001, 1000.0);
+                    }
+                }
+                if let Some(disp) = exts
+                    .get("KHR_materials_dispersion")
+                    .and_then(|e| e.get("dispersion"))
+                    .and_then(|v| v.as_f64())
+                    && disp.is_finite()
+                    && disp > 0.0
+                {
+                    // Khronos KHR_materials_dispersion: dispersion = 20 / V_d, delta_ior = (ior - 1) * dispersion / 40
+                    dispersion = (((ior - 1.0).max(0.05) * (disp as f32)) / 40.0).clamp(0.0, 0.20);
                 }
             }
         }
@@ -304,16 +343,6 @@ pub fn import_gltf_bytes(
 
         let base_c = pbr.base_color_factor();
         let sanitize_c = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
-        // Khronos glTF 2.0 spec §3.9.2/§3.9.4: `baseColorFactor` RGB & `emissiveFactor` RGB are LINEAR,
-        // whereas Bary's `PbrMaterial` stores sRGB (decoded by `srgb_to_linear` in `bary-render`).
-        let lin_to_srgb = |c: f32| -> f32 {
-            let x = c.clamp(0.0, 1.0);
-            if x <= 0.0031308 {
-                x * 12.92
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
-            }
-        };
 
         let pbr_mat = PbrMaterial {
             id: MaterialId(0),
@@ -350,6 +379,9 @@ pub fn import_gltf_bytes(
             anisotropy,
             sheen,
             sheen_tint,
+            absorption_color,
+            absorption_distance,
+            dispersion,
             ..PbrMaterial::default_clay(MaterialId(0), "")
         };
         let mid = scene.add_material(pbr_mat);
@@ -1466,6 +1498,44 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                     "clearcoatFactor": mat.clearcoat.clamp(0.0, 1.0),
                     "clearcoatRoughnessFactor": mat.clearcoat_roughness.clamp(0.0, 1.0),
                 }),
+            );
+        }
+        if mat.sheen > 1e-5 {
+            extensions_used.insert("KHR_materials_sheen");
+            let s = mat.sheen.clamp(0.0, 1.0);
+            ext_map.insert(
+                "KHR_materials_sheen".into(),
+                json!({
+                    "sheenColorFactor": [
+                        srgb_to_lin(mat.sheen_tint[0]) * s,
+                        srgb_to_lin(mat.sheen_tint[1]) * s,
+                        srgb_to_lin(mat.sheen_tint[2]) * s,
+                    ],
+                }),
+            );
+        }
+        let abs_min = mat.absorption_color[0].min(mat.absorption_color[1]).min(mat.absorption_color[2]);
+        if mat.transmission > 1e-5 && abs_min < 0.995 && mat.absorption_distance < 50.0 {
+            extensions_used.insert("KHR_materials_volume");
+            ext_map.insert(
+                "KHR_materials_volume".into(),
+                json!({
+                    "thicknessFactor": 1.0,
+                    "attenuationDistance": mat.absorption_distance.clamp(0.001, 1000.0),
+                    "attenuationColor": [
+                        srgb_to_lin(mat.absorption_color[0]),
+                        srgb_to_lin(mat.absorption_color[1]),
+                        srgb_to_lin(mat.absorption_color[2]),
+                    ],
+                }),
+            );
+        }
+        if mat.dispersion > 1e-5 {
+            extensions_used.insert("KHR_materials_dispersion");
+            let gltf_disp = (40.0 * mat.dispersion / (mat.ior - 1.0).max(0.05)).clamp(0.0, 20.0);
+            ext_map.insert(
+                "KHR_materials_dispersion".into(),
+                json!({ "dispersion": gltf_disp }),
             );
         }
         if !ext_map.is_empty() {

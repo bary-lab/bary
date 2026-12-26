@@ -3005,7 +3005,7 @@ fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPt
             srgb_to_linear(m.absorption_color[0]),
             srgb_to_linear(m.absorption_color[1]),
             srgb_to_linear(m.absorption_color[2]),
-            m.absorption_distance.max(0.005),
+            m.absorption_distance.max(0.001),
         ],
         optics: [
             srgb_to_linear(m.sheen_tint[0]),
