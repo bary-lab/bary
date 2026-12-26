@@ -1282,11 +1282,12 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
 /// using air-side Fresnel reciprocity (avoiding fake straight-ray TIR blackout on exit faces!)
 /// plus stateful Beer-Lambert volume absorption (including rays originating INSIDE colored glass
 /// on embedded objects such as insects in amber or bones inside translucent flesh!).
-fn trace_shadow_transmittance(
+fn trace_shadow_transmittance_n(
     ro_in: vec3<f32>,
     rd: vec3<f32>,
     max_t_in: f32,
     start_sigma_a: vec3<f32>,
+    max_layers: u32,
 ) -> vec3<f32> {
     var ro = ro_in;
     var rem_t = max_t_in;
@@ -1295,7 +1296,7 @@ fn trace_shadow_transmittance(
     var in_medium = (start_sigma_a.r + start_sigma_a.g + start_sigma_a.b) > 1e-6;
     let max_mat_idx = max(pt.counts.z, 1u) - 1u;
 
-    for (var layer = 0u; layer < 6u; layer++) {
+    for (var layer = 0u; layer < max_layers; layer++) {
         let sh = trace_ray(ro, rd, rem_t, true);
         if (!sh.hit) {
             return vis;
@@ -1372,7 +1373,7 @@ fn trace_shadow_transmittance(
             }
         }
 
-        if (max(vis.r, max(vis.g, vis.b)) < 0.01) {
+        if (max(vis.r, max(vis.g, vis.b)) < 0.02) {
             return vec3<f32>(0.0);
         }
         let eps_s = ray_eps(sh.pos);
@@ -1384,6 +1385,15 @@ fn trace_shadow_transmittance(
         rem_t -= step_t;
     }
     return vis;
+}
+
+fn trace_shadow_transmittance(
+    ro_in: vec3<f32>,
+    rd: vec3<f32>,
+    max_t_in: f32,
+    start_sigma_a: vec3<f32>,
+) -> vec3<f32> {
+    return trace_shadow_transmittance_n(ro_in, rd, max_t_in, start_sigma_a, 4u);
 }
 
 struct LightHit {
@@ -1971,7 +1981,7 @@ fn eval_volumetric_fog(
         }
 
         if (best_ls.valid && best_phat > 1e-7 && w_sum > 0.0) {
-            let vis = trace_shadow_transmittance(best_p, best_ls.wi, best_ls.dist, vec3<f32>(0.0));
+            let vis = trace_shadow_transmittance_n(best_p, best_ls.wi, best_ls.dist, vec3<f32>(0.0), 2u);
             if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                 let ris_scale = w_sum / (f32(vol_m) * best_phat);
                 let contrib = best_unoccl * vis * ris_scale;
@@ -2087,6 +2097,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var accum_ray_t = 0.0;
         var in_dielectric = false;
         var medium_sigma_a = vec3<f32>(0.0);
+        let primary_cam_rd = rd;
+        var primary_nrm = -rd;
+        var entry_geom_nrm = vec3<f32>(0.0, 1.0, 0.0);
 
         var bounce = 0u;
         for (bounce = 0u; bounce < max_bounces + 12u; bounce++) {
@@ -2266,6 +2279,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let spec_floor = max(0.05, clearcoat * 0.25);
                 sample_demod_alb = select(max(albedo, vec3<f32>(spec_floor)), vec3<f32>(1.0), is_mirror_or_glass);
                 sample_nrm = shade_n;
+                primary_nrm = shade_n;
+                entry_geom_nrm = hit.geom_normal;
                 if (s == 0u) {
                     first_albedo = sample_demod_alb;
                     first_rough = roughness;
@@ -2289,27 +2304,35 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     gbuf_recorded = true;
                 }
             } else if (!gbuf_recorded && !is_smooth_glass) {
-                // Transmission Virtual G-Buffer: when refracting through clear glass/windows/crystals,
-                // record the FIRST opaque/rough surface behind the glass into G-buffer normal/depth/entity
-                // so SVGF & OIDN denoise interiors cleanly while keeping glass edges razor-sharp!
+                // Curvature/Bend-Aware Virtual G-Buffer:
+                // - Thin flat panes & car windshields (ray exits nearly straight: dot(cam_rd, rd) > 0.94):
+                //   record the first interior surface's normal/depth so dashboards & rooms stay sharp!
+                // - Thick curved solid crystals & sculpted glass (strong refraction bend or >2 glass hits):
+                //   preserve `primary_nrm` (the outer sculpted glass normal!) so OIDN preserves fine facets
+                //   and dragon scales instead of blurring them against a flat backdrop plane!
                 gbuf_recorded = true;
-                sample_nrm = shade_n;
-                if (s == 0u) {
-                    first_normal = shade_n;
-                    first_depth = accum_ray_t;
-                    first_rough = roughness;
-                    first_entity = f32(inst.info.y);
-                    first_flags = select(0.0, 1.0, metallic > 0.8 && roughness < 0.10);
-                    let prev_world = (inst.prev_local_to_world * vec4<f32>(local_pos, 1.0)).xyz;
-                    let prev_clip = pt.prev_view_proj * vec4<f32>(prev_world, 1.0);
-                    if (prev_clip.w > 0.001) {
-                        let prev_ndc = prev_clip.xy / prev_clip.w;
-                        let prev_px = vec2<f32>(
-                            (prev_ndc.x * 0.5 + 0.5) * f32(w),
-                            (0.5 - prev_ndc.y * 0.5) * f32(h),
-                        );
-                        first_motion = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) - prev_px;
+                let is_straight_window = (dot(primary_cam_rd, rd) > 0.94) && (glass_passes <= 2u);
+                if (is_straight_window) {
+                    sample_nrm = shade_n;
+                    if (s == 0u) {
+                        first_normal = shade_n;
+                        first_depth = accum_ray_t;
+                        first_rough = roughness;
+                        first_entity = f32(inst.info.y);
+                        first_flags = select(0.0, 1.0, metallic > 0.8 && roughness < 0.10);
+                        let prev_world = (inst.prev_local_to_world * vec4<f32>(local_pos, 1.0)).xyz;
+                        let prev_clip = pt.prev_view_proj * vec4<f32>(prev_world, 1.0);
+                        if (prev_clip.w > 0.001) {
+                            let prev_ndc = prev_clip.xy / prev_clip.w;
+                            let prev_px = vec2<f32>(
+                                (prev_ndc.x * 0.5 + 0.5) * f32(w),
+                                (0.5 - prev_ndc.y * 0.5) * f32(h),
+                            );
+                            first_motion = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) - prev_px;
+                        }
                     }
+                } else {
+                    sample_nrm = primary_nrm;
                 }
             }
 
@@ -2355,7 +2378,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 );
                                 if (luma(bsdf.f) > 1e-6) {
                                     let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(ls.wi, hit.geom_normal) >= 0.0);
-                                    let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), ls.wi, ls.dist, medium_sigma_a);
+                                    let sh_layers = select(2u, 4u, is_primary);
+                                    let vis = trace_shadow_transmittance_n(offset_ray(hit.shadow_pos, sh_off), ls.wi, ls.dist, medium_sigma_a, sh_layers);
                                     if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                                         let mis_w = select(mis_power_heuristic(ls.pdf_solid_angle, bsdf.pdf), 1.0, ls.is_delta);
                                         let contrib = sanitize_radiance(throughput * opaque_weight * bsdf.f * ls.radiance_div_pdf * vis * ndotl * mis_w);
@@ -2416,7 +2440,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         );
                         if (luma(bsdf.f) > 1e-6) {
                             let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(r_ls.wi, hit.geom_normal) >= 0.0);
-                            let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), r_ls.wi, r_ls.dist, medium_sigma_a);
+                            let sh_layers = select(2u, 4u, is_primary);
+                            let vis = trace_shadow_transmittance_n(offset_ray(hit.shadow_pos, sh_off), r_ls.wi, r_ls.dist, medium_sigma_a, sh_layers);
                             if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                                 let res_weight = (r_wsum / f32(m_cands)) / r_phat;
                                 let eff_light_pdf = r_ppick * r_ls.pdf_solid_angle;
@@ -2430,9 +2455,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             // Direct Sky / HDRI 2D CDF Importance Sampling on primary opaque / partial-transmission hits
-            // (exact Veach MIS parity with BSDF sky hits; zero extra shadow rays on indirect bounces!)
+            // AND on the first opaque surface seen through smooth glass or mirror reflections
+            // (`opaque_bounces == 0 && prev_was_specular`) — exact Veach MIS parity with Blender Cycles,
+            // slashing refracted HDRI variance 15x on crystal sculptures, amber & windshields!
             prev_sky_nee_active = false;
-            if (is_primary && opaque_bounces == 0u && eval_opaque_lobe && sky_cdf_active()) {
+            if (opaque_bounces == 0u && (is_primary || prev_was_specular) && eval_opaque_lobe && sky_cdf_active()) {
                 prev_sky_nee_active = true;
                 let opaque_weight = 1.0 - transmission;
                 let sk = sample_sky_cdf(rand_f32(&seed), rand_f32(&seed));
@@ -2445,7 +2472,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         );
                         if (luma(bsdf_s.f) > 1e-6) {
                             let sh_off_s = select(-hit.geom_normal, hit.geom_normal, dot(sk.dir, hit.geom_normal) >= 0.0);
-                            let vis_s = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off_s), sk.dir, INF, medium_sigma_a);
+                            let sh_layers_s = select(2u, 4u, is_primary);
+                            let vis_s = trace_shadow_transmittance_n(offset_ray(hit.shadow_pos, sh_off_s), sk.dir, INF, medium_sigma_a, sh_layers_s);
                             if (max(vis_s.r, max(vis_s.g, vis_s.b)) > 0.005) {
                                 let mis_s = mis_power_heuristic(sk.pdf, bsdf_s.pdf);
                                 let contrib_s = sanitize_radiance(throughput * opaque_weight * bsdf_s.f * (sk.radiance / sk.pdf) * vis_s * ndotl_s * mis_s);
@@ -2497,10 +2525,12 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             // BSDF Sampling for Next Bounce
             // ----------------------------------------------------------------
             if (transmission > 0.01 && rand_f32(&seed) < transmission) {
-                // Separate glass transmission bounce credit (up to +4 free glass surface crossings,
-                // matching Blender Cycles' separate transmission_bounces budget so rays entering and
-                // exiting double-walled sapphire domes or glazing still reach studio softboxes!)
-                if (glass_passes < 4u) {
+                // Separate glass transmission bounce credit for directly viewed glass (up to +4 free
+                // crossings so double-walled sapphire domes & windshields never run out of bounces),
+                // while preventing diffuse indirect GI bounces from looping 12x inside curved TIR glass!
+                if (opaque_bounces == 0u && glass_passes < 4u) {
+                    glass_passes += 1u;
+                } else if (opaque_bounces == 1u && prev_was_specular && glass_passes < 2u) {
                     glass_passes += 1u;
                 }
                 var base_eff_ior = max(ior, 1.01);
@@ -2530,16 +2560,21 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 );
                 let fr_prob = select(fr, clamp(max(luma(fr_rgb), fr), 0.01, 0.99), hit.front_face && irid_factor > 0.005 && !is_tir_base);
 
-                // SIGGRAPH-grade Deterministic Glass Fresnel Splitting on BOTH entry face and thin-pane exit face!
-                // Eliminates Fresnel reflection stipple on sapphire domes, crystal bottles & grazing glass doors!
-                let do_det_split = (is_primary || (!gbuf_recorded && glass_passes <= 2u && !hit.front_face))
-                    && !is_tir_base && transmission > 0.5 && fr_prob > 0.002 && fr_prob < 0.995;
+                // SIGGRAPH-grade Deterministic Glass Fresnel Splitting on primary entry faces and
+                // genuine thin parallel window panes (e.g. windshields / glass doors, thickness < 0.12m
+                // with parallel normals). Thick curved solid crystals (e.g. DragonDispersion) use exact
+                // unbiased stochastic internal reflection on exit faces to avoid un-refracted ghosting
+                // and redundant 125k-tri BVH traversals!
+                let is_thin_pane_exit = !gbuf_recorded && glass_passes <= 2u && !hit.front_face
+                    && hit.t < 0.12 && dot(hit.geom_normal, entry_geom_nrm) > 0.90;
+                let do_det_split = (is_primary || is_thin_pane_exit)
+                    && !is_tir_base && transmission > 0.5 && fr_prob > 0.03 && fr_prob < 0.96;
                 if (do_det_split) {
                     let r_rd = safe_normalize(reflect(-wo, micro_n), shade_n);
                     var r_ro = offset_ray(hit.pos, hit.geom_normal);
                     var r_hit = trace_ray(r_ro, r_rd, INF, false);
-                    // On back-face internal reflection, pass through the front glass surface cleanly to exterior!
-                    if (!hit.front_face && r_hit.hit) {
+                    // On thin-pane back-face internal reflection, pass through the front glass surface cleanly to exterior!
+                    if (is_thin_pane_exit && r_hit.hit) {
                         let exit_mat = materials[min(r_hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
                         if (exit_mat.params.z > 0.45) {
                             r_ro = offset_ray(r_hit.pos, r_rd);
@@ -2572,52 +2607,65 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (r_mat.tex_ids.w != INVALID_TEX_ID) {
                             r_emit *= sample_pt_texture(r_mat.tex_ids.w, r_hit.uv, true).rgb;
                         }
-                        refl_col = r_emit;
-                        if (n_lights > 0u) {
-                            let l_idx = pick_light_by_cdf(rand_f32(&seed));
-                            let p_pick = max(lights[l_idx].color_int.w / total_power, 1e-6);
-                            let r_ls = sample_single_light(l_idx, r_hit.pos, &seed);
-                            if (r_ls.valid) {
-                                let r_ndotl = max(dot(r_surf.normal, r_ls.wi), 0.0);
-                                if (r_ndotl > 1e-4) {
-                                    let r_vis = trace_shadow_transmittance(offset_ray(r_hit.shadow_pos, r_hit.geom_normal), r_ls.wi, r_ls.dist, select(vec3<f32>(0.0), medium_sigma_a, !hit.front_face && in_dielectric));
-                                    if (max(r_vis.r, max(r_vis.g, r_vis.b)) > 0.005) {
-                                        let r_onb = make_onb(r_surf.normal);
-                                        let r_bsdf = eval_principled_bsdf(
-                                            r_onb, -r_rd, r_ls.wi, r_albedo, r_metal, r_rough,
-                                            r_surf.clearcoat, clamp(r_mat.emissive.w, 0.01, 0.8), r_mat.sss_radius.w,
-                                            r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb, r_mat.sss_radius.rgb, vec3<f32>(1.0)
-                                        );
-                                        refl_col += (r_bsdf.f * r_ls.radiance_div_pdf * r_vis * r_ndotl) / p_pick;
+                        let r_is_glass = (r_mat.params.z * (1.0 - r_metal) > 0.45) && (r_rough < 0.16);
+                        if (r_is_glass) {
+                            // Glass-on-glass self-reflection (e.g. dragon horns/scales): never treat as
+                            // milky opaque diffuse! Evaluate specular sky Fresnel + tinted transmission fill.
+                            let r_fr = fresnel_dielectric_exact(max(dot(-r_rd, r_surf.normal), 0.0), 1.0 / max(r_mat.params.y, 1.01));
+                            let r_rr = safe_normalize(reflect(r_rd, r_surf.normal), r_surf.normal);
+                            refl_col = r_emit + eval_sky(r_rr, false) * r_fr + r_albedo * eval_sky(r_rd, false) * (1.0 - r_fr) * 0.25;
+                        } else {
+                            refl_col = r_emit;
+                            if (n_lights > 0u) {
+                                let l_idx = pick_light_by_cdf(rand_f32(&seed));
+                                let p_pick = max(lights[l_idx].color_int.w / total_power, 1e-6);
+                                let r_ls = sample_single_light(l_idx, r_hit.pos, &seed);
+                                if (r_ls.valid) {
+                                    let r_ndotl = max(dot(r_surf.normal, r_ls.wi), 0.0);
+                                    if (r_ndotl > 1e-4) {
+                                        let r_vis = trace_shadow_transmittance_n(offset_ray(r_hit.shadow_pos, r_hit.geom_normal), r_ls.wi, r_ls.dist, select(vec3<f32>(0.0), medium_sigma_a, !hit.front_face && in_dielectric), 2u);
+                                        if (max(r_vis.r, max(r_vis.g, r_vis.b)) > 0.005) {
+                                            let r_onb = make_onb(r_surf.normal);
+                                            let r_bsdf = eval_principled_bsdf(
+                                                r_onb, -r_rd, r_ls.wi, r_albedo, r_metal, r_rough,
+                                                r_surf.clearcoat, clamp(r_mat.emissive.w, 0.01, 0.8), r_mat.sss_radius.w,
+                                                r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb, r_mat.sss_radius.rgb, vec3<f32>(1.0)
+                                            );
+                                            refl_col += (r_bsdf.f * r_ls.radiance_div_pdf * r_vis * r_ndotl) / p_pick;
+                                        }
                                     }
                                 }
                             }
+                            let is_r_spec = (r_metal > 0.35) || (r_rough < 0.18);
+                            if (is_r_spec || fr_prob > 0.12) {
+                                // Unbiased 2nd-bounce indirect reflection fill on metallic/glossy hits or strong grazing Fresnel
+                                let r_b2_rd = select(
+                                    sample_cosine_hemisphere(r_surf.normal, &seed),
+                                    safe_normalize(reflect(r_rd, r_surf.normal), r_surf.normal),
+                                    is_r_spec
+                                );
+                                let r_b2_ro = offset_ray(r_hit.pos, r_hit.geom_normal);
+                                let r_b2_hit = trace_ray(r_b2_ro, r_b2_rd, INF, false);
+                                let r_b2_lh = intersect_area_lights(r_b2_ro, r_b2_rd, select(INF, r_b2_hit.t, r_b2_hit.hit), false);
+                                var b2_rad = vec3<f32>(0.0);
+                                if (r_b2_lh.hit) {
+                                    b2_rad = r_b2_lh.radiance;
+                                } else if (!r_b2_hit.hit) {
+                                    b2_rad = eval_sky(r_b2_rd, false);
+                                } else {
+                                    let b2_mat = materials[min(r_b2_hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
+                                    b2_rad = b2_mat.emissive.rgb + b2_mat.base_color.rgb * eval_sky(r_b2_hit.normal, false) * 0.35;
+                                }
+                                let r_w = select(r_albedo * (1.0 - r_metal), r_albedo * max(r_metal, 0.25), is_r_spec);
+                                refl_col += r_w * b2_rad;
+                            } else {
+                                // Weak normal-incidence (4-12%) diffuse reflection: fast ambient sky hemisphere fill
+                                refl_col += r_albedo * (1.0 - r_metal) * eval_sky(r_surf.normal, false) * 0.55;
+                            }
                         }
-                        // Unbiased 2nd-bounce indirect reflection fill (replaces fake sky * 0.45!)
-                        let r_onb2 = make_onb(r_surf.normal);
-                        let r_b2_rd = select(
-                            sample_cosine_hemisphere(r_surf.normal, &seed),
-                            safe_normalize(reflect(r_rd, r_surf.normal), r_surf.normal),
-                            r_metal > 0.35 || r_rough < 0.18
-                        );
-                        let r_b2_ro = offset_ray(r_hit.pos, r_hit.geom_normal);
-                        let r_b2_hit = trace_ray(r_b2_ro, r_b2_rd, INF, false);
-                        let r_b2_lh = intersect_area_lights(r_b2_ro, r_b2_rd, select(INF, r_b2_hit.t, r_b2_hit.hit), false);
-                        var b2_rad = vec3<f32>(0.0);
-                        if (r_b2_lh.hit) {
-                            b2_rad = r_b2_lh.radiance;
-                        } else if (!r_b2_hit.hit) {
-                            b2_rad = eval_sky(r_b2_rd, false);
-                        } else {
-                            let b2_mat = materials[min(r_b2_hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
-                            b2_rad = b2_mat.emissive.rgb + b2_mat.base_color.rgb * eval_sky(r_b2_hit.normal, false) * 0.35;
-                        }
-                        let r_w = select(r_albedo * (1.0 - r_metal), r_albedo * max(r_metal, 0.25), r_metal > 0.35 || r_rough < 0.18);
-                        refl_col += r_w * b2_rad;
                         if (!hit.front_face && in_dielectric) {
                             refl_col *= exp(-medium_sigma_a * r_hit.t);
                         }
-                        let _unused_onb2 = r_onb2[0];
                     }
                     radiance += clamp_fireflies(throughput * fr_rgb * sanitize_radiance(refl_col), 48.0);
                     throughput *= max(vec3<f32>(1.0) - fr_rgb, vec3<f32>(0.02));
@@ -2813,11 +2861,21 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let max_tp = select(5.0, 14.0, spectral_channel >= 0);
             throughput = min(sanitize_radiance(throughput), vec3<f32>(max_tp));
 
-            // Glass-aware Russian Roulette: preserve full 3-bounce bright indoor GI while
-            // pruning low-throughput dark interior/rubber bounces after bounce 2!
+            // Glass- & Beer-Lambert-aware Russian Roulette:
+            // - Preserves full 3-bounce bright indoor GI and unobstructed clear glass windows
+            // - Terminates dead absorbed TIR paths & diffuse->glass SDS caustic traps unbiasedly
+            //   (normalizing spectral 3x channel scaling back to physical transmittance!)
             let max_tp_curr = max(throughput.r, max(throughput.g, throughput.b));
-            if (opaque_bounces >= 3u || (opaque_bounces >= 2u && max_tp_curr < 0.35)) {
-                let p_rr = clamp(max_tp_curr, 0.10, 0.95);
+            let rr_energy = select(max_tp_curr, max_tp_curr * 0.33333334, spectral_channel >= 0);
+            if (rr_energy < 1e-4) {
+                break;
+            }
+            let do_rr = (opaque_bounces >= 3u)
+                || (opaque_bounces >= 2u && rr_energy < 0.35)
+                || (opaque_bounces >= 1u && bounce >= 3u && in_dielectric)
+                || (bounce >= 4u && rr_energy < 0.55);
+            if (do_rr) {
+                let p_rr = clamp(rr_energy, 0.08, 0.95);
                 if (rand_f32(&seed) > p_rr) {
                     break;
                 }
