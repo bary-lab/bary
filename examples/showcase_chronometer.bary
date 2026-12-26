@@ -1,13 +1,13 @@
 # Bary-Pipe Showcase: Swiss Precision Gear & Sapphire Chronometer Pedestal
-# Run with GPU Cinema Path Tracer (3.7 MiB):  bary run examples/showcase_chronometer.bary
-# Run with Zero-GPU Pure-CPU CAD + CPU PT (865 KiB): bary-lite run examples/showcase_chronometer.bary
+# Run with GPU Cinema Path Tracer (3.67 MiB):  bary run examples/showcase_chronometer.bary
+# Run with Zero-GPU Pure-CPU CAD + CPU PT (849 KiB): bary-lite run examples/showcase_chronometer.bary
 # Fast zero-GPU topology/audit check (~15ms): bary eval examples/showcase_chronometer.bary
 
 clear()
 
 # 1. Studio floor, travertine fluted architectural backdrop & Nero Marquina marble plinth
-$floor    = plane(14.0, 14.0) | pos([0, -0.002, 0]) | mat("#141519", rough=0.35, clearcoat=0.25)
-$backdrop = fluted_wall(w=10.0, h=4.8, d=0.24, flutes=44) | pos([1.2, 0, -1.9]) | ground() | mat("travertine", rough=0.40)
+$floor    = plane(14.0, 14.0) | pos([0, -0.002, 0]) | tag("floor") | mat("#141519", rough=0.35, clearcoat=0.25)
+$backdrop = fluted_wall(w=10.0, h=4.8, d=0.24, flutes=44) | pos([1.2, 0, -1.9]) | ground() | tag("environment") | mat("travertine", rough=0.40)
 $plinth   = bevel_box(2.5, 0.24, 1.9, r=0.025) | ground() | mat("nero_marble", rough=0.14, clearcoat=0.35)
 
 # 2. CSG-machined brushed titanium watch housing cradle (bevel block minus circular through-bore)

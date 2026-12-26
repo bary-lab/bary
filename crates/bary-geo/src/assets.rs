@@ -543,9 +543,11 @@ pub fn revolve_profile(profile: &[(f32, f32)], segments: u32) -> TriMesh {
 
     let stride = segs + 1;
     for i in 0..profile.len() - 1 {
-        // Skip zero-length crease bridge rings
+        // Skip zero-length crease bridge rings and collapsed on-axis pole pairs
+        let r0 = profile[i].0.abs();
+        let r1 = profile[i + 1].0.abs();
         let d = (profile[i + 1].0 - profile[i].0).hypot(profile[i + 1].1 - profile[i].1);
-        if d < 1e-5 {
+        if d < 1e-5 || (r0 < 1e-6 && r1 < 1e-6) {
             continue;
         }
         for s in 0..segs {
@@ -553,8 +555,13 @@ pub fn revolve_profile(profile: &[(f32, f32)], segments: u32) -> TriMesh {
             let b = a + 1;
             let c = a + stride + 1;
             let d_idx = a + stride;
-            // Winding for outward-facing +Y ascending profile
-            mesh.indices.extend_from_slice(&[a, d_idx, c, a, c, b]);
+            // Winding for outward-facing +Y ascending profile; skip zero-area pole slivers (r == 0)
+            if r1 > 1e-6 {
+                mesh.indices.extend_from_slice(&[a, d_idx, c]);
+            }
+            if r0 > 1e-6 {
+                mesh.indices.extend_from_slice(&[a, c, b]);
+            }
         }
     }
     mesh.bump_generation();
@@ -1844,5 +1851,21 @@ mod cad_ext_tests {
         let st_b = bracket.topology_stats();
         assert!(st_b.is_watertight_manifold(), "extrude2d stats={st_b:?}");
         assert!(bracket.signed_volume() > 0.10, "extrude2d vol={}", bracket.signed_volume());
+    }
+
+    #[test]
+    fn revolved_cinema_assets_have_zero_degenerate_pole_triangles() {
+        for spec in [
+            CinemaAssetSpec::FlutedBackdrop { width: 4.0, height: 2.5, depth: 0.24, flutes: 12 },
+            CinemaAssetSpec::SculptedVase { height: 0.72, radius: 0.22, segments: 32 },
+            CinemaAssetSpec::JadeBowl { radius: 0.34, height: 0.16, segments: 32 },
+        ] {
+            let m = spec.build();
+            let stats = m.topology_stats();
+            assert_eq!(
+                stats.degenerate_triangles, 0,
+                "revolved asset should emit zero degenerate pole triangles: {stats:?}"
+            );
+        }
     }
 }

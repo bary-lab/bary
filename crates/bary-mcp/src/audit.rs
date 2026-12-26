@@ -542,27 +542,20 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         if !t.is_finite() {
             score -= 25;
             has_error = true;
-            issues.push(AuditIssue {
-                severity: "error",
-                category: "transform_non_finite",
-                message: format!(
-                    "'{}' (#{}) has non-finite transform values or zero-length quaternion",
-                    ent.name, ent.id
-                ),
-                entity_id: Some(ent.id.0),
-                mtv: None,
-                drop_delta: None,
-                metrics: Some(json!({
+            push_issue(
+                &mut issues,
+                "error",
+                "transform_non_finite",
+                Some(ent.id.0),
+                format!("'{}' (#{}) has non-finite transform values or zero-length quaternion", ent.name, ent.id),
+                Some(json!({
                     "translation_finite": t.translation.is_finite(),
                     "rotation_finite": t.rotation.is_finite(),
                     "rotation_len_sq": t.rotation.length_squared(),
                     "scale_finite": t.scale.is_finite(),
                 })),
-                suggestion: format!(
-                    "Run ai_autofix_scene or reset transform on entity {} to finite values",
-                    ent.id
-                ),
-            });
+                format!("Run ai_autofix_scene or reset transform on entity {} to finite values", ent.id),
+            );
             continue;
         }
         if t.has_degenerate_scale() {
@@ -720,23 +713,19 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 }));
                 if stats.non_manifold_edges > 0 {
                     score -= 10;
-                    issues.push(AuditIssue {
-                        severity: "warning",
-                        category: "topology_non_manifold",
-                        message: format!(
-                            "'{}' (#{}) has {} non-manifold edges",
-                            ent.name, ent.id, stats.non_manifold_edges
-                        ),
-                        entity_id: Some(ent.id.0),
-                        mtv: None,
-                        drop_delta: None,
-                        metrics: Some(json!({
+                    push_issue(
+                        &mut issues,
+                        "warning",
+                        "topology_non_manifold",
+                        Some(ent.id.0),
+                        format!("'{}' (#{}) has {} non-manifold edges", ent.name, ent.id, stats.non_manifold_edges),
+                        Some(json!({
                             "non_manifold_edges": stats.non_manifold_edges,
                             "boundary_edges": stats.boundary_edges,
                             "triangle_count": stats.triangle_count,
                         })),
-                        suggestion: "Rebuild or clean mesh topology before subdivision or 3D printing".into(),
-                    });
+                        "Rebuild or clean mesh topology before subdivision or 3D printing".into(),
+                    );
                 }
                 if stats.degenerate_triangles > 0 {
                     score -= 10;
@@ -781,9 +770,10 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
     }
 
     // 5. Camera frustum clipping & out-of-view entity check
-    let vp = scene.active_camera().view_proj(16.0 / 9.0);
+    let cam = scene.active_camera();
+    let vp = cam.view_proj(16.0 / 9.0);
     for (eid, name, tags, b, _, _) in &all_boxes {
-        if is_env_or_floor(tags) {
+        if is_env_or_floor(tags) || (b.size().y < 0.05 && b.max.y < cam.position.y - 0.15) {
             continue;
         }
         match classify_aabb_in_frustum(vp, b) {
@@ -822,7 +812,11 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         .filter(|l| l.enabled && l.intensity > 0.0)
         .collect();
     let total_light_intensity: f32 = active_lights.iter().map(|l| l.intensity).sum();
-    if active_lights.is_empty() {
+    let has_physical_dome = matches!(
+        scene.environment.sky_model,
+        bary_scene::SkyModel::StudioSoftboxDome | bary_scene::SkyModel::NishitaPhysical
+    ) && scene.environment.ambient_intensity >= 0.15;
+    if active_lights.is_empty() && !has_physical_dome {
         score -= 15;
         push_issue(
             &mut issues,

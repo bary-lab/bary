@@ -1,19 +1,19 @@
 # Bary-Pipe Zero-GPU CAD Part: CNC Machined Servo Mounting Flange
-# Runs in < 0.25s on pure CPU with bary-lite (865 KiB) -> STEP + STL + 3MF + 4-View SVG Blueprint + Quad PNG
+# Runs in < 0.25s on pure CPU with bary-lite (849 KiB) -> STEP + STL + 3MF + 4-View SVG Blueprint + Quad PNG
 
 clear()
 
-# Main machined anodized aluminum mounting plate with central shaft bore & corner cutouts
-$plate = bevel_box(1.6, 0.18, 1.6, r=0.025) | ground() | cut(cyl(r=0.42, h=0.30, segs=48)) | mat("brushed_titanium", rough=0.22)
+# Main machined anodized aluminum mounting plate with central shaft bore & 4 M8 perimeter bolt clearance bores (watertight genus-5)
+$plate = box(1.6, 0.18, 1.6) | ground() | cut(cyl(r=0.42, h=0.40, segs=32) | pos([0, 0.09, 0])) | cut(cyl(r=0.070, h=0.40, segs=16) | pos([0, 0.09, 0]) | radial(4, r=0.62)) | mat("brushed_titanium", rough=0.22)
 
-# Raised precision bearing boss collar with matching through-bore
-$boss  = cyl(r=0.56, h=0.24, segs=64) | place(on="$plate.top") | cut(cyl(r=0.42, h=0.35, segs=48)) | mat("chrome", rough=0.14)
+# Raised precision bearing boss collar with matching through-bore (watertight genus-1)
+$boss  = cyl(r=0.56, h=0.24, segs=64) | place(on="$plate.top") | cut(cyl(r=0.42, h=0.40, segs=32) | pos([0, 0.30, 0])) | mat("chrome", rough=0.14)
 
 # Integrated 32-tooth drive pinion mounted concentrically above the bearing boss
 $gear  = gear(teeth=32, r=0.38, thick=0.09, spokes=6, bore=0.14) | place(on="$boss.top", gap=0.005) | mat("rose_gold", rough=0.16)
 
-# 4 stainless M8 mounting bolts on the flange perimeter
-$bolts = cyl(r=0.065, h=0.24, segs=24) | pos([0, 0.12, 0]) | mat("blued_steel") | radial(4, r=0.68)
+# 4 stainless M8 mounting bolts cleanly seated through the perimeter bolt bores (0.006m radial clearance)
+$bolts = cyl(r=0.064, h=0.24, segs=24) | pos([0, 0.12, 0]) | mat("blued_steel") | radial(4, r=0.62)
 
 env("luxury_studio", exp=0.35)
 cam(pos=[2.0, 1.8, 2.2], target=[0.0, 0.22, 0.0], fov=36)
