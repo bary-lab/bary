@@ -546,7 +546,9 @@ pub fn import_gltf_bytes(
         .and_then(|v| v.as_array());
     let mut imported_light_nodes: BTreeSet<usize> = BTreeSet::new();
 
-    for gltf_scene in gltf_doc.scenes() {
+    // Per glTF 2.0 §3.5 ("Scenes"), load ONLY `default_scene` (falling back to scene 0) so
+    // multi-scene Blender exports never merge hidden/asset scenes or duplicate every mesh N times!
+    if let Some(gltf_scene) = gltf_doc.default_scene().or_else(|| gltf_doc.scenes().next()) {
         for node in gltf_scene.nodes() {
             import_node(
                 scene,
@@ -1537,7 +1539,7 @@ fn evaluate_gltf_pose(
         vis.remove(&idx);
     }
     let mut vis = BTreeSet::new();
-    for sc in gltf_doc.scenes() {
+    if let Some(sc) = gltf_doc.default_scene().or_else(|| gltf_doc.scenes().next()) {
         for root in sc.nodes() {
             dfs_world(&root, Mat4::IDENTITY, &local_mats, &mut world_mats, &mut vis);
         }

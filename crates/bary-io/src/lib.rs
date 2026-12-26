@@ -2131,5 +2131,34 @@ f -3 -2 -1
         assert_eq!(isc.meshes.len(), 1, "all GPU instances must share 1 MeshId");
         let mesh_ents: Vec<_> = isc.entities.values().filter(|e| e.mesh_id.is_some()).collect();
         assert_eq!(mesh_ents.len(), 3, "expected 3 instanced entities");
+
+        // 3. Multi-scene glTF 2.0 §3.5 imports ONLY `default_scene` (never merges secondary/asset scenes!)
+        let multi_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 1,
+            "scenes": [
+                { "name": "HiddenAssets", "nodes": [0] },
+                { "name": "ActiveSunset", "nodes": [1] }
+            ],
+            "nodes": [
+                { "name": "BlockerWall", "mesh": 0 },
+                { "name": "HeroPavilion", "mesh": 0 }
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let multi_glb = build_glb(&multi_doc, &bin);
+        let mut msc = Scene::new_empty("MultiScene");
+        gltf_io::import_gltf_bytes(&mut msc, &multi_glb, None).expect("import multi-scene glb");
+        assert!(msc.find_entity_by_name("HeroPavilion").is_some(), "default_scene node must exist");
+        assert!(msc.find_entity_by_name("BlockerWall").is_none(), "non-default scene node must NOT be merged!");
     }
 }
