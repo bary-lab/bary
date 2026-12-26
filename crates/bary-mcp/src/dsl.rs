@@ -793,6 +793,19 @@ fn expr_to_stations3(state: &ExecState, v: &ExprVal) -> Option<Vec<Vec<[f32; 3]>
     }
 }
 
+fn expr_to_path3(state: &ExecState, expr: &ExprVal) -> Option<Vec<[f32; 3]>> {
+    let ExprVal::List(items) = expr else {
+        return None;
+    };
+    let mut pts = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(p) = expr_to_vec3(state, item) {
+            pts.push(p);
+        }
+    }
+    if pts.len() >= 2 { Some(pts) } else { None }
+}
+
 fn face_selector_to_normal(state: &ExecState, stage: &CallExpr, idx: usize) -> Option<[f32; 3]> {
     if let Some(expr) = stage
         .kw_val(&["face", "dir", "normal", "side"])
@@ -1111,6 +1124,50 @@ fn run_creator(
                     subdiv_v,
                     closed_loop: closed,
                     cap_ends: cap,
+                },
+            )
+        }
+        "tube" | "pipe" => {
+            let path = stage
+                .kw_val(&["path", "pts", "points"])
+                .or_else(|| stage.pos.first())
+                .and_then(|v| expr_to_path3(state, v))
+                .ok_or_else(|| "tube() requires path=[[x,y,z],...]".to_string())?;
+            let r = stage.num(state, 1, &["r", "radius", "r0"], 0.04);
+            let r1 = stage.opt_num(state, 2, &["r1", "radius_end", "end_r"]);
+            let segs = stage.u32_arg(state, 3, &["segs", "segments"], 24);
+            let subdiv = stage.u32_arg(state, 4, &["subdiv", "smooth"], 4);
+            let closed = stage.bool_arg(state, 99, &["closed"], false);
+            let cap = stage.bool_arg(state, 99, &["cap", "cap_ends"], true);
+            create_asset(
+                shared,
+                make_name(state, "Tube"),
+                CinemaAssetSpec::SweptTube {
+                    path,
+                    radius: r,
+                    radius_end: r1,
+                    segments: segs,
+                    subdiv,
+                    closed,
+                    cap_ends: cap,
+                },
+            )
+        }
+        "extrude2d" | "prism" => {
+            let points = stage
+                .kw_val(&["points", "pts", "poly", "profile"])
+                .or_else(|| stage.pos.first())
+                .and_then(|v| expr_to_profile2(state, v))
+                .ok_or_else(|| "extrude2d() requires points=[[x,z],...]".to_string())?;
+            let h = stage.num(state, 1, &["h", "height", "depth"], 0.2);
+            let bevel = stage.num(state, 2, &["bevel", "chamfer", "r"], 0.0);
+            create_asset(
+                shared,
+                make_name(state, "Extrude2D"),
+                CinemaAssetSpec::Extrude2D {
+                    points,
+                    height: h,
+                    bevel,
                 },
             )
         }

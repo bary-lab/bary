@@ -184,7 +184,36 @@ pub enum CinemaAssetSpec {
         #[serde(default = "default_blade_rh")]
         ridge_height: f32,
     },
+    /// Smooth Bishop-frame circular swept tube along a 3D polyline / Catmull-Rom spline with optional taper.
+    SweptTube {
+        path: Vec<[f32; 3]>,
+        #[serde(default = "default_tube_r")]
+        radius: f32,
+        #[serde(default)]
+        radius_end: Option<f32>,
+        #[serde(default = "default_tube_segs")]
+        segments: u32,
+        #[serde(default = "default_tube_subdiv")]
+        subdiv: u32,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default = "default_true")]
+        cap_ends: bool,
+    },
+    /// Watertight 2D simple polygon (convex or concave) extrusion along +Y with optional top/bottom chamfer bevel.
+    Extrude2D {
+        points: Vec<[f32; 2]>,
+        #[serde(default = "default_ext_h")]
+        height: f32,
+        #[serde(default)]
+        bevel: f32,
+    },
 }
+
+fn default_tube_r() -> f32 { 0.04 }
+fn default_tube_segs() -> u32 { 24 }
+fn default_tube_subdiv() -> u32 { 4 }
+fn default_ext_h() -> f32 { 0.2 }
 
 fn default_bevel() -> f32 { 0.04 }
 fn default_bev_segs() -> u32 { 4 }
@@ -356,6 +385,28 @@ impl CinemaAssetSpec {
                 tip_width,
                 ridge_height,
             } => build_faceted_blade(*length, *tail_length, *base_width, *tip_width, *ridge_height),
+            Self::SweptTube {
+                path,
+                radius,
+                radius_end,
+                segments,
+                subdiv,
+                closed,
+                cap_ends,
+            } => build_swept_tube(
+                path,
+                *radius,
+                radius_end.unwrap_or(*radius),
+                *segments,
+                *subdiv,
+                *closed,
+                *cap_ends,
+            ),
+            Self::Extrude2D {
+                points,
+                height,
+                bevel,
+            } => build_extrude_2d(points, *height, *bevel),
         }
     }
 }
@@ -1417,4 +1468,349 @@ pub fn build_faceted_blade(
     mesh.recompute_tangents();
     mesh.bump_generation();
     mesh
+}
+
+/// Smooth Bishop parallel-transport circular tube swept along a 3D Catmull-Rom path.
+/// Supports radius taper (`r0 -> r1`), closed torus-like loops, and watertight end caps.
+pub fn build_swept_tube(
+    raw_path: &[[f32; 3]],
+    r0: f32,
+    r1: f32,
+    segments: u32,
+    subdiv: u32,
+    closed: bool,
+    cap_ends: bool,
+) -> TriMesh {
+    let mut ctrl: Vec<Vec3> = raw_path
+        .iter()
+        .map(|&p| Vec3::from_array(p))
+        .filter(|p| p.is_finite())
+        .collect();
+    ctrl.dedup_by(|a, b| (*a - *b).length_squared() < 1e-10);
+    if ctrl.len() < 2 {
+        return TriMesh::new();
+    }
+    let segs = segments.clamp(6, 96) as usize;
+    let sub = subdiv.clamp(1, 16) as usize;
+    let r_start = r0.max(1e-4);
+    let r_end = r1.max(1e-4);
+
+    // Optional Catmull-Rom path subdivision
+    let pts: Vec<Vec3> = if sub > 1 && ctrl.len() >= 3 {
+        let n = ctrl.len();
+        let seg_count = if closed { n } else { n - 1 };
+        let mut out = Vec::with_capacity(seg_count * sub + 1);
+        let at = |idx: isize| -> Vec3 {
+            if closed {
+                ctrl[idx.rem_euclid(n as isize) as usize]
+            } else {
+                ctrl[idx.clamp(0, (n - 1) as isize) as usize]
+            }
+        };
+        for i in 0..seg_count {
+            let p0 = at(i as isize - 1);
+            let p1 = at(i as isize);
+            let p2 = at(i as isize + 1);
+            let p3 = at(i as isize + 2);
+            for k in 0..sub {
+                let t = k as f32 / sub as f32;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let pos = 0.5
+                    * ((2.0 * p1)
+                        + (-p0 + p2) * t
+                        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+                out.push(pos);
+            }
+        }
+        if !closed {
+            out.push(*ctrl.last().unwrap());
+        }
+        out
+    } else {
+        ctrl
+    };
+
+    let n = pts.len();
+    if n < 2 {
+        return TriMesh::new();
+    }
+    // Cumulative arc-length for smooth radius taper and UV V coordinate
+    let mut arc = vec![0.0f32; n];
+    for i in 1..n {
+        arc[i] = arc[i - 1] + (pts[i] - pts[i - 1]).length();
+    }
+    let total_len = (arc[n - 1] + if closed { (pts[0] - pts[n - 1]).length() } else { 0.0 }).max(1e-5);
+
+    // Bishop parallel-transport frame (zero artificial twist through 3D curves!)
+    let tangents: Vec<Vec3> = (0..n)
+        .map(|i| {
+            let prev = if i == 0 { if closed { pts[n - 1] } else { pts[0] } } else { pts[i - 1] };
+            let next = if i + 1 == n { if closed { pts[0] } else { pts[n - 1] } } else { pts[i + 1] };
+            (next - prev).normalize_or(Vec3::Y)
+        })
+        .collect();
+
+    let t0 = tangents[0];
+    let up_ref = if t0.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let mut normal = t0.cross(up_ref).normalize_or(Vec3::X);
+
+    let mut mesh = TriMesh::new();
+    for i in 0..n {
+        let t = tangents[i];
+        if i > 0 {
+            let prev_t = tangents[i - 1];
+            let axis = prev_t.cross(t);
+            let sin_a = axis.length();
+            if sin_a > 1e-6 {
+                let cos_a = prev_t.dot(t).clamp(-1.0, 1.0);
+                let ang = sin_a.atan2(cos_a);
+                normal = (bary_math::Quat::from_axis_angle(axis / sin_a, ang) * normal)
+                    .normalize_or(normal);
+            }
+            // Re-orthogonalize against tangent
+            normal = (normal - t * normal.dot(t)).normalize_or(normal);
+        }
+        let binormal = t.cross(normal).normalize_or(Vec3::Z);
+        let frac = arc[i] / total_len;
+        let rad = r_start + (r_end - r_start) * frac;
+        for s in 0..segs {
+            let phi = TAU * s as f32 / segs as f32;
+            let dir = normal * phi.cos() + binormal * phi.sin();
+            let pos = pts[i] + dir * rad;
+            mesh.vertices.push(Vertex::new(pos, dir, Vec2::new(s as f32 / segs as f32, frac)));
+        }
+    }
+
+    let ring_count = if closed { n } else { n - 1 };
+    for i in 0..ring_count {
+        let i_next = (i + 1) % n;
+        let r_a = (i * segs) as u32;
+        let r_b = (i_next * segs) as u32;
+        for s in 0..segs {
+            let s_next = (s + 1) % segs;
+            let a0 = r_a + s as u32;
+            let a1 = r_a + s_next as u32;
+            let b0 = r_b + s as u32;
+            let b1 = r_b + s_next as u32;
+            mesh.indices.extend_from_slice(&[a0, a1, b1, a0, b1, b0]);
+        }
+    }
+
+    if !closed && cap_ends {
+        let c0 = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex::new(pts[0], -tangents[0], Vec2::splat(0.5)));
+        for s in 0..segs {
+            let s_next = (s + 1) % segs;
+            mesh.indices.extend_from_slice(&[c0, s_next as u32, s as u32]);
+        }
+        let c1 = mesh.vertices.len() as u32;
+        let last_ring = ((n - 1) * segs) as u32;
+        mesh.vertices.push(Vertex::new(pts[n - 1], tangents[n - 1], Vec2::splat(0.5)));
+        for s in 0..segs {
+            let s_next = (s + 1) % segs;
+            mesh.indices.extend_from_slice(&[c1, last_ring + s as u32, last_ring + s_next as u32]);
+        }
+    }
+
+    if mesh.signed_volume() < 0.0 {
+        for tri in mesh.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+        mesh.recompute_normals();
+    }
+    mesh.recompute_tangents();
+    mesh.bump_generation();
+    mesh
+}
+
+fn earclip_2d(poly: &[[f32; 2]]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let cross2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let point_in_tri = |p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> bool {
+        cross2(a, b, p) >= -1e-7 && cross2(b, c, p) >= -1e-7 && cross2(c, a, p) >= -1e-7
+    };
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut guard = n * n;
+    while idx.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for k in 0..m {
+            let i0 = idx[(k + m - 1) % m];
+            let i1 = idx[k];
+            let i2 = idx[(k + 1) % m];
+            let (a, b, c) = (poly[i0], poly[i1], poly[i2]);
+            if cross2(a, b, c) <= 1e-8 {
+                continue;
+            }
+            let mut any_inside = false;
+            for (j_pos, &ij) in idx.iter().enumerate() {
+                if j_pos == (k + m - 1) % m || j_pos == k || j_pos == (k + 1) % m {
+                    continue;
+                }
+                if point_in_tri(poly[ij], a, b, c) {
+                    any_inside = true;
+                    break;
+                }
+            }
+            if !any_inside {
+                tris.push([i0, i1, i2]);
+                idx.remove(k);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if idx.len() == 3 {
+        tris.push([idx[0], idx[1], idx[2]]);
+    }
+    tris
+}
+
+/// Watertight 2D simple polygon extrusion along +Y (from `y = 0` to `y = height`) with
+/// ear-clipping triangulation (handles arbitrary concave shapes) and optional top/bottom chamfer bevel.
+pub fn build_extrude_2d(raw_pts: &[[f32; 2]], height_in: f32, bevel_in: f32) -> TriMesh {
+    let mut poly: Vec<[f32; 2]> = raw_pts
+        .iter()
+        .copied()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect();
+    poly.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
+    if poly.len() > 2 {
+        let last = *poly.last().unwrap();
+        if (poly[0][0] - last[0]).hypot(poly[0][1] - last[1]) < 1e-6 {
+            poly.pop();
+        }
+    }
+    let n = poly.len();
+    if n < 3 {
+        return TriMesh::new();
+    }
+    // Ensure positive signed area (CCW in 2D)
+    let mut area2 = 0.0f32;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    if area2.abs() < 1e-9 {
+        return TriMesh::new();
+    }
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+    let h = height_in.max(1e-4);
+    let bev = bevel_in.clamp(0.0, h * 0.4);
+    let cap_tris = earclip_2d(&poly);
+    if cap_tris.is_empty() {
+        return TriMesh::new();
+    }
+
+    // Optional inward-offset miter ring for top & bottom chamfers
+    let inset_poly: Vec<[f32; 2]> = if bev > 1e-5 {
+        (0..n)
+            .map(|i| {
+                let prev = poly[(i + n - 1) % n];
+                let curr = poly[i];
+                let next = poly[(i + 1) % n];
+                let e0 = Vec2::new(curr[0] - prev[0], curr[1] - prev[1]).normalize_or(Vec2::X);
+                let e1 = Vec2::new(next[0] - curr[0], next[1] - curr[1]).normalize_or(Vec2::X);
+                // Inward left normals for CCW polygon
+                let n0 = Vec2::new(-e0.y, e0.x);
+                let n1 = Vec2::new(-e1.y, e1.x);
+                let bis = (n0 + n1).normalize_or(n0);
+                let denom = bis.dot(n0).max(0.35);
+                let d = (bev / denom).min(bev * 2.5);
+                [curr[0] + bis.x * d, curr[1] + bis.y * d]
+            })
+            .collect()
+    } else {
+        poly.clone()
+    };
+
+    // Build shared-vertex watertight rings (2 rings without bevel, 4 rings with bevel)
+    let rings: Vec<(f32, &[[f32; 2]])> = if bev > 1e-5 {
+        vec![(0.0, &inset_poly), (bev, &poly), (h - bev, &poly), (h, &inset_poly)]
+    } else {
+        vec![(0.0, &poly), (h, &poly)]
+    };
+
+    let mut mesh = TriMesh::new();
+    for &(y, pts) in &rings {
+        for p in pts {
+            // Map 2D (x, z_2d) -> 3D (x, y, -z_2d) so CCW 2D maps to +Y outward top cap!
+            mesh.vertices.push(Vertex::new(Vec3::new(p[0], y, -p[1]), Vec3::Y, Vec2::new(p[0], p[1])));
+        }
+    }
+    let nr = rings.len();
+    for r in 0..(nr - 1) {
+        let a_base = (r * n) as u32;
+        let b_base = ((r + 1) * n) as u32;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let a0 = a_base + i as u32;
+            let a1 = a_base + j as u32;
+            let b0 = b_base + i as u32;
+            let b1 = b_base + j as u32;
+            mesh.indices.extend_from_slice(&[a0, a1, b1, a0, b1, b0]);
+        }
+    }
+    // Bottom cap (ring 0, outward -Y => CW when viewed from +Y)
+    for &[i0, i1, i2] in &cap_tris {
+        mesh.indices.extend_from_slice(&[i0 as u32, i2 as u32, i1 as u32]);
+    }
+    // Top cap (last ring, outward +Y => CCW when viewed from +Y)
+    let top_base = ((nr - 1) * n) as u32;
+    for &[i0, i1, i2] in &cap_tris {
+        mesh.indices.extend_from_slice(&[top_base + i0 as u32, top_base + i1 as u32, top_base + i2 as u32]);
+    }
+
+    if mesh.signed_volume() < 0.0 {
+        for tri in mesh.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+    }
+    mesh.recompute_normals();
+    mesh.recompute_tangents();
+    mesh.bump_generation();
+    mesh
+}
+
+#[cfg(test)]
+mod cad_ext_tests {
+    use super::*;
+
+    #[test]
+    fn swept_tube_and_concave_extrude2d_are_watertight_manifold() {
+        let arm = build_swept_tube(
+            &[[0.0, 0.0, 0.0], [0.03, 0.3, 0.0], [0.15, 0.45, 0.0], [0.28, 0.40, 0.05]],
+            0.03,
+            0.015,
+            20,
+            4,
+            false,
+            true,
+        );
+        let st_arm = arm.topology_stats();
+        assert!(st_arm.is_watertight_manifold(), "tube stats={st_arm:?}");
+        assert!(arm.signed_volume() > 0.0, "tube vol={}", arm.signed_volume());
+
+        // Concave L-bracket polygon with chamfer bevel
+        let l_poly = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.3], [0.3, 0.3], [0.3, 1.0], [0.0, 1.0]];
+        let bracket = build_extrude_2d(&l_poly, 0.25, 0.02);
+        let st_b = bracket.topology_stats();
+        assert!(st_b.is_watertight_manifold(), "extrude2d stats={st_b:?}");
+        assert!(bracket.signed_volume() > 0.10, "extrude2d vol={}", bracket.signed_volume());
+    }
 }

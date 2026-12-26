@@ -13,7 +13,7 @@ pub const BARY_PIPE_SPEC: &str = r##"# Bary-Pipe DSL (Y-up, meters, RH)
 $w=2.0; $h=$w*0.25+0.05; $off=[$w/2,$h,0]; $p = <creator> | <mod> ...
 ## Creators
 box(w,h,d)|cube(s)|bevel_box(w,h,d,r=0.03,segs=3)|sphere(r,segs=32,rings=16)|icosphere(r,subdiv=2)|capsule(r,h)|cyl(r,h,segs=36)|cone(r,h,segs=36)|torus(R,r)|plane(w,d)
-lathe(profile=[[r,y],...],segs=64,flutes=0,amp=0,cap=true) # alias revolve()
+lathe(profile=[[r,y],...],segs=64,flutes=0,amp=0,cap=true)|tube(path=[[x,y,z],...],r=0.04,r1=,segs=24,subdiv=4,closed=false)|extrude2d(points=[[x,z],...],h=0.2,bevel=0)
 gear(teeth=32,r=0.5,thick=0.08,spokes=5,bore=0.08,bevel=0.008)|spring(turns=4.5,r0=0.1,r1=0.4,h=0,wire=0.012)|blade(len=0.65,bw=0.07,ridge=0.02)
 loft(stations=[[[x,y,z],...],...],subdiv_u=2,subdiv_v=2,closed=true,cap=true)|fluted_wall(w,h,d,flutes=24)|vase(h,r)|bowl(r,h)|cyclorama(w,d,h)
 import("a.glb"|".stl"|".obj"|".usda")|clear(studio=false)
