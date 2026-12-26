@@ -25,8 +25,8 @@ use bary_geo::{TriMesh, Vertex};
 use bary_math::{Mat3, Quat, Vec2, Vec4};
 use bary_math::{Mat4, Transform, Vec3};
 #[cfg(feature = "full-io")]
-use bary_scene::{Entity, PbrMaterial, TextureData};
-use bary_scene::{AlphaMode, EntityId, Light, LightId, LightKind, MaterialId, MeshId, Scene, TextureId};
+use bary_scene::{Entity, Light, LightId, PbrMaterial, TextureData};
+use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -142,37 +142,51 @@ pub fn import_gltf_bytes(
     }
 
     // 1. Pre-validate GLB / JSON container framing & extract raw root JSON for extension parsing
-    let root_json = prevalidate_and_extract_json(bytes)?;
+    let mut root_json = prevalidate_and_extract_json(bytes)?;
     prevalidate_json_limits(&root_json)?;
 
-    // 2. Parse glTF structure via `gltf::Gltf::from_slice`, allowing modern KHR_* extensions
-    //    that Bary handles directly (e.g. KHR_texture_transform, KHR_materials_*) when listed
-    //    in `extensionsRequired` without inflating binary size with extra `gltf` crate features.
-    let gltf_doc = match gltf::Gltf::from_slice(bytes) {
-        Ok(doc) => doc,
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("Unsupported extension") {
-                if let Some(reqs) = root_json.get("extensionsRequired").and_then(|v| v.as_array()) {
-                    for r in reqs {
-                        if let Some(name) = r.as_str()
-                            && matches!(
-                                name,
-                                "KHR_draco_mesh_compression"
-                                    | "EXT_meshopt_compression"
-                                    | "KHR_mesh_quantization"
-                            )
-                        {
-                            return Err(IoError::Gltf(format!(
-                                "unsupported required geometry extension: {name}"
-                            )));
+    // 2. Parse glTF structure via `gltf::Gltf::from_slice`, tolerating:
+    //    (a) modern KHR_* extensions Bary handles directly in `extensionsRequired`, and
+    //    (b) Blender 5.x glTF exporter's invalid `"texCoord": -1` on UV-less textured materials.
+    let parse_gltf_doc = |raw: &[u8], rjson: &Value| -> Result<gltf::Gltf, IoError> {
+        match gltf::Gltf::from_slice(raw) {
+            Ok(doc) => Ok(doc),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("Unsupported extension") {
+                    if let Some(reqs) = rjson.get("extensionsRequired").and_then(|v| v.as_array()) {
+                        for r in reqs {
+                            if let Some(name) = r.as_str()
+                                && matches!(
+                                    name,
+                                    "KHR_draco_mesh_compression"
+                                        | "EXT_meshopt_compression"
+                                        | "KHR_mesh_quantization"
+                                )
+                            {
+                                return Err(IoError::Gltf(format!(
+                                    "unsupported required geometry extension: {name}"
+                                )));
+                            }
                         }
                     }
+                    gltf::Gltf::from_slice_without_validation(raw)
+                        .map_err(|e2| IoError::Gltf(e2.to_string()))
+                } else {
+                    Err(IoError::Gltf(msg))
                 }
-                gltf::Gltf::from_slice_without_validation(bytes)
-                    .map_err(|e2| IoError::Gltf(e2.to_string()))?
+            }
+        }
+    };
+
+    let gltf_doc = match parse_gltf_doc(bytes, &root_json) {
+        Ok(doc) => doc,
+        Err(orig_err) => {
+            if sanitize_negative_gltf_indices(&mut root_json) {
+                let patched = rebuild_sanitized_gltf_bytes(bytes, &root_json)?;
+                parse_gltf_doc(&patched, &root_json)?
             } else {
-                return Err(IoError::Gltf(msg));
+                return Err(orig_err);
             }
         }
     };
@@ -625,6 +639,59 @@ fn extract_material_uv_transform(raw_mat: &Value) -> Option<GltfUvTransform> {
         }
     }
     None
+}
+
+/// Strip invalid negative `texCoord` integers (e.g. Blender 5.x exporting `"texCoord": -1`
+/// on UV-less textured materials) so the strict `gltf` crate parser never fails on real exports.
+fn sanitize_negative_gltf_indices(val: &mut Value) -> bool {
+    let mut changed = false;
+    match val {
+        Value::Object(map) => {
+            if let Some(tc) = map.get("texCoord").and_then(|v| v.as_i64())
+                && tc < 0
+            {
+                map.remove("texCoord");
+                changed = true;
+            }
+            for v in map.values_mut() {
+                if sanitize_negative_gltf_indices(v) {
+                    changed = true;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                if sanitize_negative_gltf_indices(v) {
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn rebuild_sanitized_gltf_bytes(orig: &[u8], sanitized_json: &Value) -> Result<Vec<u8>, IoError> {
+    let mut json_bytes = serde_json::to_vec(sanitized_json)?;
+    if orig.len() >= 20 && u32::from_le_bytes([orig[0], orig[1], orig[2], orig[3]]) == GLB_MAGIC {
+        let orig_jlen = u32::from_le_bytes([orig[12], orig[13], orig[14], orig[15]]) as usize;
+        let bin_tail = orig.get(20 + orig_jlen..).unwrap_or(&[]);
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 20 + json_bytes.len() + bin_tail.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(bin_tail);
+        Ok(out)
+    } else {
+        Ok(json_bytes)
+    }
 }
 
 fn prevalidate_and_extract_json(bytes: &[u8]) -> Result<Value, IoError> {

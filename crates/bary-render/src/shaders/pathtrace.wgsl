@@ -2650,18 +2650,40 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     ro = offset_ray(hit.pos, hit.geom_normal);
                 } else {
                     let eff_p = max((1.0 - cc_prob) * (1.0 - spec_prob), 0.05);
-                    if (subsurface > 0.1 && rand_f32(&seed) < subsurface * 0.45) {
-                        rd = sample_cosine_hemisphere(-shade_n, &seed);
-                        ro = hit.pos - hit.geom_normal * (ray_eps(hit.pos) * 3.0);
-                        throughput *= sanitize_radiance(coat_atten_v * mix(albedo, sss_color, 0.65) * (1.0 - metallic) / eff_p);
+                    if (subsurface > 0.05 && rand_f32(&seed) < subsurface * 0.60) {
+                        // Volumetric Chromatic Random-Walk Subsurface Scattering:
+                        // probes interior thickness along -N, attenuates chromatically by RGB mean free path
+                        // `sss_radius` (red transmits deeper than green/blue), and exits out the back face!
+                        let mfp = max(mat.sss_radius.rgb, vec3<f32>(0.004));
+                        let max_mfp = max(mfp.r, max(mfp.g, mfp.b));
+                        let in_rd = sample_cosine_hemisphere(-shade_n, &seed);
+                        let in_ro = offset_ray(hit.pos, -hit.geom_normal);
+                        let sss_exit = trace_ray(in_ro, in_rd, max_mfp * 5.0, false);
+                        if (sss_exit.hit) {
+                            let sss_att = exp(-sss_exit.t / (mfp * 1.4));
+                            let out_n = -sss_exit.geom_normal;
+                            ro = offset_ray(sss_exit.pos, out_n);
+                            rd = sample_cosine_hemisphere(out_n, &seed);
+                            throughput *= sanitize_radiance(
+                                coat_atten_v * mix(albedo, sss_color, 0.55) * sss_att * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p
+                            );
+                            prev_bsdf_pdf = max(dot(out_n, rd), 1e-4) * INV_PI * eff_p;
+                        } else {
+                            rd = sample_cosine_hemisphere(shade_n, &seed);
+                            ro = offset_ray(hit.pos, hit.geom_normal);
+                            throughput *= sanitize_radiance(
+                                coat_atten_v * mix(albedo, sss_color, 0.50) * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p
+                            );
+                            prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;
+                        }
                     } else {
                         rd = sample_cosine_hemisphere(shade_n, &seed);
                         ro = offset_ray(hit.pos, hit.geom_normal);
                         let diff_col = mix(albedo, mix(albedo, sss_color, 0.35), subsurface);
                         throughput *= sanitize_radiance(coat_atten_v * diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p);
+                        prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;
                     }
                     prev_was_specular = false;
-                    prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;
                 }
             }
 
