@@ -2032,4 +2032,104 @@ f -3 -2 -1
             aabb.max
         );
     }
+
+    #[cfg(feature = "full-io")]
+    #[test]
+    fn gltf_khr_lights_punctual_roundtrip_and_gpu_instancing_share_mesh() {
+        use bary_math::Vec3;
+        use bary_scene::{Light, LightKind};
+
+        // 1. KHR_lights_punctual roundtrip (Directional + Point + Spot)
+        let mut src = Scene::new_studio_default();
+        src.lights.clear();
+        let lid1 = src.alloc_light_id();
+        src.lights.insert(
+            lid1,
+            Light::directional(
+                lid1,
+                "SunKey",
+                Vec3::new(-0.3, -0.8, -0.5).normalize(),
+                [1.0, 0.92, 0.80],
+                4.5,
+            ),
+        );
+        let lid2 = src.alloc_light_id();
+        src.lights.insert(
+            lid2,
+            Light::point(
+                lid2,
+                "RimPoint",
+                Vec3::new(2.0, 3.0, -1.5),
+                [0.5, 0.75, 1.0],
+                12.0,
+                25.0,
+            ),
+        );
+        let lid3 = src.alloc_light_id();
+        let mut sp = Light::point(
+            lid3,
+            "HeroSpot",
+            Vec3::new(-1.0, 4.0, 2.0),
+            [1.0, 0.6, 0.3],
+            20.0,
+            30.0,
+        );
+        sp.kind = LightKind::Spot;
+        sp.direction = Vec3::new(0.2, -0.9, -0.3).normalize();
+        sp.inner_cone_deg = 15.0;
+        sp.outer_cone_deg = 32.0;
+        src.lights.insert(lid3, sp);
+
+        let glb = gltf_io::export_glb_bytes(&src).expect("export glb with punctual lights");
+        let mut dst = Scene::new_empty("LightRoundtrip");
+        gltf_io::import_gltf_bytes(&mut dst, &glb, None).expect("import glb with punctual lights");
+        assert_eq!(dst.lights.len(), 3, "expected 3 imported punctual lights");
+        let sun = dst.lights.values().find(|l| l.kind == LightKind::Directional).expect("sun");
+        assert!((sun.intensity - 4.5).abs() < 1e-3);
+        let spot = dst.lights.values().find(|l| l.kind == LightKind::Spot).expect("spot");
+        assert!((spot.outer_cone_deg - 32.0).abs() < 0.2);
+
+        // 2. EXT_mesh_gpu_instancing shares 1 MeshId across 3 instances
+        let pos: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let idx: [u16; 3] = [0, 1, 2];
+        let inst_t: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 2.0, 0.0]];
+        let mut bin = Vec::new();
+        bin.extend_from_slice(bytemuck::cast_slice(&pos));
+        let idx_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&idx));
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let it_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&inst_t));
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["EXT_mesh_gpu_instancing"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{
+                "name": "Pebbles",
+                "mesh": 0,
+                "extensions": { "EXT_mesh_gpu_instancing": { "attributes": { "TRANSLATION": 2 } } }
+            }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": it_off, "byteLength": 36 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let inst_glb = build_glb(&doc, &bin);
+        let mut isc = Scene::new_empty("InstTest");
+        gltf_io::import_gltf_bytes(&mut isc, &inst_glb, None).expect("import gpu instancing glb");
+        assert_eq!(isc.meshes.len(), 1, "all GPU instances must share 1 MeshId");
+        let mesh_ents: Vec<_> = isc.entities.values().filter(|e| e.mesh_id.is_some()).collect();
+        assert_eq!(mesh_ents.len(), 3, "expected 3 instanced entities");
+    }
 }

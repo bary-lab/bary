@@ -26,7 +26,7 @@ use bary_math::{Mat3, Quat, Vec2, Vec4};
 use bary_math::{Mat4, Transform, Vec3};
 #[cfg(feature = "full-io")]
 use bary_scene::{Entity, PbrMaterial, TextureData};
-use bary_scene::{AlphaMode, EntityId, MaterialId, MeshId, Scene, TextureId};
+use bary_scene::{AlphaMode, EntityId, Light, LightId, LightKind, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -524,16 +524,28 @@ pub fn import_gltf_bytes(
     // Mesh cache keyed by `(gltf_mesh_idx, prim_idx, uv_transform_bits, neg_bake, skin_node_key)`
     let mut imported_mesh_cache: HashMap<MeshCacheKey, MeshId> = HashMap::new();
 
+    let raw_nodes = root_json.get("nodes").and_then(|v| v.as_array());
+    let raw_punctual_lights = root_json
+        .get("extensions")
+        .and_then(|e| e.get("KHR_lights_punctual"))
+        .and_then(|k| k.get("lights"))
+        .and_then(|v| v.as_array());
+    let mut imported_light_nodes: BTreeSet<usize> = BTreeSet::new();
+
     for gltf_scene in gltf_doc.scenes() {
         for node in gltf_scene.nodes() {
             import_node(
                 scene,
+                &gltf_doc,
                 &node,
                 None,
                 Mat4::IDENTITY,
                 &buffers,
                 &node_local_mats,
                 &node_world_mats,
+                raw_nodes,
+                raw_punctual_lights,
+                &mut imported_light_nodes,
                 &mat_map,
                 &mat_uv_transforms,
                 default_mat,
@@ -1499,15 +1511,169 @@ fn compute_skin_joint_matrices(
 
 type MeshCacheKey = (usize, usize, [u32; 6], bool, Option<usize>);
 
+/// Import a `KHR_lights_punctual` light referenced by a glTF node (glTF lights shine along local `-Z`).
+fn import_punctual_light(
+    scene: &mut Scene,
+    node_idx: usize,
+    node_name: &str,
+    node_world: Mat4,
+    raw_nodes: Option<&Vec<Value>>,
+    raw_lights: Option<&Vec<Value>>,
+    imported_light_nodes: &mut BTreeSet<usize>,
+) {
+    let (Some(rnodes), Some(rlights)) = (raw_nodes, raw_lights) else {
+        return;
+    };
+    let Some(lidx) = rnodes
+        .get(node_idx)
+        .and_then(|n| n.get("extensions"))
+        .and_then(|e| e.get("KHR_lights_punctual"))
+        .and_then(|k| k.get("light"))
+        .and_then(|v| v.as_u64())
+    else {
+        return;
+    };
+    if !imported_light_nodes.insert(node_idx) {
+        return;
+    }
+    let Some(ldef) = rlights.get(lidx as usize) else {
+        return;
+    };
+    let ltype = ldef.get("type").and_then(|v| v.as_str()).unwrap_or("point");
+    let lin_to_srgb = |c: f32| -> f32 {
+        let x = c.clamp(0.0, 1.0);
+        if x <= 0.0031308 {
+            x * 12.92
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    let color = ldef
+        .get("color")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 3)
+        .map(|a| {
+            [
+                lin_to_srgb(a[0].as_f64().unwrap_or(1.0) as f32),
+                lin_to_srgb(a[1].as_f64().unwrap_or(1.0) as f32),
+                lin_to_srgb(a[2].as_f64().unwrap_or(1.0) as f32),
+            ]
+        })
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let intensity = ldef
+        .get("intensity")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0) as f32;
+    let range = ldef
+        .get("range")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(100.0) as f32;
+    let lname = ldef
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(node_name)
+        .to_string();
+
+    let pos = node_world.w_axis.truncate();
+    let dir = (Mat3::from_mat4(node_world) * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y);
+    let mut light = match ltype {
+        "directional" => Light::directional(LightId(0), lname, dir, color, intensity),
+        "spot" => {
+            let spot = ldef.get("spot");
+            let inner_rad = spot
+                .and_then(|s| s.get("innerConeAngle"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0) as f32;
+            let outer_rad = spot
+                .and_then(|s| s.get("outerConeAngle"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(std::f64::consts::FRAC_PI_4) as f32;
+            let mut l = Light::point(LightId(0), lname, pos, color, intensity, range);
+            l.kind = LightKind::Spot;
+            l.direction = dir;
+            l.inner_cone_deg = inner_rad.to_degrees().clamp(0.0, 89.0);
+            l.outer_cone_deg = outer_rad.to_degrees().clamp(l.inner_cone_deg + 0.5, 90.0);
+            l
+        }
+        _ => Light::point(LightId(0), lname, pos, color, intensity, range),
+    };
+    light.position = pos;
+    let lid = scene.alloc_light_id();
+    light.id = lid;
+    scene.lights.insert(lid, light);
+}
+
+/// Read `EXT_mesh_gpu_instancing` per-instance TRS transforms if attached to a glTF node.
+fn read_gpu_instancing_transforms(
+    gltf_doc: &gltf::Gltf,
+    node_idx: usize,
+    raw_nodes: Option<&Vec<Value>>,
+    buffers: &[Vec<u8>],
+) -> Option<Vec<Transform>> {
+    let attrs = raw_nodes?
+        .get(node_idx)?
+        .get("extensions")?
+        .get("EXT_mesh_gpu_instancing")?
+        .get("attributes")?
+        .as_object()?;
+    let get_acc = |key: &str| -> Option<gltf::Accessor> {
+        let idx = attrs.get(key)?.as_u64()? as usize;
+        gltf_doc.accessors().nth(idx)
+    };
+    let t_list = get_acc("TRANSLATION")
+        .and_then(|a| read_accessor_vecn::<3>(&a, buffers, gltf::accessor::Dimensions::Vec3).ok());
+    let r_list = get_acc("ROTATION")
+        .and_then(|a| read_accessor_vecn::<4>(&a, buffers, gltf::accessor::Dimensions::Vec4).ok());
+    let s_list = get_acc("SCALE")
+        .and_then(|a| read_accessor_vecn::<3>(&a, buffers, gltf::accessor::Dimensions::Vec3).ok());
+    let count = t_list
+        .as_ref()
+        .map(|v| v.len())
+        .or_else(|| r_list.as_ref().map(|v| v.len()))
+        .or_else(|| s_list.as_ref().map(|v| v.len()))?
+        .min(100_000);
+    if count == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = t_list
+            .as_ref()
+            .and_then(|v| v.get(i).copied())
+            .map(Vec3::from_array)
+            .unwrap_or(Vec3::ZERO);
+        let r = r_list
+            .as_ref()
+            .and_then(|v| v.get(i).copied())
+            .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]))
+            .unwrap_or(Quat::IDENTITY);
+        let s = s_list
+            .as_ref()
+            .and_then(|v| v.get(i).copied())
+            .map(Vec3::from_array)
+            .unwrap_or(Vec3::ONE);
+        out.push(Transform::from_trs(t, r, s).sanitized());
+    }
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_node(
     scene: &mut Scene,
+    gltf_doc: &gltf::Gltf,
     node: &gltf::Node,
     parent: Option<EntityId>,
     parent_reflection: Mat4,
     buffers: &[Vec<u8>],
     node_local_mats: &[Mat4],
     node_world_mats: &[Mat4],
+    raw_nodes: Option<&Vec<Value>>,
+    raw_punctual_lights: Option<&Vec<Value>>,
+    imported_light_nodes: &mut BTreeSet<usize>,
     mat_map: &HashMap<usize, MaterialId>,
     mat_uv_transforms: &HashMap<usize, GltfUvTransform>,
     default_mat: Option<MaterialId>,
@@ -1557,6 +1723,21 @@ fn import_node(
         .map(|n| n.to_string())
         .unwrap_or_else(|| format!("GltfNode_{}", node.index()));
 
+    let node_world = node_world_mats
+        .get(node.index())
+        .copied()
+        .unwrap_or(Mat4::IDENTITY);
+    import_punctual_light(
+        scene,
+        node.index(),
+        &node_name,
+        node_world,
+        raw_nodes,
+        raw_punctual_lights,
+        imported_light_nodes,
+    );
+
+    let gpu_instances = read_gpu_instancing_transforms(gltf_doc, node.index(), raw_nodes, buffers);
     let mut this_entity_id: Option<EntityId> = None;
 
     if let Some(mesh) = node.mesh() {
@@ -1771,33 +1952,90 @@ fn import_node(
                 .and_then(|idx| mat_map.get(&idx).copied())
                 .or(default_mat);
 
-            let eid = scene.alloc_entity_id();
-            scene.entities.insert(
-                eid,
-                Entity {
-                    id: eid,
-                    name,
-                    parent,
-                    transform,
-                    mesh_id: Some(mesh_id),
-                    material_id: mat_id,
-                    primitive: None,
-                    geo_node_graph: None,
-                    rig: None,
-                    rigid_body: None,
-                    cloth: None,
-                    visible: true,
-                    locked: false,
-                    tags: vec!["imported".into(), "gltf".into()],
-                    metadata: Value::Null,
-                },
-            );
-            created.push(eid);
-            if this_entity_id.is_none() {
-                this_entity_id = Some(eid);
+            if let Some(ref inst_tfs) = gpu_instances {
+                // EXT_mesh_gpu_instancing: mount one lightweight group node + N shared-MeshId instances!
+                let group_eid = match this_entity_id {
+                    Some(g) => g,
+                    None => {
+                        let gid = scene.alloc_entity_id();
+                        scene.entities.insert(
+                            gid,
+                            Entity {
+                                id: gid,
+                                name: node_name.clone(),
+                                parent,
+                                transform,
+                                mesh_id: None,
+                                material_id: None,
+                                primitive: None,
+                                geo_node_graph: None,
+                                rig: None,
+                                rigid_body: None,
+                                cloth: None,
+                                visible: true,
+                                locked: false,
+                                tags: vec!["imported".into(), "gltf".into(), "instanced_group".into()],
+                                metadata: Value::Null,
+                            },
+                        );
+                        created.push(gid);
+                        this_entity_id = Some(gid);
+                        gid
+                    }
+                };
+                for (inst_i, &itf) in inst_tfs.iter().enumerate() {
+                    let eid = scene.alloc_entity_id();
+                    scene.entities.insert(
+                        eid,
+                        Entity {
+                            id: eid,
+                            name: format!("{name}_inst{inst_i}"),
+                            parent: Some(group_eid),
+                            transform: itf,
+                            mesh_id: Some(mesh_id),
+                            material_id: mat_id,
+                            primitive: None,
+                            geo_node_graph: None,
+                            rig: None,
+                            rigid_body: None,
+                            cloth: None,
+                            visible: true,
+                            locked: false,
+                            tags: vec!["imported".into(), "gltf".into(), "gpu_instance".into()],
+                            metadata: Value::Null,
+                        },
+                    );
+                    created.push(eid);
+                }
+            } else {
+                let eid = scene.alloc_entity_id();
+                scene.entities.insert(
+                    eid,
+                    Entity {
+                        id: eid,
+                        name,
+                        parent,
+                        transform,
+                        mesh_id: Some(mesh_id),
+                        material_id: mat_id,
+                        primitive: None,
+                        geo_node_graph: None,
+                        rig: None,
+                        rigid_body: None,
+                        cloth: None,
+                        visible: true,
+                        locked: false,
+                        tags: vec!["imported".into(), "gltf".into()],
+                        metadata: Value::Null,
+                    },
+                );
+                created.push(eid);
+                if this_entity_id.is_none() {
+                    this_entity_id = Some(eid);
+                }
             }
         }
-    } else {
+    } else if !imported_light_nodes.contains(&node.index()) || node.children().next().is_some() {
         let eid = scene.alloc_entity_id();
         scene.entities.insert(
             eid,
@@ -1827,12 +2065,16 @@ fn import_node(
     for child in node.children() {
         import_node(
             scene,
+            gltf_doc,
             &child,
             child_parent,
             child_reflection,
             buffers,
             node_local_mats,
             node_world_mats,
+            raw_nodes,
+            raw_punctual_lights,
+            imported_light_nodes,
             mat_map,
             mat_uv_transforms,
             default_mat,
@@ -2161,6 +2403,54 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         }
     }
 
+    // 4. Export enabled punctual lights (Directional / Point / Spot) via KHR_lights_punctual
+    let mut khr_lights: Vec<Value> = Vec::new();
+    for light in scene.lights.values() {
+        if !light.enabled {
+            continue;
+        }
+        let ltype = match light.kind {
+            LightKind::Directional => "directional",
+            LightKind::Point => "point",
+            LightKind::Spot => "spot",
+            LightKind::RectArea | LightKind::DiskArea => continue,
+        };
+        let mut lobj = json!({
+            "name": light.name,
+            "type": ltype,
+            "color": [
+                srgb_to_lin(light.color[0]),
+                srgb_to_lin(light.color[1]),
+                srgb_to_lin(light.color[2]),
+            ],
+            "intensity": light.intensity.max(0.0),
+        });
+        if matches!(light.kind, LightKind::Point | LightKind::Spot) && light.range > 0.0 {
+            lobj["range"] = json!(light.range);
+        }
+        if light.kind == LightKind::Spot {
+            lobj["spot"] = json!({
+                "innerConeAngle": light.inner_cone_deg.to_radians().clamp(0.0, 1.55),
+                "outerConeAngle": light.outer_cone_deg.to_radians().clamp(0.01, 1.57),
+            });
+        }
+        let l_idx = khr_lights.len();
+        khr_lights.push(lobj);
+        let dir = light.direction.normalize_or(Vec3::NEG_Y);
+        let rot = bary_math::Quat::from_rotation_arc(Vec3::NEG_Z, dir);
+        let n_idx = gltf_nodes.len();
+        gltf_nodes.push(json!({
+            "name": light.name,
+            "translation": light.position.to_array(),
+            "rotation": [rot.x, rot.y, rot.z, rot.w],
+            "extensions": { "KHR_lights_punctual": { "light": l_idx } },
+        }));
+        root_nodes.push(n_idx);
+    }
+    if !khr_lights.is_empty() {
+        extensions_used.insert("KHR_lights_punctual");
+    }
+
     align4(&mut bin);
 
     let mut gltf_doc = json!({
@@ -2180,6 +2470,11 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     if !gltf_images.is_empty() {
         gltf_doc["images"] = json!(gltf_images);
         gltf_doc["textures"] = json!(gltf_textures);
+    }
+    if !khr_lights.is_empty() {
+        gltf_doc["extensions"] = json!({
+            "KHR_lights_punctual": { "lights": khr_lights }
+        });
     }
     if !extensions_used.is_empty() {
         let exts: Vec<&str> = extensions_used.into_iter().collect();
