@@ -838,6 +838,7 @@ fn face_selector_to_normal(state: &ExecState, stage: &CallExpr, idx: usize) -> O
 
 struct ExecState {
     vars: HashMap<String, EntityId>,
+    groups: HashMap<String, Vec<EntityId>>,
     scalars: HashMap<String, ScalarVal>,
     mat_cache: HashMap<String, u64>,
     exports: Vec<Value>,
@@ -852,6 +853,7 @@ impl ExecState {
     fn new(opts: PipeOptions) -> Self {
         Self {
             vars: HashMap::new(),
+            groups: HashMap::new(),
             scalars: HashMap::new(),
             mat_cache: HashMap::new(),
             exports: Vec::new(),
@@ -882,6 +884,16 @@ impl ExecState {
         }
         Err(format!("unknown entity or variable '{key}'"))
     }
+
+    fn resolve_group(&self, shared: &SharedEngine, key: &str) -> Result<Vec<EntityId>, String> {
+        let clean = key.strip_prefix('$').unwrap_or(key);
+        if let Some(g) = self.groups.get(clean)
+            && !g.is_empty()
+        {
+            return Ok(g.clone());
+        }
+        Ok(vec![self.resolve_entity(shared, key)?])
+    }
 }
 
 fn call_json(shared: &SharedEngine, tool: &str, args: Value) -> Result<Value, String> {
@@ -911,20 +923,27 @@ fn call_json(shared: &SharedEngine, tool: &str, args: Value) -> Result<Value, St
     Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({ "raw": text })))
 }
 
-fn run_inline_chain(
+fn run_inline_chain_group(
     shared: &SharedEngine,
     state: &mut ExecState,
     chain: &[CallExpr],
-) -> Result<EntityId, String> {
+) -> Result<Vec<EntityId>, String> {
     let first = chain
         .first()
         .ok_or_else(|| "empty inline pipe chain".to_string())?;
-    let mut cur = run_creator(shared, state, first, None)?
-        .ok_or_else(|| format!("inline operand '{}()' did not create an entity", first.name))?;
+    let mut group = if first.name == "__ref"
+        && let Some(ExprVal::Var(v)) = first.pos.first()
+    {
+        state.resolve_group(shared, v)?
+    } else {
+        let first_id = run_creator(shared, state, first, None)?
+            .ok_or_else(|| format!("inline operand '{}()' did not create an entity", first.name))?;
+        vec![first_id]
+    };
     for mod_stage in chain.iter().skip(1) {
-        cur = apply_pipe_modifier(shared, state, cur, mod_stage)?;
+        group = apply_pipe_group(shared, state, group, mod_stage)?;
     }
-    Ok(cur)
+    Ok(group)
 }
 
 fn run_creator(
@@ -949,6 +968,7 @@ fn run_creator(
             let reset_studio = stage.bool_arg(state, 0, &["studio", "reset_studio"], false);
             exec_cmd(shared, Command::ClearScene { reset_studio })?;
             state.vars.clear();
+            state.groups.clear();
             state.mat_cache.clear();
             Ok(None)
         }
@@ -1873,10 +1893,10 @@ fn apply_pipe_modifier(
                 .first()
                 .or_else(|| stage.kw_val(&["cutter", "with", "target"]))
                 .cloned();
-            let (cutter_id, delete_cutter) = if let Some(ExprVal::Chain(inline_chain)) = operand_expr
+            let (cutter_ids, delete_cutter) = if let Some(ExprVal::Chain(inline_chain)) = operand_expr
             {
-                let cid = run_inline_chain(shared, state, &inline_chain)?;
-                (cid, true)
+                let cids = run_inline_chain_group(shared, state, &inline_chain)?;
+                (cids, true)
             } else {
                 let key = stage
                     .str_arg(state, 0, &["cutter", "with", "target"])
@@ -1886,17 +1906,19 @@ fn apply_pipe_modifier(
                             stage.name
                         )
                     })?;
-                (state.resolve_entity(shared, &key)?, !keep)
+                (state.resolve_group(shared, &key)?, !keep)
             };
-            exec_cmd(
-                shared,
-                Command::MeshBoolean {
-                    target_entity_id: current,
-                    cutter_entity_id: cutter_id,
-                    boolean_op,
-                    delete_cutter,
-                },
-            )?;
+            for cid in cutter_ids {
+                exec_cmd(
+                    shared,
+                    Command::MeshBoolean {
+                        target_entity_id: current,
+                        cutter_entity_id: cid,
+                        boolean_op,
+                        delete_cutter,
+                    },
+                )?;
+            }
             Ok(current)
         }
         "bevel" | "chamfer" => {
@@ -2105,126 +2127,142 @@ fn apply_pipe_modifier(
             exec_cmd(shared, Command::AssignMaterial { entity_id: current, material_id: MaterialId(mat_id) })?;
             Ok(current)
         }
+        other => Err(format!("unknown pipe modifier '| {other}(...)'")),
+    }
+}
+
+/// Group-aware pipe modifier dispatcher: preserves multi-entity groups across `array`/`radial`
+/// so chained `array | array` forms a true 2D/3D grid and `radial | mat(...)` shades every instance!
+fn apply_pipe_group(
+    shared: &SharedEngine,
+    state: &mut ExecState,
+    group: Vec<EntityId>,
+    stage: &CallExpr,
+) -> Result<Vec<EntityId>, String> {
+    match stage.name.as_str() {
         "array" => {
             let count = stage.u32_arg(state, 0, &["count", "n"], 4).clamp(1, 256);
             let step = stage.vec3_arg(state, 1, &["step", "delta"], [1.0, 0.0, 0.0]);
-            let (base_t, base_r, base_s, mesh_id, mat_id, base_name) = {
-                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
-                let e = eng
-                    .scene()
-                    .entities
-                    .get(&current)
-                    .ok_or_else(|| "array target entity missing".to_string())?;
-                (
+            let mut out = group.clone();
+            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            for &eid in &group {
+                let Some(e) = eng.scene().entities.get(&eid) else {
+                    continue;
+                };
+                let (base_t, base_r, base_s, mesh_id, mat_id, base_name) = (
                     e.transform.translation,
                     e.transform.rotation,
                     e.transform.scale,
                     e.mesh_id,
                     e.material_id,
                     e.name.clone(),
-                )
-            };
-            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
-            for k in 1..count {
-                let nid = eng.scene_mut().alloc_entity_id();
-                let mut tr = bary_math::Transform::IDENTITY;
-                tr.translation = base_t
-                    + Vec3::new(
-                        step[0] * k as f32,
-                        step[1] * k as f32,
-                        step[2] * k as f32,
-                    );
-                tr.rotation = base_r;
-                tr.scale = base_s;
-                eng.scene_mut().entities.insert(
-                    nid,
-                    bary_scene::Entity {
-                        id: nid,
-                        name: format!("{base_name}_{k}"),
-                        parent: None,
-                        transform: tr,
-                        mesh_id,
-                        material_id: mat_id,
-                        primitive: None,
-                        geo_node_graph: None,
-                        rig: None,
-                        rigid_body: None,
-                        cloth: None,
-                        visible: true,
-                        locked: false,
-                        tags: vec!["bary_pipe".to_string()],
-                        metadata: Default::default(),
-                    },
                 );
+                for k in 1..count {
+                    let nid = eng.scene_mut().alloc_entity_id();
+                    let mut tr = bary_math::Transform::IDENTITY;
+                    tr.translation = base_t
+                        + Vec3::new(step[0] * k as f32, step[1] * k as f32, step[2] * k as f32);
+                    tr.rotation = base_r;
+                    tr.scale = base_s;
+                    eng.scene_mut().entities.insert(
+                        nid,
+                        bary_scene::Entity {
+                            id: nid,
+                            name: format!("{base_name}_{k}"),
+                            parent: None,
+                            transform: tr,
+                            mesh_id,
+                            material_id: mat_id,
+                            primitive: None,
+                            geo_node_graph: None,
+                            rig: None,
+                            rigid_body: None,
+                            cloth: None,
+                            visible: true,
+                            locked: false,
+                            tags: vec!["bary_pipe".to_string()],
+                            metadata: Default::default(),
+                        },
+                    );
+                    out.push(nid);
+                }
             }
             eng.scene_mut().bump_version();
-            Ok(current)
+            Ok(out)
         }
         "radial" => {
             let count = stage.u32_arg(state, 0, &["count", "n"], 12).clamp(1, 256);
             let radius = stage.num(state, 1, &["r", "radius"], 1.0);
             let rot_align = stage.bool_arg(state, 2, &["rotate", "align"], true);
-            let (base_t, base_s, mesh_id, mat_id, base_name) = {
-                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
-                let e = eng
-                    .scene()
-                    .entities
-                    .get(&current)
-                    .ok_or_else(|| "radial target entity missing".to_string())?;
-                (
+            let mut out = group.clone();
+            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            for &eid in &group {
+                let Some(e) = eng.scene().entities.get(&eid) else {
+                    continue;
+                };
+                let (base_t, base_r, base_s, mesh_id, mat_id, base_name) = (
                     e.transform.translation,
+                    e.transform.rotation,
                     e.transform.scale,
                     e.mesh_id,
                     e.material_id,
                     e.name.clone(),
-                )
-            };
-            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
-            if let Some(e0) = eng.scene_mut().entities.get_mut(&current) {
-                e0.transform.translation = Vec3::new(base_t.x + radius, base_t.y, base_t.z);
-            }
-            for k in 1..count {
-                let theta = (k as f32 / count as f32) * std::f32::consts::TAU;
-                let nid = eng.scene_mut().alloc_entity_id();
-                let mut tr = bary_math::Transform::IDENTITY;
-                tr.translation = Vec3::new(
-                    base_t.x + radius * theta.cos(),
-                    base_t.y,
-                    base_t.z + radius * theta.sin(),
                 );
-                if rot_align {
-                    tr.rotation = bary_math::Quat::from_rotation_y(-theta);
+                if let Some(e0) = eng.scene_mut().entities.get_mut(&eid) {
+                    e0.transform.translation = Vec3::new(base_t.x + radius, base_t.y, base_t.z);
                 }
-                tr.scale = base_s;
-                eng.scene_mut().entities.insert(
-                    nid,
-                    bary_scene::Entity {
-                        id: nid,
-                        name: format!("{base_name}_{k}"),
-                        parent: None,
-                        transform: tr,
-                        mesh_id,
-                        material_id: mat_id,
-                        primitive: None,
-                        geo_node_graph: None,
-                        rig: None,
-                        rigid_body: None,
-                        cloth: None,
-                        visible: true,
-                        locked: false,
-                        tags: vec!["bary_pipe".to_string()],
-                        metadata: Default::default(),
-                    },
-                );
+                for k in 1..count {
+                    let theta = (k as f32 / count as f32) * std::f32::consts::TAU;
+                    let nid = eng.scene_mut().alloc_entity_id();
+                    let mut tr = bary_math::Transform::IDENTITY;
+                    tr.translation = Vec3::new(
+                        base_t.x + radius * theta.cos(),
+                        base_t.y,
+                        base_t.z + radius * theta.sin(),
+                    );
+                    tr.rotation = if rot_align {
+                        bary_math::Quat::from_rotation_y(-theta) * base_r
+                    } else {
+                        base_r
+                    };
+                    tr.scale = base_s;
+                    eng.scene_mut().entities.insert(
+                        nid,
+                        bary_scene::Entity {
+                            id: nid,
+                            name: format!("{base_name}_{k}"),
+                            parent: None,
+                            transform: tr,
+                            mesh_id,
+                            material_id: mat_id,
+                            primitive: None,
+                            geo_node_graph: None,
+                            rig: None,
+                            rigid_body: None,
+                            cloth: None,
+                            visible: true,
+                            locked: false,
+                            tags: vec!["bary_pipe".to_string()],
+                            metadata: Default::default(),
+                        },
+                    );
+                    out.push(nid);
+                }
             }
             eng.scene_mut().bump_version();
-            Ok(current)
+            Ok(out)
         }
         "export" | "render" | "audit" | "eval" | "orbit" | "render_video" | "frame" => {
             run_creator(shared, state, stage, None)?;
-            Ok(current)
+            Ok(group)
         }
-        other => Err(format!("unknown pipe modifier '| {other}(...)'")),
+        _ => {
+            let mut out = Vec::with_capacity(group.len());
+            for eid in group {
+                out.push(apply_pipe_modifier(shared, state, eid, stage)?);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -2244,7 +2282,7 @@ pub fn execute_bary_pipe_with_options(
     let mut parser = Parser { toks, pos: 0 };
     let stmts = parser.parse_program()?;
     let mut state = ExecState::new(opts);
-    let mut last_entity: Option<EntityId> = None;
+    let mut last_group: Vec<EntityId> = Vec::new();
 
     for stmt in &stmts {
         match stmt {
@@ -2253,6 +2291,9 @@ pub fn execute_bary_pipe_with_options(
                     && let Some(&eid) = state.vars.get(src_var)
                 {
                     state.vars.insert(name.clone(), eid);
+                    if let Some(g) = state.groups.get(src_var).cloned() {
+                        state.groups.insert(name.clone(), g);
+                    }
                     continue;
                 }
                 if let Some(val) = eval_scalar(&state, expr)? {
@@ -2265,23 +2306,33 @@ pub fn execute_bary_pipe_with_options(
                 let Some(first) = chain.first() else {
                     continue;
                 };
-                let mut cur = run_creator(shared, &mut state, first, bind.as_deref())?;
-                if cur.is_none() && chain.len() > 1 {
-                    cur = last_entity;
+                let mut cur_group: Vec<EntityId> = if first.name == "__ref"
+                    && let Some(ExprVal::Var(v)) = first.pos.first()
+                {
+                    state.resolve_group(shared, v)?
+                } else {
+                    match run_creator(shared, &mut state, first, bind.as_deref())? {
+                        Some(id) => vec![id],
+                        None => Vec::new(),
+                    }
+                };
+                if cur_group.is_empty() && chain.len() > 1 {
+                    cur_group = last_group.clone();
                 }
                 for mod_stage in chain.iter().skip(1) {
-                    let eid = cur.ok_or_else(|| {
-                        format!(
+                    if cur_group.is_empty() {
+                        return Err(format!(
                             "modifier '| {}()' requires an active entity from the left side of '|'",
                             mod_stage.name
-                        )
-                    })?;
-                    cur = Some(apply_pipe_modifier(shared, &mut state, eid, mod_stage)?);
+                        ));
+                    }
+                    cur_group = apply_pipe_group(shared, &mut state, cur_group, mod_stage)?;
                 }
-                if let Some(eid) = cur {
-                    last_entity = Some(eid);
+                if let Some(&first_eid) = cur_group.first() {
+                    last_group = cur_group.clone();
                     if let Some(b) = bind {
-                        state.vars.insert(b.clone(), eid);
+                        state.vars.insert(b.clone(), first_eid);
+                        state.groups.insert(b.clone(), cur_group);
                     }
                 }
             }

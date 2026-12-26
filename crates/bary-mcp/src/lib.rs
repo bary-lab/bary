@@ -1031,6 +1031,27 @@ mod tests {
         assert!(svg_p.exists() && std::fs::read_to_string(&svg_p).unwrap().contains("<svg"));
         assert!(png_p.exists() && std::fs::metadata(&png_p).unwrap().len() > 200);
 
+        // Verify v2.4.25 group-aware chained array (3x3 = 9 entities, all shaded) AND batch radial CSG flange (genus=6)!
+        let group_script = r#"
+            clear()
+            $grid = box(0.2, 0.2, 0.2) | array(n=3, step=[0.5, 0, 0]) | array(n=3, step=[0, 0, 0.5]) | mat("rose_gold")
+            eval()
+        "#;
+        let gout = call_mcp_tool(&d, 402, "bary_run", json!({ "script": group_script }));
+        assert_eq!(gout["ok"], true, "grid failed: {gout}");
+        assert_eq!(gout["entities"].as_u64(), Some(9), "3x3 chained array must spawn 9 entities");
+
+        let flange_script = r#"
+            clear()
+            $flange = cyl(1.0, 0.2, segs=32) | cut(cyl(0.1, 0.6, segs=12) | radial(n=6, r=0.65))
+            eval()
+        "#;
+        let fout = call_mcp_tool(&d, 403, "bary_run", json!({ "script": flange_script }));
+        assert_eq!(fout["ok"], true, "radial batch CSG flange failed: {fout}");
+        assert_eq!(fout["entities"].as_u64(), Some(1), "cutters must be cleaned up");
+        assert_eq!(fout["eval"]["parts"][0]["watertight"], true, "flange must be watertight");
+        assert_eq!(fout["eval"]["parts"][0]["genus"].as_i64(), Some(6), "6 radial holes => genus 6");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

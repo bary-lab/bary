@@ -674,12 +674,12 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
 
     // 2. Stitch BSP T-junctions along boundary edges to restore watertight manifold connectivity!
     stitch_t_junctions(&mut mesh, 2.5e-4);
-    mesh.remove_degenerate_triangles(1e-8);
+    mesh.remove_degenerate_triangles(1e-12);
     mesh.compact_vertices();
 
     // 3. Topology-preserving coplanar interior-vertex decimation (dramatically cuts chained CSG bloat!)
     simplify_coplanar_interior_vertices(&mut mesh);
-    mesh.remove_degenerate_triangles(1e-8);
+    mesh.remove_degenerate_triangles(1e-12);
     mesh.compact_vertices();
 
     // 4. Verify outward winding and compute sharp-crease normals (38 deg) WITHOUT destroying indexed sharing!
@@ -700,7 +700,7 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
 /// Stitch T-junctions on boundary edges where a welded vertex lies strictly on an adjacent edge.
 fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
     let tol2 = tol * tol;
-    for _pass in 0..4 {
+    for _pass in 0..16 {
         let n_verts = mesh.vertices.len();
         if n_verts == 0 || mesh.indices.len() < 3 {
             break;
@@ -775,7 +775,8 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                     }
                     let ap = pp.sub(pa);
                     let t = ap.dot(ab) / ab_len2;
-                    if t <= 0.002 || t >= 0.998 {
+                    let ab_len = ab_len2.sqrt();
+                    if t * ab_len <= 2.5e-5 || (1.0 - t) * ab_len <= 2.5e-5 {
                         continue;
                     }
                     let proj = pa.lerp(pb, t);
@@ -984,7 +985,7 @@ fn ear_clip_2d(ring_in: &[(u32, [f64; 2])]) -> Option<Vec<[u32; 3]>> {
             let prev = rem[(i + m - 1) % m];
             let curr = rem[i];
             let next = rem[(i + 1) % m];
-            if cross2(prev.1, curr.1, next.1) <= 1e-10 {
+            if cross2(prev.1, curr.1, next.1) <= 2e-7 {
                 continue;
             }
             let mut contains_other = false;
@@ -1008,7 +1009,7 @@ fn ear_clip_2d(ring_in: &[(u32, [f64; 2])]) -> Option<Vec<[u32; 3]>> {
             return None;
         }
     }
-    if rem.len() == 3 && cross2(rem[0].1, rem[1].1, rem[2].1) > 1e-11 {
+    if rem.len() == 3 && cross2(rem[0].1, rem[1].1, rem[2].1) > 2e-7 {
         out.push([rem[0].0, rem[1].0, rem[2].0]);
         Some(out)
     } else {
