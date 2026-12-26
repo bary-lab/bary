@@ -151,7 +151,7 @@ fn cs_bloom_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
     let exposure = max(sanitize_f32(pp.exposure, 1.0), 0.0);
     let hdr = sanitize_radiance(src_hdr[idx].rgb) * exposure;
     let br = max(hdr.r, max(hdr.g, hdr.b));
-    let knee = max(pp.bloom_threshold, 0.0) * 0.5;
+    let knee = max(pp.bloom_threshold, 0.0) * 0.25;
     let soft = clamp(br - pp.bloom_threshold + knee, 0.0, 2.0 * knee);
     let contrib = max(br - pp.bloom_threshold, (soft * soft) / max(4.0 * knee, 1e-4));
     let scale = sanitize_f32(contrib / max(br, 1e-4), 0.0);

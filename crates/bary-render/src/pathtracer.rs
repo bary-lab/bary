@@ -1194,7 +1194,7 @@ impl GpuPathTracer {
         }
 
         if use_neural {
-            self.run_oidn_and_postprocess(scene, w, h, cfg.frame_index)?;
+            self.run_oidn_and_postprocess(scene, w, h, cfg.frame_index, total_spp)?;
         } else {
             self.last_denoiser_label = if cfg.denoise { "svgf_5x5" } else { "raw" };
         }
@@ -1988,14 +1988,21 @@ impl GpuPathTracer {
         w: u32,
         h: u32,
         frame_index: u32,
+        total_samples: u32,
     ) -> Result<(), RenderError> {
         let acc = self.accum.as_ref().unwrap();
-        let mut hdr = readback_vec4_buffer(&self.ctx, &acc.hdr_buf, w, h)?;
-        let alb = readback_vec4_buffer(&self.ctx, &acc.gbuf_albedo, w, h)?;
-        let nrm = readback_vec4_buffer(&self.ctx, &acc.gbuf_normal, w, h)?;
+        let (mut hdr, alb, nrm) = readback_three_vec4_buffers(
+            &self.ctx,
+            &acc.hdr_buf,
+            &acc.gbuf_albedo,
+            &acc.gbuf_normal,
+            w,
+            h,
+        )?;
+        let prefilter_aux = total_samples < 24;
 
         match crate::oidn::OidnDenoiser::global()
-            .and_then(|d| d.denoise_hdr_rgba4(w, h, &mut hdr, &alb, &nrm))
+            .and_then(|d| d.denoise_hdr_rgba4(w, h, &mut hdr, &alb, &nrm, prefilter_aux))
         {
             Ok(label) => {
                 self.last_denoiser_label = label;
@@ -2116,6 +2123,7 @@ impl GpuPathTracer {
         _w: u32,
         _h: u32,
         _frame_index: u32,
+        _total_samples: u32,
     ) -> Result<(), RenderError> {
         Ok(())
     }
@@ -2937,6 +2945,57 @@ fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPt
         ],
         alpha_meta: [alpha_mode, 0, 0, 0],
     }
+}
+
+#[cfg(feature = "oidn")]
+#[allow(clippy::type_complexity)]
+fn readback_three_vec4_buffers(
+    ctx: &GpuContext,
+    src_a: &wgpu::Buffer,
+    src_b: &wgpu::Buffer,
+    src_c: &wgpu::Buffer,
+    w: u32,
+    h: u32,
+) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), RenderError> {
+    let byte_size = (w as u64) * (h as u64) * 16;
+    let total_bytes = byte_size * 3;
+    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("OIDN Batched AOV Staging"),
+        size: total_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("OIDN Batched AOV Readback"),
+        });
+    enc.copy_buffer_to_buffer(src_a, 0, &staging, 0, byte_size);
+    enc.copy_buffer_to_buffer(src_b, 0, &staging, byte_size, byte_size);
+    enc.copy_buffer_to_buffer(src_c, 0, &staging, byte_size * 2, byte_size);
+    ctx.queue.submit(Some(enc.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .map_err(|e| RenderError::BufferMap(e.to_string()))?
+        .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
+
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
+    let floats: &[[f32; 4]] = bytemuck::cast_slice(&data);
+    let count = (w as usize) * (h as usize);
+    let a = floats[..count].to_vec();
+    let b = floats[count..count * 2].to_vec();
+    let c = floats[count * 2..count * 3].to_vec();
+    drop(data);
+    staging.unmap();
+    Ok((a, b, c))
 }
 
 fn readback_vec4_buffer(

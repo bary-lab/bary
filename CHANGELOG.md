@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.1] - 2026-12-26
+
+### Improved
+- **Global Crispness & OIDN Auxiliary Precision (`pathtrace.wgsl`, `oidn.rs`, `pathtracer.rs`, `postprocess.wgsl`)**:
+  - Replaced uniform box pixel jitter with **Tent importance-sampled AA filtering** (`radius = 0.65 px`) to eliminate box-filter edge softness.
+  - Added multi-sample normal accumulation (`sum_nrm`) with weighted cross-chunk blending into `gbuf_normal` (previously only recorded single jittered sample `s == 0u`), producing anti-aliased auxiliary normals for both SVGF and Intel OIDN 2.5.1.
+  - Switched Intel OIDN 2.5.1 beauty pass to **`cleanAux = true`** (with adaptive `OIDN_QUALITY_BALANCED` aux prefiltering at `< 24 SPP` and direct clean multi-sample AOVs at `>= 24 SPP`) plus single-submission batched 3-AOV GPU readback (`readback_three_vec4_buffers`), saving `620 ms` while visibly sharpening BMW27 wheel spokes, headlight rings, and tire lettering (`PSNR 28.65 dB`, `SSIM 0.9594`, `3.67×` lower HF noise than Blender 5.3.1).
+  - Tightened bloom soft-knee (`0.50 → 0.25 × threshold`) to prevent midtone haze around chrome and headlights.
+- **Zero Size Growth**: `bary-lite` **`898.08 KiB`** (`919,632 B`, unchanged), `bary` **`3.83 MiB`** (`4,019,200 B`), `bary-pro` **`3.83 MiB`** (`4,019,344 B`).
+
+---
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

@@ -1763,6 +1763,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var sum_rad = vec3<f32>(0.0);
     var sum_alb = vec3<f32>(0.0);
+    var sum_nrm = vec3<f32>(0.0);
     var sum_emit = vec3<f32>(0.0);
     var first_albedo = vec3<f32>(1.0);
     var first_rough = 1.0;
@@ -1785,9 +1786,13 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sample_idx = base_sample + s;
         var seed = pcg_hash(pixel_idx * 1973u + (sample_idx + pt.extra.y * 131u) * 9277u + 26699u);
 
+        // Crisp Tent importance-sampled AA pixel filter (radius 0.65 px around pixel center):
+        // preserves sharper wheel spokes, text & headlight edges than flat uniform box jitter!
         let aa_u = qmc_r2(sample_idx, cp_aa);
-        let jx = aa_u.x;
-        let jy = aa_u.y;
+        let tx = select(1.0 - sqrt(max(2.0 - 2.0 * aa_u.x, 0.0)), sqrt(max(2.0 * aa_u.x, 0.0)) - 1.0, aa_u.x < 0.5);
+        let ty = select(1.0 - sqrt(max(2.0 - 2.0 * aa_u.y, 0.0)), sqrt(max(2.0 * aa_u.y, 0.0)) - 1.0, aa_u.y < 0.5);
+        let jx = 0.5 + 0.65 * tx;
+        let jy = 0.5 + 0.65 * ty;
         let ndc_x = ((f32(gid.x) + jx) / f32(w)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + jy) / f32(h)) * 2.0;
 
@@ -1812,6 +1817,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var radiance = vec3<f32>(0.0);
         var sample_emit = vec3<f32>(0.0);
         var sample_demod_alb = vec3<f32>(1.0);
+        var sample_nrm = -rd;
         var prev_bsdf_pdf = 1.0;
         var prev_was_specular = true;
         var spectral_channel = -1;
@@ -1962,6 +1968,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // preserving exact (radiance / alb) * alb == radiance!
                 let spec_floor = max(0.05, clearcoat * 0.25);
                 sample_demod_alb = select(max(albedo, vec3<f32>(spec_floor)), vec3<f32>(1.0), is_mirror_or_glass);
+                sample_nrm = shade_n;
                 if (s == 0u) {
                     first_albedo = sample_demod_alb;
                     first_rough = roughness;
@@ -1989,6 +1996,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // record the FIRST opaque/rough surface behind the glass into G-buffer normal/depth/entity
                 // so SVGF & OIDN denoise interiors cleanly while keeping glass edges razor-sharp!
                 gbuf_recorded = true;
+                sample_nrm = shade_n;
                 if (s == 0u) {
                     first_normal = shade_n;
                     first_depth = accum_ray_t;
@@ -2419,13 +2427,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let safe_demod = max(sanitize_radiance(sample_demod_alb), vec3<f32>(0.04));
         sum_rad += sanitize_radiance(radiance);
         sum_alb += safe_demod;
+        sum_nrm += safe_normalize(sample_nrm, vec3<f32>(0.0, 1.0, 0.0));
         sum_emit += sample_emit;
     }
 
     sum_rad = sanitize_radiance(sum_rad);
     sum_emit = sanitize_radiance(sum_emit);
     let avg_albedo = max(sanitize_radiance(sum_alb / f32(spp_dispatch)), vec3<f32>(0.04));
-    first_normal = safe_normalize(first_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let avg_normal = safe_normalize(sum_nrm, safe_normalize(first_normal, vec3<f32>(0.0, 1.0, 0.0)));
     first_depth = sanitize_f32(first_depth, 500.0);
     first_motion = vec2<f32>(sanitize_f32(first_motion.x, 0.0), sanitize_f32(first_motion.y, 0.0));
 
@@ -2434,15 +2443,22 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (base_sample == 0u) {
         accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(sum_rad / avg_albedo), f32(spp_dispatch));
         gbuf_albedo[pixel_idx] = vec4<f32>(avg_albedo, clamp(sanitize_f32(first_rough, 0.5), 0.01, 1.0));
-        gbuf_normal[pixel_idx] = vec4<f32>(first_normal, first_depth);
+        gbuf_normal[pixel_idx] = vec4<f32>(avg_normal, first_depth);
         gbuf_motion[pixel_idx] = vec4<f32>(first_motion.x, first_motion.y, first_entity, first_flags);
         gbuf_emission[pixel_idx] = vec4<f32>(sum_emit, f32(spp_dispatch));
     } else {
         let stored_alb = max(sanitize_radiance(gbuf_albedo[pixel_idx].rgb), vec3<f32>(0.04));
         let prev_a = accum_buf[pixel_idx];
-        accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(prev_a.rgb) + sanitize_radiance(sum_rad / stored_alb), sanitize_f32(prev_a.w, 0.0) + f32(spp_dispatch));
+        let prev_spp = max(sanitize_f32(prev_a.w, 1.0), 1.0);
+        let new_spp = prev_spp + f32(spp_dispatch);
+        accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(prev_a.rgb) + sanitize_radiance(sum_rad / stored_alb), new_spp);
         let prev_e = gbuf_emission[pixel_idx];
         gbuf_emission[pixel_idx] = vec4<f32>(sanitize_radiance(prev_e.rgb) + sum_emit, sanitize_f32(prev_e.w, 0.0) + f32(spp_dispatch));
+        // Continuously refine anti-aliased multi-sample world normal across all SPP chunks for crisp OIDN!
+        let prev_n = gbuf_normal[pixel_idx];
+        let blend_w = f32(spp_dispatch) / new_spp;
+        let aa_nrm = safe_normalize(mix(prev_n.xyz, avg_normal, blend_w), avg_normal);
+        gbuf_normal[pixel_idx] = vec4<f32>(aa_nrm, prev_n.w);
     }
 }
 

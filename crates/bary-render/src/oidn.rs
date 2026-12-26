@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 const OIDN_DEVICE_TYPE_DEFAULT: c_int = 0;
 const OIDN_FORMAT_FLOAT3: c_int = 3;
+const OIDN_QUALITY_BALANCED: c_int = 5;
 const OIDN_QUALITY_HIGH: c_int = 6;
 const OIDN_ERROR_NONE: c_int = 0;
 
@@ -254,6 +255,11 @@ impl OidnDenoiser {
 
     /// Denoise linear HDR Beauty `[r, g, b, _]` in-place using auxiliary Albedo `[r, g, b, _]`
     /// and World Normal `[nx, ny, nz, _]` AOVs with Intel OIDN 2.x `RT` High-Quality neural filter.
+    ///
+    /// When `prefilter_aux` is `true` (recommended for low SPP < 24), Albedo & Normal are prefiltered
+    /// in-place before the main `cleanAux = true` beauty pass. At higher SPP (>= 24), Bary's GPU
+    /// path tracer already accumulates crisp multi-sample anti-aliased Albedo & Normal AOVs so
+    /// direct `cleanAux = true` preserves razor-sharp edges without redundant prefilter latency.
     pub fn denoise_hdr_rgba4(
         &self,
         width: u32,
@@ -261,6 +267,7 @@ impl OidnDenoiser {
         color_hdr: &mut [[f32; 4]],
         albedo: &[[f32; 4]],
         normal: &[[f32; 4]],
+        prefilter_aux: bool,
     ) -> Result<&'static str, String> {
         let w = width as usize;
         let h = height as usize;
@@ -334,12 +341,36 @@ impl OidnDenoiser {
 
             let pixel_stride = 3 * std::mem::size_of::<f32>();
             let row_stride = w * pixel_stride;
+
+            // Optional low-SPP aux prefilter (for < 24 SPP renders); at >= 24 SPP Bary's multi-sample
+            // `sum_alb` + `sum_nrm` AOVs are already anti-aliased & noise-free for direct `cleanAux = true`!
+            if prefilter_aux {
+                let alb_filter = (self.vt.new_filter)(dev, c"RT".as_ptr());
+                if !alb_filter.is_null() {
+                    (self.vt.set_filter_image)(alb_filter, c"albedo".as_ptr(), buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                    (self.vt.set_filter_image)(alb_filter, c"output".as_ptr(), buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                    (self.vt.set_filter_int)(alb_filter, c"quality".as_ptr(), OIDN_QUALITY_BALANCED);
+                    (self.vt.commit_filter)(alb_filter);
+                    (self.vt.execute_filter)(alb_filter);
+                    (self.vt.release_filter)(alb_filter);
+                }
+                let nrm_filter = (self.vt.new_filter)(dev, c"RT".as_ptr());
+                if !nrm_filter.is_null() {
+                    (self.vt.set_filter_image)(nrm_filter, c"normal".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                    (self.vt.set_filter_image)(nrm_filter, c"output".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
+                    (self.vt.set_filter_int)(nrm_filter, c"quality".as_ptr(), OIDN_QUALITY_BALANCED);
+                    (self.vt.commit_filter)(nrm_filter);
+                    (self.vt.execute_filter)(nrm_filter);
+                    (self.vt.release_filter)(nrm_filter);
+                }
+            }
+
             (self.vt.set_filter_image)(filter, c"color".as_ptr(), buf_col, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
             (self.vt.set_filter_image)(filter, c"albedo".as_ptr(), buf_alb, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
             (self.vt.set_filter_image)(filter, c"normal".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
             (self.vt.set_filter_image)(filter, c"output".as_ptr(), buf_out, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
             (self.vt.set_filter_bool)(filter, c"hdr".as_ptr(), true);
-            (self.vt.set_filter_bool)(filter, c"cleanAux".as_ptr(), false);
+            (self.vt.set_filter_bool)(filter, c"cleanAux".as_ptr(), true);
             (self.vt.set_filter_int)(filter, c"quality".as_ptr(), OIDN_QUALITY_HIGH);
 
             (self.vt.commit_filter)(filter);
