@@ -1280,12 +1280,19 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
 /// Fast early-exit (`vec3(0.0)`) on opaque geometry; transmits direct lighting cleanly through
 /// AlphaMode::Blend veils and up to 6 dielectric glass / sapphire / crystal / window layers
 /// using air-side Fresnel reciprocity (avoiding fake straight-ray TIR blackout on exit faces!)
-/// plus Beer-Lambert volume absorption!
-fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) -> vec3<f32> {
+/// plus stateful Beer-Lambert volume absorption (including rays originating INSIDE colored glass
+/// on embedded objects such as insects in amber or bones inside translucent flesh!).
+fn trace_shadow_transmittance(
+    ro_in: vec3<f32>,
+    rd: vec3<f32>,
+    max_t_in: f32,
+    start_sigma_a: vec3<f32>,
+) -> vec3<f32> {
     var ro = ro_in;
     var rem_t = max_t_in;
     var vis = vec3<f32>(1.0);
-    var in_medium = false;
+    var cur_sigma_a = start_sigma_a;
+    var in_medium = (start_sigma_a.r + start_sigma_a.g + start_sigma_a.b) > 1e-6;
     let max_mat_idx = max(pt.counts.z, 1u) - 1u;
 
     for (var layer = 0u; layer < 6u; layer++) {
@@ -1311,6 +1318,9 @@ fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) ->
                 eff_alpha *= sample_pt_texture(mat.tex_ids.x, sh.uv, false).a;
             }
             let alpha_pass = clamp(1.0 - eff_alpha, 0.0, 1.0);
+            if (in_medium) {
+                vis *= exp(-cur_sigma_a * sh.t);
+            }
             if (trans < 0.10) {
                 if (alpha_pass < 0.01) {
                     return vec3<f32>(0.0);
@@ -1343,15 +1353,21 @@ fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) ->
             let surf_tint = sqrt(max(glass_alb, vec3<f32>(0.02)));
             vis *= trans * (1.0 - fr) * surf_tint;
 
-            // Beer-Lambert volume absorption ONLY when exiting a dielectric medium we entered
-            // (never over an air gap before hitting an open/inverted glass back face!)
+            // Stateful Beer-Lambert volume absorption across interior medium segments
+            let abs_col = max(mat.sheen_abs.rgb, vec3<f32>(0.005));
+            let abs_dist = max(mat.sheen_abs.w, 0.0005);
+            let mat_sigma_a = -log(abs_col) / abs_dist;
             if (sh.front_face) {
+                cur_sigma_a = mat_sigma_a;
                 in_medium = true;
             } else if (in_medium) {
-                let abs_col = max(mat.sheen_abs.rgb, vec3<f32>(0.005));
-                let abs_dist = max(mat.sheen_abs.w, 0.0005);
-                let sigma_a = -log(abs_col) / abs_dist;
-                vis *= exp(-sigma_a * sh.t);
+                let eff_sigma_a = select(
+                    cur_sigma_a,
+                    mat_sigma_a,
+                    (cur_sigma_a.r + cur_sigma_a.g + cur_sigma_a.b) < 1e-6,
+                );
+                vis *= exp(-eff_sigma_a * sh.t);
+                cur_sigma_a = vec3<f32>(0.0);
                 in_medium = false;
             }
         }
@@ -1939,7 +1955,7 @@ fn eval_volumetric_fog(
         }
 
         if (best_ls.valid && best_phat > 1e-7 && w_sum > 0.0) {
-            let vis = trace_shadow_transmittance(best_p, best_ls.wi, best_ls.dist);
+            let vis = trace_shadow_transmittance(best_p, best_ls.wi, best_ls.dist, vec3<f32>(0.0));
             if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                 let ris_scale = w_sum / (f32(vol_m) * best_phat);
                 let contrib = best_unoccl * vis * ris_scale;
@@ -2053,6 +2069,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var has_hit_surface = false;
         var gbuf_recorded = false;
         var accum_ray_t = 0.0;
+        var in_dielectric = false;
+        var medium_sigma_a = vec3<f32>(0.0);
 
         var bounce = 0u;
         for (bounce = 0u; bounce < max_bounces + 12u; bounce++) {
@@ -2216,12 +2234,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 emit_rgb *= sample_pt_texture(mat.tex_ids.w, hit.uv, true).rgb;
             }
 
-            // Beer-Lambert Volume Absorption inside colored glass / perfume liquid
-            if (!hit.front_face && transmission > 0.1) {
-                let abs_col = max(mat.sheen_abs.rgb, vec3<f32>(0.005));
-                let abs_dist = max(mat.sheen_abs.w, 0.0005);
-                let sigma_a = -log(abs_col) / abs_dist;
-                throughput *= exp(-sigma_a * hit.t);
+            // Stateful Beer-Lambert Volume Absorption inside colored glass / amber / liquid:
+            // attenuates EVERY segment traveling through the dielectric medium — including rays hitting
+            // embedded opaque geometry (insects in amber, skeleton bones in translucent flesh, etc.)!
+            if (in_dielectric) {
+                throughput *= exp(-medium_sigma_a * hit.t);
             }
 
             let is_smooth_glass = (transmission > 0.45 && roughness < 0.16);
@@ -2322,7 +2339,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 );
                                 if (luma(bsdf.f) > 1e-6) {
                                     let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(ls.wi, hit.geom_normal) >= 0.0);
-                                    let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), ls.wi, ls.dist);
+                                    let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), ls.wi, ls.dist, medium_sigma_a);
                                     if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                                         let mis_w = select(mis_power_heuristic(ls.pdf_solid_angle, bsdf.pdf), 1.0, ls.is_delta);
                                         let contrib = sanitize_radiance(throughput * opaque_weight * bsdf.f * ls.radiance_div_pdf * vis * ndotl * mis_w);
@@ -2383,7 +2400,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         );
                         if (luma(bsdf.f) > 1e-6) {
                             let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(r_ls.wi, hit.geom_normal) >= 0.0);
-                            let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), r_ls.wi, r_ls.dist);
+                            let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), r_ls.wi, r_ls.dist, medium_sigma_a);
                             if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                                 let res_weight = (r_wsum / f32(m_cands)) / r_phat;
                                 let eff_light_pdf = r_ppick * r_ls.pdf_solid_angle;
@@ -2412,7 +2429,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         );
                         if (luma(bsdf_s.f) > 1e-6) {
                             let sh_off_s = select(-hit.geom_normal, hit.geom_normal, dot(sk.dir, hit.geom_normal) >= 0.0);
-                            let vis_s = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off_s), sk.dir, INF);
+                            let vis_s = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off_s), sk.dir, INF, medium_sigma_a);
                             if (max(vis_s.r, max(vis_s.g, vis_s.b)) > 0.005) {
                                 let mis_s = mis_power_heuristic(sk.pdf, bsdf_s.pdf);
                                 let contrib_s = sanitize_radiance(throughput * opaque_weight * bsdf_s.f * (sk.radiance / sk.pdf) * vis_s * ndotl_s * mis_s);
@@ -2451,7 +2468,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let g2_g = ggx_g2_aniso(v_l, onb_t * ls.wi, g_alpha, g_alpha);
                     let spec_g = min((d_g * g2_g * fr_l) / max(4.0 * ndotv * ndotl, 1e-4), 45.0);
                     if (spec_g > 1e-4) {
-                        let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, hit.geom_normal), ls.wi, ls.dist);
+                        let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, hit.geom_normal), ls.wi, ls.dist, medium_sigma_a);
                         if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                             let contrib = sanitize_radiance(throughput * spec_g * ls.radiance_div_pdf * vis * ndotl);
                             radiance += select(clamp_fireflies_spectral(contrib, INDIRECT_FIREFLY_CLAMP, spectral_channel), contrib, is_primary);
@@ -2547,7 +2564,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                             if (r_ls.valid) {
                                 let r_ndotl = max(dot(r_surf.normal, r_ls.wi), 0.0);
                                 if (r_ndotl > 1e-4) {
-                                    let r_vis = trace_shadow_transmittance(offset_ray(r_hit.shadow_pos, r_hit.geom_normal), r_ls.wi, r_ls.dist);
+                                    let r_vis = trace_shadow_transmittance(offset_ray(r_hit.shadow_pos, r_hit.geom_normal), r_ls.wi, r_ls.dist, select(vec3<f32>(0.0), medium_sigma_a, !hit.front_face && in_dielectric));
                                     if (max(r_vis.r, max(r_vis.g, r_vis.b)) > 0.005) {
                                         let r_onb = make_onb(r_surf.normal);
                                         let r_bsdf = eval_principled_bsdf(
@@ -2581,6 +2598,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                         let r_w = select(r_albedo * (1.0 - r_metal), r_albedo * max(r_metal, 0.25), r_metal > 0.35 || r_rough < 0.18);
                         refl_col += r_w * b2_rad;
+                        if (!hit.front_face && in_dielectric) {
+                            refl_col *= exp(-medium_sigma_a * r_hit.t);
+                        }
                         let _unused_onb2 = r_onb2[0];
                     }
                     radiance += clamp_fireflies(throughput * fr_rgb * sanitize_radiance(refl_col), 48.0);
@@ -2630,6 +2650,15 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         // (exact Cycles Principled BSDF / glTF KHR_materials_transmission parity even when
                         // KHR_materials_volume is simultaneously active, e.g. printed decals on colored glass!)
                         throughput *= sqrt(max(albedo, vec3<f32>(0.02)));
+                        if (hit.front_face) {
+                            let abs_col = max(mat.sheen_abs.rgb, vec3<f32>(0.005));
+                            let abs_dist = max(mat.sheen_abs.w, 0.0005);
+                            medium_sigma_a = -log(abs_col) / abs_dist;
+                            in_dielectric = true;
+                        } else {
+                            medium_sigma_a = vec3<f32>(0.0);
+                            in_dielectric = false;
+                        }
                     }
                 }
                 prev_was_specular = roughness < 0.14;
@@ -2699,12 +2728,46 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (sss_exit.hit) {
                             let sss_att = exp(-sss_exit.t / (mfp * 1.4));
                             let out_n = -sss_exit.geom_normal;
-                            ro = offset_ray(sss_exit.pos, out_n);
-                            rd = sample_cosine_hemisphere(out_n, &seed);
-                            throughput *= sanitize_radiance(
-                                coat_atten_v * mix(albedo, sss_color, 0.55) * sss_att * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p
+                            let exit_ro = offset_ray(sss_exit.pos, out_n);
+                            let sss_tp = sanitize_radiance(
+                                throughput * coat_atten_v * mix(albedo, sss_color, 0.55) * sss_att * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p
                             );
-                            prev_bsdf_pdf = max(dot(out_n, rd), 1e-4) * INV_PI * eff_p;
+                            // Back-side translucent Direct NEE at exit point (illuminates thin backlit
+                            // ears, fingers, and monster tentacles cleanly in 1 sample with zero fireflies!)
+                            if (n_lights > 0u) {
+                                let li = select(0u, pick_light_by_cdf(rand_f32(&seed)), n_lights > 1u);
+                                let p_pick = select(1.0, max(lights[li].color_int.w / total_power, 1e-6), n_lights > 1u);
+                                let ls_b = sample_single_light(li, exit_ro, &seed);
+                                if (ls_b.valid) {
+                                    let ndotl_b = dot(out_n, ls_b.wi);
+                                    if (ndotl_b > 1e-4) {
+                                        let vis_b = trace_shadow_transmittance(exit_ro, ls_b.wi, ls_b.dist, vec3<f32>(0.0));
+                                        if (max(vis_b.r, max(vis_b.g, vis_b.b)) > 0.005) {
+                                            let contrib_b = sanitize_radiance(sss_tp * INV_PI * ls_b.radiance_div_pdf * vis_b * ndotl_b / p_pick);
+                                            radiance += clamp_fireflies_spectral(contrib_b, INDIRECT_FIREFLY_CLAMP, spectral_channel);
+                                        }
+                                    }
+                                }
+                            }
+                            if (sky_cdf_active()) {
+                                let sk_b = sample_sky_cdf(rand_f32(&seed), rand_f32(&seed));
+                                if (sk_b.valid) {
+                                    let ndotl_sb = dot(out_n, sk_b.dir);
+                                    if (ndotl_sb > 1e-4) {
+                                        let vis_sb = trace_shadow_transmittance(exit_ro, sk_b.dir, INF, vec3<f32>(0.0));
+                                        if (max(vis_sb.r, max(vis_sb.g, vis_sb.b)) > 0.005) {
+                                            let mis_sb = mis_power_heuristic(sk_b.pdf, ndotl_sb * INV_PI);
+                                            let contrib_sb = sanitize_radiance(sss_tp * INV_PI * (sk_b.radiance / sk_b.pdf) * vis_sb * ndotl_sb * mis_sb);
+                                            radiance += clamp_fireflies_spectral(contrib_sb, INDIRECT_FIREFLY_CLAMP, spectral_channel);
+                                        }
+                                    }
+                                }
+                                prev_sky_nee_active = true;
+                            }
+                            ro = exit_ro;
+                            rd = sample_cosine_hemisphere(out_n, &seed);
+                            throughput = sss_tp;
+                            prev_bsdf_pdf = max(dot(out_n, rd), 1e-4) * INV_PI;
                         } else {
                             rd = sample_cosine_hemisphere(shade_n, &seed);
                             ro = offset_ray(hit.pos, hit.geom_normal);
@@ -3007,7 +3070,7 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ls = sample_single_light_det(best_l, hit.pos, best_u1, best_u2);
         if (ls.valid) {
             let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(ls.wi, hit.geom_normal) >= 0.0);
-            let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), ls.wi, ls.dist);
+            let vis = trace_shadow_transmittance(offset_ray(hit.shadow_pos, sh_off), ls.wi, ls.dist, vec3<f32>(0.0));
             if (max(vis.r, max(vis.g, vis.b)) <= 0.005) {
                 big_w = 0.0;
                 w_sum = 0.0;
@@ -3215,7 +3278,7 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (ls.valid) {
             let ndotl = dot(q_nrm, ls.wi);
             if (ndotl > 1e-5) {
-                let vis = trace_shadow_transmittance(offset_ray(q_pos, q_nrm), ls.wi, ls.dist);
+                let vis = trace_shadow_transmittance(offset_ray(q_pos, q_nrm), ls.wi, ls.dist, vec3<f32>(0.0));
                 if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
                     let wo = safe_normalize(pt.cam_pos.xyz - q_pos, q_nrm);
                     let onb = make_onb(q_nrm);
