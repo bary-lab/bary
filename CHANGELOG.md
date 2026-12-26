@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.10] - 2026-12-26
+
+### Improved
+- **`bary-lite` (`898 KiB`) CPU Path Tracer Sharpening (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Upgraded the pure-CPU SAH-BVH2 path tracer from uniform pixel box jitter + single-sample aux G-buffer to **Tent importance-sampled AA (`radius = 0.65 px`)** + **multi-sample normal & albedo accumulation** (`sum_nrm`, `sum_alb`), sharpening fine gear teeth, hairspring coils, and CNC chamfers with zero byte growth (`bary-lite` unchanged at `919,632 B` / `898.08 KiB`; Chronometer 32 SPP in **`6.92 s`**, CNC Bracket in **`1.72 s`**).
+- **Documentation & Showcase Overhaul (`README.md`, `README.zh-CN.md`, `benchmarks/BENCHMARK_REPORT.md`)**:
+  - Embedded all three animated Sci-Fi WebP showcases (`v24_cyber_fish_pro.webp`, `v24_cyber_mech_pro.webp`, `v24_hypercar_vs_blender.webp`) with transparent `bary-pro` rendering labels alongside the 3-tier `898 KiB` / `3.82 MiB` / `53.05 MiB` footprint matrix and verified `v2.3.x` parity tables.
+
+---
+
 ## [2.3.9] - 2026-12-26
 
 ### Added

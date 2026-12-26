@@ -578,14 +578,19 @@ pub fn render_cpu_pathtrace(
                         let cp_y = (h2 as f32) * (1.0 / 4_294_967_296.0);
 
                         let mut sum = Vec3::ZERO;
-                        let mut first_alb = Vec3::ONE;
-                        let mut first_nrm = Vec3::Y;
+                        let mut sum_alb = Vec3::ZERO;
+                        let mut sum_nrm = Vec3::ZERO;
                         let mut first_ent = 0u32;
 
                         for s in 0..spp {
                             let mut seed = pcg_hash((px_idx as u32).wrapping_mul(7919).wrapping_add(s.wrapping_mul(31337)));
-                            let jx = (cp_x + s as f32 * 0.754_877_7).fract();
-                            let jy = (cp_y + s as f32 * 0.569_840_3).fract();
+                            // Crisp Tent importance-sampled AA filter (radius 0.65 px) matching GPU path tracer!
+                            let ux = (cp_x + s as f32 * 0.754_877_7).fract();
+                            let uy = (cp_y + s as f32 * 0.569_840_3).fract();
+                            let tx = if ux < 0.5 { (2.0 * ux).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * ux).max(0.0).sqrt() };
+                            let ty = if uy < 0.5 { (2.0 * uy).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * uy).max(0.0).sqrt() };
+                            let jx = 0.5 + 0.65 * tx;
+                            let jy = 0.5 + 0.65 * ty;
                             let ndc_x = ((x as f32 + jx) / w as f32) * 2.0 - 1.0;
                             let ndc_y = 1.0 - ((y as f32 + jy) / h as f32) * 2.0;
 
@@ -596,6 +601,10 @@ pub fn render_cpu_pathtrace(
 
                             for b in 0..bounces {
                                 let Some(hit) = trace_cpu_scene(insts_ref, ro, rd, INF) else {
+                                    if b == 0 {
+                                        sum_alb += Vec3::ONE;
+                                        sum_nrm -= rd;
+                                    }
                                     rad += throughput * eval_cpu_sky(scene, rd);
                                     break;
                                 };
@@ -607,10 +616,12 @@ pub fn render_cpu_pathtrace(
                                     m.albedo
                                 };
 
-                                if b == 0 && s == 0 {
-                                    first_alb = if m.transmission > 0.4 { Vec3::ONE } else { albedo.max(Vec3::splat(0.05)) };
-                                    first_nrm = hit.normal;
-                                    first_ent = hit.entity_id;
+                                if b == 0 {
+                                    sum_alb += if m.transmission > 0.4 { Vec3::ONE } else { albedo.max(Vec3::splat(0.05)) };
+                                    sum_nrm += hit.normal;
+                                    if s == 0 {
+                                        first_ent = hit.entity_id;
+                                    }
                                 }
 
                                 if !hit.front_face && m.transmission > 0.1 && m.abs_dist < 15.0 {
@@ -715,9 +726,10 @@ pub fn render_cpu_pathtrace(
                             let rl = luma(rad);
                             sum += if rl > 28.0 { rad * (28.0 / rl) } else { rad.max(Vec3::ZERO) };
                         }
-                        hc[l_idx] = sum / spp as f32;
-                        ac[l_idx] = first_alb;
-                        nc[l_idx] = first_nrm;
+                        let inv_spp = 1.0 / spp as f32;
+                        hc[l_idx] = sum * inv_spp;
+                        ac[l_idx] = (sum_alb * inv_spp).max(Vec3::splat(0.05));
+                        nc[l_idx] = sum_nrm.normalize_or(Vec3::Y);
                         ec[l_idx] = first_ent;
                     }
                 }
