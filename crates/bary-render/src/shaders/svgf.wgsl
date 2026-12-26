@@ -79,7 +79,7 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_nd = vec4<f32>(safe_normalize(c_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(c_nd_raw.w, 500.0), 0.0));
     let c_mot = gbuf_motion[idx];
     let c_entity = sanitize_f32(c_mot.z, 0.0);
-    let is_sky_or_mirror = sanitize_f32(c_mot.w, 0.0) > 0.5;
+    let is_sky_or_mirror = (u32(max(sanitize_f32(c_mot.w, 0.0), 0.0) + 0.5) & 1u) != 0u;
 
     // Lightweight 3x3 same-entity + same-albedo outlier firefly clamp (eliminates glass speckles without silhouette halos!)
     if (c_entity > 0.5) {
@@ -231,7 +231,7 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_nd = vec4<f32>(safe_normalize(c_nd_raw.xyz, vec3<f32>(0.0, 1.0, 0.0)), max(sanitize_f32(c_nd_raw.w, 500.0), 0.0));
     let c_mot = gbuf_motion[idx];
     let c_entity = sanitize_f32(c_mot.z, 0.0);
-    let is_sky_or_mirror = sanitize_f32(c_mot.w, 0.0) > 0.5;
+    let is_sky_or_mirror = (u32(max(sanitize_f32(c_mot.w, 0.0), 0.0) + 0.5) & 1u) != 0u;
 
     var filtered = c_col;
     var filtered_var = c_var;

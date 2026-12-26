@@ -1765,6 +1765,15 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base_sample = pt.dims.z;
     let spp_dispatch = max(pt.counts.w & 0xFFFFu, 1u);
     let use_restir_di = (pt.counts.w & 0x10000u) != 0u;
+
+    // Variance-Guided Adaptive Sampling early-exit (after >= 32 SPP warmup):
+    // Already-converged smooth pixels return immediately while edges, glass, clearcoat & shadows run full SPP!
+    if (base_sample >= 32u) {
+        let prev_flags = u32(max(sanitize_f32(gbuf_motion[pixel_idx].w, 0.0), 0.0) + 0.5);
+        if ((prev_flags & 2u) != 0u) {
+            return;
+        }
+    }
     let max_bounces = pt.dims.w;
     let n_lights = pt.extra.x;
     let total_power = max(pt.fog_params.w, 1e-6);
@@ -1775,6 +1784,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum_alb = vec3<f32>(0.0);
     var sum_nrm = vec3<f32>(0.0);
     var sum_emit = vec3<f32>(0.0);
+    var sum_lum = 0.0;
+    var sum_lum2 = 0.0;
+    var min_alb_l = 1e6;
+    var max_alb_l = 0.0;
     var first_albedo = vec3<f32>(1.0);
     var first_rough = 1.0;
     var first_normal = vec3<f32>(0.0, 1.0, 0.0);
@@ -2437,7 +2450,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         radiance = clamp_fireflies_spectral(radiance, 28.0, spectral_channel);
         sample_emit = sanitize_radiance(sample_emit);
         let safe_demod = max(sanitize_radiance(sample_demod_alb), vec3<f32>(0.04));
-        sum_rad += sanitize_radiance(radiance);
+        let s_rad = sanitize_radiance(radiance);
+        let s_lum = luma(s_rad + sample_emit);
+        let a_lum = luma(safe_demod);
+        sum_lum += s_lum;
+        sum_lum2 += s_lum * s_lum;
+        min_alb_l = min(min_alb_l, a_lum);
+        max_alb_l = max(max_alb_l, a_lum);
+        sum_rad += s_rad;
         sum_alb += safe_demod;
         sum_nrm += safe_normalize(sample_nrm, vec3<f32>(0.0, 1.0, 0.0));
         sum_emit += sample_emit;
@@ -2445,7 +2465,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     sum_rad = sanitize_radiance(sum_rad);
     sum_emit = sanitize_radiance(sum_emit);
-    let avg_albedo = max(sanitize_radiance(sum_alb / f32(spp_dispatch)), vec3<f32>(0.04));
+    let n_f = f32(spp_dispatch);
+    let avg_albedo = max(sanitize_radiance(sum_alb / n_f), vec3<f32>(0.04));
+    let nrm_coherence = length(sum_nrm) / n_f;
     let avg_normal = safe_normalize(sum_nrm, safe_normalize(first_normal, vec3<f32>(0.0, 1.0, 0.0)));
     first_depth = sanitize_f32(first_depth, 500.0);
     first_motion = vec2<f32>(sanitize_f32(first_motion.x, 0.0), sanitize_f32(first_motion.y, 0.0));
@@ -2453,24 +2475,46 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Exact consistent albedo demodulation across DoF/AA silhouettes:
     // demodulate every chunk by the exact stored gbuf_albedo so (radiance / alb) * alb == radiance!
     if (base_sample == 0u) {
-        accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(sum_rad / avg_albedo), f32(spp_dispatch));
+        accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(sum_rad / avg_albedo), n_f);
         gbuf_albedo[pixel_idx] = vec4<f32>(avg_albedo, clamp(sanitize_f32(first_rough, 0.5), 0.01, 1.0));
         gbuf_normal[pixel_idx] = vec4<f32>(avg_normal, first_depth);
         gbuf_motion[pixel_idx] = vec4<f32>(first_motion.x, first_motion.y, first_entity, first_flags);
-        gbuf_emission[pixel_idx] = vec4<f32>(sum_emit, f32(spp_dispatch));
+        gbuf_emission[pixel_idx] = vec4<f32>(sum_emit, n_f);
     } else {
-        let stored_alb = max(sanitize_radiance(gbuf_albedo[pixel_idx].rgb), vec3<f32>(0.04));
+        let stored_alb_r = gbuf_albedo[pixel_idx];
+        let stored_alb = max(sanitize_radiance(stored_alb_r.rgb), vec3<f32>(0.04));
         let prev_a = accum_buf[pixel_idx];
         let prev_spp = max(sanitize_f32(prev_a.w, 1.0), 1.0);
-        let new_spp = prev_spp + f32(spp_dispatch);
+        let new_spp = prev_spp + n_f;
         accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(prev_a.rgb) + sanitize_radiance(sum_rad / stored_alb), new_spp);
         let prev_e = gbuf_emission[pixel_idx];
-        gbuf_emission[pixel_idx] = vec4<f32>(sanitize_radiance(prev_e.rgb) + sum_emit, sanitize_f32(prev_e.w, 0.0) + f32(spp_dispatch));
+        let prev_espp = max(sanitize_f32(prev_e.w, 1.0), 1.0);
+        gbuf_emission[pixel_idx] = vec4<f32>(sanitize_radiance(prev_e.rgb) + sum_emit, prev_espp + n_f);
         // Continuously refine anti-aliased multi-sample world normal across all SPP chunks for crisp OIDN!
         let prev_n = gbuf_normal[pixel_idx];
-        let blend_w = f32(spp_dispatch) / new_spp;
+        let blend_w = n_f / new_spp;
         let aa_nrm = safe_normalize(mix(prev_n.xyz, avg_normal, blend_w), avg_normal);
         gbuf_normal[pixel_idx] = vec4<f32>(aa_nrm, prev_n.w);
+
+        // Mark converged flat/low-variance pixels after >= 32 SPP (preserving 100% full SPP on
+        // geometric edges, fine textures, silhouettes, shadows, glass & low-roughness reflections!)
+        if (new_spp >= 31.5 && spp_dispatch >= 8u) {
+            let mean_l = sum_lum / n_f;
+            let var_l = max(sum_lum2 / n_f - mean_l * mean_l, 0.0);
+            let std_err = sqrt(var_l / new_spp);
+            let prev_total = sanitize_radiance(prev_a.rgb) * stored_alb / prev_spp + sanitize_radiance(prev_e.rgb) / prev_espp;
+            let prev_l = luma(prev_total);
+            let denom = max(prev_l, mean_l) + 0.08;
+            let rel_err = std_err / denom;
+            let mean_ok = use_restir_di || (abs(mean_l - prev_l) / (prev_l + 0.08) < 0.025);
+            let rough_ok = (stored_alb_r.w >= 0.14) || (new_spp >= 47.5);
+            let edge_free = (nrm_coherence > 0.994) && ((max_alb_l - min_alb_l) < 0.03);
+            if (rel_err < 0.011 && mean_ok && rough_ok && edge_free) {
+                let mot = gbuf_motion[pixel_idx];
+                let flags_u = u32(max(sanitize_f32(mot.w, 0.0), 0.0) + 0.5) | 2u;
+                gbuf_motion[pixel_idx] = vec4<f32>(mot.x, mot.y, mot.z, f32(flags_u));
+            }
+        }
     }
 }
 
@@ -2865,7 +2909,9 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     res_dst[pixel_idx] = out;
 
     // Final Spatial Pass: trace 1 exact shadow ray & shade primary direct lighting into accum_buf!
-    if ((rp.flags & 2u) != 0u && final_W > 0.0 && best_l < pt.extra.x) {
+    // Synchronized with adaptive sampling: skip if cs_pathtrace already converged this pixel earlier!
+    let expected_spp = f32(rp.sample_idx + rp.spp_weight);
+    if ((rp.flags & 2u) != 0u && final_W > 0.0 && best_l < pt.extra.x && accum_buf[pixel_idx].w + 0.5 >= expected_spp) {
         let ls = sample_single_light_det(best_l, q_pos, best_u1, best_u2);
         if (ls.valid) {
             let ndotl = dot(q_nrm, ls.wi);

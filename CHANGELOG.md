@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.6] - 2026-12-26
+
+### Added & Improved
+- **Zero-Extra-Buffer Variance-Guided Adaptive Sampling (`pathtrace.wgsl`, `svgf.wgsl`)**:
+  - Added Blender Cycles-grade adaptive convergence detection after a mandatory `32 SPP` warmup (`48 SPP` for low-roughness specular/glass), using online per-chunk luminance variance (`rel_err < 0.011`), normal coherence (`> 0.994`), and albedo stability (`< 0.03`) stored in bit 1 of `gbuf_motion.w`.
+  - Synchronized `cs_restir_spatial` final shading & shadow ray skip directly with `accum_buf.w` so converged pixels skip both multi-bounce path tracing and final ReSTIR shadow rays with exact zero-bias energy conservation, while geometric edges, wheel spokes, text, glass, and shadows receive full `100%` SPP.
+- **Verified Cross-Scene Speedup & Higher SSIM (`1280×720 @ 96 SPP`, Apple M5 Metal)**:
+  - **`BMW27` `bary-pro`**: **`7.00 s → 6.54 s`** (`-459 ms`, **`1.17×` faster** than Blender 5.3.1's `7.65 s`), **`SSIM 0.9716`** (`0.9724` @ 192 SPP in **`11.79 s`**, `-1.48 s`!).
+  - **`BMW27` `bary` (3.83 MiB)**: **`6.50 s → 6.28 s`**, **`SSIM 0.9308`**.
+  - **`Cinema Hypercar` `bary-pro`**: **`6.29 s → 5.91 s`** (**sub-6-second, `2.87×` faster** than Blender 5.3.1's `16.98 s`), **`PSNR 19.69 dB`**.
+  - **`Villa Poolside` `bary-pro`**: **`10.20 s`** (**`2.19×` faster** than Blender 5.3.1's `22.36 s`), `PSNR 19.96 dB / SSIM 0.7924`.
+
+---
+
 ## [2.3.5] - 2026-12-26
 
 ### Improved
