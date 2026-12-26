@@ -1,10 +1,12 @@
-use bary_command::CommandEngine;
-use bary_render::{
-    CinemaAovOutput, GpuContext, GpuPathTracer, OffscreenRenderRequest, PathTraceConfig,
-    BaryRenderer, RenderFrameOutput,
+use crate::render_types::{
+    CinemaAovOutput, OffscreenRenderRequest, PathTraceConfig, RenderFrameOutput,
 };
+#[cfg(feature = "gpu")]
+use crate::render_types::{BaryRenderer, GpuContext, GpuPathTracer};
+use bary_command::CommandEngine;
 use bary_scene::Scene;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Abstraction over GPU offscreen rendering & compute path tracing so `bary-mcp`
 /// can run both headlessly and embedded inside the live `bary-app` desktop workbench.
@@ -28,14 +30,21 @@ pub trait ViewportBackend: Send + Sync {
     ) -> Result<CinemaAovOutput, String>;
 
     fn reset_temporal_history(&self) {}
+
+    /// Human/machine-readable identifier for the active render backend.
+    fn renderer_label(&self) -> &'static str {
+        "gpu_compute_pathtracer"
+    }
 }
 
 /// Real `wgpu` GPU offscreen rasterizer + WGSL Compute Cinema Path Tracer backend.
+#[cfg(feature = "gpu")]
 pub struct GpuViewportBackend {
     renderer: Mutex<BaryRenderer>,
     pathtracer: Mutex<GpuPathTracer>,
 }
 
+#[cfg(feature = "gpu")]
 impl GpuViewportBackend {
     pub fn new_headless() -> Result<Self, String> {
         let ctx = GpuContext::new_headless().map_err(|e| e.to_string())?;
@@ -52,6 +61,7 @@ impl GpuViewportBackend {
     }
 }
 
+#[cfg(feature = "gpu")]
 impl ViewportBackend for GpuViewportBackend {
     fn render_offscreen(
         &self,
@@ -88,6 +98,70 @@ impl ViewportBackend for GpuViewportBackend {
         if let Ok(mut guard) = self.pathtracer.lock() {
             guard.reset_temporal_history();
         }
+    }
+}
+
+/// Pure-Rust Zero-GPU CPU Studio Rasterizer backend for `bary-lite` & headless GPU-less cloud containers.
+pub struct CpuViewportBackend;
+
+impl ViewportBackend for CpuViewportBackend {
+    fn render_offscreen(
+        &self,
+        scene: &Scene,
+        request: &OffscreenRenderRequest,
+    ) -> Result<RenderFrameOutput, String> {
+        let t0 = Instant::now();
+        let w = request.width.max(16);
+        let h = request.height.max(16);
+        let rgba = bary_io::render_cpu_studio_preview(scene, w, h, request.quad_view);
+        Ok(RenderFrameOutput {
+            width: w,
+            height: h,
+            rgba,
+            render_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            draw_calls: scene.entities.len() as u32,
+            triangles: scene.total_triangles(),
+        })
+    }
+
+    fn render_pathtrace(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<RenderFrameOutput, String> {
+        self.render_offscreen(
+            scene,
+            &OffscreenRenderRequest {
+                width: config.width,
+                height: config.height,
+                camera_override: config.camera_override.clone(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn render_pathtrace_aovs(
+        &self,
+        scene: &Scene,
+        config: &PathTraceConfig,
+    ) -> Result<CinemaAovOutput, String> {
+        let beauty = self.render_pathtrace(scene, config)?;
+        let n = beauty.rgba.len();
+        Ok(CinemaAovOutput {
+            albedo_rgba: beauty.rgba.clone(),
+            normal_rgba: vec![128u8; n],
+            depth_rgba: vec![128u8; n],
+            motion_rgba: vec![128u8; n],
+            entity_id_rgba: vec![128u8; n],
+            mean_luminance: beauty.mean_luminance(),
+            clipped_highlight_ratio: 0.0,
+            crushed_shadow_ratio: 0.0,
+            beauty,
+        })
+    }
+
+    fn renderer_label(&self) -> &'static str {
+        "cpu_studio_rasterizer"
     }
 }
 
@@ -149,6 +223,10 @@ impl ViewportBackend for NullViewportBackend {
             crushed_shadow_ratio: 0.0,
             beauty,
         })
+    }
+
+    fn renderer_label(&self) -> &'static str {
+        "cpu_studio_rasterizer"
     }
 }
 

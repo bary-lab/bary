@@ -1,0 +1,47 @@
+# Bary-Pipe Showcase: Swiss Precision Gear & Sapphire Chronometer Pedestal
+# Run with GPU Cinema Path Tracer (3.74 MiB):  bary-mcp run -f examples/showcase_chronometer.bary
+# Run with Zero-GPU Pure-CPU CAD (2.18 MiB):   bary-lite run -f examples/showcase_chronometer.bary
+
+clear()
+
+# 1. Studio floor, travertine fluted architectural backdrop & Nero Marquina marble plinth
+$floor    = plane(14.0, 14.0) | pos([0, -0.002, 0]) | mat("#141519", rough=0.35, clearcoat=0.25)
+$backdrop = fluted_wall(w=10.0, h=4.8, d=0.24, flutes=44) | pos([1.2, 0, -1.9]) | ground() | mat("travertine", rough=0.40)
+$plinth   = bevel_box(2.5, 0.24, 1.9, r=0.025) | ground() | mat("nero_marble", rough=0.14, clearcoat=0.35)
+
+# 2. CSG-machined brushed titanium watch housing cradle (bevel block minus circular through-bore)
+$cradle   = bevel_box(1.20, 0.14, 1.20, r=0.02) | cut(cyl(r=0.45, h=0.26, segs=48)) | place(on="$plinth.top") | mat("brushed_titanium", rough=0.18)
+
+# 3. Hollow coined-edge rose-gold lathe watch bezel (cap=false reveals the movement inside!)
+$bezel    = lathe(profile=[[0.45,0.0],[0.54,0.0],[0.58,0.04],[0.58,0.18],[0.54,0.22],[0.46,0.22],[0.45,0.18],[0.45,0.0]], segs=72, flutes=72, amp=0.008, y_min=0.04, y_max=0.18, cap=false) | place(on="$cradle.top") | mat("rose_gold", rough=0.11)
+
+# 4. Haute-horlogerie dial plate, 40-tooth involute gear, blued-steel hairspring, faceted hands & ruby pivot
+$dial     = cyl(r=0.445, h=0.04, segs=64) | place(on="$cradle.top", dy=-0.02) | mat("geneva_stripes", rough=0.24)
+$gear     = gear(teeth=40, r=0.40, thick=0.05, spokes=5, bore=0.065) | place(on="$dial.top", gap=0.004) | mat("brushed_gold", rough=0.13)
+$spring   = spring(turns=5.0, r0=0.065, r1=0.23, h=0.0, wire=0.010) | place(on="$gear.top", gap=0.012) | mat("blued_steel")
+$hand_hr  = blade(len=0.30, bw=0.044, ridge=0.016) | place(on="$spring.top", gap=0.012) | rot([0, 38, 0]) | mat("blued_steel")
+$hand_min = blade(len=0.41, bw=0.034, ridge=0.014) | place(on="$hand_hr.top", gap=0.008) | rot([0, -52, 0]) | mat("chrome")
+$jewel    = sphere(r=0.046, segs=32, rings=16) | place(on="$hand_min.top", gap=0.001) | mat("ruby", color=[0.88, 0.02, 0.06], trans=0.35, rough=0.04, clearcoat=1.0)
+
+# 5. Twelve brushed-gold radial hour indices atop the rose-gold bezel
+$marker   = bevel_box(0.055, 0.024, 0.022, r=0.003) | pos([0, 0.612, 0]) | mat("chrome", rough=0.08) | radial(12, r=0.505)
+
+# 6. Flanking dispersive sapphire crystal sphere & rose-gold escapement gear
+$orb      = sphere(r=0.205, segs=48, rings=24) | place(on="$plinth.top", dx=-0.90, dz=0.40) | mat("sapphire")
+$accent   = gear(teeth=24, r=0.22, thick=0.048, spokes=4) | place(on="$plinth.top", dx=0.88, dz=0.26) | rot([0, 18, 0]) | mat("rose_gold")
+
+# 7. Cinema Studio 3-Point Softbox Lighting & Framing
+env("luxury_studio", exp=0.40, ambient=0.30, bloom=0.10)
+light("KeySoftbox",  pos=[-2.2, 3.0, 2.2], target=[0.0, 0.45, 0.0], size=[2.6, 2.0], color=[1.0, 0.96, 0.90], intensity=17.0, spread=95)
+light("FillCool",    pos=[2.8, 2.1, 1.9],  target=[0.0, 0.40, 0.0], size=[2.4, 1.8], color=[0.85, 0.93, 1.0], intensity=8.5,  spread=115)
+light("RimGold",     pos=[0.3, 2.5, -1.2], target=[0.0, 0.48, 0.0], size=[2.2, 1.0], color=[1.0, 0.89, 0.74], intensity=15.0, spread=80)
+cam(pos=[-1.45, 1.72, 1.98], target=[0.0, 0.40, 0.04], fov=34)
+
+# 8. Multi-Format Industrial Export (3D Printing + Engineering Blueprint + Web + Cinema GPU Render)
+audit(autofix=false)
+export("bary_showcase_out/chronometer.stl")
+export("bary_showcase_out/chronometer.3mf")
+export("bary_showcase_out/chronometer_blueprint.svg")
+export("bary_showcase_out/chronometer.glb")
+export("bary_showcase_out/chronometer_viewer.html")
+render("bary_showcase_out/chronometer_hero.png", w=1280, h=720, spp=96, bounces=8)

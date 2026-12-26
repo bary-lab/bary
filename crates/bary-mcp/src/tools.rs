@@ -5,7 +5,7 @@ use base64::Engine as _;
 use bary_command::{Command, CommandSource};
 use bary_geo::{BooleanOp, CinemaAssetSpec, GeoNodeGraph, PrimitiveSpec, RigidBodyState, SculptStroke};
 use bary_math::{Ray, Vec3};
-use bary_render::{OffscreenRenderRequest, PathTraceConfig, ShadingMode};
+use crate::render_types::{OffscreenRenderRequest, PathTraceConfig, ShadingMode};
 use bary_scene::{
     Camera, CameraId, EntityId, InterpolationMode, LightId, LightKind, MaterialId,
     ProceduralSurface, ShaderNodeGraph, SkyModel, SpatialRelation, ToneMapper, TrackTarget,
@@ -1016,6 +1016,17 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "bary_run",
+            description: "Execute a Bary-Pipe declarative 3D/CAD/Cinema script in a single fast call! Supports chained primitives & industrial CAD (`box`, `bevel_box`, `lathe`, `gear`, `spring`, `blade`, `fluted_wall`, `vase`, `bowl`), inline CSG booleans (`| cut(cyl(0.4, 2))`), semantic surface snapping (`| place(on=\"$base.top\")`, `| ground()`), linear/radial arrays (`| array`, `| radial`), cinema PBR materials (`| mat(\"rose_gold\")`), lighting (`env`, `light`), camera & orbit (`cam`, `orbit`), AI auto-audit (`audit(autofix=true)`), multi-format export (`export(\"part.stl\"|\".3mf\"|\".svg\"|\".glb\"|\".html\")`), and path-traced rendering (`render(\"hero.png\", w=1280, h=720, spp=64)`).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["script"],
+                "properties": {
+                    "script": { "type": "string", "description": "Bary-Pipe declarative script (single-line or multi-line)." }
+                }
+            }),
+        },
     ]
 }
 
@@ -1051,6 +1062,14 @@ pub fn is_known_tool(name: &str) -> bool {
 
 fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolCallOutput, String> {
     match name {
+        "bary_run" => {
+            let script = args
+                .get("script")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "bary_run requires string 'script'".to_string())?;
+            let result = crate::dsl::execute_bary_pipe(shared, script)?;
+            Ok(ToolCallOutput::text(result))
+        }
         "scene_summary" => {
             let tag_filter = args.get("tag_filter").and_then(|v| v.as_str());
             let eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -1900,7 +1919,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
             }
             let meta = json!({
-                "renderer": "gpu_compute_pathtracer",
+                "renderer": shared.viewport.renderer_label(),
                 "width": frame.width,
                 "height": frame.height,
                 "samples": samples,
@@ -2694,7 +2713,7 @@ fn opt_usize_vec(args: &Value, key: &str) -> Option<Vec<usize>> {
 }
 
 fn save_rgba_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    bary_render::RenderFrameOutput {
+    crate::render_types::RenderFrameOutput {
         width,
         height,
         rgba: rgba.to_vec(),

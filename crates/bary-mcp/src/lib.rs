@@ -8,15 +8,22 @@
 //! - Dual-mode transport: Headless `stdio` & Live Desktop Workbench Streamable HTTP
 
 pub mod audit;
+pub mod dsl;
 pub mod protocol;
+pub mod render_types;
 pub mod server;
 pub mod state;
 pub mod tools;
 
 pub use audit::{AuditIssue, AutofixAction, AutofixOptions, run_scene_audit, run_scene_autofix};
+pub use dsl::execute_bary_pipe;
 pub use protocol::{JsonRpcRequest, JsonRpcResponse, ToolCallOutput, ToolContent, ToolDefinition};
-pub use server::{McpDispatcher, serve_http, serve_stdio};
-pub use state::{GpuViewportBackend, NullViewportBackend, SharedEngine, ViewportBackend};
+#[cfg(feature = "http")]
+pub use server::serve_http;
+pub use server::{McpDispatcher, serve_stdio};
+#[cfg(feature = "gpu")]
+pub use state::GpuViewportBackend;
+pub use state::{CpuViewportBackend, NullViewportBackend, SharedEngine, ViewportBackend};
 
 #[cfg(test)]
 mod tests {
@@ -785,7 +792,7 @@ mod tests {
     #[test]
     fn mcp_72_tools_schema_completeness_and_unique_names() {
         let tools = tools::list_tools();
-        assert_eq!(tools.len(), 72, "expected 72 MCP tools");
+        assert_eq!(tools.len(), 73, "expected 73 MCP tools (incl. bary_run)");
         let mut names = std::collections::HashSet::new();
         for t in &tools {
             assert!(!t.name.is_empty());
@@ -963,5 +970,51 @@ mod tests {
         assert_eq!(fail_reply["result"]["isError"], true);
         let after_fail = call_mcp_tool(&d, 304, "scene_summary", json!({}));
         assert_eq!(after_fail["entities"].as_array().unwrap().len(), initial_len);
+    }
+
+    #[test]
+    fn bary_pipe_dsl_builds_csg_snaps_exports_stl_3mf_svg_and_cpu_renders() {
+        let engine = Arc::new(Mutex::new(CommandEngine::studio_default()));
+        let shared = SharedEngine::new(engine, Arc::new(CpuViewportBackend), None);
+        let d = McpDispatcher::new(shared);
+
+        let tmp = std::env::temp_dir().join("bary_pipe_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let stl_p = tmp.join("part.stl");
+        let tmf_p = tmp.join("part.3mf");
+        let svg_p = tmp.join("part.svg");
+        let png_p = tmp.join("part_cpu.png");
+
+        let script = format!(
+            r#"
+            clear()
+            $base = bevel_box(2.0, 0.24, 2.0, r=0.025) | ground() | mat("nero_marble")
+            $block = box(0.9, 0.5, 0.9) | cut(cyl(0.24, 0.8)) | place(on="$base.top") | mat("rose_gold")
+            $gear = gear(teeth=24, r=0.35, thick=0.06, spokes=5) | place(on="$block.top") | mat("brushed_gold")
+            $pin = cyl(0.04, 0.14) | pos(0, 0.30, 0) | radial(count=6, radius=0.75) | mat("chrome")
+            env("luxury_studio", exp=0.2)
+            cam(pos=[-2.2, 1.8, 2.6], target=[0, 0.4, 0], fov=36)
+            audit(autofix=true)
+            export("{}")
+            export("{}")
+            export("{}")
+            render("{}", w=160, h=120, mode="cpu")
+            "#,
+            stl_p.display(),
+            tmf_p.display(),
+            svg_p.display(),
+            png_p.display()
+        );
+
+        let out = call_mcp_tool(&d, 401, "bary_run", json!({ "script": script }));
+        assert_eq!(out["ok"], true, "bary_run failed: {out}");
+        assert!(out["entities"].as_u64().unwrap() >= 9);
+        assert!(out["triangles"].as_u64().unwrap() > 200);
+        assert!(stl_p.exists() && std::fs::metadata(&stl_p).unwrap().len() > 1000);
+        assert!(tmf_p.exists() && std::fs::metadata(&tmf_p).unwrap().len() > 500);
+        assert!(svg_p.exists() && std::fs::read_to_string(&svg_p).unwrap().contains("<svg"));
+        assert!(png_p.exists() && std::fs::metadata(&png_p).unwrap().len() > 200);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

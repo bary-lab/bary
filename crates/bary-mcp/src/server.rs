@@ -1,12 +1,17 @@
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION};
 use crate::state::SharedEngine;
 use crate::tools;
+#[cfg(feature = "http")]
 use axum::extract::State;
+#[cfg(feature = "http")]
 use axum::http::StatusCode;
+#[cfg(feature = "http")]
 use axum::routing::{get, post};
+#[cfg(feature = "http")]
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+#[cfg(feature = "http")]
 use std::net::SocketAddr;
 
 /// Handles MCP JSON-RPC 2.0 protocol lifecycle, tools, and resources.
@@ -71,7 +76,7 @@ impl McpDispatcher {
                         "name": "bary-studio-mcp",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Bary Studio AI-native 3D creation engine. Use explicit EntityId/MaterialId (no fragile context state), scene_batch for atomic multi-step builds, spatial_place_relative & spatial_check_overlap to prevent floating/clipping, and viewport_render (including quad_view=true) to visually inspect your work."
+                    "instructions": "Bary Studio AI-native 3D creation & cinema engine. Prefer `bary_run` (Bary-Pipe declarative DSL) to build, CSG-cut, snap (`| place(on=\"$base.top\")`), shade, light, audit, export (.stl/.3mf/.svg/.glb/.html), and path-trace in a single fast call! For fine-grained control, use explicit EntityId/MaterialId tools and `scene_batch`."
                 }),
             )),
             "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
@@ -315,6 +320,7 @@ pub fn serve_stdio(dispatcher: McpDispatcher) -> std::io::Result<()> {
 }
 
 /// Serve MCP over Streamable HTTP (`POST /mcp`, `GET /health`) for Live Workbench sync & remote agents.
+#[cfg(feature = "http")]
 pub async fn serve_http(dispatcher: McpDispatcher, addr: SocketAddr) -> std::io::Result<()> {
     let app = Router::new()
         .route("/health", get(health_handler))
@@ -326,6 +332,7 @@ pub async fn serve_http(dispatcher: McpDispatcher, addr: SocketAddr) -> std::io:
     axum::serve(listener, app).await
 }
 
+#[cfg(feature = "http")]
 async fn health_handler(State(dispatcher): State<McpDispatcher>) -> Json<Value> {
     let (entities, tris, version) = dispatcher
         .shared()
@@ -349,6 +356,7 @@ async fn health_handler(State(dispatcher): State<McpDispatcher>) -> Json<Value> 
     }))
 }
 
+#[cfg(feature = "http")]
 async fn mcp_http_handler(
     State(dispatcher): State<McpDispatcher>,
     body: String,

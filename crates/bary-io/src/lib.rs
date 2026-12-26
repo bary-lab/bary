@@ -1,10 +1,15 @@
 //! Industrial 3D asset interoperability: glTF 2.0 (.glb/.gltf), Wavefront (.obj),
-//! Pixar OpenUSD ASCII (.usda), canonical `BarySceneIR v1` (.bary.json), and
+//! Pixar OpenUSD ASCII (.usda), Binary/ASCII STL (.stl), 3MF (.3mf), Dimensioned CAD SVG Blueprints (.svg),
+//! Zero-GPU CPU Studio Preview rasterizer, canonical `BarySceneIR v1` (.bary.json), and
 //! self-contained Bary Web HTML showcase export.
 
 pub mod bary_ir;
+pub mod cpu_preview;
 pub mod gltf_io;
 pub mod obj;
+pub mod stl;
+pub mod svg_blueprint;
+pub mod threemf;
 pub(crate) mod triangulate;
 pub mod usd;
 pub mod web_export;
@@ -15,6 +20,10 @@ pub use bary_ir::{
     BarySceneIR, BarySceneMeta, BaryTexture, export_bary_ir_file, export_bary_ir_json,
     export_scene_to_bary_ir, import_bary_ir_file, import_bary_ir_json, import_bary_ir_to_scene,
 };
+pub use cpu_preview::render_cpu_studio_preview;
+pub use stl::{export_stl, export_stl_bytes, import_stl};
+pub use svg_blueprint::{export_svg_blueprint, export_svg_blueprint_string};
+pub use threemf::{export_3mf, export_3mf_bytes};
 pub use web_export::export_scene_to_bary_web_html;
 
 use bary_scene::{EntityId, Scene};
@@ -35,7 +44,7 @@ pub enum IoError {
     UnsupportedFormat(String),
 }
 
-/// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`, `.usda`).
+/// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`).
 pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<EntityId>, IoError> {
     let path = path.as_ref();
     let ext = path
@@ -46,12 +55,13 @@ pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<Ent
     match ext.as_str() {
         "glb" | "gltf" => gltf_io::import_gltf(scene, path),
         "obj" => obj::import_obj(scene, path),
+        "stl" => stl::import_stl(scene, path),
         "usda" | "usd" => usd::import_usda(scene, path),
         _ => Err(IoError::UnsupportedFormat(ext)),
     }
 }
 
-/// Auto-dispatch export based on file extension (`.glb`, `.obj`, `.usda`, `.bary.json`, `.html`).
+/// Auto-dispatch export based on file extension (`.glb`, `.obj`, `.stl`, `.3mf`, `.svg`, `.usda`, `.bary.json`, `.html`).
 pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
     let path = path.as_ref();
     let lower = path.to_string_lossy().to_ascii_lowercase();
@@ -67,6 +77,9 @@ pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError
     match ext.as_str() {
         "glb" => gltf_io::export_glb(scene, path),
         "obj" => obj::export_obj(scene, path),
+        "stl" => stl::export_stl(scene, path),
+        "3mf" => threemf::export_3mf(scene, path),
+        "svg" => svg_blueprint::export_svg_blueprint(scene, path),
         "usda" => usd::export_usda(scene, path),
         "html" | "htm" => {
             let html = web_export::export_scene_to_bary_web_html(scene, &scene.name)?;
@@ -1721,5 +1734,52 @@ f -3 -2 -1
         for (v, e) in m1.vertices.iter().zip(&uv0) {
             assert!((v.uv[0] - e[0]).abs() < 1e-5 && (v.uv[1] - e[1]).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn stl_3mf_svg_blueprint_and_cpu_preview_work_without_gpu() {
+        let studio = Scene::new_studio_default();
+        let orig_tris = studio.total_triangles();
+        assert!(orig_tris > 100);
+
+        // 1. Binary STL export + roundtrip import
+        let stl_path = std::env::temp_dir().join("bary_studio_test_cad.stl");
+        export_asset(&studio, &stl_path).expect("export stl");
+        let stl_bytes = std::fs::read(&stl_path).expect("read stl");
+        assert_eq!(stl_bytes.len(), 84 + orig_tris * 50);
+        let mut imported_stl = Scene::new_empty("StlImport");
+        let stl_ids = import_asset(&mut imported_stl, &stl_path).expect("import stl");
+        assert_eq!(stl_ids.len(), 1);
+        assert_eq!(imported_stl.total_triangles(), orig_tris);
+        let _ = std::fs::remove_file(&stl_path);
+
+        // 2. Compressed 3MF OPC ZIP package
+        let tmf_bytes = export_3mf_bytes(&studio).expect("export 3mf");
+        assert!(tmf_bytes.starts_with(b"PK\x03\x04"), "3MF must be a valid ZIP archive");
+        assert!(tmf_bytes.len() > 256);
+        let tmf_str = String::from_utf8_lossy(&tmf_bytes);
+        assert!(tmf_str.contains("[Content_Types].xml"));
+        assert!(tmf_str.contains("3D/3dmodel.model"));
+
+        // 3. Dimensioned 4-View Technical CAD SVG Blueprint
+        let svg = export_svg_blueprint_string(&studio);
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("FRONT ELEVATION (XY)"));
+        assert!(svg.contains("RIGHT ELEVATION (ZY)"));
+        assert!(svg.contains("TOP PLAN (XZ)"));
+        assert!(svg.contains("ISOMETRIC 3D SHADED"));
+        assert!(svg.contains("BARY STUDIO · CAD BLUEPRINT"));
+
+        // 4. Pure-CPU Zero-GPU Studio Preview (Single + 2x2 Quad-View)
+        let rgba = render_cpu_studio_preview(&studio, 160, 120, false);
+        assert_eq!(rgba.len(), 160 * 120 * 4);
+        let quad = render_cpu_studio_preview(&studio, 160, 120, true);
+        assert_eq!(quad.len(), 160 * 120 * 4);
+        // Verify non-constant shaded scene pixels
+        let first = &rgba[0..4];
+        assert!(
+            rgba.chunks_exact(4).any(|px| px != first),
+            "CPU studio preview must render shaded geometry"
+        );
     }
 }

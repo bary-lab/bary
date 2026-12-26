@@ -8,7 +8,7 @@
 use crate::state::SharedEngine;
 use bary_command::CommandSource;
 use bary_math::{Aabb, Mat4, Vec3, Vec4};
-use bary_render::{OffscreenRenderRequest, ShadingMode};
+use crate::render_types::{OffscreenRenderRequest, ShadingMode};
 use bary_scene::{EntityId, Light, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

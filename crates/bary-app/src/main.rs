@@ -115,6 +115,17 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         denoise: bool,
     },
+    /// Execute a Bary-Pipe declarative 3D/CAD/Cinema script (inline or from `-f file.bary`)
+    Run {
+        /// Inline Bary-Pipe script string
+        script: Option<String>,
+        /// Read Bary-Pipe script from a file
+        #[arg(short, long)]
+        file: Option<String>,
+        /// Optional `.barys` project to preload
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -263,6 +274,34 @@ fn main() -> anyhow::Result<()> {
                 frame.mean_luminance(),
                 output
             );
+        }
+        Some(Commands::Run {
+            script,
+            file,
+            project,
+        }) => {
+            let src = if let Some(path) = file {
+                std::fs::read_to_string(&path)?
+            } else if let Some(s) = script {
+                s
+            } else {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            };
+            let mut engine = CommandEngine::studio_default();
+            if let Some(ref p) = project {
+                engine.load_project(p, bary_command::CommandSource::System)?;
+            }
+            let backend: Arc<dyn bary_mcp::ViewportBackend> =
+                match GpuViewportBackend::new_headless() {
+                    Ok(gpu) => Arc::new(gpu),
+                    Err(_) => Arc::new(bary_mcp::CpuViewportBackend),
+                };
+            let shared = SharedEngine::new(Arc::new(Mutex::new(engine)), backend, None);
+            let res = bary_mcp::execute_bary_pipe(&shared, &src)
+                .map_err(|e| anyhow::anyhow!("Bary-Pipe error: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }
     Ok(())
