@@ -134,9 +134,9 @@ struct GpuReservoir {
 @group(2) @binding(2) var<storage, read> res_prev: array<GpuReservoir>;
 @group(2) @binding(3) var<storage, read_write> res_dst: array<GpuReservoir>;
 
-const SKY_CDF_W: u32 = 64u;
-const SKY_CDF_H: u32 = 32u;
-const SKY_CDF_FLAG_IDX: u32 = 2080u;
+const SKY_CDF_W: u32 = 256u;
+const SKY_CDF_H: u32 = 128u;
+const SKY_CDF_FLAG_IDX: u32 = 32896u;
 
 const PI: f32 = 3.14159265359;
 const TWO_PI: f32 = 6.28318530718;
@@ -172,11 +172,12 @@ fn sanitize_radiance(c: vec3<f32>) -> vec3<f32> {
 
 fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let sv = sanitize_vec3(v);
-    let len2 = dot(sv, sv);
-    if (!is_finite_f32(len2) || len2 <= 1e-12) {
+    let m = max(abs(sv.x), max(abs(sv.y), abs(sv.z)));
+    if (!is_finite_f32(m) || m <= 1e-20) {
         return fallback;
     }
-    return sv * inverseSqrt(len2);
+    let scaled = sv / m;
+    return scaled * inverseSqrt(dot(scaled, scaled));
 }
 
 /// Scale-adaptive floating-point ray origin offset (Wachter & Binder, Ray Tracing Gems Ch. 6):
@@ -394,15 +395,17 @@ fn apply_normal_map(
     var b_vec = onb_fb[1];
 
     let det = duv1.x * duv2.y - duv2.x * duv1.y;
-    if (is_finite_f32(det) && abs(det) > 1e-8) {
+    if (is_finite_f32(det) && abs(det) > 1e-12) {
         let inv_det = 1.0 / det;
         let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
         let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
         let t_proj = t_raw - base_n * dot(base_n, t_raw);
-        let t_len2 = dot(t_proj, t_proj);
-        if (is_finite_f32(t_len2) && t_len2 > 1e-10) {
-            t_vec = t_proj * inverseSqrt(t_len2);
-            let hand = select(1.0, -1.0, dot(cross(base_n, t_vec), b_raw) < 0.0);
+        let t_m = max(abs(t_proj.x), max(abs(t_proj.y), abs(t_proj.z)));
+        if (is_finite_f32(t_m) && t_m > 1e-18) {
+            t_vec = safe_normalize(t_proj, onb_fb[0]);
+            // OpenGL / glTF 2.0 tangent-space normal maps use +Y = UP in texture = -V in top-down UV space
+            // (so B = cross(N, T) * tangent.w aligns with -b_raw on standard right-handed glTF meshes!)
+            let hand = select(-1.0, 1.0, dot(cross(base_n, t_vec), b_raw) < 0.0);
             b_vec = safe_normalize(cross(base_n, t_vec), onb_fb[1]) * hand;
         }
     }
@@ -2534,7 +2537,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        radiance = clamp_fireflies_spectral(radiance, 28.0, spectral_channel);
+        radiance = clamp_fireflies_spectral(radiance, 64.0, spectral_channel);
         sample_emit = sanitize_radiance(sample_emit);
         let safe_demod = max(sanitize_radiance(sample_demod_alb), vec3<f32>(0.04));
         let s_rad = sanitize_radiance(radiance);

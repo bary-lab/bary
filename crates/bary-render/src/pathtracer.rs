@@ -235,8 +235,8 @@ const _: () = assert!(std::mem::size_of::<GpuReservoir>().is_multiple_of(16));
 
 const INVALID_TEX_ID: u32 = u32::MAX;
 const MAX_EMISSIVE_CDF_TRIS: usize = 1024;
-const SKY_CDF_W: usize = 64;
-const SKY_CDF_H: usize = 32;
+const SKY_CDF_W: usize = 256;
+const SKY_CDF_H: usize = 128;
 const SKY_CDF_LEN: usize = SKY_CDF_H + SKY_CDF_H * SKY_CDF_W + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3303,8 +3303,9 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-/// Build a 64x32 Equirectangular 2D Importance Sampling CDF for the active HDRI or Procedural Sky.
-/// Layout: `[0..32]` marginal row CDF, `[32..32+32*64]` conditional column CDFs, `[2080]` active flag.
+/// Build a 256x128 Equirectangular 2D Importance Sampling CDF for the active HDRI or Procedural Sky.
+/// Area-averages all HDRI pixels inside each cell so pinpoint sun disks & high-intensity LED lamps
+/// are never missed by point sampling! Layout: `[0..H]` row CDF, `[H..H+H*W]` col CDFs, `[H+H*W]` active.
 fn build_sky_cdf(scene: &Scene, hdri: &GpuHdri) -> Vec<f32> {
     let mut cdf = vec![0.0f32; SKY_CDF_LEN];
     let has_hdri = hdri.width >= 2 && hdri.height >= 2 && !hdri.pixels.is_empty();
@@ -3352,10 +3353,23 @@ fn build_sky_cdf(scene: &Scene, hdri: &GpuHdri) -> Vec<f32> {
             let dir = Vec3::new(sin_th * phi.cos(), dir_y, sin_th * phi.sin());
 
             let lum = if has_hdri {
-                let hx = ((u * hdri.width as f32) as usize).min(hdri.width as usize - 1);
-                let hy = ((v * hdri.height as f32) as usize).min(hdri.height as usize - 1);
-                let p = hdri.pixels[hy * hdri.width as usize + hx];
-                luma3([p[0], p[1], p[2]])
+                let hw = hdri.width as usize;
+                let hh = hdri.height as usize;
+                let hx0 = (x * hw) / SKY_CDF_W;
+                let hx1 = (((x + 1) * hw) / SKY_CDF_W).max(hx0 + 1).min(hw);
+                let hy0 = (y * hh) / SKY_CDF_H;
+                let hy1 = (((y + 1) * hh) / SKY_CDF_H).max(hy0 + 1).min(hh);
+                let mut sum = 0.0f64;
+                let mut cnt = 0usize;
+                for hy in hy0..hy1 {
+                    let row = hy * hw;
+                    for hx in hx0..hx1 {
+                        let p = hdri.pixels[row + hx];
+                        sum += luma3([p[0], p[1], p[2]]) as f64;
+                        cnt += 1;
+                    }
+                }
+                (sum / (cnt.max(1) as f64)) as f32
             } else {
                 match scene.environment.sky_model {
                     SkyModel::NishitaPhysical => {
