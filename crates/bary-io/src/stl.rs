@@ -90,7 +90,7 @@ fn import_stl_path(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoEr
 
     let mut mesh = parse_stl_bytes(&bytes)?;
     mesh.weld_vertices(1e-5);
-    mesh.recompute_normals();
+    bary_geo::compute_crease_normals(&mut mesh, 38.0);
 
     let mat_id = scene.add_material(PbrMaterial::default_clay(
         MaterialId(0),

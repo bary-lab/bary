@@ -190,7 +190,7 @@ pub fn import_obj_str(
     for group in groups {
         let mut mesh = TriMesh::from_parts(group.verts, group.indices);
         if !group.all_have_normals {
-            mesh.recompute_normals();
+            bary_geo::compute_crease_normals(&mut mesh, 38.0);
         }
         let mesh_id = scene.add_mesh(format!("{}_Mesh", group.name), mesh);
         let eid = scene.alloc_entity_id();

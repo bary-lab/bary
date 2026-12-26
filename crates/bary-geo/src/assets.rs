@@ -1594,8 +1594,8 @@ pub fn build_swept_tube(
             let a1 = r_a + s_next as u32;
             let b0 = r_b + s as u32;
             let b1 = r_b + s_next as u32;
-            // Outward CCW winding: (b0 - a0) x (b1 - a0) = (+tangent) x (+binormal) = +normal
-            mesh.indices.extend_from_slice(&[a0, b0, b1, a0, b1, a1]);
+            // Outward CCW winding: (a1 - a0) x (b1 - a0) = (+binormal) x (+tangent) = +normal
+            mesh.indices.extend_from_slice(&[a0, a1, b1, a0, b1, b0]);
         }
     }
 
@@ -1800,7 +1800,7 @@ pub fn build_extrude_2d(raw_pts: &[[f32; 2]], height_in: f32, bevel_in: f32) -> 
             tri.swap(1, 2);
         }
     }
-    mesh.recompute_normals();
+    crate::boolean::compute_crease_normals(&mut mesh, 38.0);
     mesh.recompute_tangents();
     mesh.bump_generation();
     mesh
@@ -1824,6 +1824,19 @@ mod cad_ext_tests {
         let st_arm = arm.topology_stats();
         assert!(st_arm.is_watertight_manifold(), "tube stats={st_arm:?}");
         assert!(arm.signed_volume() > 0.0, "tube vol={}", arm.signed_volume());
+        for tri in arm.indices.chunks_exact(3) {
+            let p0 = arm.vertices[tri[0] as usize].pos();
+            let p1 = arm.vertices[tri[1] as usize].pos();
+            let p2 = arm.vertices[tri[2] as usize].pos();
+            let fn_dir = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Y);
+            for &vi in tri {
+                let vn = Vec3::from_array(arm.vertices[vi as usize].normal);
+                assert!(
+                    vn.dot(fn_dir) > 0.2,
+                    "swept tube vertex normal inverted relative to face normal: vn={vn:?} fn={fn_dir:?}"
+                );
+            }
+        }
 
         // Concave L-bracket polygon with chamfer bevel
         let l_poly = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.3], [0.3, 0.3], [0.3, 1.0], [0.0, 1.0]];

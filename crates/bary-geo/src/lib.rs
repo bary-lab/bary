@@ -19,7 +19,7 @@ pub use assets::{
     build_perfume_flacon_collar, build_perfume_flacon_glass, build_perfume_flacon_liquid,
     build_sculpted_vase, build_spline_loft, build_studio_cyclorama, revolve_profile,
 };
-pub use boolean::{BooleanOp, csg_boolean};
+pub use boolean::{BooleanOp, compute_crease_normals, csg_boolean};
 pub use bvh::{BvhHit, BvhNode, MeshBvh};
 pub use collision::{
     MeshPenetrationResult, meshes_penetrate_bvh, point_inside_closed_mesh_bvh,

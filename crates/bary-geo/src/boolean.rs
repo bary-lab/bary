@@ -1064,7 +1064,7 @@ fn ear_clip_2d(
 
 /// Compute smooth area-weighted normals within smooth groups separated by sharp creases (> `angle_deg`),
 /// splitting ONLY crease vertices instead of exploding every triangle into 3 disconnected vertices!
-fn compute_crease_normals(mesh: &mut TriMesh, crease_deg: f32) {
+pub fn compute_crease_normals(mesh: &mut TriMesh, crease_deg: f32) {
     let n_verts = mesh.vertices.len();
     let n_tris = mesh.indices.len() / 3;
     if n_verts == 0 || n_tris == 0 {
