@@ -993,8 +993,9 @@ impl CommandEngine {
             .pop_back()
             .ok_or(CommandError::NothingToUndo)?;
         let label = entry.label.clone();
+        let prev_ver = self.scene.version;
         self.scene = entry.before.restore();
-        self.scene.bump_version();
+        self.scene.version = prev_ver.max(self.scene.version).wrapping_add(1);
         self.redo_stack.push(entry);
         self.push_log(source, format!("Undo: {label}"), 1);
         Ok(label)
@@ -1003,8 +1004,9 @@ impl CommandEngine {
     pub fn redo(&mut self, source: CommandSource) -> Result<String, CommandError> {
         let entry = self.redo_stack.pop().ok_or(CommandError::NothingToRedo)?;
         let label = entry.label.clone();
+        let prev_ver = self.scene.version;
         self.scene = entry.after.restore();
-        self.scene.bump_version();
+        self.scene.version = prev_ver.max(self.scene.version).wrapping_add(1);
         if self.max_history_depth > 0 {
             let mut evicted = false;
             while self.undo_stack.len() >= self.max_history_depth {
@@ -1040,8 +1042,9 @@ impl CommandEngine {
             .cloned()
             .ok_or_else(|| CommandError::SnapshotNotFound(name.to_string()))?;
         let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
+        let prev_ver = self.scene.version;
         self.scene = target.restore();
-        self.scene.bump_version();
+        self.scene.version = prev_ver.max(self.scene.version).wrapping_add(1);
         let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         self.push_history(format!("Restore snapshot '{name}'"), before, after);
         self.push_log(source, format!("Restore snapshot '{name}'"), 1);
@@ -1079,8 +1082,9 @@ impl CommandEngine {
         let raw = std::fs::read(path)?;
         let loaded = deserialize_barys(&raw)?;
         let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
+        let prev_ver = self.scene.version;
         self.scene = loaded;
-        self.scene.bump_version();
+        self.scene.version = prev_ver.max(self.scene.version).wrapping_add(1);
         let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         let label = format!("Load project {}", path.display());
         self.push_history(label.clone(), before, after);
@@ -1837,11 +1841,13 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             })
         }
         Command::ClearScene { reset_studio } => {
+            let prev_ver = scene.version;
             *scene = if reset_studio {
                 Scene::new_studio_default()
             } else {
                 Scene::new_empty("Untitled")
             };
+            scene.version = prev_ver.max(scene.version).wrapping_add(1);
             Ok(CommandResult {
                 summary: if reset_studio {
                     "Reset to default studio scene".into()

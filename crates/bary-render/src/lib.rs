@@ -2387,4 +2387,101 @@ mod tests {
             "multi-chunk albedo refinement broke energy conservation: lum16={lum} lum32={lum32}"
         );
     }
+
+    #[test]
+    fn pathtracer_and_renderer_never_serve_stale_cache_across_scene_version_collision() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut pt = GpuPathTracer::new(ctx.clone());
+        let mut rast = BaryRenderer::new(ctx);
+
+        let build_scene = |color: [f32; 4], is_sphere: bool| {
+            let mut s = Scene::new_empty("CollisionTest");
+            let mesh = if is_sphere {
+                bary_geo::PrimitiveSpec::UvSphere {
+                    radius: 1.0,
+                    segments: 24,
+                    rings: 16,
+                }
+                .build()
+            } else {
+                bary_geo::PrimitiveSpec::Cube {
+                    size: [2.0, 2.0, 2.0],
+                }
+                .build()
+            };
+            let mid = s.add_mesh("hero", mesh);
+            let mat_id = s.add_material(bary_scene::PbrMaterial {
+                base_color: color,
+                roughness: 0.4,
+                ..bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "HeroMat")
+            });
+            let eid = s.alloc_entity_id();
+            s.entities.insert(
+                eid,
+                bary_scene::Entity {
+                    id: eid,
+                    name: "hero".into(),
+                    parent: None,
+                    transform: bary_math::Transform::IDENTITY,
+                    mesh_id: Some(mid),
+                    material_id: Some(mat_id),
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: vec![],
+                    metadata: Default::default(),
+                },
+            );
+            s.environment.sky_zenith = [0.95, 0.95, 0.95];
+            s.environment.sky_horizon = [0.95, 0.95, 0.95];
+            s.environment.ground_color = [0.85, 0.85, 0.85];
+            s.environment.ambient_intensity = 1.6;
+            s.environment.sun_direction = bary_math::Vec3::new(-0.2, -0.3, -1.0).normalize();
+            s.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 4.0);
+            s.active_camera_mut().target = bary_math::Vec3::ZERO;
+            // Force exact same `scene.version == 5` across both scenes to simulate post-scene_clear collision!
+            s.version = 5;
+            s
+        };
+
+        let red_cube = build_scene([0.95, 0.05, 0.05, 1.0], false);
+        let blue_sphere = build_scene([0.05, 0.10, 0.95, 1.0], true);
+
+        let cfg = PathTraceConfig {
+            width: 64,
+            height: 64,
+            samples: 8,
+            max_bounces: 2,
+            denoise: false,
+            ..Default::default()
+        };
+        let f_red = pt.render_offline(&red_cube, &cfg).expect("PT red cube");
+        let f_blue = pt.render_offline(&blue_sphere, &cfg).expect("PT blue sphere");
+        let center = (32 * 64 + 32) * 4;
+        assert!(
+            f_red.rgba[center] > f_red.rgba[center + 2].saturating_add(40),
+            "expected red cube center pixel, got {:?}",
+            &f_red.rgba[center..center + 3]
+        );
+        assert!(
+            f_blue.rgba[center + 2] > f_blue.rgba[center].saturating_add(40),
+            "stale BVH/material cache collision! expected blue sphere center, got {:?}",
+            &f_blue.rgba[center..center + 3]
+        );
+        assert_ne!(f_red.triangles, f_blue.triangles, "stale triangle count across scene collision");
+
+        let r_req = OffscreenRenderRequest {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        };
+        let r_red = rast.render_offscreen(&red_cube, &r_req).expect("Rast red");
+        let r_blue = rast.render_offscreen(&blue_sphere, &r_req).expect("Rast blue");
+        assert!(r_red.rgba[center] > r_red.rgba[center + 2].saturating_add(30));
+        assert!(r_blue.rgba[center + 2] > r_blue.rgba[center].saturating_add(30));
+    }
 }

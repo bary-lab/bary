@@ -264,6 +264,7 @@ struct CachedBlas {
 
 struct GpuSceneAccel {
     scene_version: u64,
+    scene_fingerprint: u64,
     tex_hash: u64,
     blas_keys: Vec<BlasKey>,
     bvh_buf: wgpu::Buffer,
@@ -746,8 +747,13 @@ impl GpuPathTracer {
         self.ensure_hdri(scene);
 
         let tex_hash = hash_scene_textures(scene);
+        let scene_fp = compute_scene_fingerprint(scene);
         let rebuild = match &self.scene_accel {
-            Some(a) => a.scene_version != scene.version || a.tex_hash != tex_hash,
+            Some(a) => {
+                a.scene_version != scene.version
+                    || a.scene_fingerprint != scene_fp
+                    || a.tex_hash != tex_hash
+            }
             None => true,
         };
         if !rebuild {
@@ -1075,6 +1081,7 @@ impl GpuPathTracer {
 
         self.scene_accel = Some(GpuSceneAccel {
             scene_version: scene.version,
+            scene_fingerprint: scene_fp,
             tex_hash,
             blas_keys: unique_blas_keys,
             bvh_buf,
@@ -2410,6 +2417,99 @@ fn area_spread_params(spread_deg: f32) -> (f32, f32) {
     let tan_half = half.tan().max(1e-4);
     let integral = (1.0 - half / tan_half).max(1.0 / 32.0);
     (tan_half, (1.0 / integral).min(32.0))
+}
+
+/// Fast content fingerprint covering visible entities, transforms, mesh geometry keys,
+/// materials, lights, and environment sky parameters so `GpuSceneAccel` can never serve
+/// a stale BVH/TLAS after `scene_clear`, `undo`, snapshot restore, or across distinct `Scene`s.
+fn compute_scene_fingerprint(scene: &Scene) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(1099511628211);
+    };
+    mix(&mut h, scene.version);
+    mix(&mut h, scene.entities.len() as u64);
+    mix(&mut h, scene.meshes.len() as u64);
+    mix(&mut h, scene.materials.len() as u64);
+    mix(&mut h, scene.lights.len() as u64);
+
+    for (&eid, ent) in &scene.entities {
+        if !scene.is_effectively_visible(eid) {
+            continue;
+        }
+        mix(&mut h, eid.0);
+        if let Some(mid) = ent.mesh_id {
+            mix(&mut h, mid.0);
+            if let Some(asset) = scene.meshes.get(&mid) {
+                let bk = compute_blas_key(mid, &asset.mesh);
+                mix(&mut h, bk.generation);
+                mix(&mut h, bk.vert_count as u64);
+                mix(&mut h, bk.idx_count as u64);
+                mix(&mut h, bk.geom_fp);
+            }
+        }
+        if let Some(mat_id) = ent.material_id {
+            mix(&mut h, mat_id.0);
+        }
+        for c in scene.world_matrix(eid).to_cols_array() {
+            mix(&mut h, c.to_bits() as u64);
+        }
+    }
+    for (&mid, m) in &scene.materials {
+        mix(&mut h, mid.0);
+        for f in [
+            m.base_color[0],
+            m.base_color[1],
+            m.base_color[2],
+            m.base_color[3],
+            m.metallic,
+            m.roughness,
+            m.emissive[0],
+            m.emissive[1],
+            m.emissive[2],
+            m.transmission,
+            m.ior,
+            m.clearcoat,
+        ] {
+            mix(&mut h, f.to_bits() as u64);
+        }
+    }
+    for (&lid, l) in &scene.lights {
+        mix(&mut h, lid.0);
+        mix(&mut h, u64::from(l.enabled));
+        for f in [
+            l.position.x,
+            l.position.y,
+            l.position.z,
+            l.direction.x,
+            l.direction.y,
+            l.direction.z,
+            l.color[0],
+            l.color[1],
+            l.color[2],
+            l.intensity,
+        ] {
+            mix(&mut h, f.to_bits() as u64);
+        }
+    }
+    let env = &scene.environment;
+    mix(&mut h, env.sky_model as u64);
+    for f in [
+        env.ambient_intensity,
+        env.sun_elevation_deg,
+        env.sun_azimuth_deg,
+        env.fog_density,
+        env.exposure,
+    ] {
+        mix(&mut h, f.to_bits() as u64);
+    }
+    if let Some(p) = &env.hdri_path {
+        for b in p.as_bytes() {
+            mix(&mut h, *b as u64);
+        }
+    }
+    h
 }
 
 fn compute_blas_key(mesh_id: MeshId, mesh: &TriMesh) -> BlasKey {

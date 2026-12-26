@@ -123,9 +123,10 @@ impl GpuContext {
     }
 }
 
-/// Cached GPU buffers for a `TriMesh` keyed by `MeshId` + `generation`.
+/// Cached GPU buffers for a `TriMesh` keyed by `MeshId` + `generation` + geometry fingerprint.
 struct GpuMesh {
     generation: u64,
+    content_fp: u64,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -133,8 +134,47 @@ struct GpuMesh {
 
 struct GpuTexture {
     generation: u64,
+    content_fp: u64,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+fn mesh_content_fp(mesh: &bary_geo::TriMesh) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(1099511628211);
+    };
+    mix(&mut h, mesh.vertices.len() as u64);
+    mix(&mut h, mesh.indices.len() as u64);
+    if !mesh.vertices.is_empty() {
+        let step = (mesh.vertices.len() / 8).max(1);
+        for v in mesh.vertices.iter().step_by(step).take(8) {
+            for f in v.position {
+                mix(&mut h, f.to_bits() as u64);
+            }
+        }
+    }
+    h
+}
+
+fn texture_content_fp(tex: &TextureData) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(1099511628211);
+    };
+    mix(&mut h, tex.width as u64);
+    mix(&mut h, tex.height as u64);
+    mix(&mut h, tex.pixels.len() as u64);
+    mix(&mut h, u64::from(tex.srgb));
+    if !tex.pixels.is_empty() {
+        let step = (tex.pixels.len() / 32).max(1);
+        for &b in tex.pixels.iter().step_by(step).take(32) {
+            mix(&mut h, b as u64);
+        }
+    }
+    h
 }
 
 /// Managed render target textures (resolve color + 4x MSAA color + 4x MSAA depth).
@@ -859,8 +899,9 @@ impl BaryRenderer {
         // Prune deleted meshes
         self.mesh_cache.retain(|id, _| scene.meshes.contains_key(id));
         for (&mid, asset) in &scene.meshes {
+            let fp = mesh_content_fp(&asset.mesh);
             let needs_upload = match self.mesh_cache.get(&mid) {
-                Some(gpu) => gpu.generation != asset.mesh.generation,
+                Some(gpu) => gpu.generation != asset.mesh.generation || gpu.content_fp != fp,
                 None => true,
             };
             if needs_upload && !asset.mesh.vertices.is_empty() && asset.mesh.indices.len() >= 3 {
@@ -879,6 +920,7 @@ impl BaryRenderer {
                     mid,
                     GpuMesh {
                         generation: asset.mesh.generation,
+                        content_fp: fp,
                         vertex_buffer: vb,
                         index_buffer: ib,
                         index_count: tri_idx_len as u32,
@@ -890,8 +932,9 @@ impl BaryRenderer {
         self.texture_cache
             .retain(|id, _| scene.textures.contains_key(id));
         for (&tid, tex) in &scene.textures {
+            let tfp = texture_content_fp(tex);
             let needs_upload = match self.texture_cache.get(&tid) {
-                Some(g) => g.generation != tex.generation,
+                Some(g) => g.generation != tex.generation || g.content_fp != tfp,
                 None => true,
             };
             if needs_upload && tex.width > 0 && tex.height > 0 {
@@ -1538,6 +1581,7 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &TextureData)
     let view = gpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
     GpuTexture {
         generation: tex.generation,
+        content_fp: texture_content_fp(tex),
         _texture: gpu_tex,
         view,
     }
