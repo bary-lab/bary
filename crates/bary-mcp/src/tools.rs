@@ -1842,6 +1842,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 },
             )?))
         }
+        #[cfg(feature = "full-tools")]
         "cinema_add_area_light" => {
             let position = opt_vec3(&args, "position").ok_or_else(|| "missing 'position'".to_string())?;
             let target = opt_vec3(&args, "target").ok_or_else(|| "missing 'target'".to_string())?;
@@ -2171,6 +2172,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 Ok(ToolCallOutput::text(meta))
             }
         }
+        #[cfg(feature = "full-tools")]
         "cinema_render_sequence" => {
             let out_dir = PathBuf::from(req_str(&args, "output_dir")?);
             std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
