@@ -758,6 +758,16 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                         suggestion: "Run ai_autofix_scene to strip zero-area triangles and recompute normals".into(),
                     });
                 }
+                if !is_env_or_floor(&ent.tags) && stats.triangle_count >= 4 {
+                    run_dfm_checks(
+                        scene,
+                        ent.id,
+                        &ent.name,
+                        &asset.mesh,
+                        stats.is_watertight_manifold(),
+                        &mut issues,
+                    );
+                }
                 if stats.triangle_count > 250_000 {
                     issues.push(AuditIssue {
                         severity: "info",
@@ -1303,4 +1313,181 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
         "audit_before": audit_before,
         "audit_after": audit_after,
     }))
+}
+
+/// Deterministic Design-for-Manufacturing (DFM / 3D-Printing) critique:
+/// checks disconnected shells, thin walls (`2*V/A`), >45° unsupported overhangs, and tall instability.
+#[inline(never)]
+fn run_dfm_checks(
+    scene: &bary_scene::Scene,
+    eid: EntityId,
+    name: &str,
+    mesh: &bary_geo::TriMesh,
+    watertight: bool,
+    issues: &mut Vec<AuditIssue>,
+) {
+    let mut push_dfm = |category: &'static str, msg: String, sug: &'static str| {
+        issues.push(AuditIssue {
+            severity: "info",
+            category,
+            message: msg,
+            entity_id: Some(eid.0),
+            mtv: None,
+            drop_delta: None,
+            metrics: None,
+            suggestion: sug.into(),
+        });
+    };
+
+    let shells = mesh.connected_component_count();
+    if shells > 1 {
+        push_dfm(
+            "dfm_disconnected_shells",
+            format!("'{name}' (#{eid}) contains {shells} disconnected shells in one part"),
+            "Boolean-union overlapping shells or split into separate named parts",
+        );
+    }
+
+    let wm = mesh.transformed(scene.world_matrix(eid));
+    let aabb = wm.compute_aabb();
+    if !aabb.is_valid() {
+        return;
+    }
+    let sz = aabb.size();
+    let max_dim = sz.max_element();
+    if max_dim < 1e-6 {
+        return;
+    }
+
+    let mut total_area = 0.0f64;
+    let mut overhang_area = 0.0f64;
+    let bed_y = aabb.min.y + max_dim * 0.005 + 1e-4;
+    let verts = &wm.vertices;
+    for t in wm.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (verts[i0].pos(), verts[i1].pos(), verts[i2].pos());
+        let cross = (p1 - p0).cross(p2 - p0);
+        let len = cross.length();
+        if len < 1e-10 {
+            continue;
+        }
+        let area = 0.5 * len as f64;
+        total_area += area;
+        let ny = cross.y / len;
+        let cy = (p0.y + p1.y + p2.y) * (1.0 / 3.0);
+        if ny < -std::f32::consts::FRAC_1_SQRT_2 && cy > bed_y {
+            overhang_area += area;
+        }
+    }
+
+    if watertight && total_area > 1e-10 {
+        let vol = wm.signed_volume().abs();
+        let wall_proxy = (2.0 * vol / total_area) as f32;
+        if wall_proxy < 0.0008 || (wall_proxy / max_dim) < 0.012 {
+            push_dfm(
+                "dfm_thin_wall",
+                format!("'{name}' (#{eid}) has thin wall proxy {wall_proxy:.4}m (slender < 1.2% of span or < 0.8mm)"),
+                "Thicken walls above 0.8mm / 1.5% span for reliable 3D printing",
+            );
+        }
+    }
+
+    if total_area > 1e-10 && (overhang_area / total_area) > 0.12 {
+        let pct = (overhang_area / total_area) * 100.0;
+        push_dfm(
+            "dfm_overhang_45deg",
+            format!("'{name}' (#{eid}) has {pct:.1}% surface area in >45° unsupported overhangs"),
+            "Add 45° chamfers, re-orient part flat on build plate, or enable print supports",
+        );
+    }
+
+    let base_min = sz.x.min(sz.z);
+    if base_min > 1e-5 && (sz.y / base_min) > 6.0 {
+        push_dfm(
+            "dfm_tall_unstable",
+            format!("'{name}' (#{eid}) is tall/unstable (aspect {:.1}:1 height/base)", sz.y / base_min),
+            "Lay part horizontally on build plate or add a wider base flange/brim",
+        );
+    }
+}
+
+#[cfg(test)]
+mod dfm_tests {
+    use super::*;
+    use crate::state::NullViewportBackend;
+    use bary_command::CommandEngine;
+    use bary_geo::PrimitiveSpec;
+    use bary_math::{Mat4, Transform, Vec3};
+    use bary_scene::{Entity, Scene};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn dfm_audit_catches_thin_wall_overhang_disconnected_shells_and_tall_aspect() {
+        let mut scene = Scene::new_empty("DfmTest");
+        // 1. Paper-thin wall (1.0 x 1.0 x 0.004m => wall_proxy ~ 0.004 < 1.2% of 1.0m)
+        scene.create_primitive_entity(
+            "ThinWall",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 0.004] },
+            Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            None,
+            vec![],
+        );
+        // 2. Inverted wide mushroom cap overhang + 2 disconnected shells
+        let mut cap = PrimitiveSpec::Cube { size: [0.1, 0.2, 0.1] }.build();
+        cap.append(
+            &PrimitiveSpec::Cube { size: [1.2, 0.08, 1.2] }
+                .build()
+                .transformed(Mat4::from_translation(Vec3::new(0.0, 0.14, 0.0))),
+        );
+        let mid_cap = scene.add_mesh("OverhangCap", cap);
+        let eid_cap = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid_cap,
+            Entity {
+                id: eid_cap,
+                name: "OverhangCap".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(3.0, 0.1, 0.0)),
+                mesh_id: Some(mid_cap),
+                material_id: None,
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Value::Null,
+            },
+        );
+        // 3. Tall unstable pillar (0.1 x 1.0 x 0.1 => 10:1)
+        scene.create_primitive_entity(
+            "TallPillar",
+            PrimitiveSpec::Cube { size: [0.1, 1.0, 0.1] },
+            Transform::from_translation(Vec3::new(-3.0, 0.5, 0.0)),
+            None,
+            vec![],
+        );
+
+        let shared = SharedEngine::new(
+            Arc::new(Mutex::new(CommandEngine::new(scene))),
+            Arc::new(NullViewportBackend),
+            None,
+        );
+        let rep = run_scene_audit(&shared, false).expect("audit");
+        let cats: Vec<&str> = rep["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["category"].as_str())
+            .collect();
+        assert!(cats.contains(&"dfm_thin_wall"), "missing dfm_thin_wall in {cats:?}");
+        assert!(cats.contains(&"dfm_overhang_45deg"), "missing dfm_overhang_45deg in {cats:?}");
+        assert!(cats.contains(&"dfm_disconnected_shells"), "missing dfm_disconnected_shells in {cats:?}");
+        assert!(cats.contains(&"dfm_tall_unstable"), "missing dfm_tall_unstable in {cats:?}");
+    }
 }
