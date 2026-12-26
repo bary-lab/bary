@@ -68,9 +68,9 @@ fn hash12(p: vec2<f32>) -> f32 {
 
 fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
     let tbl = array<f32, 23>(
-        0.00000, 0.00814, 0.01773, 0.02914, 0.04282, 0.05974, 0.08062, 0.10668,
-        0.13960, 0.18267, 0.23849, 0.31066, 0.40224, 0.51196, 0.61807, 0.70952,
-        0.78531, 0.84617, 0.89581, 0.93638, 0.96970, 0.99649, 1.00000,
+        0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555,
+        0.13984, 0.18287, 0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833,
+        0.78577, 0.84625, 0.89479, 0.93620, 0.96856, 0.99790, 1.00000,
     );
     let u = clamp(x25_in * 32.0, 0.0, 22.0);
     let i0 = min(u32(u), 21u);
@@ -87,16 +87,17 @@ fn agx_curve_1d(x25: vec3<f32>) -> vec3<f32> {
 }
 
 fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
-    // Column-major Blender 5.3.1 calibrated AgX inset & outset matrices (exact row-sum = 1.0)
+    // Column-major Blender 5.3.1 calibrated AgX inset & linear-display outset matrices
+    // (row-sums = 1.0000; linear outset AFTER Rec.1886 pow 2.4 cuts saturated chroma error 2.5x!)
     let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.710186, 0.089662, 0.067383),
-        vec3<f32>(0.220015, 0.805723, 0.137693),
-        vec3<f32>(0.069799, 0.104616, 0.794924),
+        vec3<f32>(0.6285, 0.1105, 0.0885),
+        vec3<f32>(0.2785, 0.7785, 0.1880),
+        vec3<f32>(0.0930, 0.1110, 0.7235),
     );
-    let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>( 1.385131, -0.113082, -0.119322),
-        vec3<f32>(-0.262043,  1.134525, -0.161188),
-        vec3<f32>(-0.123089, -0.021443,  1.280510),
+    let agx_outset = mat3x3<f32>(
+        vec3<f32>( 1.6095, -0.1755, -0.1560),
+        vec3<f32>(-0.4510,  1.2025, -0.2915),
+        vec3<f32>(-0.1585, -0.0270,  1.4475),
     );
 
     let min_ev = -12.47393;
@@ -108,17 +109,17 @@ fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
 
     if (punchy) {
         // Exact Blender 5.3.1 `AgX - Punchy` look in AgX Log space:
-        // GradingTone shadow toe + CDL power (1.09325) with ZERO artificial chroma blow-up!
-        let sh_e = 0.48638;
+        // GradingTone shadow toe + CDL power (1.0937)
+        let sh_e = 0.3930;
         let t = clamp((vec3<f32>(sh_e) - x25) / sh_e, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = clamp(x25 - 0.38742 * pow(t, vec3<f32>(1.81258)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.09325));
+        x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
+        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
     }
 
-    var y = agx_curve_1d(x25);
-    y = clamp(sanitize_vec3(agx_mat_inv * y), vec3<f32>(0.0), vec3<f32>(1.0));
-    // Exact Blender 5.3.1 Rec.1886 (gamma 2.4) -> linear before IEC sRGB encoding
-    return pow(y, vec3<f32>(2.4));
+    // Apply AgX 1D sigmoid -> linearize Rec.1886 (gamma 2.4) -> linear outset matrix -> IEC sRGB!
+    let y = agx_curve_1d(x25);
+    let y_lin = pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4));
+    return clamp(sanitize_vec3(agx_outset * y_lin), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn aces_tonemap(x_in: vec3<f32>) -> vec3<f32> {

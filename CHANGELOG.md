@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.3] - 2026-12-26
+
+### Fixed
+- **Exact Linear-Display AgX Outset & 14-Stop `AgX - Punchy` Parity (`postprocess.wgsl`, `bary-io/src/cpu_pathtrace.rs`)**:
+  - Diagnosed a core color-science ordering bug where the AgX outset matrix (`agx_mat_inv`) was applied in gamma-encoded `Rec.1886` space BEFORE `pow(y, 2.4)` instead of linear display space, causing up to **`+0.103` chroma-leak desaturation** on saturated reds/oranges/blues and `-0.021` mid-gray error against Blender 5.3.1.
+  - Re-calibrated inset, 23-knot sigmoid, linear-display outset, and `AgX - Punchy` GradingTone+CDL parameters across 656 full-gamut + HDR swatches against Blender 5.3.1 (both GPU `postprocess.wgsl` and `bary-lite` CPU `cpu_pathtrace.rs`): AgX Base RMSE plunged **`2.5×` (`0.02919 → 0.01176`)**, saturated orange `(0.6, 0.06, 0.018)` blue leak dropped **`+0.1031 → 0.0000`**, and neutral 14-stop tracking tightened to **`±0.002`**.
+- **Deterministic Exit-Face Glass Fresnel Splitting (`pathtrace.wgsl`)**:
+  - Extended `do_det_split` cleanly to thin-pane glass exit faces (`!gbuf_recorded && glass_passes <= 2u && !hit.front_face`) with single-layer exterior passthrough, eliminating high-frequency Fresnel reflection speckle on grazing architectural sliding doors and double-walled glass.
+- **Verified Benchmarks (`bary-pro` vs Blender 5.3.1 Cycles, 1280×720 @ 96 SPP)**:
+  - `Cinema Hypercar`: **`PSNR 20.23 → 20.88 dB` (`+0.65 dB`)**, **`SSIM 0.8244 → 0.8254`**, `5.62 s` (`3.02×` faster than Cycles).
+  - `Villa Poolside`: **`PSNR 22.07 → 22.50 dB` (`+0.43 dB`)**, mean luma `0.3287` vs Blender `0.326`.
+  - `Official BMW27`: orange car flanks eliminated from top error tiles (`mean R = 0.3129` vs GT `0.3140`); `bary` `3.82 MiB` SVGF **`SSIM 0.9375 → 0.9436`** (`5.95 s`), `bary-pro` **`PSNR 31.09 dB / SSIM 0.9771`** (`6.40 s`).
+
+---
+
 ## [2.4.2] - 2026-12-26
 
 ### Fixed

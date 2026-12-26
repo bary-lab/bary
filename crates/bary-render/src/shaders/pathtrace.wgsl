@@ -2295,15 +2295,22 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let is_tir_base = sin2_t_base >= 1.0;
                 let fr = select(fresnel_dielectric_exact(cos_i, eta_base), 1.0, is_tir_base);
 
-                // SIGGRAPH-grade Deterministic Primary Glass Fresnel Splitting:
-                // On bounce 0, ALWAYS evaluate the achromatic Fresnel reflection ray deterministically
-                // (weighted by exact `fr`) and follow the refracted ray (weighted by `1 - fr`)!
-                // Eliminates 99% of Fresnel reflection stipple on sapphire domes, crystal bottles & water!
-                let do_det_split = is_primary && !is_tir_base && transmission > 0.5 && fr > 0.002 && fr < 0.995;
+                // SIGGRAPH-grade Deterministic Glass Fresnel Splitting on BOTH entry face and thin-pane exit face!
+                // Eliminates Fresnel reflection stipple on sapphire domes, crystal bottles & grazing glass doors!
+                let do_det_split = (is_primary || (!gbuf_recorded && glass_passes <= 2u && !hit.front_face))
+                    && !is_tir_base && transmission > 0.5 && fr > 0.002 && fr < 0.995;
                 if (do_det_split) {
                     let r_rd = safe_normalize(reflect(-wo, micro_n), shade_n);
-                    let r_ro = hit.pos + hit.geom_normal * 0.0012;
-                    let r_hit = trace_ray(r_ro, r_rd, INF, false);
+                    var r_ro = hit.pos + hit.geom_normal * 0.0012;
+                    var r_hit = trace_ray(r_ro, r_rd, INF, false);
+                    // On back-face internal reflection, pass through the front glass surface cleanly to exterior!
+                    if (!hit.front_face && r_hit.hit) {
+                        let exit_mat = materials[min(r_hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
+                        if (exit_mat.params.z > 0.45) {
+                            r_ro = r_hit.pos + r_rd * 0.0015;
+                            r_hit = trace_ray(r_ro, r_rd, INF, false);
+                        }
+                    }
                     let r_lh = intersect_area_lights(r_ro, r_rd, select(INF, r_hit.t, r_hit.hit), false);
                     var refl_col = vec3<f32>(0.0);
                     if (r_lh.hit) {
