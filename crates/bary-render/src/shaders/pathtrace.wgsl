@@ -894,12 +894,25 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
         return out;
     }
 
-    var tlas_stack: array<u32, 14>;
-    var tsp = 0u;
-    var tcurr = 0u;
-    var has_tcurr = true;
+    // Unified Single-Loop TLAS+BLAS Stack Traversal (maximizes Apple Metal SIMD-32 occupancy
+    // with one 32-entry register stack & zero nested-loop warp divergence!)
+    var stack: array<u32, 32>;
+    var sp = 0u;
+    var blas_base = 0u;
+    var in_blas = false;
+    var curr = 0u;
+    var traversing = true;
 
-    var blas_stack: array<u32, 24>;
+    var cur_ro = ro;
+    var cur_rd = rd;
+    var cur_inv_rd = inv_rd;
+    var cur_neg = neg_orig_inv;
+    var cur_inst = 0u;
+    var cur_mat = 0u;
+    var cur_alpha_mode = 0u;
+    var cur_is_opaque = true;
+    var leaf_inst = 0u;
+    var leaf_end = 0u;
 
     var best_t = max_t;
     var best_u = 0.0;
@@ -908,28 +921,127 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     var best_inst = 0u;
     var best_mat = 0u;
     let max_mat_idx = max(pt.counts.z, 1u) - 1u;
-    var t_iter = 0u;
+    var iter = 0u;
 
-    while (has_tcurr && t_iter < 512u) {
-        t_iter += 1u;
-        let tnode = bvh_nodes[tcurr];
-        if (tnode.tri_count > 0u) {
-            let istart = tnode.left_or_first;
-            if (istart < inst_count) {
-                let iend = min(istart + tnode.tri_count, inst_count);
-                for (var ii = istart; ii < iend; ii++) {
-                    // Load ONLY info (16B) and world_to_local (64B) during traversal to avoid
-                    // spilling local_to_world / prev_local_to_world (128B) into registers!
+    while (traversing && iter < 4096u) {
+        iter += 1u;
+        let node = bvh_nodes[curr];
+        var need_pop = false;
+
+        if (node.tri_count > 0u) {
+            if (in_blas) {
+                let start = node.left_or_first;
+                if (start < tri_count) {
+                    let end = min(start + node.tri_count, tri_count);
+                    for (var ti = start; ti < end; ti++) {
+                        let v0 = triangles[ti].v0.xyz;
+                        let e1 = triangles[ti].e1.xyz;
+                        let e2 = triangles[ti].e2.xyz;
+                        let h = cross(cur_rd, e2);
+                        let a = dot(e1, h);
+                        if (abs(a) < 1e-8) {
+                            continue;
+                        }
+                        let f = 1.0 / a;
+                        let s = cur_ro - v0;
+                        let u = f * dot(s, h);
+                        if (u < 0.0 || u > 1.0) {
+                            continue;
+                        }
+                        let q = cross(s, e1);
+                        let v = f * dot(cur_rd, q);
+                        if (v < 0.0 || u + v > 1.0) {
+                            continue;
+                        }
+                        let t = f * dot(e2, q);
+                        if (t > 0.00025 && t < best_t) {
+                            if (cur_alpha_mode == 1u) {
+                                let t_uv0 = vec2<f32>(triangles[ti].v0.w, triangles[ti].e1.w);
+                                let t_uv1 = vec2<f32>(triangles[ti].e2.w, triangles[ti].n0.w);
+                                let t_uv2 = triangles[ti].uv2.xy;
+                                let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
+                                let imat = materials[cur_mat];
+                                var eff_alpha = imat.proc_extra2.z;
+                                let alb_tid = imat.tex_ids.x;
+                                if (alb_tid != INVALID_TEX_ID) {
+                                    eff_alpha *= sample_pt_texture(alb_tid, hit_uv, false).a;
+                                }
+                                if (eff_alpha < imat.proc_extra2.w) {
+                                    continue;
+                                }
+                            }
+                            if (any_hit_opaque && cur_is_opaque) {
+                                out.hit = true;
+                                out.t = t;
+                                out.mat_idx = cur_mat;
+                                out.inst_idx = cur_inst;
+                                return out;
+                            }
+                            out.hit = true;
+                            best_t = t;
+                            best_u = u;
+                            best_v = v;
+                            best_tri = ti;
+                            best_inst = cur_inst;
+                            best_mat = cur_mat;
+                        }
+                    }
+                }
+                need_pop = true;
+            } else {
+                // Hit a TLAS leaf: queue its instance range [istart..iend) and enter first hit BLAS
+                let istart = node.left_or_first;
+                leaf_inst = istart;
+                leaf_end = select(0u, min(istart + node.tri_count, inst_count), istart < inst_count);
+                blas_base = sp;
+                in_blas = true;
+                need_pop = true;
+            }
+        } else {
+            let limit = select(tlas_count, node_count, in_blas);
+            let left = curr + 1u;
+            let right = node.left_or_first;
+            let dl = select(INF, intersect_aabb(cur_neg, cur_inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < limit);
+            let dr = select(INF, intersect_aabb(cur_neg, cur_inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < limit && right != curr);
+            if (dl < INF && dr < INF) {
+                if (dl < dr) {
+                    curr = left;
+                    if (sp < 32u) {
+                        stack[sp] = right;
+                        sp += 1u;
+                    }
+                } else {
+                    curr = right;
+                    if (sp < 32u) {
+                        stack[sp] = left;
+                        sp += 1u;
+                    }
+                }
+            } else if (dl < INF) {
+                curr = left;
+            } else if (dr < INF) {
+                curr = right;
+            } else {
+                need_pop = true;
+            }
+        }
+
+        if (need_pop) {
+            if (in_blas && sp > blas_base) {
+                sp -= 1u;
+                curr = stack[sp];
+            } else if (in_blas) {
+                // Finished current BLAS (or just entered a TLAS leaf): try next instance in leaf
+                var entered = false;
+                while (leaf_inst < leaf_end) {
+                    let ii = leaf_inst;
+                    leaf_inst += 1u;
                     let inst_info = instances[ii].info;
-                    let blas_root_idx = inst_info.x;
-                    if (blas_root_idx >= node_count) {
+                    let broot_idx = inst_info.x;
+                    if (broot_idx >= node_count) {
                         continue;
                     }
-                    let inst_mat = min(inst_info.z, max_mat_idx);
                     let w2l = instances[ii].world_to_local;
-
-                    // Transform ray into instance local space WITHOUT normalizing l_rd:
-                    // `t` stays 1:1 identical to world-space distance!
                     let l_ro = (w2l * vec4<f32>(ro, 1.0)).xyz;
                     let l_rd = (w2l * vec4<f32>(rd, 0.0)).xyz;
                     let l_inv_rd = vec3<f32>(
@@ -937,155 +1049,42 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                         1.0 / select(l_rd.y, 1e-8, abs(l_rd.y) < 1e-8),
                         1.0 / select(l_rd.z, 1e-8, abs(l_rd.z) < 1e-8),
                     );
-                    let l_neg_orig_inv = -l_ro * l_inv_rd;
-
-                    let broot = bvh_nodes[blas_root_idx];
-                    if (intersect_aabb(l_neg_orig_inv, l_inv_rd, broot.aabb_min, broot.aabb_max, best_t) >= INF) {
-                        continue;
-                    }
-
-                    var bsp = 0u;
-                    var bcurr = blas_root_idx;
-                    var has_bcurr = true;
-                    var b_iter = 0u;
-                    let inst_mat_data = materials[inst_mat];
-                    let alpha_mode = inst_mat_data.alpha_meta.x;
-                    let inst_is_opaque = (inst_mat_data.params.z < 0.10) && (alpha_mode != 2u);
-
-                    while (has_bcurr && b_iter < MAX_BVH_ITERS) {
-                        b_iter += 1u;
-                        let bnode = bvh_nodes[bcurr];
-                        if (bnode.tri_count > 0u) {
-                            let start = bnode.left_or_first;
-                            if (start < tri_count) {
-                                let end = min(start + bnode.tri_count, tri_count);
-                                for (var ti = start; ti < end; ti++) {
-                                    // Load ONLY geometry fields (v0, e1, e2 = 48B)
-                                    let v0 = triangles[ti].v0.xyz;
-                                    let e1 = triangles[ti].e1.xyz;
-                                    let e2 = triangles[ti].e2.xyz;
-                                    let h = cross(l_rd, e2);
-                                    let a = dot(e1, h);
-                                    if (abs(a) < 1e-8) {
-                                        continue;
-                                    }
-                                    let f = 1.0 / a;
-                                    let s = l_ro - v0;
-                                    let u = f * dot(s, h);
-                                    if (u < 0.0 || u > 1.0) {
-                                        continue;
-                                    }
-                                    let q = cross(s, e1);
-                                    let v = f * dot(l_rd, q);
-                                    if (v < 0.0 || u + v > 1.0) {
-                                        continue;
-                                    }
-                                    let t = f * dot(e2, q);
-                                    if (t > 0.00025 && t < best_t) {
-                                        if (alpha_mode == 1u) {
-                                            let t_uv0 = vec2<f32>(triangles[ti].v0.w, triangles[ti].e1.w);
-                                            let t_uv1 = vec2<f32>(triangles[ti].e2.w, triangles[ti].n0.w);
-                                            let t_uv2 = triangles[ti].uv2.xy;
-                                            let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
-                                            var eff_alpha = inst_mat_data.proc_extra2.z;
-                                            let alb_tid = inst_mat_data.tex_ids.x;
-                                            if (alb_tid != INVALID_TEX_ID) {
-                                                eff_alpha *= sample_pt_texture(alb_tid, hit_uv, false).a;
-                                            }
-                                            if (eff_alpha < inst_mat_data.proc_extra2.w) {
-                                                continue;
-                                            }
-                                        }
-                                        if (any_hit_opaque && inst_is_opaque) {
-                                            out.hit = true;
-                                            out.t = t;
-                                            out.mat_idx = inst_mat;
-                                            out.inst_idx = ii;
-                                            return out;
-                                        }
-                                        out.hit = true;
-                                        best_t = t;
-                                        best_u = u;
-                                        best_v = v;
-                                        best_tri = ti;
-                                        best_inst = ii;
-                                        best_mat = inst_mat;
-                                    }
-                                }
-                            }
-                            if (bsp > 0u) {
-                                bsp -= 1u;
-                                bcurr = blas_stack[bsp];
-                            } else {
-                                has_bcurr = false;
-                            }
-                        } else {
-                            let left = bcurr + 1u;
-                            let right = bnode.left_or_first;
-                            let dl = select(INF, intersect_aabb(l_neg_orig_inv, l_inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < node_count);
-                            let dr = select(INF, intersect_aabb(l_neg_orig_inv, l_inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < node_count && right != bcurr);
-                            if (dl < INF && dr < INF) {
-                                if (dl < dr) {
-                                    bcurr = left;
-                                    if (bsp < 24u) {
-                                        blas_stack[bsp] = right;
-                                        bsp += 1u;
-                                    }
-                                } else {
-                                    bcurr = right;
-                                    if (bsp < 24u) {
-                                        blas_stack[bsp] = left;
-                                        bsp += 1u;
-                                    }
-                                }
-                            } else if (dl < INF) {
-                                bcurr = left;
-                            } else if (dr < INF) {
-                                bcurr = right;
-                            } else if (bsp > 0u) {
-                                bsp -= 1u;
-                                bcurr = blas_stack[bsp];
-                            } else {
-                                has_bcurr = false;
-                            }
-                        }
+                    let l_neg = -l_ro * l_inv_rd;
+                    let broot = bvh_nodes[broot_idx];
+                    if (intersect_aabb(l_neg, l_inv_rd, broot.aabb_min, broot.aabb_max, best_t) < INF) {
+                        cur_ro = l_ro;
+                        cur_rd = l_rd;
+                        cur_inv_rd = l_inv_rd;
+                        cur_neg = l_neg;
+                        cur_inst = ii;
+                        cur_mat = min(inst_info.z, max_mat_idx);
+                        let imat = materials[cur_mat];
+                        cur_alpha_mode = imat.alpha_meta.x;
+                        cur_is_opaque = (imat.params.z < 0.10) && (cur_alpha_mode != 2u);
+                        curr = broot_idx;
+                        entered = true;
+                        break;
                     }
                 }
-            }
-            if (tsp > 0u) {
-                tsp -= 1u;
-                tcurr = tlas_stack[tsp];
-            } else {
-                has_tcurr = false;
-            }
-        } else {
-            let left = tcurr + 1u;
-            let right = tnode.left_or_first;
-            let dl = select(INF, intersect_aabb(neg_orig_inv, inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < tlas_count);
-            let dr = select(INF, intersect_aabb(neg_orig_inv, inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < tlas_count && right != tcurr);
-            if (dl < INF && dr < INF) {
-                if (dl < dr) {
-                    tcurr = left;
-                    if (tsp < 14u) {
-                        tlas_stack[tsp] = right;
-                        tsp += 1u;
-                    }
-                } else {
-                    tcurr = right;
-                    if (tsp < 14u) {
-                        tlas_stack[tsp] = left;
-                        tsp += 1u;
+                if (!entered) {
+                    // Return to TLAS world-space traversal
+                    in_blas = false;
+                    cur_ro = ro;
+                    cur_rd = rd;
+                    cur_inv_rd = inv_rd;
+                    cur_neg = neg_orig_inv;
+                    if (sp > 0u) {
+                        sp -= 1u;
+                        curr = stack[sp];
+                    } else {
+                        traversing = false;
                     }
                 }
-            } else if (dl < INF) {
-                tcurr = left;
-            } else if (dr < INF) {
-                tcurr = right;
-            } else if (tsp > 0u) {
-                tsp -= 1u;
-                tcurr = tlas_stack[tsp];
+            } else if (sp > 0u) {
+                sp -= 1u;
+                curr = stack[sp];
             } else {
-                has_tcurr = false;
+                traversing = false;
             }
         }
     }

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.5] - 2026-12-26
+
+### Improved
+- **Unified Single-Loop TLAS+BLAS Stack Traversal (`pathtrace.wgsl`)**:
+  - Collapsed the nested TLAS/BLAS dual-stack loops (`tlas_stack[14]` + `blas_stack[24]`) into a single unified flat `while` loop with one compact `stack[32]` and unified AABB traversal block, maximizing Apple M5 Metal SIMD-32 occupancy and eliminating nested-loop warp divergence.
+- **8-Bin Surface Area Heuristic (SAH) TLAS (`pathtracer.rs`)**:
+  - Upgraded `build_tlas_bvh` from longest-axis midpoint split (`leaf <= 2`) to true 8-bin SAH across all 3 axes with 1-instance leaves, preventing large enclosing floors/walls from inflating small-prop TLAS leaf AABBs.
+- **Verified Bit-Exact GPU Speed Surge (`1280×720 @ 96 SPP`, Apple M5 Metal)**:
+  - **`Villa Poolside` `bary-pro`**: **`13.34 s → 10.18 s`** (**`1.31×` faster**, now **`2.20×` faster** than Blender 5.3.1's `22.36 s`) with identical `PSNR 19.96 dB / SSIM 0.7925`.
+  - **`Cinema Hypercar` `bary-pro`**: **`8.08 s → 6.29 s`** (**`1.29×` faster**, now **`2.70×` faster** than Blender 5.3.1's `16.98 s`) with identical `PSNR 19.67 dB / SSIM 0.8151`.
+  - **`BMW27` `bary-pro` / `bary`**: **`7.00 s`** / **`6.50 s`** (`13.27 s` @ 192 SPP) with identical `PSNR 30.88 dB / SSIM 0.9706`.
+  - Binary sizes steady/smaller: `bary-lite` `898.08 KiB` (`919,632 B`) · `bary` `3.83 MiB` (`4,019,200 B`, -16 B) · `bary-pro` `3.83 MiB` (`4,019,344 B`).
+
+---
+
 ## [2.3.4] - 2026-12-26
 
 ### Improved

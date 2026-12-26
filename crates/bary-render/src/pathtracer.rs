@@ -2310,7 +2310,7 @@ fn build_cached_blas(mesh: &TriMesh) -> CachedBlas {
     }
 }
 
-/// Build a compact SAH Linear BVH2 TLAS over instance world-space AABBs (max depth 15, leaf <= 2).
+/// Build a compact 8-Bin SAH Linear BVH2 TLAS over instance world-space AABBs (max depth 14, 1-instance leaves).
 fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
     if aabbs.is_empty() {
         return (Vec::new(), Vec::new());
@@ -2321,6 +2321,15 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
         aabb: Aabb,
         centroid: Vec3,
     }
+    #[inline]
+    fn half_area(b: Aabb) -> f32 {
+        if b.min.x > b.max.x {
+            return 0.0;
+        }
+        let s = (b.max - b.min).max(Vec3::ZERO);
+        s.x * s.y + s.y * s.z + s.z * s.x
+    }
+
     let mut infos: Vec<InstInfo> = aabbs
         .iter()
         .enumerate()
@@ -2344,7 +2353,7 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
             cbounds.expand_point(info.centroid);
         }
         let extent = cbounds.size();
-        if infos.len() <= 2 || depth >= 14 || extent.max_element() < 1e-6 {
+        if infos.len() <= 1 || depth >= 14 || extent.max_element() < 1e-6 {
             let node_idx = nodes.len() as u32;
             let first = order.len() as u32;
             for info in infos.iter() {
@@ -2359,19 +2368,60 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
             return node_idx;
         }
 
-        let axis = if extent.x >= extent.y && extent.x >= extent.z {
-            0
-        } else if extent.y >= extent.z {
-            1
-        } else {
-            2
-        };
-        let split_pos = 0.5 * (cbounds.min[axis] + cbounds.max[axis]);
+        // True 8-Bin Surface Area Heuristic (SAH) across all 3 axes!
+        const BINS: usize = 8;
+        let mut best_cost = f32::INFINITY;
+        let mut best_axis = 0usize;
+        let mut best_split = 0.0f32;
+
+        for axis in 0..3 {
+            let ext = extent[axis];
+            if ext < 1e-6 {
+                continue;
+            }
+            let min_c = cbounds.min[axis];
+            let scale = (BINS as f32) / ext;
+            let mut bin_bounds = [Aabb::EMPTY; BINS];
+            let mut bin_counts = [0u32; BINS];
+            for info in infos.iter() {
+                let b = (((info.centroid[axis] - min_c) * scale) as usize).min(BINS - 1);
+                bin_bounds[b].expand_aabb(info.aabb);
+                bin_counts[b] += 1;
+            }
+            let mut right_area = [0.0f32; BINS - 1];
+            let mut right_cnt = [0u32; BINS - 1];
+            let mut rb = Aabb::EMPTY;
+            let mut rc = 0u32;
+            for i in (1..BINS).rev() {
+                rb.expand_aabb(bin_bounds[i]);
+                rc += bin_counts[i];
+                right_area[i - 1] = half_area(rb);
+                right_cnt[i - 1] = rc;
+            }
+            let mut lb = Aabb::EMPTY;
+            let mut lc = 0u32;
+            for i in 0..(BINS - 1) {
+                lb.expand_aabb(bin_bounds[i]);
+                lc += bin_counts[i];
+                if lc == 0 || right_cnt[i] == 0 {
+                    continue;
+                }
+                let cost = half_area(lb) * (lc as f32) + right_area[i] * (right_cnt[i] as f32);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split = min_c + ((i + 1) as f32) * (ext / (BINS as f32));
+                }
+            }
+        }
+
         let mut mid = 0usize;
-        for i in 0..infos.len() {
-            if infos[i].centroid[axis] < split_pos {
-                infos.swap(i, mid);
-                mid += 1;
+        if best_cost.is_finite() {
+            for i in 0..infos.len() {
+                if infos[i].centroid[best_axis] < best_split {
+                    infos.swap(i, mid);
+                    mid += 1;
+                }
             }
         }
         if mid == 0 || mid == infos.len() {
