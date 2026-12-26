@@ -7,11 +7,13 @@
 
 use crate::state::SharedEngine;
 use bary_command::CommandSource;
+use bary_geo::{MeshBvh, meshes_penetrate_bvh, raycast_world_mesh_bvh};
 use bary_math::{Aabb, Mat4, Vec3, Vec4};
 use crate::render_types::{OffscreenRenderRequest, ShadingMode};
-use bary_scene::{EntityId, Light, Scene};
+use bary_scene::{EntityId, Light, MeshId, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditIssue {
@@ -38,6 +40,8 @@ pub struct AutofixOptions {
     pub fix_degenerate_triangles: bool,
     pub fix_lighting: bool,
     pub fix_camera: bool,
+    #[serde(default)]
+    pub recompute_normals: bool,
     pub max_penetration_separation: f32,
 }
 
@@ -51,6 +55,7 @@ impl Default for AutofixOptions {
             fix_degenerate_triangles: true,
             fix_lighting: true,
             fix_camera: true,
+            recompute_normals: false,
             max_penetration_separation: 2.0,
         }
     }
@@ -99,12 +104,109 @@ fn is_env_or_ground_exempt(tags: &[String]) -> bool {
     })
 }
 
+fn is_ancestor(scene: &Scene, ancestor: EntityId, mut node: EntityId) -> bool {
+    for _ in 0..64 {
+        let Some(ent) = scene.entities.get(&node) else {
+            return false;
+        };
+        let Some(p) = ent.parent else {
+            return false;
+        };
+        if p == ancestor {
+            return true;
+        }
+        node = p;
+    }
+    false
+}
+
+fn is_ceiling_or_pendant_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "pendant",
+        "chandelier",
+        "ceiling",
+        "hanging",
+        "sconce",
+        "canopy",
+        "cord",
+        "cable",
+        "lamp",
+        "shade",
+        "bulb",
+        "fixture",
+        "wall_mount",
+        "wallmount",
+        "neon",
+        "lightbar",
+        "beam",
+        "rafter",
+        "roof",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+struct CachedMeshBvh {
+    bvh: MeshBvh,
+    is_closed: bool,
+}
+
+fn build_scene_bvh_cache(scene: &Scene) -> HashMap<MeshId, CachedMeshBvh> {
+    let mut cache = HashMap::with_capacity(scene.meshes.len());
+    for (&mid, asset) in &scene.meshes {
+        let stats = asset.mesh.topology_stats();
+        let bvh = MeshBvh::build(&asset.mesh);
+        cache.insert(
+            mid,
+            CachedMeshBvh {
+                bvh,
+                is_closed: stats.triangle_count >= 4 && stats.boundary_edges == 0,
+            },
+        );
+    }
+    cache
+}
+
+fn narrowphase_pair_penetrates(
+    scene: &Scene,
+    ea: EntityId,
+    eb: EntityId,
+    bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
+    eps: f32,
+) -> (bool, usize) {
+    let (Some(a), Some(b)) = (scene.entities.get(&ea), scene.entities.get(&eb)) else {
+        return (false, 0);
+    };
+    let (Some(ma), Some(mb)) = (a.mesh_id, b.mesh_id) else {
+        return (false, 0);
+    };
+    let (Some(asset_a), Some(asset_b)) = (scene.meshes.get(&ma), scene.meshes.get(&mb)) else {
+        return (false, 0);
+    };
+    let (Some(ca), Some(cb)) = (bvh_cache.get(&ma), bvh_cache.get(&mb)) else {
+        return (false, 0);
+    };
+    let res = meshes_penetrate_bvh(
+        &asset_a.mesh,
+        scene.world_matrix(ea),
+        &ca.bvh,
+        ca.is_closed,
+        &asset_b.mesh,
+        scene.world_matrix(eb),
+        &cb.bvh,
+        cb.is_closed,
+        eps,
+    );
+    (res.penetrates(), res.intersecting_pairs)
+}
+
 fn is_assembly_contact_exempt(scene: &Scene, ea: EntityId, eb: EntityId) -> bool {
     let (Some(a), Some(b)) = (scene.entities.get(&ea), scene.entities.get(&eb)) else {
         return false;
     };
-    // 1. Direct parent-child assemblies intentionally touch/interlock
-    if a.parent == Some(eb) || b.parent == Some(ea) {
+    // 1. Any ancestor-descendant hierarchy pair intentionally touches/interlocks
+    if is_ancestor(scene, ea, eb) || is_ancestor(scene, eb, ea) {
         return true;
     }
     // 2. Any entity with transparent dielectric glass/liquid material intentionally encloses interior geometry
@@ -155,26 +257,196 @@ fn aabb_is_finite(b: &Aabb) -> bool {
     b.is_valid() && b.min.is_finite() && b.max.is_finite()
 }
 
-/// Compute the highest supporting surface Y directly beneath `b` (floor y = 0.0 or another entity's max.y).
-fn compute_support_y(
+/// Compute the highest supporting surface Y directly beneath `b` via exact downward BVH raycasts
+/// (falling back to floor y = 0.0 when open space lies underneath).
+///
+/// For each candidate lower entity `ob` that overlaps `b` in XZ, we probe directly through the
+/// XZ overlap footprint `(b ∩ ob)` (center + 4 inset corners) in addition to `b`'s own footprint,
+/// so wide tabletops/shelves resting on narrow corner legs are accurately recognized as supported.
+fn compute_support_y_bvh(
+    scene: &Scene,
     eid: EntityId,
     b: &Aabb,
-    all_boxes: &[(EntityId, String, Vec<String>, Aabb)],
+    all_boxes: &[(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)],
+    bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
 ) -> f32 {
+    let cx = 0.5 * (b.min.x + b.max.x);
+    let cz = 0.5 * (b.min.z + b.max.z);
+    let hx = (b.max.x - b.min.x) * 0.42;
+    let hz = (b.max.z - b.min.z) * 0.42;
+    let probe_y = b.min.y + 0.025;
+    let base_probes = [
+        Vec3::new(cx, probe_y, cz),
+        Vec3::new(cx - hx, probe_y, cz - hz),
+        Vec3::new(cx + hx, probe_y, cz - hz),
+        Vec3::new(cx - hx, probe_y, cz + hz),
+        Vec3::new(cx + hx, probe_y, cz + hz),
+    ];
+
     let mut support_y = 0.0_f32;
-    for (oid, _, _, ob) in all_boxes {
-        if *oid == eid {
+    for (oid, _, _, ob, world_o, inv_o) in all_boxes {
+        if *oid == eid || is_ancestor(scene, *oid, eid) {
             continue;
         }
-        let xz_overlap = b.min.x < ob.max.x
-            && b.max.x > ob.min.x
-            && b.min.z < ob.max.z
-            && b.max.z > ob.min.z;
-        if xz_overlap && ob.max.y <= b.min.y + 0.02 && ob.max.y > support_y {
-            support_y = ob.max.y;
+        // Allow a child/descendant entity (e.g. Dining_TableLeg_* parented under Dining_TableTop)
+        // to support its parent ONLY when the descendant physically sits underneath and reaches
+        // near ground/support, preventing a tabletop from being shoved down through its own legs.
+        if is_ancestor(scene, eid, *oid) && ob.max.y > b.min.y + 0.03 {
+            continue;
+        }
+        let ix_min = b.min.x.max(ob.min.x);
+        let ix_max = b.max.x.min(ob.max.x);
+        let iz_min = b.min.z.max(ob.min.z);
+        let iz_max = b.max.z.min(ob.max.z);
+        if ix_min > ix_max + 1e-3 || iz_min > iz_max + 1e-3 || ob.min.y > probe_y {
+            continue;
+        }
+        let Some(ent_o) = scene.entities.get(oid) else {
+            continue;
+        };
+        let Some(mid_o) = ent_o.mesh_id else {
+            continue;
+        };
+        let (Some(asset_o), Some(cached_o)) = (scene.meshes.get(&mid_o), bvh_cache.get(&mid_o))
+        else {
+            continue;
+        };
+
+        // Probe inside the XZ overlap region (center + 4 inset corners + 4 thin-rim cardinal points
+        // so both narrow corner legs AND thin-walled hollow rims like tumbler/vase lips are caught!)
+        let ocx = 0.5 * (ix_min + ix_max);
+        let ocz = 0.5 * (iz_min + iz_max);
+        let span_x = (ix_max - ix_min).max(0.0);
+        let span_z = (iz_max - iz_min).max(0.0);
+        let ohx = span_x * 0.25;
+        let ohz = span_z * 0.25;
+        let rim_x = span_x * 0.47;
+        let rim_z = span_z * 0.47;
+        let overlap_probes = [
+            Vec3::new(ocx, probe_y, ocz),
+            Vec3::new(ocx - ohx, probe_y, ocz - ohz),
+            Vec3::new(ocx + ohx, probe_y, ocz - ohz),
+            Vec3::new(ocx - ohx, probe_y, ocz + ohz),
+            Vec3::new(ocx + ohx, probe_y, ocz + ohz),
+            Vec3::new(ocx - rim_x, probe_y, ocz),
+            Vec3::new(ocx + rim_x, probe_y, ocz),
+            Vec3::new(ocx, probe_y, ocz - rim_z),
+            Vec3::new(ocx, probe_y, ocz + rim_z),
+        ];
+        let max_ray_t = (probe_y - ob.min.y).max(0.05) + 0.05;
+
+        for &orig in overlap_probes.iter().chain(base_probes.iter()) {
+            if orig.x < ob.min.x - 1e-3
+                || orig.x > ob.max.x + 1e-3
+                || orig.z < ob.min.z - 1e-3
+                || orig.z > ob.max.z + 1e-3
+            {
+                continue;
+            }
+            if let Some(t) = raycast_world_mesh_bvh(
+                orig,
+                Vec3::NEG_Y,
+                0.0,
+                max_ray_t,
+                &asset_o.mesh,
+                *world_o,
+                *inv_o,
+                &cached_o.bvh,
+            ) {
+                let hit_y = probe_y - t;
+                if hit_y <= b.min.y + 0.025 && hit_y > support_y {
+                    support_y = hit_y;
+                }
+            }
         }
     }
     support_y
+}
+
+/// Detect ceiling/pendant/wall-mounted fixtures via upward BVH raycasts, parent contact, or naming.
+fn has_overhead_or_parent_support(
+    scene: &Scene,
+    eid: EntityId,
+    name: &str,
+    b: &Aabb,
+    all_boxes: &[(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)],
+    bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
+) -> bool {
+    if is_ceiling_or_pendant_name(name) {
+        return true;
+    }
+    // Check if an ancestor is named as a pendant/ceiling/wall fixture or physically contacts this child
+    let mut cur = eid;
+    for _ in 0..32 {
+        let Some(p) = scene.entities.get(&cur).and_then(|e| e.parent) else {
+            break;
+        };
+        if let Some(pe) = scene.entities.get(&p) {
+            if is_ceiling_or_pendant_name(&pe.name) || is_env_or_ground_exempt(&pe.tags) {
+                return true;
+            }
+            if let Some(pb) = scene.world_aabb(p).filter(aabb_is_finite) {
+                let expanded = Aabb::new(pb.min - Vec3::splat(0.04), pb.max + Vec3::splat(0.04));
+                if b.overlaps(&expanded, 0.0) {
+                    return true;
+                }
+            }
+        }
+        cur = p;
+    }
+
+    // Cast upward BVH rays from top face to detect objects hanging from a ceiling/beam/canopy
+    let cx = 0.5 * (b.min.x + b.max.x);
+    let cz = 0.5 * (b.min.z + b.max.z);
+    let hx = ((b.max.x - b.min.x) * 0.3).min(0.35);
+    let hz = ((b.max.z - b.min.z) * 0.3).min(0.35);
+    let probe_y = b.max.y - 0.02;
+    let probes = [
+        Vec3::new(cx, probe_y, cz),
+        Vec3::new(cx - hx, probe_y, cz),
+        Vec3::new(cx + hx, probe_y, cz),
+        Vec3::new(cx, probe_y, cz - hz),
+        Vec3::new(cx, probe_y, cz + hz),
+    ];
+
+    for (oid, _, _, ob, world_o, inv_o) in all_boxes {
+        if *oid == eid {
+            continue;
+        }
+        if ob.max.y < probe_y || ob.min.y > b.max.y + 0.05 {
+            continue;
+        }
+        let xz_overlap = b.min.x <= ob.max.x + 1e-3
+            && b.max.x >= ob.min.x - 1e-3
+            && b.min.z <= ob.max.z + 1e-3
+            && b.max.z >= ob.min.z - 1e-3;
+        if !xz_overlap {
+            continue;
+        }
+        let Some(mid_o) = scene.entities.get(oid).and_then(|e| e.mesh_id) else {
+            continue;
+        };
+        let (Some(asset_o), Some(cached_o)) = (scene.meshes.get(&mid_o), bvh_cache.get(&mid_o))
+        else {
+            continue;
+        };
+        for &orig in &probes {
+            if let Some(t) = raycast_world_mesh_bvh(
+                orig,
+                Vec3::Y,
+                0.0,
+                0.07,
+                &asset_o.mesh,
+                *world_o,
+                *inv_o,
+                &cached_o.bvh,
+            ) && t <= 0.065
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,12 +595,21 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         }
     }
 
-    // 2. Mesh penetration / overlap audit with MTV separation vector (assembly & enclosure-aware!)
+    // 2. Mesh penetration / overlap audit: broadphase AABB -> exact Triangle-BVH narrowphase!
+    let bvh_cache = build_scene_bvh_cache(scene);
     let overlaps = scene.check_overlaps(0.012, true);
+    let broadphase_overlaps = overlaps.len();
     let mut assembly_contacts = 0usize;
+    let mut narrowphase_eliminated = 0usize;
     for ov in &overlaps {
         if is_assembly_contact_exempt(scene, ov.entity_a, ov.entity_b) {
             assembly_contacts += 1;
+            continue;
+        }
+        let (truly_penetrates, tri_pairs) =
+            narrowphase_pair_penetrates(scene, ov.entity_a, ov.entity_b, &bvh_cache, 0.002);
+        if !truly_penetrates {
+            narrowphase_eliminated += 1;
             continue;
         }
         score -= 10;
@@ -344,8 +625,8 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
             severity: sev,
             category: "overlap",
             message: format!(
-                "'{}' (#{}) penetrates '{}' (#{}) by {:.4}m (volume {:.4} m³, MTV={:?})",
-                ov.name_a, ov.entity_a, ov.name_b, ov.entity_b, ov.penetration_depth, ov.overlap_volume, ov.mtv
+                "'{}' (#{}) penetrates '{}' (#{}) by {:.4}m ({} piercing tri pairs, MTV={:?})",
+                ov.name_a, ov.entity_a, ov.name_b, ov.entity_b, ov.penetration_depth, tri_pairs, ov.mtv
             ),
             entity_id: Some(ov.entity_a.0),
             mtv: Some(ov.mtv),
@@ -356,6 +637,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 "overlap_size": ov.overlap_size,
                 "overlap_volume": ov.overlap_volume,
                 "penetration_depth": ov.penetration_depth,
+                "piercing_triangle_pairs": tri_pairs,
             })),
             suggestion: format!(
                 "Translate entity {} by MTV {:?} or run ai_autofix_scene to separate cleanly",
@@ -363,26 +645,33 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
             ),
         });
     }
-    let _ = assembly_contacts;
 
-    // 3. Floating ungrounded entities with exact drop delta
-    let all_boxes: Vec<(EntityId, String, Vec<String>, Aabb)> = scene
+    // 3. Floating ungrounded entities via downward BVH raycast + overhead/pendant fixture recognition
+    let all_boxes: Vec<(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)> = scene
         .entities
         .values()
         .filter(|e| scene.is_effectively_visible(e.id) && e.mesh_id.is_some() && e.transform.is_finite())
         .filter_map(|e| {
+            let world = scene.world_matrix(e.id);
+            let inv = if world.determinant().abs() > 1e-10 {
+                world.inverse()
+            } else {
+                Mat4::IDENTITY
+            };
             scene
                 .world_aabb(e.id)
                 .filter(aabb_is_finite)
-                .map(|b| (e.id, e.name.clone(), e.tags.clone(), b))
+                .map(|b| (e.id, e.name.clone(), e.tags.clone(), b, world, inv))
         })
         .collect();
 
-    for (eid, name, tags, b) in &all_boxes {
-        if is_env_or_ground_exempt(tags) {
+    for (eid, name, tags, b, _, _) in &all_boxes {
+        if is_env_or_ground_exempt(tags)
+            || has_overhead_or_parent_support(scene, *eid, name, b, &all_boxes, &bvh_cache)
+        {
             continue;
         }
-        let support_y = compute_support_y(*eid, b, &all_boxes);
+        let support_y = compute_support_y_bvh(scene, *eid, b, &all_boxes, &bvh_cache);
         let gap = b.min.y - support_y;
         if gap > 0.08 {
             score -= 8;
@@ -487,7 +776,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
 
     // 5. Camera frustum clipping & out-of-view entity check
     let vp = scene.active_camera().view_proj(16.0 / 9.0);
-    for (eid, name, tags, b) in &all_boxes {
+    for (eid, name, tags, b, _, _) in &all_boxes {
         if is_env_or_floor(tags) {
             continue;
         }
@@ -629,6 +918,9 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         "total_triangles": scene.total_triangles(),
         "active_lights": active_lights.len(),
         "mean_luminance": exposure_lum,
+        "broadphase_overlaps": broadphase_overlaps,
+        "assembly_exempt_overlaps": assembly_contacts,
+        "narrowphase_eliminated": narrowphase_eliminated,
         "issue_count": issues.len(),
         "issues": issues,
         "topology_per_entity": topology_per_entity,
@@ -764,7 +1056,17 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
                         }
                         if removed > 0 {
                             asset.mesh.indices = clean_indices;
-                            asset.mesh.recompute_normals();
+                            if opts.recompute_normals {
+                                asset.mesh.recompute_normals();
+                            } else {
+                                // Preserve authored/custom smooth normals; only repair non-finite/zero normals
+                                for v in &mut asset.mesh.vertices {
+                                    let n = Vec3::from_array(v.normal);
+                                    if !n.is_finite() || n.length_squared() < 1e-8 {
+                                        v.normal = [0.0, 1.0, 0.0];
+                                    }
+                                }
+                            }
                             actions.push(AutofixAction {
                                 category: "topology_degenerate_triangles",
                                 entity_id: Some(eid.0),
@@ -779,7 +1081,10 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
             }
         }
 
-        // 3. Ground floating ungrounded entities (lowest first so stacked items settle cleanly)
+        // Build local BVH cache once for exact grounding & narrow-phase overlap separation
+        let bvh_cache = build_scene_bvh_cache(&staged);
+
+        // 3. Ground floating ungrounded entities (lowest first; respects ceiling/pendant/parent support!)
         if opts.fix_floating {
             let mut candidates: Vec<(EntityId, String, f32)> = staged
                 .entities
@@ -799,21 +1104,30 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
             candidates.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
             for (eid, name, _) in candidates {
-                let all_boxes: Vec<(EntityId, String, Vec<String>, Aabb)> = staged
+                let all_boxes: Vec<(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)> = staged
                     .entities
                     .values()
                     .filter(|e| staged.is_effectively_visible(e.id) && e.mesh_id.is_some())
                     .filter_map(|e| {
+                        let world = staged.world_matrix(e.id);
+                        let inv = if world.determinant().abs() > 1e-10 {
+                            world.inverse()
+                        } else {
+                            Mat4::IDENTITY
+                        };
                         staged
                             .world_aabb(e.id)
                             .filter(aabb_is_finite)
-                            .map(|b| (e.id, e.name.clone(), e.tags.clone(), b))
+                            .map(|b| (e.id, e.name.clone(), e.tags.clone(), b, world, inv))
                     })
                     .collect();
                 let Some(cur_box) = staged.world_aabb(eid).filter(aabb_is_finite) else {
                     continue;
                 };
-                let support_y = compute_support_y(eid, &cur_box, &all_boxes);
+                if has_overhead_or_parent_support(&staged, eid, &name, &cur_box, &all_boxes, &bvh_cache) {
+                    continue;
+                }
+                let support_y = compute_support_y_bvh(&staged, eid, &cur_box, &all_boxes, &bvh_cache);
                 let gap = cur_box.min.y - support_y;
                 if gap > 0.08 {
                     translate_entity_world(&mut staged, eid, Vec3::new(0.0, -gap, 0.0));
@@ -829,7 +1143,7 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
             }
         }
 
-        // 4. Separate mild penetrations using MTV (iteratively up to 6 passes)
+        // 4. Separate genuine narrow-phase penetrations using MTV (iteratively up to 6 passes)
         if opts.fix_overlaps {
             let margin = 0.008_f32;
             for _pass in 0..6 {
@@ -839,7 +1153,14 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
                 }
                 let mut moved_any = false;
                 for ov in overlaps {
-                    if ov.penetration_depth > opts.max_penetration_separation {
+                    if ov.penetration_depth > opts.max_penetration_separation
+                        || is_assembly_contact_exempt(&staged, ov.entity_a, ov.entity_b)
+                    {
+                        continue;
+                    }
+                    let (truly_penetrates, _) =
+                        narrowphase_pair_penetrates(&staged, ov.entity_a, ov.entity_b, &bvh_cache, 0.002);
+                    if !truly_penetrates {
                         continue;
                     }
                     let mut sep = Vec3::from_array(ov.mtv);

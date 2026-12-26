@@ -115,6 +115,7 @@ dependencies = [
  "bary-geo",
  "bary-math",
  "bary-scene",
+ "bytemuck",
  "flate2",
  "serde",
  "serde_json",

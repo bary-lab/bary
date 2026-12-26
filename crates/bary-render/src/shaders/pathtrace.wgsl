@@ -32,8 +32,8 @@ struct PtParams {
     fog_params: vec4<f32>,      // x = fog_density, y = height_falloff, z = anisotropy_g, w = total_light_power
     fog_albedo: vec4<f32>,      // rgb = fog scatter albedo, w = hdri_rotation_rad
     dims: vec4<u32>,            // x = width, y = height, z = sample_base, w = max_bounces
-    counts: vec4<u32>,          // x = bvh_node_count, y = tri_count, z = mat_count, w = spp_dispatch
-    extra: vec4<u32>,           // x = light_count, y = frame_seed_offset, z = inst_count, w = pad
+    counts: vec4<u32>,          // x = total_bvh_node_count, y = blas_tri_count, z = mat_count, w = spp_dispatch
+    extra: vec4<u32>,           // x = light_count, y = frame_seed_offset, z = inst_count, w = tlas_node_count
 };
 
 struct GpuBvhNode {
@@ -47,16 +47,16 @@ struct GpuInstance {
     world_to_local: mat4x4<f32>,
     local_to_world: mat4x4<f32>,
     prev_local_to_world: mat4x4<f32>,
-    info: vec4<u32>,            // x = mat_idx, y = entity_id, z = pad, w = pad
+    info: vec4<u32>,            // x = blas_node_offset, y = entity_id, z = mat_idx, w = flags (bit0=neg_det)
 };
 
 struct GpuTri {
-    v0: vec4<f32>,              // xyz = world p0, w = u0
-    e1: vec4<f32>,              // xyz = world (p1 - p0), w = v0
-    e2: vec4<f32>,              // xyz = world (p2 - p0), w = u1
-    n0: vec4<f32>,              // xyz = world n0, w = v1
-    n1: vec4<f32>,              // xyz = world n1, w = inst_idx (as f32)
-    n2: vec4<f32>,              // xyz = world n2, w = mat_idx (as f32)
+    v0: vec4<f32>,              // xyz = local p0, w = u0
+    e1: vec4<f32>,              // xyz = local (p1 - p0), w = v0
+    e2: vec4<f32>,              // xyz = local (p2 - p0), w = u1
+    n0: vec4<f32>,              // xyz = local n0, w = v1
+    n1: vec4<f32>,              // xyz = local n1, w = 0
+    n2: vec4<f32>,              // xyz = local n2, w = 0
     uv2: vec4<f32>,             // x = u2, y = v2, z = pad, w = pad
 };
 
@@ -82,12 +82,12 @@ struct GpuPtMaterial {
     alpha_meta: vec4<u32>,      // x = alpha_mode (0=Opaque, 1=Mask, 2=Blend), yzw = pad
 };
 
-// Light kinds: 0 = Directional, 1 = Point, 2 = Spot, 3 = RectArea, 4 = DiskArea
+// Light kinds: 0 = Directional, 1 = Point, 2 = Spot, 3 = RectArea, 4 = DiskArea, 5 = EmissiveTriangle
 struct GpuPtLight {
-    pos_kind: vec4<f32>,        // xyz = position, w = kind
-    dir_area: vec4<f32>,        // xyz = shine direction (unit), w = area_or_radius
-    u_axis_halfw: vec4<f32>,    // xyz = tangent U (unit), w = half_width (or disk radius)
-    v_axis_halfh: vec4<f32>,    // xyz = tangent V (unit), w = half_height
+    pos_kind: vec4<f32>,        // xyz = position (or tri p0), w = kind
+    dir_area: vec4<f32>,        // xyz = shine direction (or tri geom normal), w = area_or_radius
+    u_axis_halfw: vec4<f32>,    // xyz = tangent U (or tri edge e1), w = half_width (or mat_idx)
+    v_axis_halfh: vec4<f32>,    // xyz = tangent V (or tri edge e2), w = half_height
     color_int: vec4<f32>,       // rgb = linear color * intensity, w = power
     params: vec4<f32>,          // x = cdf_end, y = cos_spread_or_outer, z = cos_inner, w = visible_to_camera
 };
@@ -327,9 +327,10 @@ fn sample_pt_texture(tex_id: u32, uv: vec2<f32>, is_srgb: bool) -> vec4<f32> {
 }
 
 /// Perturb shading normal using tangent-space normal map and analytical world-space TBN
-/// derived from triangle edge & UV differentials (falls back to ONB on degenerate UVs).
+/// derived from world-transformed triangle edge & UV differentials (falls back to ONB on degenerate UVs).
 fn apply_normal_map(
     tri_idx: u32,
+    inst_l2w: mat4x4<f32>,
     uv: vec2<f32>,
     tex_id: u32,
     base_n: vec3<f32>,
@@ -339,8 +340,8 @@ fn apply_normal_map(
         return base_n;
     }
     let tri = triangles[tri_idx];
-    let e1 = tri.e1.xyz;
-    let e2 = tri.e2.xyz;
+    let e1 = (inst_l2w * vec4<f32>(tri.e1.xyz, 0.0)).xyz;
+    let e2 = (inst_l2w * vec4<f32>(tri.e2.xyz, 0.0)).xyz;
     let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
     let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
     let uv2 = tri.uv2.xy;
@@ -710,7 +711,8 @@ fn eval_sky(dir: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
 }
 
 // ============================================================================
-// High-Occupancy Flat SAH Linear BVH2 Traversal (1 Compact Stack = 28 u32s!)
+// True Two-Level TLAS -> BLAS SAH Linear BVH2 Traversal
+// (Per-mesh BLAS cached on GPU; zero CPU mesh flattening on animated frames!)
 // ============================================================================
 
 fn intersect_aabb(neg_orig_inv: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, best_t: f32) -> f32 {
@@ -735,6 +737,7 @@ struct HitInfo {
     inst_idx: u32,
     uv: vec2<f32>,
     tri_idx: u32,
+    tri_world_area: f32,
 };
 
 fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> HitInfo {
@@ -747,10 +750,13 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     out.inst_idx = 0u;
     out.uv = vec2<f32>(0.0);
     out.tri_idx = 0u;
+    out.tri_world_area = 0.0;
 
     let node_count = pt.counts.x;
     let tri_count = pt.counts.y;
-    if (node_count == 0u || tri_count == 0u) {
+    let inst_count = pt.extra.z;
+    let tlas_count = pt.extra.w;
+    if (tlas_count == 0u || node_count == 0u || tri_count == 0u || inst_count == 0u) {
         return out;
     }
 
@@ -761,156 +767,260 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     );
     let neg_orig_inv = -ro * inv_rd;
 
-    // Test root AABB once upfront; zero redundant AABB re-tests during descent!
-    let root = bvh_nodes[0];
-    if (intersect_aabb(neg_orig_inv, inv_rd, root.aabb_min, root.aabb_max, max_t) >= INF) {
+    let tlas_root = bvh_nodes[0];
+    if (intersect_aabb(neg_orig_inv, inv_rd, tlas_root.aabb_min, tlas_root.aabb_max, max_t) >= INF) {
         return out;
     }
 
-    // Compact register-only 28-u32 stack + near-child register descent (max M5 SIMD occupancy!)
-    var stack: array<u32, 28>;
-    var sp = 0u;
-    var curr = 0u;
-    var has_curr = true;
+    var tlas_stack: array<u32, 14>;
+    var tsp = 0u;
+    var tcurr = 0u;
+    var has_tcurr = true;
+
+    var blas_stack: array<u32, 24>;
 
     var best_t = max_t;
     var best_u = 0.0;
     var best_v = 0.0;
     var best_tri = 0u;
+    var best_inst = 0u;
+    var best_mat = 0u;
     let max_mat_idx = max(pt.counts.z, 1u) - 1u;
-    var iter = 0u;
+    var t_iter = 0u;
 
-    while (has_curr && iter < MAX_BVH_ITERS) {
-        iter += 1u;
-        let node = bvh_nodes[curr];
-        if (node.tri_count > 0u) {
-            let start = node.left_or_first;
-            if (start < tri_count) {
-                let end = min(start + node.tri_count, tri_count);
-                for (var ti = start; ti < end; ti++) {
-                    // Load ONLY geometry fields (v0, e1, e2 = 48B instead of full 96B GpuTri)!
-                    let v0 = triangles[ti].v0.xyz;
-                    let e1 = triangles[ti].e1.xyz;
-                    let e2 = triangles[ti].e2.xyz;
-                    let h = cross(rd, e2);
-                    let a = dot(e1, h);
-                    if (abs(a) < 1e-8) {
+    while (has_tcurr && t_iter < 512u) {
+        t_iter += 1u;
+        let tnode = bvh_nodes[tcurr];
+        if (tnode.tri_count > 0u) {
+            let istart = tnode.left_or_first;
+            if (istart < inst_count) {
+                let iend = min(istart + tnode.tri_count, inst_count);
+                for (var ii = istart; ii < iend; ii++) {
+                    // Load ONLY info (16B) and world_to_local (64B) during traversal to avoid
+                    // spilling local_to_world / prev_local_to_world (128B) into registers!
+                    let inst_info = instances[ii].info;
+                    let blas_root_idx = inst_info.x;
+                    if (blas_root_idx >= node_count) {
                         continue;
                     }
-                    let f = 1.0 / a;
-                    let s = ro - v0;
-                    let u = f * dot(s, h);
-                    if (u < 0.0 || u > 1.0) {
+                    let inst_mat = min(inst_info.z, max_mat_idx);
+                    let w2l = instances[ii].world_to_local;
+
+                    // Transform ray into instance local space WITHOUT normalizing l_rd:
+                    // `t` stays 1:1 identical to world-space distance!
+                    let l_ro = (w2l * vec4<f32>(ro, 1.0)).xyz;
+                    let l_rd = (w2l * vec4<f32>(rd, 0.0)).xyz;
+                    let l_inv_rd = vec3<f32>(
+                        1.0 / select(l_rd.x, 1e-8, abs(l_rd.x) < 1e-8),
+                        1.0 / select(l_rd.y, 1e-8, abs(l_rd.y) < 1e-8),
+                        1.0 / select(l_rd.z, 1e-8, abs(l_rd.z) < 1e-8),
+                    );
+                    let l_neg_orig_inv = -l_ro * l_inv_rd;
+
+                    let broot = bvh_nodes[blas_root_idx];
+                    if (intersect_aabb(l_neg_orig_inv, l_inv_rd, broot.aabb_min, broot.aabb_max, best_t) >= INF) {
                         continue;
                     }
-                    let q = cross(s, e1);
-                    let v = f * dot(rd, q);
-                    if (v < 0.0 || u + v > 1.0) {
-                        continue;
-                    }
-                    let t = f * dot(e2, q);
-                    if (t > 0.00025 && t < best_t) {
-                        let mid = min(u32(max(triangles[ti].n2.w, 0.0) + 0.5), max_mat_idx);
-                        let alpha_mode = materials[mid].alpha_meta.x;
-                        if (alpha_mode == 1u) {
-                            // AlphaMode::Mask cutout: transparent pixels are invisible to primary, GI & shadow rays
-                            let t_uv0 = vec2<f32>(triangles[ti].v0.w, triangles[ti].e1.w);
-                            let t_uv1 = vec2<f32>(triangles[ti].e2.w, triangles[ti].n0.w);
-                            let t_uv2 = triangles[ti].uv2.xy;
-                            let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
-                            var eff_alpha = materials[mid].proc_extra2.z;
-                            let alb_tid = materials[mid].tex_ids.x;
-                            if (alb_tid != INVALID_TEX_ID) {
-                                eff_alpha *= sample_pt_texture(alb_tid, hit_uv, false).a;
+
+                    var bsp = 0u;
+                    var bcurr = blas_root_idx;
+                    var has_bcurr = true;
+                    var b_iter = 0u;
+                    let alpha_mode = materials[inst_mat].alpha_meta.x;
+
+                    while (has_bcurr && b_iter < MAX_BVH_ITERS) {
+                        b_iter += 1u;
+                        let bnode = bvh_nodes[bcurr];
+                        if (bnode.tri_count > 0u) {
+                            let start = bnode.left_or_first;
+                            if (start < tri_count) {
+                                let end = min(start + bnode.tri_count, tri_count);
+                                for (var ti = start; ti < end; ti++) {
+                                    // Load ONLY geometry fields (v0, e1, e2 = 48B)
+                                    let v0 = triangles[ti].v0.xyz;
+                                    let e1 = triangles[ti].e1.xyz;
+                                    let e2 = triangles[ti].e2.xyz;
+                                    let h = cross(l_rd, e2);
+                                    let a = dot(e1, h);
+                                    if (abs(a) < 1e-8) {
+                                        continue;
+                                    }
+                                    let f = 1.0 / a;
+                                    let s = l_ro - v0;
+                                    let u = f * dot(s, h);
+                                    if (u < 0.0 || u > 1.0) {
+                                        continue;
+                                    }
+                                    let q = cross(s, e1);
+                                    let v = f * dot(l_rd, q);
+                                    if (v < 0.0 || u + v > 1.0) {
+                                        continue;
+                                    }
+                                    let t = f * dot(e2, q);
+                                    if (t > 0.00025 && t < best_t) {
+                                        if (alpha_mode == 1u) {
+                                            let t_uv0 = vec2<f32>(triangles[ti].v0.w, triangles[ti].e1.w);
+                                            let t_uv1 = vec2<f32>(triangles[ti].e2.w, triangles[ti].n0.w);
+                                            let t_uv2 = triangles[ti].uv2.xy;
+                                            let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
+                                            var eff_alpha = materials[inst_mat].proc_extra2.z;
+                                            let alb_tid = materials[inst_mat].tex_ids.x;
+                                            if (alb_tid != INVALID_TEX_ID) {
+                                                eff_alpha *= sample_pt_texture(alb_tid, hit_uv, false).a;
+                                            }
+                                            if (eff_alpha < materials[inst_mat].proc_extra2.w) {
+                                                continue;
+                                            }
+                                        }
+                                        out.hit = true;
+                                        best_t = t;
+                                        best_u = u;
+                                        best_v = v;
+                                        best_tri = ti;
+                                        best_inst = ii;
+                                        best_mat = inst_mat;
+                                        if (any_hit_opaque) {
+                                            if (materials[inst_mat].params.z < 0.10 && alpha_mode != 2u) {
+                                                out.t = best_t;
+                                                out.mat_idx = inst_mat;
+                                                out.inst_idx = ii;
+                                                return out;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            if (eff_alpha < materials[mid].proc_extra2.w) {
-                                continue;
+                            if (bsp > 0u) {
+                                bsp -= 1u;
+                                bcurr = blas_stack[bsp];
+                            } else {
+                                has_bcurr = false;
                             }
-                        }
-                        out.hit = true;
-                        best_t = t;
-                        best_u = u;
-                        best_v = v;
-                        best_tri = ti;
-                        if (any_hit_opaque) {
-                            if (materials[mid].params.z < 0.10 && alpha_mode != 2u) {
-                                out.t = best_t;
-                                out.mat_idx = mid;
-                                return out;
+                        } else {
+                            let left = bcurr + 1u;
+                            let right = bnode.left_or_first;
+                            let dl = select(INF, intersect_aabb(l_neg_orig_inv, l_inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < node_count);
+                            let dr = select(INF, intersect_aabb(l_neg_orig_inv, l_inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < node_count && right != bcurr);
+                            if (dl < INF && dr < INF) {
+                                if (dl < dr) {
+                                    bcurr = left;
+                                    if (bsp < 24u) {
+                                        blas_stack[bsp] = right;
+                                        bsp += 1u;
+                                    }
+                                } else {
+                                    bcurr = right;
+                                    if (bsp < 24u) {
+                                        blas_stack[bsp] = left;
+                                        bsp += 1u;
+                                    }
+                                }
+                            } else if (dl < INF) {
+                                bcurr = left;
+                            } else if (dr < INF) {
+                                bcurr = right;
+                            } else if (bsp > 0u) {
+                                bsp -= 1u;
+                                bcurr = blas_stack[bsp];
+                            } else {
+                                has_bcurr = false;
                             }
                         }
                     }
                 }
             }
-            if (sp > 0u) {
-                sp -= 1u;
-                curr = stack[sp];
+            if (tsp > 0u) {
+                tsp -= 1u;
+                tcurr = tlas_stack[tsp];
             } else {
-                has_curr = false;
+                has_tcurr = false;
             }
         } else {
-            let left = curr + 1u;
-            let right = node.left_or_first;
-            let dl = select(INF, intersect_aabb(neg_orig_inv, inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < node_count);
-            let dr = select(INF, intersect_aabb(neg_orig_inv, inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < node_count && right != curr);
+            let left = tcurr + 1u;
+            let right = tnode.left_or_first;
+            let dl = select(INF, intersect_aabb(neg_orig_inv, inv_rd, bvh_nodes[left].aabb_min, bvh_nodes[left].aabb_max, best_t), left < tlas_count);
+            let dr = select(INF, intersect_aabb(neg_orig_inv, inv_rd, bvh_nodes[right].aabb_min, bvh_nodes[right].aabb_max, best_t), right < tlas_count && right != tcurr);
             if (dl < INF && dr < INF) {
                 if (dl < dr) {
-                    curr = left;
-                    if (sp < 28u) {
-                        stack[sp] = right;
-                        sp += 1u;
+                    tcurr = left;
+                    if (tsp < 14u) {
+                        tlas_stack[tsp] = right;
+                        tsp += 1u;
                     }
                 } else {
-                    curr = right;
-                    if (sp < 28u) {
-                        stack[sp] = left;
-                        sp += 1u;
+                    tcurr = right;
+                    if (tsp < 14u) {
+                        tlas_stack[tsp] = left;
+                        tsp += 1u;
                     }
                 }
             } else if (dl < INF) {
-                curr = left;
+                tcurr = left;
             } else if (dr < INF) {
-                curr = right;
-            } else if (sp > 0u) {
-                sp -= 1u;
-                curr = stack[sp];
+                tcurr = right;
+            } else if (tsp > 0u) {
+                tsp -= 1u;
+                tcurr = tlas_stack[tsp];
             } else {
-                has_curr = false;
+                has_tcurr = false;
             }
         }
     }
 
     if (out.hit) {
         let tri = triangles[best_tri];
+        let inst = instances[best_inst];
         out.t = best_t;
         out.pos = ro + rd * best_t;
         let w = 1.0 - best_u - best_v;
-        let gn = safe_normalize(cross(tri.e1.xyz, tri.e2.xyz), vec3<f32>(0.0, 1.0, 0.0));
-        let sn = safe_normalize(tri.n0.xyz * w + tri.n1.xyz * best_u + tri.n2.xyz * best_v, gn);
+
+        // Exact covariant normal transform (world_to_local^T) handles arbitrary non-uniform & negative scale!
+        let w2l_3 = mat3x3<f32>(
+            inst.world_to_local[0].xyz,
+            inst.world_to_local[1].xyz,
+            inst.world_to_local[2].xyz,
+        );
+        let n_mat = transpose(w2l_3);
+        let det_sign = select(1.0, -1.0, (inst.info.w & 1u) != 0u);
+        let gn = safe_normalize(n_mat * cross(tri.e1.xyz, tri.e2.xyz) * det_sign, vec3<f32>(0.0, 1.0, 0.0));
         out.front_face = dot(rd, gn) < 0.0;
         out.geom_normal = select(-gn, gn, out.front_face);
-        out.normal = select(-sn, sn, dot(sn, out.geom_normal) >= 0.0);
-        out.inst_idx = u32(max(tri.n1.w, 0.0) + 0.5);
-        out.mat_idx = u32(max(tri.n2.w, 0.0) + 0.5);
+        out.inst_idx = best_inst;
+        out.mat_idx = best_mat;
         let uv0 = vec2<f32>(tri.v0.w, tri.e1.w);
         let uv1 = vec2<f32>(tri.e2.w, tri.n0.w);
         let uv2 = tri.uv2.xy;
         out.uv = uv0 * w + uv1 * best_u + uv2 * best_v;
         out.tri_idx = best_tri;
 
-        // Chiang, Li & Burley (2019) Shadow Terminator Geometry Offset:
-        // smoothly projects shadow ray origin onto vertex tangent planes on convex curved meshes!
-        let p0 = tri.v0.xyz;
-        let p1 = p0 + tri.e1.xyz;
-        let p2 = p0 + tri.e2.xyz;
-        let n0_o = select(-tri.n0.xyz, tri.n0.xyz, dot(tri.n0.xyz, out.geom_normal) >= 0.0);
-        let n1_o = select(-tri.n1.xyz, tri.n1.xyz, dot(tri.n1.xyz, out.geom_normal) >= 0.0);
-        let n2_o = select(-tri.n2.xyz, tri.n2.xyz, dot(tri.n2.xyz, out.geom_normal) >= 0.0);
-        let d0 = -min(0.0, dot(out.pos - p0, n0_o)) * n0_o;
-        let d1 = -min(0.0, dot(out.pos - p1, n1_o)) * n1_o;
-        let d2 = -min(0.0, dot(out.pos - p2, n2_o)) * n2_o;
-        let term_off = (d0 * w + d1 * best_u + d2 * best_v) * 0.85;
-        out.shadow_pos = out.pos + select(vec3<f32>(0.0), term_off, dot(term_off, out.geom_normal) > 0.0);
+        if (any_hit_opaque) {
+            out.normal = out.geom_normal;
+            out.shadow_pos = out.pos;
+        } else {
+            let e1_w = (inst.local_to_world * vec4<f32>(tri.e1.xyz, 0.0)).xyz;
+            let e2_w = (inst.local_to_world * vec4<f32>(tri.e2.xyz, 0.0)).xyz;
+            out.tri_world_area = 0.5 * length(cross(e1_w, e2_w));
+
+            let sn_local = tri.n0.xyz * w + tri.n1.xyz * best_u + tri.n2.xyz * best_v;
+            let sn = safe_normalize(n_mat * sn_local, gn);
+            out.normal = select(-sn, sn, dot(sn, out.geom_normal) >= 0.0);
+
+            // Chiang, Li & Burley (2019) Shadow Terminator Geometry Offset in world space
+            let p0 = (inst.local_to_world * vec4<f32>(tri.v0.xyz, 1.0)).xyz;
+            let p1 = p0 + e1_w;
+            let p2 = p0 + e2_w;
+            let wn0 = safe_normalize(n_mat * tri.n0.xyz, out.geom_normal);
+            let wn1 = safe_normalize(n_mat * tri.n1.xyz, out.geom_normal);
+            let wn2 = safe_normalize(n_mat * tri.n2.xyz, out.geom_normal);
+            let n0_o = select(-wn0, wn0, dot(wn0, out.geom_normal) >= 0.0);
+            let n1_o = select(-wn1, wn1, dot(wn1, out.geom_normal) >= 0.0);
+            let n2_o = select(-wn2, wn2, dot(wn2, out.geom_normal) >= 0.0);
+            let d0 = -min(0.0, dot(out.pos - p0, n0_o)) * n0_o;
+            let d1 = -min(0.0, dot(out.pos - p1, n1_o)) * n1_o;
+            let d2 = -min(0.0, dot(out.pos - p2, n2_o)) * n2_o;
+            let term_off = (d0 * w + d1 * best_u + d2 * best_v) * 0.85;
+            out.shadow_pos = out.pos + select(vec3<f32>(0.0), term_off, dot(term_off, out.geom_normal) > 0.0);
+        }
     }
     return out;
 }
@@ -1030,6 +1140,11 @@ fn intersect_area_lights(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, is_primary: b
     for (var i = 0u; i < n_lights; i++) {
         let l = lights[i];
         let kind = u32(l.pos_kind.w + 0.5);
+        // Analytic lights (0..4) are packed strictly before emissive mesh triangles (kind == 5).
+        // Emissive meshes are intersected directly via BVH geometry (with Veach MIS), never as disks!
+        if (kind >= 5u) {
+            break;
+        }
         if (kind < 3u) {
             continue;
         }
@@ -1356,6 +1471,30 @@ fn sample_single_light(light_idx: u32, p: vec3<f32>, seed: ptr<function, u32>) -
                 ls.is_delta = false;
             }
         }
+    } else if (kind == 5u) {
+        // Uniform area sampling on an Emissive Mesh Triangle (world space p0, e1, e2)
+        let r1 = rand_f32(seed);
+        let r2 = rand_f32(seed);
+        let sr1 = sqrt(r1);
+        let bu = 1.0 - sr1;
+        let bv = r2 * sr1;
+        let lp = l.pos_kind.xyz + l.u_axis_halfw.xyz * bu + l.v_axis_halfh.xyz * bv;
+        let to_l = lp - p;
+        let dist2 = max(dot(to_l, to_l), 1e-4);
+        let dist = sqrt(dist2);
+        let wi = to_l / dist;
+        // Double-sided emissive mesh emission matches hit emission in cs_pathtrace
+        let cos_emit = abs(dot(-wi, l.dir_area.xyz));
+        if (cos_emit > 1e-4 && dist > 0.006) {
+            let area = max(l.dir_area.w, 1e-6);
+            let pdf_sa = dist2 / max(area * cos_emit, 1e-6);
+            ls.valid = true;
+            ls.wi = wi;
+            ls.dist = max(dist - 0.005, 0.001);
+            ls.radiance_div_pdf = l.color_int.rgb / max(pdf_sa, 1e-6);
+            ls.pdf_solid_angle = pdf_sa;
+            ls.is_delta = false;
+        }
     }
     return ls;
 }
@@ -1616,7 +1755,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             var shade_n = surf.normal;
             if (mat.tex_ids.y != INVALID_TEX_ID) {
-                shade_n = apply_normal_map(hit.tri_idx, hit.uv, mat.tex_ids.y, shade_n, hit.geom_normal);
+                shade_n = apply_normal_map(hit.tri_idx, inst.local_to_world, hit.uv, mat.tex_ids.y, shade_n, hit.geom_normal);
             }
             if (dot(shade_n, hit.geom_normal) < 0.05) {
                 shade_n = safe_normalize(mix(hit.geom_normal, shade_n, 0.25), hit.geom_normal);
@@ -1669,7 +1808,16 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (is_primary) {
                     sample_emit += sanitize_radiance(throughput * emit_rgb);
                 } else {
-                    radiance += clamp_fireflies_spectral(throughput * emit_rgb, INDIRECT_FIREFLY_CLAMP, spectral_channel);
+                    var emit_mis = 1.0;
+                    // Exact Veach MIS against Emissive Mesh Light CDF (alpha_meta.y == 1u) to avoid double counting
+                    if (!prev_was_specular && mat.alpha_meta.y == 1u && n_lights > 0u && hit.tri_world_area > 1e-7) {
+                        let tri_power = max(luma(emit_rgb) * hit.tri_world_area * PI, 1e-6);
+                        let p_pick = select(tri_power / total_power, 1.0, n_lights <= 2u);
+                        let cos_e = max(abs(dot(-rd, hit.geom_normal)), 1e-4);
+                        let pdf_l = p_pick * (hit.t * hit.t) / max(hit.tri_world_area * cos_e, 1e-6);
+                        emit_mis = mis_power_heuristic(prev_bsdf_pdf, pdf_l);
+                    }
+                    radiance += clamp_fireflies_spectral(throughput * emit_rgb * emit_mis, INDIRECT_FIREFLY_CLAMP, spectral_channel);
                 }
             }
 
@@ -1704,9 +1852,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     }
                 } else {
-                    // Ultra-fast proxy RIS (M=8 on primary hits AND surfaces seen directly through clear glass/mirrors!)
+                    // Ultra-fast proxy RIS (M=4 on primary hits & specularly viewed surfaces; M=2 on diffuse GI)
                     let high_q_ris = is_primary || (bounce <= 2u && prev_was_specular);
-                    let m_cands = select(min(n_lights, 2u), min(n_lights, 8u), high_q_ris);
+                    let m_cands = select(min(n_lights, 2u), min(n_lights, 4u), high_q_ris);
                     var r_wsum = 0.0;
                     var r_ls: LightSample;
                     r_ls.valid = false;

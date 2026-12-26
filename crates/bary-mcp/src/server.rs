@@ -1,12 +1,12 @@
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION};
-use crate::state::SharedEngine;
+use crate::state::{SessionPool, SharedEngine};
 use crate::tools;
 #[cfg(feature = "http")]
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 #[cfg(feature = "http")]
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 #[cfg(feature = "http")]
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 #[cfg(feature = "http")]
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -24,10 +24,10 @@ pub enum McpToolProfile {
     Full,
 }
 
-/// Handles MCP JSON-RPC 2.0 protocol lifecycle, tools, and resources.
+/// Handles MCP JSON-RPC 2.0 protocol lifecycle, tools, resources, and multi-session isolation.
 #[derive(Clone)]
 pub struct McpDispatcher {
-    shared: SharedEngine,
+    sessions: SessionPool,
     profile: McpToolProfile,
 }
 
@@ -35,7 +35,7 @@ impl McpDispatcher {
     /// Create a dispatcher advertising the full fine-grained tool catalog.
     pub fn new(shared: SharedEngine) -> Self {
         Self {
-            shared,
+            sessions: SessionPool::new(shared),
             profile: McpToolProfile::Full,
         }
     }
@@ -43,13 +43,20 @@ impl McpDispatcher {
     /// Create a low-token Slim MCP dispatcher (5 tools, < 1,000 tokens).
     pub fn new_slim(shared: SharedEngine) -> Self {
         Self {
-            shared,
+            sessions: SessionPool::new(shared),
             profile: McpToolProfile::Slim,
         }
     }
 
     pub fn with_profile(shared: SharedEngine, profile: McpToolProfile) -> Self {
-        Self { shared, profile }
+        Self {
+            sessions: SessionPool::new(shared),
+            profile,
+        }
+    }
+
+    pub fn with_session_pool(sessions: SessionPool, profile: McpToolProfile) -> Self {
+        Self { sessions, profile }
     }
 
     pub fn profile(&self) -> McpToolProfile {
@@ -57,11 +64,28 @@ impl McpDispatcher {
     }
 
     pub fn shared(&self) -> &SharedEngine {
-        &self.shared
+        self.sessions.default_engine()
     }
 
-    /// Handle one JSON-RPC request. Returns `None` for notifications (no `id`).
+    pub fn sessions(&self) -> &SessionPool {
+        &self.sessions
+    }
+
+    /// Handle one JSON-RPC request against the default session. Returns `None` for notifications.
     pub fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        self.handle_request_for_session(None, req)
+    }
+
+    /// Handle one JSON-RPC request isolated inside `session_id` (or `"default"` when `None`).
+    pub fn handle_request_for_session(
+        &self,
+        session_id: Option<&str>,
+        req: JsonRpcRequest,
+    ) -> Option<JsonRpcResponse> {
+        let shared = match session_id {
+            Some(sid) if !sid.trim().is_empty() => self.sessions.get_or_create(sid),
+            _ => self.sessions.default_engine().clone(),
+        };
         let id = req.id.clone();
 
         if req.jsonrpc != "2.0" || req.method.is_empty() {
@@ -144,7 +168,7 @@ impl McpDispatcher {
                         ));
                     }
                 };
-                match tools::call_tool_checked(&self.shared, tool_name, args) {
+                match tools::call_tool_checked(&shared, tool_name, args) {
                     Ok(output) => Some(JsonRpcResponse::ok(
                         id,
                         serde_json::to_value(output).unwrap_or(Value::Null),
@@ -207,7 +231,7 @@ impl McpDispatcher {
                 };
                 match uri {
                     "bary://scene/summary" => {
-                        let out = tools::call_tool(&self.shared, "scene_summary", json!({}));
+                        let out = tools::call_tool(&shared, "scene_summary", json!({}));
                         let text = match out.content.first() {
                             Some(crate::protocol::ToolContent::Text { text }) => text.clone(),
                             _ => "{}".into(),
@@ -224,7 +248,7 @@ impl McpDispatcher {
                         ))
                     }
                     "bary://scene/history" => {
-                        let text = match self.shared.engine.lock() {
+                        let text = match shared.engine.lock() {
                             Ok(eng) => serde_json::to_string_pretty(&json!({
                                 "undo_depth": eng.undo_depth(),
                                 "redo_depth": eng.redo_depth(),
@@ -270,6 +294,15 @@ impl McpDispatcher {
     }
 
     pub fn handle_raw_json(&self, line: &str) -> Option<String> {
+        self.handle_raw_json_for_session(None, line)
+    }
+
+    /// Parse and dispatch one raw JSON-RPC 2.0 request against an isolated `session_id`.
+    pub fn handle_raw_json_for_session(
+        &self,
+        session_id: Option<&str>,
+        line: &str,
+    ) -> Option<String> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
@@ -348,7 +381,7 @@ impl McpDispatcher {
             method: method.to_string(),
             params,
         };
-        self.handle_request(req)
+        self.handle_request_for_session(session_id, req)
             .and_then(|resp| serde_json::to_string(&resp).ok())
     }
 }
@@ -369,16 +402,19 @@ pub fn serve_stdio(dispatcher: McpDispatcher) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Serve MCP over Streamable HTTP (`POST /mcp`, `GET /health`) for Live Workbench sync & remote agents.
+/// Serve MCP over Streamable HTTP (`POST /mcp`, `GET /health`, `/mcp/sessions`) with per-session
+/// `Mcp-Session-Id` scene isolation for concurrent AI agent rollouts.
 #[cfg(feature = "http")]
 pub async fn serve_http(dispatcher: McpDispatcher, addr: SocketAddr) -> std::io::Result<()> {
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/mcp", post(mcp_http_handler))
+        .route("/mcp/sessions", get(list_sessions_handler))
+        .route("/mcp/sessions/{id}", delete(delete_session_handler))
         .with_state(dispatcher);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Bary Studio Live MCP HTTP server listening on http://{addr}/mcp");
+    tracing::info!("Bary MCP HTTP server listening on http://{addr}/mcp");
     axum::serve(listener, app).await
 }
 
@@ -400,6 +436,7 @@ async fn health_handler(State(dispatcher): State<McpDispatcher>) -> Json<Value> 
         "status": "ok",
         "server": "bary-studio-mcp",
         "protocol_version": MCP_PROTOCOL_VERSION,
+        "active_sessions": dispatcher.sessions().len(),
         "entities": entities,
         "triangles": tris,
         "scene_version": version,
@@ -407,16 +444,52 @@ async fn health_handler(State(dispatcher): State<McpDispatcher>) -> Json<Value> 
 }
 
 #[cfg(feature = "http")]
+async fn list_sessions_handler(State(dispatcher): State<McpDispatcher>) -> Json<Value> {
+    let ids = dispatcher.sessions().list_ids();
+    Json(json!({
+        "count": ids.len(),
+        "sessions": ids,
+    }))
+}
+
+#[cfg(feature = "http")]
+async fn delete_session_handler(
+    State(dispatcher): State<McpDispatcher>,
+    AxumPath(id): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    let removed = dispatcher.sessions().remove(&id);
+    let status = if removed {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    (status, Json(json!({ "session_id": id, "removed": removed })))
+}
+
+#[cfg(feature = "http")]
 async fn mcp_http_handler(
     State(dispatcher): State<McpDispatcher>,
+    req_headers: HeaderMap,
     body: String,
-) -> (StatusCode, [(axum::http::header::HeaderName, &'static str); 1], String) {
-    let headers = [(
+) -> (StatusCode, HeaderMap, String) {
+    let session_id = req_headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
         axum::http::header::CONTENT_TYPE,
-        "application/json; charset=utf-8",
-    )];
-    match dispatcher.handle_raw_json(&body) {
-        Some(reply) => (StatusCode::OK, headers, reply),
-        None => (StatusCode::ACCEPTED, headers, "{}".to_string()),
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    let echo_sid = session_id.unwrap_or(SessionPool::DEFAULT_SESSION_ID);
+    if let Ok(val) = HeaderValue::from_str(echo_sid) {
+        resp_headers.insert(HeaderName::from_static("mcp-session-id"), val);
+    }
+
+    match dispatcher.handle_raw_json_for_session(session_id, &body) {
+        Some(reply) => (StatusCode::OK, resp_headers, reply),
+        None => (StatusCode::ACCEPTED, resp_headers, "{}".to_string()),
     }
 }

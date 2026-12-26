@@ -26,7 +26,7 @@ pub use server::serve_http;
 pub use server::{McpDispatcher, McpToolProfile, serve_stdio};
 #[cfg(feature = "gpu")]
 pub use state::{GpuViewportBackend, LazyGpuViewportBackend};
-pub use state::{CpuViewportBackend, NullViewportBackend, SharedEngine, ViewportBackend};
+pub use state::{CpuViewportBackend, NullViewportBackend, SessionPool, SharedEngine, ViewportBackend};
 
 #[cfg(test)]
 mod tests {
@@ -1022,6 +1022,261 @@ mod tests {
         assert!(svg_p.exists() && std::fs::read_to_string(&svg_p).unwrap().contains("<svg"));
         assert!(png_p.exists() && std::fs::metadata(&png_p).unwrap().len() > 200);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn narrowphase_bvh_eliminates_concave_hole_false_positive_and_preserves_pendant_lamp() {
+        use bary_geo::{BooleanOp, PrimitiveSpec, TriMesh, csg_boolean};
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Entity, EntityId, Light, Scene};
+
+        fn add_mesh_ent(scene: &mut Scene, name: &str, mesh: TriMesh, pos: Vec3) -> EntityId {
+            let mid = scene.add_mesh(name, mesh);
+            let eid = scene.alloc_entity_id();
+            scene.entities.insert(
+                eid,
+                Entity {
+                    id: eid,
+                    name: name.to_string(),
+                    parent: None,
+                    transform: Transform::from_translation(pos),
+                    mesh_id: Some(mid),
+                    material_id: None,
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: Vec::new(),
+                    metadata: Value::Null,
+                },
+            );
+            eid
+        }
+
+        let mut scene = Scene::new_empty("NarrowPhaseAudit");
+        // 1. Hollow bracket with a clear center through-hole (1.0 x 0.4 x 1.0 box minus r=0.28 cylinder)
+        let outer = PrimitiveSpec::Cube { size: [1.0, 0.4, 1.0] }.build();
+        let hole = PrimitiveSpec::Cylinder { radius: 0.28, height: 0.8, segments: 24 }.build();
+        let bracket = csg_boolean(&outer, &hole, BooleanOp::Difference);
+        add_mesh_ent(&mut scene, "Bracket", bracket, Vec3::new(0.0, 0.2, 0.0));
+
+        // 2. Bolt standing cleanly inside the through-hole (r=0.14 < 0.28): AABBs overlap 100%, ZERO real penetration!
+        let bolt = PrimitiveSpec::Cylinder { radius: 0.14, height: 0.8, segments: 20 }.build();
+        add_mesh_ent(&mut scene, "CenterBolt", bolt, Vec3::new(0.0, 0.4, 0.0));
+
+        // 3. Ceiling pendant lamp hovering at y=2.2m (must NOT be flagged as floating or slammed to y=0!)
+        let lamp_mesh = PrimitiveSpec::UvSphere { radius: 0.18, segments: 16, rings: 10 }.build();
+        let lamp_eid = add_mesh_ent(&mut scene, "PendantLampShade", lamp_mesh, Vec3::new(0.0, 2.2, 0.0));
+
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::directional(lid, "Sun", Vec3::new(-0.5, -0.8, -0.3), [1.0, 1.0, 1.0], 3.0),
+        );
+        scene.active_camera_mut().position = Vec3::new(0.0, 1.6, 5.5);
+        scene.active_camera_mut().target = Vec3::new(0.0, 1.0, 0.0);
+
+        let engine = Arc::new(Mutex::new(CommandEngine::new(scene)));
+        let shared = SharedEngine::new(engine, Arc::new(NullViewportBackend), None);
+        let audit = run_scene_audit(&shared, false).unwrap();
+
+        assert!(
+            audit["broadphase_overlaps"].as_u64().unwrap() >= 1,
+            "broadphase AABB should overlap for bolt inside bracket hole: {audit}"
+        );
+        assert!(
+            audit["narrowphase_eliminated"].as_u64().unwrap() >= 1,
+            "narrowphase BVH must eliminate the hollow through-hole false positive: {audit}"
+        );
+        let issues = audit["issues"].as_array().unwrap();
+        assert!(
+            !issues.iter().any(|i| i["category"] == "overlap"),
+            "bolt inside through-hole must report 0 overlap issues: {audit}"
+        );
+        assert!(
+            !issues.iter().any(|i| i["category"] == "floating"),
+            "pendant lamp must not be flagged as floating: {audit}"
+        );
+
+        // Autofix must keep pendant lamp elevated at y=2.2m
+        let _ = run_scene_autofix(&shared, AutofixOptions::default()).unwrap();
+        let eng = shared.engine.lock().unwrap();
+        let lamp_y = eng.scene().entities[&lamp_eid].transform.translation.y;
+        assert!(
+            (lamp_y - 2.2).abs() < 1e-4,
+            "autofix must NOT slam pendant lamp to floor, got y={lamp_y}"
+        );
+    }
+
+    #[test]
+    fn narrowphase_bvh_still_catches_real_piercing_and_solid_enclosure() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Entity, Light, MeshId, Scene};
+
+        fn add_shared(scene: &mut Scene, name: &str, mid: MeshId, pos: Vec3) {
+            let eid = scene.alloc_entity_id();
+            scene.entities.insert(
+                eid,
+                Entity {
+                    id: eid,
+                    name: name.to_string(),
+                    parent: None,
+                    transform: Transform::from_translation(pos),
+                    mesh_id: Some(mid),
+                    material_id: None,
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: Vec::new(),
+                    metadata: Value::Null,
+                },
+            );
+        }
+
+        let mut scene = Scene::new_empty("RealPenetration");
+        let box_mid = scene.add_mesh("Cube", PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }.build());
+        add_shared(&mut scene, "CubeA", box_mid, Vec3::new(0.0, 0.5, 0.0));
+        // Pierces CubeA deeply by 0.4m
+        add_shared(&mut scene, "CubeB", box_mid, Vec3::new(0.6, 0.5, 0.0));
+        // Small sphere completely buried inside CubeA
+        let small_mid = scene.add_mesh(
+            "BuriedSphere",
+            PrimitiveSpec::UvSphere { radius: 0.1, segments: 12, rings: 8 }.build(),
+        );
+        add_shared(&mut scene, "BuriedSphere", small_mid, Vec3::new(-0.2, 0.5, 0.0));
+
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::directional(lid, "Sun", Vec3::new(-0.5, -0.8, -0.3), [1.0, 1.0, 1.0], 3.0),
+        );
+
+        let engine = Arc::new(Mutex::new(CommandEngine::new(scene)));
+        let shared = SharedEngine::new(engine, Arc::new(NullViewportBackend), None);
+        let audit = run_scene_audit(&shared, false).unwrap();
+        let overlap_count = audit["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["category"] == "overlap")
+            .count();
+        assert_eq!(
+            overlap_count, 2,
+            "must detect both piercing CubeA/CubeB and buried BuriedSphere-in-CubeA: {audit}"
+        );
+    }
+
+    #[test]
+    fn multi_session_pool_isolates_concurrent_rollouts() {
+        let d = test_dispatcher();
+        let d1 = d.clone();
+        let d2 = d.clone();
+
+        let h1 = std::thread::spawn(move || {
+            for i in 0..8 {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "entity_create_primitive",
+                        "arguments": {
+                            "name": format!("S1Box{i}"),
+                            "primitive": { "kind": "cube", "size": [0.5, 0.5, 0.5] }
+                        }
+                    }
+                })
+                .to_string();
+                let resp = d1.handle_raw_json_for_session(Some("rollout-alpha"), &req).unwrap();
+                let parsed: Value = serde_json::from_str(&resp).unwrap();
+                assert_ne!(parsed["result"]["isError"], true);
+            }
+        });
+
+        let h2 = std::thread::spawn(move || {
+            for i in 0..3 {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 100,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "entity_create_primitive",
+                        "arguments": {
+                            "name": format!("S2Sphere{i}"),
+                            "primitive": { "kind": "uv_sphere", "radius": 0.4, "segments": 12, "rings": 8 }
+                        }
+                    }
+                })
+                .to_string();
+                let resp = d2.handle_raw_json_for_session(Some("rollout-beta"), &req).unwrap();
+                let parsed: Value = serde_json::from_str(&resp).unwrap();
+                assert_ne!(parsed["result"]["isError"], true);
+            }
+        });
+
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        let s1 = d.sessions().get_or_create("rollout-alpha");
+        let s2 = d.sessions().get_or_create("rollout-beta");
+        assert_eq!(s1.engine.lock().unwrap().scene().entities.len(), 8);
+        assert_eq!(s2.engine.lock().unwrap().scene().entities.len(), 3);
+        assert!(d.sessions().list_ids().contains(&"rollout-alpha".to_string()));
+        assert!(d.sessions().remove("rollout-alpha"));
+        assert!(!d.sessions().remove("default"));
+    }
+
+    #[test]
+    fn cinema_render_aov_exports_png_float32_exr_and_npy_channels() {
+        let d = test_dispatcher();
+        let tmp = std::env::temp_dir().join("bary_aov_all_formats_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let res = call_mcp_tool(
+            &d,
+            501,
+            "cinema_render_aov",
+            json!({
+                "output_dir": tmp.display().to_string(),
+                "width": 32,
+                "height": 24,
+                "samples": 4,
+                "format": "all",
+                "include_image": false
+            }),
+        );
+        let aovs = res["aovs"].as_array().unwrap();
+        assert_eq!(aovs.len(), 18, "expected 6 PNG + 6 EXR + 6 NPY files: {res}");
+        for f in [
+            "beauty.png",
+            "beauty_hdr.exr",
+            "albedo.exr",
+            "depth.exr",
+            "normal.exr",
+            "motion.exr",
+            "aovs_float32.exr",
+            "beauty_hdr.npy",
+            "albedo.npy",
+            "normal.npy",
+            "depth.npy",
+            "motion.npy",
+            "entity_id.npy",
+        ] {
+            let p = tmp.join(f);
+            assert!(p.exists(), "missing AOV file {}", p.display());
+        }
+        let exr = std::fs::read(tmp.join("aovs_float32.exr")).unwrap();
+        assert_eq!(&exr[0..4], &[0x76, 0x2F, 0x31, 0x01]);
+        let npy = std::fs::read(tmp.join("depth.npy")).unwrap();
+        assert_eq!(&npy[0..8], b"\x93NUMPY\x01\x00");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

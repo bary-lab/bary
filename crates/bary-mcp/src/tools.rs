@@ -818,6 +818,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "fix_degenerate_triangles": { "type": "boolean", "default": true },
                     "fix_lighting": { "type": "boolean", "default": true },
                     "fix_camera": { "type": "boolean", "default": true },
+                    "recompute_normals": { "type": "boolean", "default": false },
                     "max_penetration_separation": { "type": "number", "default": 2.0 }
                 }
             }),
@@ -981,7 +982,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "cinema_render_aov",
-            description: "Render Cinema GPU PathTraced Beauty + full pixel-aligned AOV channels (albedo, normal, depth, motion_flow, entity_id) into output_dir, returning Beauty PNG inline plus exposure/highlight/shadow AI visual diagnostics.",
+            description: "Render Cinema GPU PathTraced Beauty + full pixel-aligned AOV channels (albedo, normal, depth, motion_flow, entity_id) into output_dir. Supports format='png' (default 8-bit preview), 'exr' (lossless float32 OpenEXR + unified multilayer aovs_float32.exr), 'npy' (IEEE-754 float32/uint32 NumPy tensors), or 'all' (PNG + EXR + NPY).",
             input_schema: json!({
                 "type": "object",
                 "required": ["output_dir"],
@@ -993,6 +994,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "max_bounces": { "type": "integer", "default": 6 },
                     "aperture": { "type": "number", "default": 0.0 },
                     "focus_distance": { "type": "number", "default": 4.0 },
+                    "format": { "type": "string", "enum": ["png", "exr", "npy", "all"], "default": "png" },
                     "include_image": { "type": "boolean", "default": true }
                 }
             }),
@@ -2486,6 +2488,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     .get("fix_camera")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true),
+                recompute_normals: args
+                    .get("recompute_normals")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 max_penetration_separation: opt_f32(&args, "max_penetration_separation")
                     .unwrap_or(2.0)
                     .max(0.05),
@@ -2809,6 +2815,11 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let max_bounces = args.get("max_bounces").and_then(|v| v.as_u64()).unwrap_or(6) as u32;
             let aperture = opt_f32(&args, "aperture").unwrap_or(0.0);
             let focus_distance = opt_f32(&args, "focus_distance").unwrap_or(4.0);
+            let format = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("png")
+                .to_ascii_lowercase();
             let include_image = args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(true);
 
             let scene_snapshot = {
@@ -2828,30 +2839,198 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     ..Default::default()
                 },
             )?;
-            let beauty_png = aovs.beauty.to_png_bytes()?;
-            std::fs::write(out_dir.join("beauty.png"), &beauty_png).map_err(|e| e.to_string())?;
-            save_rgba_png(&out_dir.join("albedo.png"), width, height, &aovs.albedo_rgba)?;
-            save_rgba_png(&out_dir.join("normal.png"), width, height, &aovs.normal_rgba)?;
-            save_rgba_png(&out_dir.join("depth.png"), width, height, &aovs.depth_rgba)?;
-            save_rgba_png(&out_dir.join("motion.png"), width, height, &aovs.motion_rgba)?;
-            save_rgba_png(&out_dir.join("entity_id.png"), width, height, &aovs.entity_id_rgba)?;
+
+            let write_png = matches!(format.as_str(), "png" | "all");
+            let write_exr = matches!(format.as_str(), "exr" | "all");
+            let write_npy = matches!(format.as_str(), "npy" | "all");
+            if !write_png && !write_exr && !write_npy {
+                return Err(format!(
+                    "unsupported cinema_render_aov format '{format}' (expected png, exr, npy, or all)"
+                ));
+            }
+
+            let mut written_files: Vec<String> = Vec::new();
+            let beauty_png = if write_png || include_image {
+                Some(aovs.beauty.to_png_bytes()?)
+            } else {
+                None
+            };
+            if write_png {
+                if let Some(ref png) = beauty_png {
+                    std::fs::write(out_dir.join("beauty.png"), png).map_err(|e| e.to_string())?;
+                }
+                save_rgba_png(&out_dir.join("albedo.png"), width, height, &aovs.albedo_rgba)?;
+                save_rgba_png(&out_dir.join("normal.png"), width, height, &aovs.normal_rgba)?;
+                save_rgba_png(&out_dir.join("depth.png"), width, height, &aovs.depth_rgba)?;
+                save_rgba_png(&out_dir.join("motion.png"), width, height, &aovs.motion_rgba)?;
+                save_rgba_png(&out_dir.join("entity_id.png"), width, height, &aovs.entity_id_rgba)?;
+                written_files.extend(
+                    ["beauty.png", "albedo.png", "normal.png", "depth.png", "motion.png", "entity_id.png"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+
+            if write_exr {
+                let w = aovs.beauty.width;
+                let h = aovs.beauty.height;
+                let n = (w * h) as usize;
+                let mut br = Vec::with_capacity(n);
+                let mut bg = Vec::with_capacity(n);
+                let mut bb = Vec::with_capacity(n);
+                for px in &aovs.beauty_hdr_f32 {
+                    br.push(px[0]);
+                    bg.push(px[1]);
+                    bb.push(px[2]);
+                }
+                let mut ar = Vec::with_capacity(n);
+                let mut ag = Vec::with_capacity(n);
+                let mut ab = Vec::with_capacity(n);
+                for px in &aovs.albedo_f32 {
+                    ar.push(px[0]);
+                    ag.push(px[1]);
+                    ab.push(px[2]);
+                }
+                let mut nx = Vec::with_capacity(n);
+                let mut ny = Vec::with_capacity(n);
+                let mut nz = Vec::with_capacity(n);
+                for px in &aovs.normal_f32 {
+                    nx.push(px[0]);
+                    ny.push(px[1]);
+                    nz.push(px[2]);
+                }
+                let mut mx = Vec::with_capacity(n);
+                let mut my = Vec::with_capacity(n);
+                for px in &aovs.motion_f32 {
+                    mx.push(px[0]);
+                    my.push(px[1]);
+                }
+                let eid_f: Vec<f32> = aovs.entity_id_u32.iter().map(|&id| id as f32).collect();
+
+                bary_io::write_exr_f32(
+                    out_dir.join("beauty_hdr.exr"),
+                    w,
+                    h,
+                    &[
+                        bary_io::ExrChannel { name: "R", data: &br },
+                        bary_io::ExrChannel { name: "G", data: &bg },
+                        bary_io::ExrChannel { name: "B", data: &bb },
+                    ],
+                )?;
+                bary_io::write_exr_f32(
+                    out_dir.join("albedo.exr"),
+                    w,
+                    h,
+                    &[
+                        bary_io::ExrChannel { name: "R", data: &ar },
+                        bary_io::ExrChannel { name: "G", data: &ag },
+                        bary_io::ExrChannel { name: "B", data: &ab },
+                    ],
+                )?;
+                bary_io::write_exr_f32(
+                    out_dir.join("depth.exr"),
+                    w,
+                    h,
+                    &[bary_io::ExrChannel { name: "Z", data: &aovs.depth_f32 }],
+                )?;
+                bary_io::write_exr_f32(
+                    out_dir.join("normal.exr"),
+                    w,
+                    h,
+                    &[
+                        bary_io::ExrChannel { name: "X", data: &nx },
+                        bary_io::ExrChannel { name: "Y", data: &ny },
+                        bary_io::ExrChannel { name: "Z", data: &nz },
+                    ],
+                )?;
+                bary_io::write_exr_f32(
+                    out_dir.join("motion.exr"),
+                    w,
+                    h,
+                    &[
+                        bary_io::ExrChannel { name: "X", data: &mx },
+                        bary_io::ExrChannel { name: "Y", data: &my },
+                    ],
+                )?;
+                bary_io::write_exr_f32(
+                    out_dir.join("aovs_float32.exr"),
+                    w,
+                    h,
+                    &[
+                        bary_io::ExrChannel { name: "R", data: &br },
+                        bary_io::ExrChannel { name: "G", data: &bg },
+                        bary_io::ExrChannel { name: "B", data: &bb },
+                        bary_io::ExrChannel { name: "albedo.R", data: &ar },
+                        bary_io::ExrChannel { name: "albedo.G", data: &ag },
+                        bary_io::ExrChannel { name: "albedo.B", data: &ab },
+                        bary_io::ExrChannel { name: "normal.X", data: &nx },
+                        bary_io::ExrChannel { name: "normal.Y", data: &ny },
+                        bary_io::ExrChannel { name: "normal.Z", data: &nz },
+                        bary_io::ExrChannel { name: "depth.Z", data: &aovs.depth_f32 },
+                        bary_io::ExrChannel { name: "motion.X", data: &mx },
+                        bary_io::ExrChannel { name: "motion.Y", data: &my },
+                        bary_io::ExrChannel { name: "entity_id.ID", data: &eid_f },
+                    ],
+                )?;
+                written_files.extend(
+                    [
+                        "beauty_hdr.exr",
+                        "albedo.exr",
+                        "depth.exr",
+                        "normal.exr",
+                        "motion.exr",
+                        "aovs_float32.exr",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+            }
+
+            if write_npy {
+                let w = aovs.beauty.width as usize;
+                let h = aovs.beauty.height as usize;
+                let beauty_flat: Vec<f32> = aovs.beauty_hdr_f32.iter().flatten().copied().collect();
+                let albedo_flat: Vec<f32> = aovs.albedo_f32.iter().flatten().copied().collect();
+                let normal_flat: Vec<f32> = aovs.normal_f32.iter().flatten().copied().collect();
+                let motion_flat: Vec<f32> = aovs.motion_f32.iter().flatten().copied().collect();
+
+                bary_io::write_npy_f32(out_dir.join("beauty_hdr.npy"), &[h, w, 3], &beauty_flat)?;
+                bary_io::write_npy_f32(out_dir.join("albedo.npy"), &[h, w, 3], &albedo_flat)?;
+                bary_io::write_npy_f32(out_dir.join("normal.npy"), &[h, w, 3], &normal_flat)?;
+                bary_io::write_npy_f32(out_dir.join("depth.npy"), &[h, w], &aovs.depth_f32)?;
+                bary_io::write_npy_f32(out_dir.join("motion.npy"), &[h, w, 2], &motion_flat)?;
+                bary_io::write_npy_u32(out_dir.join("entity_id.npy"), &[h, w], &aovs.entity_id_u32)?;
+                written_files.extend(
+                    [
+                        "beauty_hdr.npy",
+                        "albedo.npy",
+                        "normal.npy",
+                        "depth.npy",
+                        "motion.npy",
+                        "entity_id.npy",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+            }
 
             let meta = json!({
                 "output_dir": out_dir.display().to_string(),
-                "width": width,
-                "height": height,
+                "width": aovs.beauty.width,
+                "height": aovs.beauty.height,
                 "samples": samples,
+                "format": format,
                 "render_ms": aovs.beauty.render_ms,
                 "triangles": aovs.beauty.triangles,
-                "aovs": ["beauty.png", "albedo.png", "normal.png", "depth.png", "motion.png", "entity_id.png"],
+                "aovs": written_files,
                 "diagnostics": {
                     "mean_luminance": aovs.mean_luminance,
                     "clipped_highlight_ratio": aovs.clipped_highlight_ratio,
                     "crushed_shadow_ratio": aovs.crushed_shadow_ratio,
                 }
             });
-            if include_image {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&beauty_png);
+            if include_image && let Some(ref png) = beauty_png {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(png);
                 Ok(ToolCallOutput::text_and_image(meta, b64))
             } else {
                 Ok(ToolCallOutput::text(meta))

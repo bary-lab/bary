@@ -12,8 +12,8 @@
 
 | Binary Tier | Measured Binary Size | GPU Required? | What's Included | Ideal For |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** | **`~2.2 MiB`** | **No (Pure CPU)** | Full CAD + `f64` CSG + Half-Edge + `Bary-Pipe v2.1` DSL + Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 4-View SVG Blueprint / HTML / CPU Studio PNG** | Containers, CI/CD, SSH servers, 3D printing, ultra-light AI CAD agents |
-| **`bary`** *(default)* | **`~3.8 MiB`** | **Metal / Vulkan / DX12** *(lazy init + CPU fallback)* | Everything in `bary-lite` **+ Native WGSL Compute Cinema Path Tracer** (2D PBR textures, Principled BSDF v2, SVGF denoiser, AgX Punchy, 6-ch AOVs, 60fps video sequences) | **Claude Code, Cursor, Codex, Antigravity**, headless cinema render farms |
+| **`bary-lite`** | **`2.24 MiB`** | **No (Pure CPU)** | Full CAD + `f64` CSG + Half-Edge + Triangle-BVH `verify-3d` + `Bary-Pipe v2.1` DSL + Multi-Session Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 4-View SVG Blueprint / Binary `.barys` v3 / HTML / CPU Studio PNG** | Containers, CI/CD, SSH servers, 3D printing, ultra-light AI CAD agents |
+| **`bary`** *(default)* | **`3.83 MiB`** | **Metal / Vulkan / DX12** *(lazy init + CPU fallback)* | Everything in `bary-lite` **+ Native WGSL Compute Cinema Path Tracer** (True TLAS/BLAS, Emissive Mesh Light CDF + Veach MIS, 2D PBR textures, Principled BSDF v2, SVGF denoiser, AgX Punchy, Float32 **OpenEXR** & **NumPy `.npy`** 6-AOVs, 60fps video) | **Claude Code, Cursor, Codex, Antigravity**, AI world-model datasets, headless render farms |
 | *Blender 5.3.1 (reference)* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *Full DCC suite (~350× larger than `bary`)* | *Traditional desktop DCC* |
 
 ---
@@ -110,20 +110,21 @@ All benchmarks run on the **exact same Apple M5 (10-Core Metal GPU, macOS arm64)
 
 ---
 
-## Core Capabilities in `v2.0.0`
+## Core Capabilities in `v2.1.0`
 
 1. **Cinema GPU Compute Path Tracer (`wgpu` WGSL Compute)**:
+   - **True Two-Level TLAS/BLAS + Emissive Mesh Light CDF**: Per-mesh `BlasKey`-cached SAH BLAS with zero CPU mesh flattening or BLAS rebuilds across animated transforms, plus Emissive Mesh Triangle Light CDF with exact Veach MIS alongside analytic area/point/spot/directional lights.
    - **Full 2D PBR Image Texture Pipeline**: GPU storage texture atlas for Albedo (sRGB→linear), tangent-space Normal maps, Metallic-Roughness, and Emissive maps + `AlphaMode::Mask` cutout & `AlphaMode::Blend`, alongside 3D procedural surfaces (`CarbonFiber`, `WaterRipples`, `GenevaStripes`, `Travertine`, `NeroMarble`, `WoodGrain`, `WetAsphalt`, etc.).
-   - **Physically Calibrated Optics**: Principled BSDF v2 with Kulla-Conty/Turquin multi-scatter GGX, deterministic primary glass Fresnel split (reflection + refraction), dispersion on refraction only, dedicated `+4` transparent bounce budget, medium-aware Beer-Lambert shadow transmittance, flux-conserving area light `spread`, 1:1 Nishita physical sky, R2 QMC sampling, and 5-level SVGF + À-Trous temporal denoising + Blender-calibrated **AgX Punchy**.
-   - **Metal/Vulkan Performance Architecture**: 12-Bin SAH BVH2, FMA register-spill-free WGSL traversal, half-bandwidth 48B triangle fetch, and single-CommandEncoder GPU batch submission.
+   - **Physically Calibrated Optics & Float32 AOV Pipeline**: Principled BSDF v2 with Kulla-Conty/Turquin multi-scatter GGX, deterministic primary glass Fresnel split (reflection + refraction), dispersion on refraction only, dedicated `+4` transparent bounce budget, medium-aware Beer-Lambert shadow transmittance, flux-conserving area light `spread`, 1:1 Nishita physical sky, R2 QMC sampling, 5-level SVGF + À-Trous temporal denoising, Blender-calibrated **AgX Punchy**, and zero-dependency **IEEE-754 Float32 OpenEXR (`.exr`) + NumPy (`.npy`) 6-AOV export** (verified in Blender 5.3.1 C++ OpenEXR & Compositor).
 2. **Industrial CAD, CSG & 3D Printing I/O**:
    - **Read-Only BSP `f64` CSG Engine** with AABB spatial isolation, T-junction stitching, and ear-clipped coplanar simplification (`-49.6%` vertex count, `36%` faster).
    - **Native Horology & Mechanical CAD Primitives**: `Lathe` (with knurling/flutes), `SplineLoft` (Catmull-Rom G2), `InvoluteGear`, `HelicalSpring`, `FacetedBlade`, and anisotropic distortion-free `BeveledBox`.
-   - **Universal Formats**: Watertight **Binary & ASCII STL**, **3MF** Core Spec 1.2.3 (OPC/ZIP with sRGB `<basematerials>`), **4-View Dimensioned SVG Engineering Blueprints**, **glTF 2.0** (`.glb`/`.gltf` with 4-slot PBR textures, mesh instancing & `u16` indices), **Pixar OpenUSD** (`.usda`), **Wavefront OBJ**, transparent `gzip` **`.barys`** (`23.4×` smaller), lossless **`bary.scene.v1` JSON IR**, and **`< 40 KB` single-file Bary Web HTML**.
-3. **AI-Native Engine Architecture (73 Deterministic MCP Tools + `Bary-Pipe`)**:
-   - **`Bary-Pipe` DSL (`bary_run` MCP tool #73 + CLI `run`)**: Chain modeling, inline CSG, semantic anchor placement (`| place(on="$base.top")`), radial/linear arrays, lighting, audit, multi-format export, and rendering in one concise script.
-   - **Single Command Bus + CoW Snapshot Pool + `$alias` Batching**: Atomic `scene_batch` with `$alias` cross-referencing, `dry_run`, rollback, hierarchy cycle guard, finite-transform guard, and Copy-on-Write bounded Undo/Redo.
-   - **Autonomous Visual & Geometric QA**: 6-channel pixel-aligned AOVs, assembly-aware `ai_audit_scene`, and transactional `ai_autofix_scene`.
+   - **Universal Formats**: Watertight **Binary & ASCII STL**, **3MF** Core Spec 1.2.3 (OPC/ZIP with sRGB `<basematerials>`), **4-View Dimensioned SVG Engineering Blueprints**, **glTF 2.0** (`.glb`/`.gltf` with 4-slot PBR textures, mesh instancing & `u16` indices), **Pixar OpenUSD** (`.usda`), **Wavefront OBJ**, **Binary `.barys` v3** (`BARYS3\0\0`, `53×` faster multi-texture saves at `102.5 ms`), lossless **`bary.scene.v1` JSON IR**, and **`< 40 KB` single-file Bary Web HTML**.
+3. **AI-Native Engine Architecture (Slim 5-Tool Default / 78 Full MCP Tools + `Bary-Pipe v2.1`)**:
+   - **`Bary-Pipe` DSL (`bary_run` MCP tool + CLI `run`)**: Chain modeling, inline CSG, semantic anchor placement (`| place(on="$base.top")`), radial/linear arrays, lighting, audit, multi-format export, and rendering in one concise script.
+   - **Multi-Session Concurrent HTTP Pool + CoW Snapshot Pool + `$alias` Batching**: Isolated concurrent rollouts via `Mcp-Session-Id` (`GET /mcp/sessions`, `DELETE /mcp/sessions/{id}`), atomic `scene_batch` with `$alias` cross-referencing, `dry_run`, rollback, hierarchy cycle guard, finite-transform guard, and Copy-on-Write bounded Undo/Redo.
+   - **Triangle-BVH `verify-3d` Autonomous QA**: Dual-tree BVH narrow-phase penetration filtering (zero hollow-arch false positives), downward BVH grounding over XZ footprints & hollow rims, ceiling/pendant fixture preservation, opt-in normal recomputation, and transactional `ai_autofix_scene`.
+   - **Cross-Platform & Container Ready**: Native macOS arm64, Linux x86_64, Windows x86_64 builds + multi-stage Linux Vulkan/Mesa Lavapipe/NVIDIA [`Dockerfile`](./Dockerfile).
 
 ---
 

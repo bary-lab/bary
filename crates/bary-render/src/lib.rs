@@ -1908,4 +1908,401 @@ mod tests {
             assert!(frame.rgba.chunks_exact(4).all(|px| px[3] == 255));
         }
     }
+
+    #[test]
+    fn pathtracer_tlas_blas_shares_blas_and_zero_rebuild_across_animated_transforms() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Entity, Light, PbrMaterial};
+
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+        let mut scene = Scene::new_empty("TlasBlasInstancing");
+
+        // 1 shared high-poly sphere mesh instanced 24 times!
+        let shared_mid = scene.add_mesh(
+            "SharedSphere",
+            PrimitiveSpec::UvSphere {
+                radius: 0.28,
+                segments: 28,
+                rings: 16,
+            }
+            .build(),
+        );
+        let mat_id = scene.alloc_material_id();
+        let mut mat = PbrMaterial::default_clay(mat_id, "WarmCeramic");
+        mat.base_color = [0.85, 0.35, 0.18, 1.0];
+        mat.roughness = 0.25;
+        scene.materials.insert(mat_id, mat);
+
+        let mut eids = Vec::new();
+        for i in 0..24usize {
+            let eid = scene.alloc_entity_id();
+            let row = (i / 6) as f32;
+            let col = (i % 6) as f32;
+            scene.entities.insert(
+                eid,
+                Entity {
+                    id: eid,
+                    name: format!("Inst_{i}"),
+                    parent: None,
+                    transform: Transform::from_translation(Vec3::new(
+                        (col - 2.5) * 0.75,
+                        0.3 + row * 0.65,
+                        0.0,
+                    )),
+                    mesh_id: Some(shared_mid),
+                    material_id: Some(mat_id),
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: Vec::new(),
+                    metadata: Default::default(),
+                },
+            );
+            eids.push(eid);
+        }
+
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::directional(lid, "Sun", Vec3::new(-0.4, -0.8, -0.4), [1.0, 0.98, 0.95], 3.5),
+        );
+        scene.active_camera_mut().position = Vec3::new(0.0, 1.3, 5.8);
+        scene.active_camera_mut().target = Vec3::new(0.0, 1.2, 0.0);
+
+        let cfg = PathTraceConfig {
+            width: 96,
+            height: 64,
+            samples: 16,
+            max_bounces: 4,
+            denoise: true,
+            ..Default::default()
+        };
+        let f0 = pt.render_offline(&scene, &cfg).expect("frame 0");
+        assert_eq!(
+            pt.blas_build_count(),
+            1,
+            "24 instances sharing 1 MeshId must build ONLY 1 BLAS"
+        );
+        assert_eq!(pt.tlas_build_count(), 1);
+        assert!(f0.mean_luminance() > 0.08);
+        assert_eq!(f0.triangles, 24 * scene.meshes[&shared_mid].mesh.triangle_count());
+
+        // Animate all 24 instances -> bump scene.version -> TLAS updates with ZERO BLAS rebuilds!
+        for &eid in &eids {
+            if let Some(ent) = scene.entities.get_mut(&eid) {
+                ent.transform.translation.x += 0.35;
+                ent.transform.rotation = bary_math::Quat::from_rotation_y(0.6);
+            }
+        }
+        scene.version += 1;
+        let f1 = pt.render_offline(&scene, &cfg).expect("frame 1");
+        assert_eq!(
+            pt.blas_build_count(),
+            1,
+            "transform animation must trigger ZERO BLAS rebuilds!"
+        );
+        assert_eq!(pt.tlas_build_count(), 2);
+        assert_ne!(f0.rgba, f1.rgba, "animated frame must visually update");
+    }
+
+    #[test]
+    fn pathtracer_emissive_mesh_light_cdf_illuminates_dark_room_with_zero_analytic_lights() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Entity, PbrMaterial, SkyModel};
+
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+        let mut scene = Scene::new_empty("EmissiveMeshCdf");
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        scene.environment.exposure = 1.0;
+
+        // Diffuse white floor at y = 0
+        let floor_mid = scene.add_mesh(
+            "Floor",
+            PrimitiveSpec::Plane {
+                width: 8.0,
+                depth: 8.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            }
+            .build(),
+        );
+        let floor_mat_id = scene.alloc_material_id();
+        let mut floor_mat = PbrMaterial::default_clay(floor_mat_id, "MatteWhite");
+        floor_mat.base_color = [0.85, 0.85, 0.85, 1.0];
+        floor_mat.roughness = 0.9;
+        scene.materials.insert(floor_mat_id, floor_mat);
+        let floor_eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            floor_eid,
+            Entity {
+                id: floor_eid,
+                name: "Floor".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(floor_mid),
+                material_id: Some(floor_mat_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: Vec::new(),
+                metadata: Default::default(),
+            },
+        );
+
+        // Small bright emissive overhead mesh panel (ZERO analytic Scene lights!)
+        let panel_mid = scene.add_mesh(
+            "EmissivePanel",
+            PrimitiveSpec::Cube {
+                size: [0.8, 0.04, 0.8],
+            }
+            .build(),
+        );
+        let emit_mat_id = scene.alloc_material_id();
+        let mut emit_mat = PbrMaterial::default_clay(emit_mat_id, "WarmLedPanel");
+        emit_mat.base_color = [0.1, 0.1, 0.1, 1.0];
+        emit_mat.emissive = [1.0, 0.92, 0.78];
+        emit_mat.emissive_strength = 28.0;
+        scene.materials.insert(emit_mat_id, emit_mat);
+        let panel_eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            panel_eid,
+            Entity {
+                id: panel_eid,
+                name: "OverheadEmissivePanel".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(0.0, 2.2, 0.0)),
+                mesh_id: Some(panel_mid),
+                material_id: Some(emit_mat_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: Vec::new(),
+                metadata: Default::default(),
+            },
+        );
+
+        // Camera looks down strictly at the floor (panel is out of frame above)
+        scene.active_camera_mut().position = Vec3::new(0.0, 1.4, 2.6);
+        scene.active_camera_mut().target = Vec3::new(0.0, 0.0, 0.0);
+        scene.active_camera_mut().fov_y_deg = 40.0;
+
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 96,
+                    height: 64,
+                    samples: 16,
+                    max_bounces: 3,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("emissive mesh NEE render");
+
+        assert_eq!(
+            pt.emissive_light_count(),
+            12,
+            "12-triangle emissive cube must be registered into Light CDF"
+        );
+        let lum = frame.mean_luminance();
+        assert!(
+            lum > 0.15,
+            "emissive mesh NEE must brightly illuminate the diffuse floor even with 0 analytic lights, got lum={lum:.3}"
+        );
+    }
+
+    #[test]
+    fn pathtracer_glass_stays_clear_with_emissive_mesh_cdf() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Entity, Light, PbrMaterial, SkyModel};
+
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+        let mut scene = Scene::new_empty("GlassWithEmissiveMesh");
+        scene.environment.sky_model = SkyModel::StudioGradient;
+        scene.environment.ambient_intensity = 0.45;
+        scene.environment.exposure = 1.0;
+
+        // Bright white backdrop plane behind the glass sphere
+        let wall_mid = scene.add_mesh(
+            "Wall",
+            PrimitiveSpec::Cube {
+                size: [6.0, 4.0, 0.1],
+            }
+            .build(),
+        );
+        let wall_mat_id = scene.alloc_material_id();
+        let mut wall_mat = PbrMaterial::default_clay(wall_mat_id, "BrightWall");
+        wall_mat.base_color = [0.92, 0.92, 0.92, 1.0];
+        wall_mat.roughness = 0.85;
+        scene.materials.insert(wall_mat_id, wall_mat);
+        let wall_eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            wall_eid,
+            Entity {
+                id: wall_eid,
+                name: "Wall".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(0.0, 1.0, -2.0)),
+                mesh_id: Some(wall_mid),
+                material_id: Some(wall_mat_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: Vec::new(),
+                metadata: Default::default(),
+            },
+        );
+
+        // Clear transmissive crystal glass sphere directly in front of camera
+        let glass_mid = scene.add_mesh(
+            "GlassSphere",
+            PrimitiveSpec::UvSphere {
+                radius: 0.45,
+                segments: 24,
+                rings: 16,
+            }
+            .build(),
+        );
+        let glass_mat_id = scene.alloc_material_id();
+        let mut glass_mat = PbrMaterial::default_clay(glass_mat_id, "CrystalGlass");
+        glass_mat.base_color = [0.98, 0.98, 0.98, 1.0];
+        glass_mat.roughness = 0.03;
+        glass_mat.ior = 1.52;
+        glass_mat.transmission = 0.95;
+        scene.materials.insert(glass_mat_id, glass_mat);
+        let glass_eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            glass_eid,
+            Entity {
+                id: glass_eid,
+                name: "GlassSphere".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                mesh_id: Some(glass_mid),
+                material_id: Some(glass_mat_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: Vec::new(),
+                metadata: Default::default(),
+            },
+        );
+
+        // High-poly emissive mesh bulb off to the side (must NEVER intercept glass rays as black disks!)
+        let bulb_mid = scene.add_mesh(
+            "EmissiveBulb",
+            PrimitiveSpec::UvSphere {
+                radius: 0.12,
+                segments: 16,
+                rings: 10,
+            }
+            .build(),
+        );
+        let bulb_mat_id = scene.alloc_material_id();
+        let mut bulb_mat = PbrMaterial::default_clay(bulb_mat_id, "WarmBulb");
+        bulb_mat.emissive = [1.0, 0.88, 0.65];
+        bulb_mat.emissive_strength = 18.0;
+        scene.materials.insert(bulb_mat_id, bulb_mat);
+        let bulb_eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            bulb_eid,
+            Entity {
+                id: bulb_eid,
+                name: "EmissiveBulb".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(-1.1, 1.3, 0.3)),
+                mesh_id: Some(bulb_mid),
+                material_id: Some(bulb_mat_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: Vec::new(),
+                metadata: Default::default(),
+            },
+        );
+
+        let lid = scene.alloc_light_id();
+        scene.lights.insert(
+            lid,
+            Light::directional(lid, "Key", Vec3::new(0.2, -0.5, -0.8), [1.0, 0.98, 0.96], 4.5),
+        );
+        scene.active_camera_mut().position = Vec3::new(0.0, 1.0, 1.8);
+        scene.active_camera_mut().target = Vec3::new(0.0, 1.0, 0.0);
+        scene.active_camera_mut().fov_y_deg = 42.0;
+
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 96,
+                    height: 64,
+                    samples: 24,
+                    max_bounces: 6,
+                    denoise: true,
+                    ..Default::default()
+                },
+            )
+            .expect("glass + emissive render");
+
+        assert!(
+            pt.emissive_light_count() >= 100,
+            "emissive bulb triangles must be registered into Light CDF"
+        );
+        // Sample center 8x8 pixels directly through the glass sphere
+        let mut center_luma = 0.0f64;
+        let mut count = 0usize;
+        for y in 28..36 {
+            for x in 44..52 {
+                let i = (y * 96 + x) * 4;
+                let r = frame.rgba[i] as f64 / 255.0;
+                let g = frame.rgba[i + 1] as f64 / 255.0;
+                let b = frame.rgba[i + 2] as f64 / 255.0;
+                center_luma += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                count += 1;
+            }
+        }
+        let avg_glass_luma = center_luma / count as f64;
+        assert!(
+            avg_glass_luma > 0.28,
+            "transmissive glass must stay bright/clear in scenes with emissive mesh CDF lights, got center luma={avg_glass_luma:.3}"
+        );
+    }
 }

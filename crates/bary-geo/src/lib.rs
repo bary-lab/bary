@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod boolean;
 pub mod bvh;
+pub mod collision;
 pub mod half_edge;
 pub mod mesh;
 pub mod nodes;
@@ -20,6 +21,10 @@ pub use assets::{
 };
 pub use boolean::{BooleanOp, csg_boolean};
 pub use bvh::{BvhHit, BvhNode, MeshBvh};
+pub use collision::{
+    MeshPenetrationResult, meshes_penetrate_bvh, point_inside_closed_mesh_bvh,
+    raycast_world_mesh_bvh, transform_aabb, triangles_strictly_intersect,
+};
 pub use half_edge::{
     HalfEdgeBuildDiagnostics, HalfEdgeBuildError, HalfEdgeMesh, HalfEdgeTopologySummary,
 };

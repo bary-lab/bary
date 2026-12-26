@@ -5,7 +5,8 @@ use crate::render_types::{
 use crate::render_types::{BaryRenderer, GpuContext, GpuPathTracer};
 use bary_command::CommandEngine;
 use bary_scene::Scene;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "gpu")]
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -231,12 +232,24 @@ impl ViewportBackend for CpuViewportBackend {
     ) -> Result<CinemaAovOutput, String> {
         let beauty = self.render_pathtrace(scene, config)?;
         let n = beauty.rgba.len();
+        let px_n = n / 4;
+        let beauty_hdr_f32: Vec<[f32; 3]> = beauty
+            .rgba
+            .chunks_exact(4)
+            .map(|px| [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0])
+            .collect();
         Ok(CinemaAovOutput {
             albedo_rgba: beauty.rgba.clone(),
             normal_rgba: vec![128u8; n],
             depth_rgba: vec![128u8; n],
             motion_rgba: vec![128u8; n],
             entity_id_rgba: vec![128u8; n],
+            albedo_f32: beauty_hdr_f32.clone(),
+            beauty_hdr_f32,
+            normal_f32: vec![[0.0, 1.0, 0.0]; px_n],
+            depth_f32: vec![0.0; px_n],
+            motion_f32: vec![[0.0, 0.0]; px_n],
+            entity_id_u32: vec![0; px_n],
             mean_luminance: beauty.mean_luminance(),
             clipped_highlight_ratio: 0.0,
             crushed_shadow_ratio: 0.0,
@@ -296,12 +309,19 @@ impl ViewportBackend for NullViewportBackend {
     ) -> Result<CinemaAovOutput, String> {
         let beauty = self.render_pathtrace(scene, config)?;
         let n = beauty.rgba.len();
+        let px_n = n / 4;
         Ok(CinemaAovOutput {
             albedo_rgba: vec![128u8; n],
             normal_rgba: vec![128u8; n],
             depth_rgba: vec![128u8; n],
             motion_rgba: vec![128u8; n],
             entity_id_rgba: vec![128u8; n],
+            beauty_hdr_f32: vec![[0.25, 0.37, 0.58]; px_n],
+            albedo_f32: vec![[0.5, 0.5, 0.5]; px_n],
+            normal_f32: vec![[0.0, 1.0, 0.0]; px_n],
+            depth_f32: vec![1.0; px_n],
+            motion_f32: vec![[0.0, 0.0]; px_n],
+            entity_id_u32: vec![0; px_n],
             mean_luminance: beauty.mean_luminance(),
             clipped_highlight_ratio: 0.0,
             crushed_shadow_ratio: 0.0,
@@ -339,5 +359,86 @@ impl SharedEngine {
         if let Some(cb) = &self.on_change {
             cb();
         }
+    }
+}
+
+/// Concurrent multi-session pool giving each `Mcp-Session-Id` an isolated `CommandEngine`
+/// while sharing the underlying GPU/CPU `ViewportBackend`, eliminating single-Mutex contention
+/// across parallel AI agent rollouts and batch evaluation workers.
+#[derive(Clone)]
+pub struct SessionPool {
+    default_session: SharedEngine,
+    sessions: Arc<RwLock<HashMap<String, SharedEngine>>>,
+}
+
+impl SessionPool {
+    pub const DEFAULT_SESSION_ID: &'static str = "default";
+
+    pub fn new(default_session: SharedEngine) -> Self {
+        let mut map = HashMap::new();
+        map.insert(Self::DEFAULT_SESSION_ID.to_string(), default_session.clone());
+        Self {
+            default_session,
+            sessions: Arc::new(RwLock::new(map)),
+        }
+    }
+
+    pub fn default_engine(&self) -> &SharedEngine {
+        &self.default_session
+    }
+
+    /// Retrieve an existing session or lazily create an isolated empty `CommandEngine` session.
+    pub fn get_or_create(&self, session_id: &str) -> SharedEngine {
+        let key = session_id.trim();
+        if key.is_empty() || key == Self::DEFAULT_SESSION_ID {
+            return self.default_session.clone();
+        }
+        if let Ok(read) = self.sessions.read()
+            && let Some(existing) = read.get(key)
+        {
+            return existing.clone();
+        }
+        let mut write = self.sessions.write().expect("session pool rwlock poisoned");
+        write
+            .entry(key.to_string())
+            .or_insert_with(|| {
+                let fresh_engine = Arc::new(Mutex::new(CommandEngine::new(
+                    Scene::new_empty(format!("Session:{key}")),
+                )));
+                SharedEngine::new(fresh_engine, Arc::clone(&self.default_session.viewport), None)
+            })
+            .clone()
+    }
+
+    /// Remove a non-default session to reclaim its scene and Undo memory immediately.
+    pub fn remove(&self, session_id: &str) -> bool {
+        let key = session_id.trim();
+        if key.is_empty() || key == Self::DEFAULT_SESSION_ID {
+            return false;
+        }
+        if let Ok(mut write) = self.sessions.write() {
+            write.remove(key).is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Sorted list of active session identifiers.
+    pub fn list_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .sessions
+            .read()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.read().map(|m| m.len()).unwrap_or(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }

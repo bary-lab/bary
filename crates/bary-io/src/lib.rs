@@ -3,6 +3,7 @@
 //! Zero-GPU CPU Studio Preview rasterizer, canonical `BarySceneIR v1` (.bary.json), and
 //! self-contained Bary Web HTML showcase export.
 
+pub mod aov_io;
 pub mod bary_ir;
 pub mod cpu_preview;
 pub mod gltf_io;
@@ -14,6 +15,10 @@ pub(crate) mod triangulate;
 pub mod usd;
 pub mod web_export;
 
+pub use aov_io::{
+    ExrChannel, encode_exr_f32, encode_npy_f32, encode_npy_u32, write_exr_f32, write_npy_f32,
+    write_npy_u32,
+};
 pub use bary_ir::{
     BARY_SCENE_IR_SCHEMA, BARY_SCENE_IR_VERSION, BaryAlphaMode, BaryCamera, BaryEnvironment,
     BaryGeometry, BaryGeometryKind, BaryLight, BaryLightKind, BaryMaterial, BaryNode, BaryPhysics,
@@ -1780,6 +1785,70 @@ f -3 -2 -1
         assert!(
             rgba.chunks_exact(4).any(|px| px != first),
             "CPU studio preview must render shaded geometry"
+        );
+    }
+
+    #[test]
+    fn float32_exr_and_npy_aov_writers_emit_spec_compliant_headers_and_payloads() {
+        let w = 8u32;
+        let h = 4u32;
+        let n = (w * h) as usize;
+        let r: Vec<f32> = (0..n).map(|i| i as f32 * 0.25).collect();
+        let g: Vec<f32> = (0..n).map(|i| 1.5 + i as f32 * 0.1).collect(); // HDR > 1.0!
+        let b: Vec<f32> = (0..n).map(|i| (i as f32).sin()).collect();
+        let depth: Vec<f32> = (0..n).map(|i| 2.0 + i as f32 * 0.5).collect();
+        let ids: Vec<u32> = (0..n).map(|i| (i as u32 % 5) + 1).collect();
+
+        // 1. Multi-layer OpenEXR 2.0 (channels passed out of order to verify automatic ASCII sorting)
+        let exr = encode_exr_f32(
+            w,
+            h,
+            &[
+                ExrChannel { name: "R", data: &r },
+                ExrChannel { name: "G", data: &g },
+                ExrChannel { name: "B", data: &b },
+                ExrChannel { name: "depth.Z", data: &depth },
+            ],
+        )
+        .expect("encode exr");
+        assert_eq!(&exr[0..4], &[0x76, 0x2F, 0x31, 0x01], "OpenEXR magic");
+        assert_eq!(u32::from_le_bytes(exr[4..8].try_into().unwrap()), 2, "OpenEXR v2");
+        // Verify sorted channel order B < G < R < depth.Z in header
+        let pos_b = exr.windows(2).position(|s| s == b"B\0").unwrap();
+        let pos_g = exr.windows(2).position(|s| s == b"G\0").unwrap();
+        let pos_r = exr.windows(2).position(|s| s == b"R\0").unwrap();
+        let pos_dz = exr.windows(8).position(|s| s == b"depth.Z\0").unwrap();
+        assert!(pos_b < pos_g && pos_g < pos_r && pos_r < pos_dz);
+        // Verify exact HDR float32 payload size at tail of last scanline (row 3, depth.Z)
+        let tail_val = f32::from_le_bytes(exr[exr.len() - 4..].try_into().unwrap());
+        assert!((tail_val - depth[n - 1]).abs() < 1e-6);
+
+        // Reject invalid channel dimensions or duplicates cleanly
+        assert!(encode_exr_f32(w, h, &[ExrChannel { name: "R", data: &r[..4] }]).is_err());
+        assert!(
+            encode_exr_f32(
+                w,
+                h,
+                &[ExrChannel { name: "R", data: &r }, ExrChannel { name: "R", data: &g }]
+            )
+            .is_err()
+        );
+
+        // 2. NumPy v1.0 .npy float32 & uint32
+        let npy_f = encode_npy_f32(&[h as usize, w as usize], &depth).expect("encode npy f32");
+        assert_eq!(&npy_f[0..8], b"\x93NUMPY\x01\x00");
+        let hdr_len = u16::from_le_bytes([npy_f[8], npy_f[9]]) as usize;
+        assert_eq!((10 + hdr_len) % 64, 0, "NPY header must be 64-byte aligned");
+        assert_eq!(npy_f.len(), 10 + hdr_len + n * 4);
+        let first_depth = f32::from_le_bytes(npy_f[10 + hdr_len..14 + hdr_len].try_into().unwrap());
+        assert!((first_depth - depth[0]).abs() < 1e-6);
+
+        let npy_u = encode_npy_u32(&[h as usize, w as usize], &ids).expect("encode npy u32");
+        assert_eq!(&npy_u[0..8], b"\x93NUMPY\x01\x00");
+        let hdr_u = u16::from_le_bytes([npy_u[8], npy_u[9]]) as usize;
+        assert_eq!(
+            u32::from_le_bytes(npy_u[10 + hdr_u..14 + hdr_u].try_into().unwrap()),
+            ids[0]
         );
     }
 }

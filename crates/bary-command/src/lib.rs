@@ -2666,8 +2666,8 @@ mod tests {
         let tmp = std::env::temp_dir().join("bary_studio_test_roundtrip.barys");
         engine.save_project(&tmp).unwrap();
         let raw_saved = std::fs::read(&tmp).unwrap();
-        // Verify compact gzip-compressed .barys v2 magic header
-        assert!(raw_saved.len() >= 2 && raw_saved[0] == 0x1F && raw_saved[1] == 0x8B);
+        // Verify compact binary .barys v3 magic header
+        assert!(raw_saved.len() >= 8 && &raw_saved[..8] == b"BARYS3\0\0");
         let mut engine2 = CommandEngine::new(Scene::new_empty("Blank"));
         engine2.load_project(&tmp, CommandSource::System).unwrap();
         assert_eq!(engine2.scene().entities.len(), n1);
@@ -3708,9 +3708,9 @@ mod tests {
         let tmp = std::env::temp_dir().join("bary_studio_compact_dedup_test.barys");
         engine.save_project(&tmp).unwrap();
         let compact_bytes = std::fs::read(&tmp).unwrap();
-        assert!(compact_bytes.len() >= 2 && compact_bytes[0] == 0x1F && compact_bytes[1] == 0x8B);
+        assert!(compact_bytes.len() >= 8 && &compact_bytes[..8] == b"BARYS3\0\0");
         println!(
-            "[METRIC] .barys 40x identical spheres: plain_json={} B, legacy_gz_fast={} B, compact_dedup_gz={} B ({:.1}x smaller than legacy gz, {:.1}x smaller than plain JSON)",
+            "[METRIC] .barys v3 40x identical spheres: plain_json={} B, legacy_gz_fast={} B, binary_v3={} B ({:.1}x smaller than legacy gz, {:.1}x smaller than plain JSON)",
             legacy_plain_json.len(),
             legacy_gzip_fast.len(),
             compact_bytes.len(),
@@ -4026,5 +4026,72 @@ mod tests {
         assert_eq!(engine.undo_depth(), 0);
         assert_eq!(engine.history_pool_stats().unique_meshes, 0);
         assert_eq!(engine.history_pool_stats().unique_mesh_bytes, 0);
+    }
+
+    #[test]
+    fn binary_barys_v3_saves_multi_texture_scene_fast_and_handles_corrupt_inputs() {
+        use bary_scene::TextureData;
+        use std::time::Instant;
+
+        let mut scene = Scene::new_studio_default();
+        // Attach 8 distinct 512x512 RGBA8 textures (8 MiB raw pixels)
+        for t in 0..8u32 {
+            let tid = scene.alloc_texture_id();
+            let mut pixels = vec![0u8; 512 * 512 * 4];
+            for y in 0..512usize {
+                for x in 0..512usize {
+                    let off = (y * 512 + x) * 4;
+                    pixels[off] = ((x + t as usize * 31) & 0xFF) as u8;
+                    pixels[off + 1] = ((y + t as usize * 17) & 0xFF) as u8;
+                    pixels[off + 2] = (((x ^ y) + t as usize * 13) & 0xFF) as u8;
+                    pixels[off + 3] = 255;
+                }
+            }
+            scene.textures.insert(
+                tid,
+                TextureData {
+                    id: tid,
+                    name: format!("Tex_{t}"),
+                    width: 512,
+                    height: 512,
+                    pixels,
+                    srgb: t % 2 == 0,
+                    generation: 1,
+                },
+            );
+        }
+
+        let engine = CommandEngine::new(scene);
+        let tmp = std::env::temp_dir().join("bary_v3_heavy_textures.barys");
+        let t0 = Instant::now();
+        engine.save_project(&tmp).unwrap();
+        let save_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let saved = std::fs::read(&tmp).unwrap();
+        assert!(saved.starts_with(b"BARYS3\0\0"));
+
+        let t1 = Instant::now();
+        let mut loaded = CommandEngine::new(Scene::new_empty("Blank"));
+        loaded.load_project(&tmp, CommandSource::System).unwrap();
+        let load_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[METRIC] .barys v3 (8x 512x512 RGBA8 = 8 MiB raw): size={} KiB, save={:.1} ms, load={:.1} ms",
+            saved.len() / 1024,
+            save_ms,
+            load_ms
+        );
+        assert_eq!(loaded.scene().textures.len(), 8);
+        for (tid, orig_tex) in &engine.scene().textures {
+            let rt_tex = &loaded.scene().textures[tid];
+            assert_eq!(rt_tex.width, orig_tex.width);
+            assert_eq!(rt_tex.height, orig_tex.height);
+            assert_eq!(rt_tex.srgb, orig_tex.srgb);
+            assert_eq!(rt_tex.pixels, orig_tex.pixels);
+        }
+
+        // Corrupt / truncated v3 headers must error cleanly without panicking
+        for bad in [&b"BARYS3\0\0"[..], &b"BARYS3\0\0\x01\x00\x00\x00\xff\xff\x00\x00"[..]] {
+            assert!(snapshot_pool::deserialize_barys(bad).is_err());
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

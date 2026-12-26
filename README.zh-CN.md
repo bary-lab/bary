@@ -12,8 +12,8 @@
 
 | 发布档位 | 实测二进制体积 | 需要 GPU？ | 内置核心能力 | 最佳适用场景 |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** | **`~2.2 MiB`** | **不需要（纯 CPU）** | 完整 CAD + `f64` CSG + Half-Edge + `Bary-Pipe v2.1` DSL + Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 四视图 SVG 蓝图 / HTML / CPU 棚拍 PNG** | Docker 容器、CI/CD、无显卡云端服务器、3D 打印、极致轻量 AI CAD Agent |
-| **`bary`** *（默认推荐）* | **`~3.8 MiB`** | **Metal / Vulkan / DX12** *（懒初始化 + 自动回退 CPU）* | 包含 `bary-lite` 全部能力 **+ 原生 WGSL Compute 电影级路径追踪器**（2D PBR 纹理、Principled BSDF v2、SVGF 时空降噪、AgX Punchy、6 通道 AOV、60fps 视频） | **Claude Code、Cursor、Codex、Antigravity**，以及无头电影渲染管线 |
+| **`bary-lite`** | **`2.24 MiB`** | **不需要（纯 CPU）** | 完整 CAD + `f64` CSG + Half-Edge + 三角 BVH `verify-3d` + `Bary-Pipe v2.1` DSL + 多会话 Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 四视图 SVG 蓝图 / 二进制 `.barys` v3 / HTML / CPU 棚拍 PNG** | Docker 容器、CI/CD、无显卡云端服务器、3D 打印、极致轻量 AI CAD Agent |
+| **`bary`** *（默认推荐）* | **`3.83 MiB`** | **Metal / Vulkan / DX12** *（懒初始化 + 自动回退 CPU）* | 包含 `bary-lite` 全部能力 **+ 原生 WGSL Compute 电影级路径追踪器**（真双层 TLAS/BLAS、自发光网格光源 CDF + Veach MIS、2D PBR 纹理、Principled BSDF v2、SVGF 降噪、AgX Punchy、Float32 **OpenEXR** & **NumPy `.npy`** 6-AOV、60fps 视频） | **Claude Code、Cursor、Codex、Antigravity**、AI 世界模型数据集、无头渲染农场 |
 | *Blender 5.3.1（参照）* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *传统桌面 DCC 套件（体积约为 `bary` 的 350 倍）* | *传统桌面 DCC 制作* |
 
 ---
@@ -110,20 +110,21 @@ render("chronometer_hero.png", w=1280, h=720, spp=96)
 
 ---
 
-## `v2.0.0` 核心技术能力
+## `v2.1.0` 核心技术能力
 
 1. **电影级 GPU Compute 路径追踪器（`wgpu` WGSL Compute）**：
+   - **真双层 TLAS/BLAS + 自发光网格光源 CDF**：按 `BlasKey` 缓存每网格 SAH BLAS，动画变换期间 **0 次 BLAS 重建 / 0 CPU 拍平**，并支持自发光网格三角形统一功率 CDF 与严格 Veach MIS（零解析光源场景同样收敛）。
    - **完整 2D PBR 图像纹理管线**：WGSL 路径追踪器全面支持 Albedo（sRGB→线性解码）、切线空间法线贴图、Metallic-Roughness 与自发光 4 槽纹理采样 + `AlphaMode::Mask` 镂空与 `AlphaMode::Blend` 半透明，无缝融合 3D 程序化材质（`CarbonFiber`、`WaterRipples`、`GenevaStripes`、`Travertine`、`NeroMarble`、`WetAsphalt` 等）。
-   - **严苛物理光学标定**：Principled BSDF v2 + Kulla-Conty/Turquin 多散射 GGX、首跳主玻璃确定性 Fresnel 反射/折射分裂、仅折射路径 RGB 光谱色散、`+4` 玻璃独立透射弹跳预算、介质感知 Beer-Lambert 透明阴影、光通量守恒面光源 `spread`、1:1 Nishita 物理大气、R2 QMC 采样、5 级 SVGF + À-Trous 时空降噪与 Blender 标定 **AgX Punchy**。
-   - **Apple Silicon / Vulkan 极致吞吐架构**：12-Bin SAH BVH2、FMA 无寄存器溢出 WGSL 遍历、半带宽 48B 三角加载与单 `CommandEncoder` 批提交。
+   - **物理光学标定与 Float32 AOV 管线**：Principled BSDF v2 + Kulla-Conty/Turquin 多散射 GGX、首跳主玻璃确定性 Fresnel 反射/折射分裂、仅折射路径 RGB 光谱色散、`+4` 玻璃独立透射弹跳预算、介质感知 Beer-Lambert 透明阴影、光通量守恒面光源 `spread`、1:1 Nishita 物理大气、R2 QMC 采样、5 级 SVGF + À-Trous 时空降噪、Blender 标定 **AgX Punchy**，以及零依赖 **IEEE-754 Float32 OpenEXR（`.exr`）与 NumPy（`.npy`）6 通道 AOV**（已通过 Blender 5.3.1 原生 C++ OpenEXR 与合成器节点验证）。
 2. **工业级 CAD、CSG 与 3D 打印多格式 I/O**：
    - **只读 BSP `f64` 精确 CSG 布尔引擎**：AABB 空间隔离 + T-junction 边界缝合 + 2D 耳切共面顶点简化（顶点数暴降 **49.6%**，3 阶布尔提速 **36%**）。
    - **5 大精密钟表与机械 CAD 原生原语**：`Lathe`（带钱币纹滚花）、`SplineLoft`（Catmull-Rom G2 多截面放样）、`InvoluteGear`（渐开线镂空齿轮）、`HelicalSpring`（平面游丝/螺旋弹簧）、`FacetedBlade`（钻石切面表针）以及无鼓包精确物理 `BeveledBox`。
-   - **全栈工业格式**：水密 **Binary/ASCII STL**、**3MF** Core Spec 1.2.3（OPC/ZIP 含 `<basematerials>`）、**四视图带标注 SVG 工程蓝图**、**glTF 2.0**（`.glb`/`.gltf` 含 4 槽 PBR 纹理、网格实例化与 `u16` 索引）、**Pixar OpenUSD**（`.usda`）、**Wavefront OBJ**、透明 `gzip` 压缩 **`.barys`**（体积缩小 **23.4×**）、无损 **`bary.scene.v1` JSON IR** 与 **`< 40 KB` 单文件 Bary Web HTML**。
-3. **AI 原生架构（73 个确定性 MCP 工具 + `Bary-Pipe`）**：
-   - **`Bary-Pipe` 声明式管道（`bary_run` 第 73 号 MCP 工具 + CLI `run`）**：一条脚本串联建模、内联 CSG、语义对齐（`| place(on="$base.top")`）、环形/线性阵列、布光、审计、多格式导出与渲染。
-   - **单一命令总线 + CoW 快照池 + `$alias` 批处理**：支持 `$alias` 跨指令引用的原子 `scene_batch`、`dry_run`、异常回滚、防环防 NaN 校验以及 Copy-on-Write 内存高效撤销栈。
-   - **自主几何与视觉闭环 QA**：6 通道像素对齐 AOV、装配体感知 `ai_audit_scene` 与单事务 `ai_autofix_scene`。
+   - **全栈工业格式**：水密 **Binary/ASCII STL**、**3MF** Core Spec 1.2.3（OPC/ZIP 含 `<basematerials>`）、**四视图带标注 SVG 工程蓝图**、**glTF 2.0**（`.glb`/`.gltf` 含 4 槽 PBR 纹理、网格实例化与 `u16` 索引）、**Pixar OpenUSD**（`.usda`）、**Wavefront OBJ**、**二进制 `.barys` v3**（`BARYS3\0\0`，15 纹理场景保存提速 **53×** 至 `102.5 ms`）、无损 **`bary.scene.v1` JSON IR** 与 **`< 40 KB` 单文件 Bary Web HTML**。
+3. **AI 原生架构（默认 Slim 5 工具 / 全量 78 MCP 工具 + `Bary-Pipe v2.1`）**：
+   - **`Bary-Pipe` 声明式管道（`bary_run` MCP 工具 + CLI `run`）**：一条脚本串联建模、内联 CSG、语义对齐（`| place(on="$base.top")`）、环形/线性阵列、布光、审计、多格式导出与渲染。
+   - **多会话并发 HTTP 池 + CoW 快照池 + `$alias` 批处理**：通过 `Mcp-Session-Id`（`GET /mcp/sessions`、`DELETE /mcp/sessions/{id}`）隔离多 Agent 并发任务，支持 `$alias` 跨指令引用的原子 `scene_batch`、`dry_run`、异常回滚、防环防 NaN 校验以及 Copy-on-Write 内存高效撤销栈。
+   - **三角 BVH `verify-3d` 自主质检**：双树 BVH 精确三角穿透窄相过滤（彻底消除镂空拱门误报）、基于 XZ 交集足迹与空心杯沿的向下 BVH 贴地检测、吊灯/顶装构件自动豁免、可选法线重算与单事务 `ai_autofix_scene`。
+   - **跨平台与容器化**：支持 macOS arm64、Linux x86_64、Windows x86_64 原生构建与多阶段 Linux Vulkan/Mesa Lavapipe/NVIDIA [`Dockerfile`](./Dockerfile)。
 
 ---
 

@@ -5,11 +5,11 @@
 use crate::renderer::{GpuContext, RenderError, VIEWPORT_FORMAT};
 use crate::types::RenderFrameOutput;
 use bytemuck::{Pod, Zeroable};
-use bary_geo::{BvhNode, MeshBvh, TriMesh};
-use bary_math::{Mat4, Vec3};
+use bary_geo::{BvhNode, MeshBvh, TriMesh, transform_aabb};
+use bary_math::{Aabb, Mat4, Vec3};
 use bary_scene::{
-    AlphaMode, Camera, EntityId, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel,
-    TextureId, ToneMapper,
+    AlphaMode, Camera, EntityId, LightKind, MeshId, PbrMaterial, ProceduralSurface, Scene,
+    SkyModel, TextureId, ToneMapper,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -54,7 +54,8 @@ impl Default for PathTraceConfig {
     }
 }
 
-/// Complete multi-channel AOV bundle exported for AI Director visual diagnostics & hybrid AI video pipelines.
+/// Complete multi-channel AOV bundle exported for AI Director visual diagnostics,
+/// VFX compositing (OpenEXR float32), and AI video/world-model pipelines (NumPy `.npy`).
 pub struct CinemaAovOutput {
     pub beauty: RenderFrameOutput,
     pub albedo_rgba: Vec<u8>,
@@ -62,6 +63,18 @@ pub struct CinemaAovOutput {
     pub depth_rgba: Vec<u8>,
     pub motion_rgba: Vec<u8>,
     pub entity_id_rgba: Vec<u8>,
+    /// Linear HDR beauty RGB (pre-tonemap) in IEEE-754 float32 `[r, g, b]` per pixel.
+    pub beauty_hdr_f32: Vec<[f32; 3]>,
+    /// Linear diffuse/demodulated albedo `[r, g, b]` in float32.
+    pub albedo_f32: Vec<[f32; 3]>,
+    /// World-space unit surface normals `[nx, ny, nz]` in `[-1, 1]` float32.
+    pub normal_f32: Vec<[f32; 3]>,
+    /// Exact metric linear ray depth `t` (meters) in float32.
+    pub depth_f32: Vec<f32>,
+    /// Exact 2D screen-space pixel motion vectors `[dx, dy]` in float32.
+    pub motion_f32: Vec<[f32; 2]>,
+    /// Lossless per-pixel stable `EntityId` mask (`0` = background sky/light).
+    pub entity_id_u32: Vec<u32>,
     /// Automatic visual exposure diagnostics for AI self-critique.
     pub mean_luminance: f32,
     pub clipped_highlight_ratio: f32,
@@ -98,18 +111,18 @@ struct GpuInstance {
     world_to_local: [[f32; 4]; 4],
     local_to_world: [[f32; 4]; 4],
     prev_local_to_world: [[f32; 4]; 4],
-    meta: [u32; 4], // blas_node_offset, blas_tri_offset, mat_idx, entity_id
+    meta: [u32; 4], // blas_node_offset, entity_id, mat_idx, flags (bit0=neg_det)
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuTri {
-    v0: [f32; 4],  // xyz = world p0, w = u0
-    e1: [f32; 4],  // xyz = world (p1 - p0), w = v0
-    e2: [f32; 4],  // xyz = world (p2 - p0), w = u1
-    n0: [f32; 4],  // xyz = world n0, w = v1
-    n1: [f32; 4],  // xyz = world n1, w = inst_idx (as f32)
-    n2: [f32; 4],  // xyz = world n2, w = mat_idx (as f32)
+    v0: [f32; 4],  // xyz = local p0, w = u0
+    e1: [f32; 4],  // xyz = local (p1 - p0), w = v0
+    e2: [f32; 4],  // xyz = local (p2 - p0), w = u1
+    n0: [f32; 4],  // xyz = local n0, w = v1
+    n1: [f32; 4],  // xyz = local n1, w = 0
+    n2: [f32; 4],  // xyz = local n2, w = 0
     uv2: [f32; 4], // x = u2, y = v2, z = 0, w = 0
 }
 
@@ -191,10 +204,27 @@ const _: () = assert!(std::mem::size_of::<SvgpParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<PostParams>().is_multiple_of(16));
 
 const INVALID_TEX_ID: u32 = u32::MAX;
+const MAX_EMISSIVE_CDF_TRIS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BlasKey {
+    mesh_id: MeshId,
+    generation: u64,
+    vert_count: usize,
+    idx_count: usize,
+    geom_fp: u64,
+}
+
+struct CachedBlas {
+    bvh: MeshBvh,
+    local_tris: Vec<GpuTri>,
+    local_aabb: Aabb,
+}
 
 struct GpuSceneAccel {
     scene_version: u64,
     tex_hash: u64,
+    blas_keys: Vec<BlasKey>,
     bvh_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
     tri_buf: wgpu::Buffer,
@@ -202,11 +232,14 @@ struct GpuSceneAccel {
     light_buf: wgpu::Buffer,
     tex_buf: wgpu::Buffer,
     texel_buf: wgpu::Buffer,
+    tlas_node_count: u32,
     bvh_node_count: u32,
     inst_count: u32,
     tri_count: u32,
+    instanced_tri_count: usize,
     mat_count: u32,
     light_count: u32,
+    emissive_light_count: u32,
     total_light_power: f32,
 }
 
@@ -262,6 +295,9 @@ pub struct GpuPathTracer {
 
     prev_transforms: HashMap<EntityId, Mat4>,
     prev_camera: Option<Camera>,
+    blas_cache: HashMap<BlasKey, CachedBlas>,
+    blas_build_count: u64,
+    tlas_build_count: u64,
     scene_accel: Option<GpuSceneAccel>,
     hdri: GpuHdri,
     accum: Option<GpuAccumBuffers>,
@@ -470,6 +506,9 @@ impl GpuPathTracer {
             post_params_bufs,
             prev_transforms: HashMap::new(),
             prev_camera: None,
+            blas_cache: HashMap::new(),
+            blas_build_count: 0,
+            tlas_build_count: 0,
             scene_accel: None,
             hdri: GpuHdri {
                 path: None,
@@ -485,6 +524,24 @@ impl GpuPathTracer {
 
     pub fn accumulated_samples(&self) -> u32 {
         self.accumulated_samples
+    }
+
+    /// Number of unique per-mesh BLAS builds executed across this path tracer's lifetime.
+    pub fn blas_build_count(&self) -> u64 {
+        self.blas_build_count
+    }
+
+    /// Number of TLAS rebuilds executed across this path tracer's lifetime.
+    pub fn tlas_build_count(&self) -> u64 {
+        self.tlas_build_count
+    }
+
+    /// Number of emissive mesh triangles registered into the GPU power-weighted light CDF.
+    pub fn emissive_light_count(&self) -> u32 {
+        self.scene_accel
+            .as_ref()
+            .map(|a| a.emissive_light_count)
+            .unwrap_or(0)
     }
 
     pub fn reset_accumulation(&mut self) {
@@ -542,9 +599,12 @@ impl GpuPathTracer {
         self.hdri.height = 0;
     }
 
-    /// Sync flat world-space SAH Linear BVH2 (maximum Metal SIMD-32 occupancy, zero nested stack spill!)
-    /// together with per-entity instance metadata (for 3D Motion Vectors & object-space procedural textures).
-    /// Cached by `scene.version` so multi-frame camera-dolly videos have 0 ms BVH rebuild!
+    /// Sync True Two-Level TLAS + Cached Per-Mesh BLAS + Emissive Mesh Light CDF.
+    ///
+    /// - Each unique `(MeshId, generation, fingerprint)` builds its local-space SAH BLAS ONCE and
+    ///   is shared across all instances and animation frames with ZERO CPU mesh flattening!
+    /// - Only the compact TLAS over visible instances is rebuilt when transforms/materials change;
+    ///   when the set of active unique BLAS meshes is unchanged, `tri_buf` is reused zero-copy on GPU!
     fn ensure_scene_accel(&mut self, scene: &Scene, is_temporal_step: bool) {
         self.ensure_hdri(scene);
 
@@ -571,11 +631,23 @@ impl GpuPathTracer {
             gpu_mats.push(pack_pt_material(m, &tex_map));
         }
 
-        // 2. Flatten visible meshes into world space while recording per-triangle (inst_idx, mat_idx)
-        let mut combined = TriMesh::new();
-        let mut tri_meta: Vec<(u32, u32)> = Vec::new();
-        let mut gpu_instances: Vec<GpuInstance> = Vec::new();
+        // 2. Gather visible instances, build/reuse per-mesh BLASes, compute world AABBs
+        struct RawInstance {
+            blas_key: BlasKey,
+            world: Mat4,
+            inv_world: Mat4,
+            prev_world: Mat4,
+            world_aabb: Aabb,
+            mat_idx: u32,
+            entity_id: u32,
+            neg_det: bool,
+        }
+
+        let mut raw_instances: Vec<RawInstance> = Vec::new();
         let mut curr_transforms: HashMap<EntityId, Mat4> = HashMap::new();
+        let mut unique_blas_keys: Vec<BlasKey> = Vec::new();
+        let mut unique_blas_set: HashMap<BlasKey, usize> = HashMap::new();
+        let mut instanced_tri_count = 0usize;
 
         for (&eid, ent) in &scene.entities {
             if !scene.is_effectively_visible(eid) {
@@ -585,93 +657,147 @@ impl GpuPathTracer {
             let Some(asset) = scene.meshes.get(&mid) else {
                 continue;
             };
+            if asset.mesh.triangle_count() == 0 {
+                continue;
+            }
             let world = scene.world_matrix(eid);
+            let det = world.determinant();
+            if !det.is_finite() || det.abs() < 1e-10 {
+                continue;
+            }
             let inv_world = world.inverse();
             let prev_world = self.prev_transforms.get(&eid).copied().unwrap_or(world);
             curr_transforms.insert(eid, world);
 
+            let key = compute_blas_key(mid, &asset.mesh);
+            if !self.blas_cache.contains_key(&key) {
+                let cached = build_cached_blas(&asset.mesh);
+                self.blas_cache.insert(key, cached);
+                self.blas_build_count += 1;
+            }
+            let cached = &self.blas_cache[&key];
+            if cached.bvh.is_empty() || cached.local_tris.is_empty() {
+                continue;
+            }
+            if !unique_blas_set.contains_key(&key) {
+                let idx = unique_blas_keys.len();
+                unique_blas_set.insert(key, idx);
+                unique_blas_keys.push(key);
+            }
+
+            let world_aabb = transform_aabb(&cached.local_aabb, world);
+            if !world_aabb.is_valid() {
+                continue;
+            }
             let mat_idx = ent
                 .material_id
                 .and_then(|id| mat_map.get(&id).copied())
                 .unwrap_or(0);
-            let inst_idx = gpu_instances.len() as u32;
-            gpu_instances.push(GpuInstance {
-                world_to_local: inv_world.to_cols_array_2d(),
-                local_to_world: world.to_cols_array_2d(),
-                prev_local_to_world: prev_world.to_cols_array_2d(),
-                meta: [mat_idx, eid.0 as u32, 0, 0],
-            });
+            instanced_tri_count += cached.local_tris.len();
 
-            let world_mesh = asset.mesh.transformed(world);
-            let tcount = world_mesh.triangle_count();
-            combined.append(&world_mesh);
-            tri_meta.resize(tri_meta.len() + tcount, (inst_idx, mat_idx));
+            raw_instances.push(RawInstance {
+                blas_key: key,
+                world,
+                inv_world,
+                prev_world,
+                world_aabb,
+                mat_idx,
+                entity_id: eid.0 as u32,
+                neg_det: det < 0.0,
+            });
         }
         if !is_temporal_step {
             self.prev_transforms = curr_transforms;
         }
 
-        // 3. Build single flat SAH Linear BVH2 in leaf triangle order!
-        let bvh = MeshBvh::build(&combined);
-        let mut gpu_tris = Vec::with_capacity(bvh.tri_indices.len().max(1));
-        let clean_uv = |uv: [f32; 2]| -> [f32; 2] {
-            [
-                if uv[0].is_finite() { uv[0] } else { 0.0 },
-                if uv[1].is_finite() { uv[1] } else { 0.0 },
-            ]
-        };
-        for &ti in &bvh.tri_indices {
-            let base = ti as usize * 3;
-            let v0 = combined.vertices[combined.indices[base] as usize];
-            let v1 = combined.vertices[combined.indices[base + 1] as usize];
-            let v2 = combined.vertices[combined.indices[base + 2] as usize];
-            let p0 = v0.pos();
-            let e1 = v1.pos() - p0;
-            let e2 = v2.pos() - p0;
-            let uv0 = clean_uv(v0.uv);
-            let uv1 = clean_uv(v1.uv);
-            let uv2 = clean_uv(v2.uv);
-            let (inst_idx, mat_idx) = tri_meta.get(ti as usize).copied().unwrap_or((0, 0));
-            gpu_tris.push(GpuTri {
-                v0: [p0.x, p0.y, p0.z, uv0[0]],
-                e1: [e1.x, e1.y, e1.z, uv0[1]],
-                e2: [e2.x, e2.y, e2.z, uv1[0]],
-                n0: [v0.normal[0], v0.normal[1], v0.normal[2], uv1[1]],
-                n1: [v1.normal[0], v1.normal[1], v1.normal[2], inst_idx as f32],
-                n2: [v2.normal[0], v2.normal[1], v2.normal[2], mat_idx as f32],
-                uv2: [uv2[0], uv2[1], 0.0, 0.0],
+        // 3. Build compact SAH TLAS over instance world AABBs (reorders instances into TLAS leaf order)
+        let inst_aabbs: Vec<Aabb> = raw_instances.iter().map(|r| r.world_aabb).collect();
+        let (tlas_nodes, tlas_order) = build_tlas_bvh(&inst_aabbs);
+        self.tlas_build_count += 1;
+        let tlas_node_count = tlas_nodes.len() as u32;
+
+        // 4. Concatenate TLAS + unique BLAS nodes, and pack unique BLAS triangles once per mesh!
+        let mut all_nodes: Vec<BvhNode> = Vec::with_capacity(
+            tlas_nodes.len()
+                + unique_blas_keys
+                    .iter()
+                    .map(|k| self.blas_cache[k].bvh.nodes.len())
+                    .sum::<usize>(),
+        );
+        all_nodes.extend_from_slice(&tlas_nodes);
+
+        let reuse_tri_buf = self
+            .scene_accel
+            .as_ref()
+            .is_some_and(|prev| prev.blas_keys == unique_blas_keys);
+
+        let mut blas_root_offsets: HashMap<BlasKey, u32> = HashMap::with_capacity(unique_blas_keys.len());
+        let mut all_tris: Vec<GpuTri> = Vec::new();
+        let mut running_tri_offset: u32 = 0;
+
+        for &key in &unique_blas_keys {
+            let cached = &self.blas_cache[&key];
+            let node_base = all_nodes.len() as u32;
+            let tri_base = running_tri_offset;
+            blas_root_offsets.insert(key, node_base);
+
+            for &n in &cached.bvh.nodes {
+                let adjusted_lof = if n.tri_count > 0 {
+                    n.left_or_first + tri_base
+                } else {
+                    n.left_or_first + node_base
+                };
+                all_nodes.push(BvhNode {
+                    aabb_min: n.aabb_min,
+                    left_or_first: adjusted_lof,
+                    aabb_max: n.aabb_max,
+                    tri_count: n.tri_count,
+                });
+            }
+            if !reuse_tri_buf {
+                all_tris.extend_from_slice(&cached.local_tris);
+            }
+            running_tri_offset += cached.local_tris.len() as u32;
+        }
+
+        let mut gpu_instances: Vec<GpuInstance> = Vec::with_capacity(tlas_order.len().max(1));
+        for &raw_idx in &tlas_order {
+            let r = &raw_instances[raw_idx as usize];
+            let blas_root = blas_root_offsets[&r.blas_key];
+            gpu_instances.push(GpuInstance {
+                world_to_local: r.inv_world.to_cols_array_2d(),
+                local_to_world: r.world.to_cols_array_2d(),
+                prev_local_to_world: r.prev_world.to_cols_array_2d(),
+                meta: [blas_root, r.entity_id, r.mat_idx, u32::from(r.neg_det)],
             });
         }
-        let bvh_node_count = bvh.nodes.len() as u32;
-        let tri_count = gpu_tris.len() as u32;
-        let inst_count = gpu_instances.len() as u32;
 
-        let bvh_slice = if bvh.nodes.is_empty() {
-            vec![BvhNode {
+        let bvh_node_count = all_nodes.len() as u32;
+        let tri_count = running_tri_offset;
+        let inst_count = tlas_order.len() as u32;
+
+        if all_nodes.is_empty() {
+            all_nodes.push(BvhNode {
                 aabb_min: [0.0; 3],
                 left_or_first: 0,
                 aabb_max: [0.0; 3],
                 tri_count: 0,
-            }]
-        } else {
-            bvh.nodes
-        };
-        if gpu_tris.is_empty() {
-            gpu_tris.push(GpuTri::zeroed());
+            });
         }
         if gpu_instances.is_empty() {
             gpu_instances.push(GpuInstance::zeroed());
         }
 
-        // 4. Pack Physical Lights + Power-Weighted CDF
-        let (gpu_lights, light_count, total_light_power) = pack_pt_lights(scene);
+        // 5. Pack Analytic Lights + Emissive Mesh Triangle Light CDF (marks alpha_meta[1] = 1 for MIS)
+        let (gpu_lights, light_count, emissive_light_count, total_light_power) =
+            pack_pt_lights_and_emissive(scene, &mat_map, &mut gpu_mats);
 
         let bvh_buf = self
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT Flat SAH BVH Nodes"),
-                contents: bytemuck::cast_slice(&bvh_slice),
+                label: Some("PT Two-Level TLAS+BLAS Nodes"),
+                contents: bytemuck::cast_slice(&all_nodes),
                 usage: wgpu::BufferUsages::STORAGE,
             });
         let inst_buf = self
@@ -682,14 +808,20 @@ impl GpuPathTracer {
                 contents: bytemuck::cast_slice(&gpu_instances),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        let tri_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT Triangles"),
-                contents: bytemuck::cast_slice(&gpu_tris),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let tri_buf = if reuse_tri_buf {
+            self.scene_accel.take().unwrap().tri_buf
+        } else {
+            if all_tris.is_empty() {
+                all_tris.push(GpuTri::zeroed());
+            }
+            self.ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("PT Shared BLAS Triangles"),
+                    contents: bytemuck::cast_slice(&all_tris),
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+        };
         let mat_buf = self
             .ctx
             .device
@@ -702,7 +834,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT Lights"),
+                label: Some("PT Analytic + Emissive Mesh Lights"),
                 contents: bytemuck::cast_slice(&gpu_lights),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -726,6 +858,7 @@ impl GpuPathTracer {
         self.scene_accel = Some(GpuSceneAccel {
             scene_version: scene.version,
             tex_hash,
+            blas_keys: unique_blas_keys,
             bvh_buf,
             inst_buf,
             tri_buf,
@@ -733,11 +866,14 @@ impl GpuPathTracer {
             light_buf,
             tex_buf,
             texel_buf,
+            tlas_node_count,
             bvh_node_count,
             inst_count,
             tri_count,
+            instanced_tri_count,
             mat_count: gpu_mats.len() as u32,
             light_count,
+            emissive_light_count,
             total_light_power,
         });
         if !is_temporal_step {
@@ -912,7 +1048,7 @@ impl GpuPathTracer {
         let tris = self
             .scene_accel
             .as_ref()
-            .map(|a| a.tri_count as usize)
+            .map(|a| a.instanced_tri_count)
             .unwrap_or(0);
         Ok(RenderFrameOutput {
             width: w,
@@ -942,6 +1078,12 @@ impl GpuPathTracer {
                 depth_rgba: Vec::new(),
                 motion_rgba: Vec::new(),
                 entity_id_rgba: Vec::new(),
+                beauty_hdr_f32: Vec::new(),
+                albedo_f32: Vec::new(),
+                normal_f32: Vec::new(),
+                depth_f32: Vec::new(),
+                motion_f32: Vec::new(),
+                entity_id_u32: Vec::new(),
                 mean_luminance: 0.0,
                 clipped_highlight_ratio: 0.0,
                 crushed_shadow_ratio: 0.0,
@@ -949,6 +1091,7 @@ impl GpuPathTracer {
         }
         let acc = self.accum.as_ref().unwrap();
 
+        let hdr_f = readback_vec4_buffer(&self.ctx, &acc.hdr_buf, w, h)?;
         let alb_f = readback_vec4_buffer(&self.ctx, &acc.gbuf_albedo, w, h)?;
         let nrm_f = readback_vec4_buffer(&self.ctx, &acc.gbuf_normal, w, h)?;
         let mot_f = readback_vec4_buffer(&self.ctx, &acc.gbuf_motion, w, h)?;
@@ -959,9 +1102,26 @@ impl GpuPathTracer {
         let mut depth_rgba = Vec::with_capacity(n * 4);
         let mut motion_rgba = Vec::with_capacity(n * 4);
         let mut entity_id_rgba = Vec::with_capacity(n * 4);
+        let mut beauty_hdr_f32 = Vec::with_capacity(n);
+        let mut albedo_f32 = Vec::with_capacity(n);
+        let mut normal_f32 = Vec::with_capacity(n);
+        let mut depth_f32 = Vec::with_capacity(n);
+        let mut motion_f32 = Vec::with_capacity(n);
+        let mut entity_id_u32 = Vec::with_capacity(n);
 
         for i in 0..n {
+            let hf = hdr_f[i];
+            beauty_hdr_f32.push([
+                if hf[0].is_finite() { hf[0] } else { 0.0 },
+                if hf[1].is_finite() { hf[1] } else { 0.0 },
+                if hf[2].is_finite() { hf[2] } else { 0.0 },
+            ]);
             let a = alb_f[i];
+            albedo_f32.push([
+                if a[0].is_finite() { a[0] } else { 0.0 },
+                if a[1].is_finite() { a[1] } else { 0.0 },
+                if a[2].is_finite() { a[2] } else { 0.0 },
+            ]);
             albedo_rgba.extend_from_slice(&[
                 to_srgb_u8(a[0]),
                 to_srgb_u8(a[1]),
@@ -969,6 +1129,12 @@ impl GpuPathTracer {
                 255,
             ]);
             let nd = nrm_f[i];
+            normal_f32.push([
+                if nd[0].is_finite() { nd[0] } else { 0.0 },
+                if nd[1].is_finite() { nd[1] } else { 0.0 },
+                if nd[2].is_finite() { nd[2] } else { 0.0 },
+            ]);
+            depth_f32.push(if nd[3].is_finite() { nd[3] } else { 0.0 });
             normal_rgba.extend_from_slice(&[
                 ((nd[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8,
                 ((nd[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8,
@@ -980,12 +1146,17 @@ impl GpuPathTracer {
             depth_rgba.extend_from_slice(&[du, du, du, 255]);
 
             let m = mot_f[i];
+            motion_f32.push([
+                if m[0].is_finite() { m[0] } else { 0.0 },
+                if m[1].is_finite() { m[1] } else { 0.0 },
+            ]);
             let mx = ((m[0] / 32.0 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
             let my = ((m[1] / 32.0 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
             let mag = ((m[0].hypot(m[1]) / 24.0).clamp(0.0, 1.0) * 255.0) as u8;
             motion_rgba.extend_from_slice(&[mx, my, mag, 255]);
 
-            let eid = m[2].round() as u32;
+            let eid = m[2].round().max(0.0) as u32;
+            entity_id_u32.push(eid);
             if eid == 0 {
                 entity_id_rgba.extend_from_slice(&[0, 0, 0, 255]);
             } else {
@@ -1018,6 +1189,12 @@ impl GpuPathTracer {
             depth_rgba,
             motion_rgba,
             entity_id_rgba,
+            beauty_hdr_f32,
+            albedo_f32,
+            normal_f32,
+            depth_f32,
+            motion_f32,
+            entity_id_u32,
             mean_luminance: (lum_sum / n.max(1) as f64) as f32,
             clipped_highlight_ratio: clipped as f32 / n.max(1) as f32,
             crushed_shadow_ratio: crushed as f32 / n.max(1) as f32,
@@ -1186,7 +1363,7 @@ impl GpuPathTracer {
             ],
             dims: [w, h, self.accumulated_samples, max_bounces],
             counts: [accel.bvh_node_count, accel.tri_count, accel.mat_count, spp_step],
-            extra: [accel.light_count, frame_index, accel.inst_count, 0],
+            extra: [accel.light_count, frame_index, accel.inst_count, accel.tlas_node_count],
         };
         self.ctx
             .queue
@@ -1591,7 +1768,203 @@ fn area_spread_params(spread_deg: f32) -> (f32, f32) {
     (tan_half, (1.0 / integral).min(32.0))
 }
 
-fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
+fn compute_blas_key(mesh_id: MeshId, mesh: &TriMesh) -> BlasKey {
+    let mut h: u64 = 14695981039346656037;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(1099511628211);
+    };
+    mix(&mut h, mesh.vertices.len() as u64);
+    mix(&mut h, mesh.indices.len() as u64);
+    if !mesh.vertices.is_empty() {
+        let step = (mesh.vertices.len() / 16).max(1);
+        for v in mesh.vertices.iter().step_by(step).take(16) {
+            for f in v.position.iter().chain(v.normal.iter()).chain(v.uv.iter()) {
+                mix(&mut h, f.to_bits() as u64);
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        let step = (mesh.indices.len() / 16).max(1);
+        for &idx in mesh.indices.iter().step_by(step).take(16) {
+            mix(&mut h, idx as u64);
+        }
+    }
+    BlasKey {
+        mesh_id,
+        generation: mesh.generation,
+        vert_count: mesh.vertices.len(),
+        idx_count: mesh.indices.len(),
+        geom_fp: h,
+    }
+}
+
+fn build_cached_blas(mesh: &TriMesh) -> CachedBlas {
+    let bvh = MeshBvh::build(mesh);
+    let local_aabb = bvh.root_aabb();
+    let mut local_tris = Vec::with_capacity(bvh.tri_indices.len());
+    let clean_uv = |uv: [f32; 2]| -> [f32; 2] {
+        [
+            if uv[0].is_finite() { uv[0] } else { 0.0 },
+            if uv[1].is_finite() { uv[1] } else { 0.0 },
+        ]
+    };
+    for &ti in &bvh.tri_indices {
+        let base = ti as usize * 3;
+        let v0 = mesh.vertices[mesh.indices[base] as usize];
+        let v1 = mesh.vertices[mesh.indices[base + 1] as usize];
+        let v2 = mesh.vertices[mesh.indices[base + 2] as usize];
+        let p0 = v0.pos();
+        let e1 = v1.pos() - p0;
+        let e2 = v2.pos() - p0;
+        let uv0 = clean_uv(v0.uv);
+        let uv1 = clean_uv(v1.uv);
+        let uv2 = clean_uv(v2.uv);
+        local_tris.push(GpuTri {
+            v0: [p0.x, p0.y, p0.z, uv0[0]],
+            e1: [e1.x, e1.y, e1.z, uv0[1]],
+            e2: [e2.x, e2.y, e2.z, uv1[0]],
+            n0: [v0.normal[0], v0.normal[1], v0.normal[2], uv1[1]],
+            n1: [v1.normal[0], v1.normal[1], v1.normal[2], 0.0],
+            n2: [v2.normal[0], v2.normal[1], v2.normal[2], 0.0],
+            uv2: [uv2[0], uv2[1], 0.0, 0.0],
+        });
+    }
+    CachedBlas {
+        bvh,
+        local_tris,
+        local_aabb,
+    }
+}
+
+/// Build a compact SAH Linear BVH2 TLAS over instance world-space AABBs (max depth 15, leaf <= 2).
+fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
+    if aabbs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    #[derive(Clone, Copy)]
+    struct InstInfo {
+        idx: u32,
+        aabb: Aabb,
+        centroid: Vec3,
+    }
+    let mut infos: Vec<InstInfo> = aabbs
+        .iter()
+        .enumerate()
+        .map(|(i, &aabb)| InstInfo {
+            idx: i as u32,
+            aabb,
+            centroid: aabb.center(),
+        })
+        .collect();
+
+    fn build_rec(
+        infos: &mut [InstInfo],
+        nodes: &mut Vec<BvhNode>,
+        order: &mut Vec<u32>,
+        depth: usize,
+    ) -> u32 {
+        let mut bounds = Aabb::EMPTY;
+        let mut cbounds = Aabb::EMPTY;
+        for info in infos.iter() {
+            bounds.expand_aabb(info.aabb);
+            cbounds.expand_point(info.centroid);
+        }
+        let extent = cbounds.size();
+        if infos.len() <= 2 || depth >= 14 || extent.max_element() < 1e-6 {
+            let node_idx = nodes.len() as u32;
+            let first = order.len() as u32;
+            for info in infos.iter() {
+                order.push(info.idx);
+            }
+            nodes.push(BvhNode {
+                aabb_min: bounds.min.to_array(),
+                left_or_first: first,
+                aabb_max: bounds.max.to_array(),
+                tri_count: infos.len() as u32,
+            });
+            return node_idx;
+        }
+
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        let split_pos = 0.5 * (cbounds.min[axis] + cbounds.max[axis]);
+        let mut mid = 0usize;
+        for i in 0..infos.len() {
+            if infos[i].centroid[axis] < split_pos {
+                infos.swap(i, mid);
+                mid += 1;
+            }
+        }
+        if mid == 0 || mid == infos.len() {
+            mid = infos.len() / 2;
+        }
+
+        let node_idx = nodes.len() as u32;
+        nodes.push(BvhNode {
+            aabb_min: bounds.min.to_array(),
+            left_or_first: 0,
+            aabb_max: bounds.max.to_array(),
+            tri_count: 0,
+        });
+        let (left_slice, right_slice) = infos.split_at_mut(mid);
+        let _left = build_rec(left_slice, nodes, order, depth + 1);
+        let right = build_rec(right_slice, nodes, order, depth + 1);
+        nodes[node_idx as usize].left_or_first = right;
+        node_idx
+    }
+
+    let mut nodes = Vec::with_capacity(aabbs.len() * 2);
+    let mut order = Vec::with_capacity(aabbs.len());
+    build_rec(&mut infos, &mut nodes, &mut order, 0);
+    (nodes, order)
+}
+
+fn mean_texture_linear_rgb(scene: &Scene, tid: TextureId) -> [f32; 3] {
+    let Some(tex) = scene.textures.get(&tid) else {
+        return [1.0; 3];
+    };
+    let n_px = (tex.width as usize).saturating_mul(tex.height as usize);
+    if n_px == 0 || tex.pixels.len() < 4 {
+        return [1.0; 3];
+    }
+    let stride = (n_px / 256).max(1);
+    let mut sum = [0.0f64; 3];
+    let mut cnt = 0usize;
+    for i in (0..n_px).step_by(stride) {
+        let base = i * 4;
+        if base + 2 >= tex.pixels.len() {
+            break;
+        }
+        let r = tex.pixels[base] as f32 / 255.0;
+        let g = tex.pixels[base + 1] as f32 / 255.0;
+        let b = tex.pixels[base + 2] as f32 / 255.0;
+        sum[0] += if tex.srgb { srgb_to_linear(r) } else { r } as f64;
+        sum[1] += if tex.srgb { srgb_to_linear(g) } else { g } as f64;
+        sum[2] += if tex.srgb { srgb_to_linear(b) } else { b } as f64;
+        cnt += 1;
+    }
+    if cnt == 0 {
+        [1.0; 3]
+    } else {
+        [
+            (sum[0] / cnt as f64) as f32,
+            (sum[1] / cnt as f64) as f32,
+            (sum[2] / cnt as f64) as f32,
+        ]
+    }
+}
+
+fn pack_pt_lights_and_emissive(
+    scene: &Scene,
+    mat_map: &HashMap<bary_scene::MaterialId, u32>,
+    gpu_mats: &mut [GpuPtMaterial],
+) -> (Vec<GpuPtLight>, u32, u32, f32) {
     let mut out = Vec::new();
     for l in scene.lights.values() {
         if !l.enabled || l.intensity <= 1e-5 {
@@ -1602,7 +1975,7 @@ fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
             srgb_to_linear(l.color[1]) * l.intensity,
             srgb_to_linear(l.color[2]) * l.intensity,
         ];
-        let lum = 0.2126 * col_lin[0] + 0.7152 * col_lin[1] + 0.0722 * col_lin[2];
+        let lum = 0.2126 * col_lin[0] + 0.7152 * col_lin[1] + 0.7152 * 0.0 + 0.0722 * col_lin[2];
         let dir = l.direction.normalize_or(Vec3::NEG_Y);
         let up_hint = if dir.dot(l.up.normalize_or(Vec3::Y)).abs() > 0.99 {
             Vec3::Z
@@ -1686,8 +2059,6 @@ fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
             0.331 + 0.021 * turb * 0.55 + 0.001 * oz,
         ];
         let sky_scale = scene.environment.ambient_intensity.max(0.25);
-        // Physically calibrated top-of-atmosphere solar irradiance + Rayleigh/Mie/Ozone Beer-Lambert
-        // extinction matching Blender 5.3 Multiple-Scattering Nishita Sun across Golden Hour & Daylight!
         let sun_strength = 92.0 * sky_scale;
         let col_lin = [
             srgb_to_linear(scene.environment.sun_color[0]) * (-beta[0] * air_mass * 0.88).exp() * sun_strength,
@@ -1708,6 +2079,104 @@ fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
         });
     }
 
+    // Collect Emissive Mesh Triangles into the unified Power-Weighted Light CDF!
+    // Per-material all-or-nothing registration preserves exact Veach MIS energy conservation.
+    let mut emissive_by_mat: HashMap<u32, Vec<GpuPtLight>> = HashMap::new();
+    let mut tex_mean_cache: HashMap<TextureId, [f32; 3]> = HashMap::new();
+
+    for (&eid, ent) in &scene.entities {
+        if !scene.is_effectively_visible(eid) {
+            continue;
+        }
+        let (Some(mesh_id), Some(mat_id)) = (ent.mesh_id, ent.material_id) else {
+            continue;
+        };
+        let (Some(asset), Some(mat), Some(&mat_idx)) = (
+            scene.meshes.get(&mesh_id),
+            scene.materials.get(&mat_id),
+            mat_map.get(&mat_id),
+        ) else {
+            continue;
+        };
+        if mat.emissive_strength <= 1e-4 {
+            continue;
+        }
+        let mut emit_rgb = [
+            srgb_to_linear(mat.emissive[0]) * mat.emissive_strength,
+            srgb_to_linear(mat.emissive[1]) * mat.emissive_strength,
+            srgb_to_linear(mat.emissive[2]) * mat.emissive_strength,
+        ];
+        if let Some(etid) = mat.emissive_texture {
+            let mean = *tex_mean_cache
+                .entry(etid)
+                .or_insert_with(|| mean_texture_linear_rgb(scene, etid));
+            emit_rgb[0] *= mean[0];
+            emit_rgb[1] *= mean[1];
+            emit_rgb[2] *= mean[2];
+        }
+        let emit_lum = 0.2126 * emit_rgb[0] + 0.7152 * emit_rgb[1] + 0.0722 * emit_rgb[2];
+        if emit_lum <= 1e-3 {
+            continue;
+        }
+
+        let world = scene.world_matrix(eid);
+        if world.determinant().abs() < 1e-10 {
+            continue;
+        }
+        let mesh = &asset.mesh;
+        let vlen = mesh.vertices.len();
+        let entry = emissive_by_mat.entry(mat_idx).or_default();
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= vlen || i1 >= vlen || i2 >= vlen {
+                continue;
+            }
+            let p0 = world.transform_point3(mesh.vertices[i0].pos());
+            let p1 = world.transform_point3(mesh.vertices[i1].pos());
+            let p2 = world.transform_point3(mesh.vertices[i2].pos());
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let cross_e = e1.cross(e2);
+            let dbl_area = cross_e.length();
+            if !dbl_area.is_finite() || dbl_area < 1e-7 {
+                continue;
+            }
+            let area = 0.5 * dbl_area;
+            let gn = cross_e / dbl_area;
+            let power = (emit_lum * area * std::f32::consts::PI).max(1e-5);
+            entry.push(GpuPtLight {
+                pos_kind: [p0.x, p0.y, p0.z, 5.0],
+                dir_area: [gn.x, gn.y, gn.z, area],
+                u_axis_halfw: [e1.x, e1.y, e1.z, mat_idx as f32],
+                v_axis_halfh: [e2.x, e2.y, e2.z, 0.0],
+                color_int: [emit_rgb[0], emit_rgb[1], emit_rgb[2], power],
+                params: [0.0, 1.0, 0.0, 0.0],
+            });
+        }
+    }
+
+    // Add emissive material groups smallest-count / highest-power first within MAX_EMISSIVE_CDF_TRIS
+    let mut groups: Vec<(u32, f32, Vec<GpuPtLight>)> = emissive_by_mat
+        .into_iter()
+        .map(|(midx, tris)| {
+            let total_p: f32 = tris.iter().map(|t| t.color_int[3]).sum();
+            (midx, total_p, tris)
+        })
+        .collect();
+    groups.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut emissive_added = 0usize;
+    for (mat_idx, _, tris) in groups {
+        if tris.is_empty() || emissive_added + tris.len() > MAX_EMISSIVE_CDF_TRIS {
+            continue;
+        }
+        emissive_added += tris.len();
+        out.extend(tris);
+        if let Some(gm) = gpu_mats.get_mut(mat_idx as usize) {
+            gm.alpha_meta[1] = 1; // Flag: all triangles of this material are in Light CDF -> apply Veach MIS
+        }
+    }
+
     // Build normalized power CDF for O(log N) power-weighted light sampling & RIS
     let total_power: f32 = out.iter().map(|l| l.color_int[3]).sum();
     let count = out.len() as u32;
@@ -1724,7 +2193,7 @@ fn pack_pt_lights(scene: &Scene) -> (Vec<GpuPtLight>, u32, f32) {
     if out.is_empty() {
         out.push(GpuPtLight::zeroed());
     }
-    (out, count, total_power.max(1e-6))
+    (out, count, emissive_added as u32, total_power.max(1e-6))
 }
 
 fn hash_scene_textures(scene: &Scene) -> u64 {

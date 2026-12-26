@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.1.0] - 2026-12-26
+
+### Added
+- **Triangle-BVH Narrow-Phase `verify-3d` & Safe Auto-Fix (`crates/bary-geo/src/collision.rs`, `crates/bary-mcp/src/audit.rs`)**:
+  - Dual-tree BVH triangle-triangle narrow-phase penetration detector (`triangles_strictly_intersect`, `point_inside_closed_mesh_bvh`, `meshes_penetrate_bvh`) eliminating hollow/concave AABB false positives (e.g., `05_concave_arch_gallery.glb` `100/100`, `0` false overlaps) while strictly catching true piercing & enclosed solids.
+  - Ancestor-descendant assembly contact exemption, exact downward BVH raycast grounding over XZ overlap footprints & hollow rims (`06_pendant_lamp_room.glb` cup grounded to tabletop at `y = 0.780 m`, descendant table legs honored), and upward/parent/name pendant & ceiling fixture preservation (`Pendant_LampShade` preserved at `y = 1.92 m`).
+  - Opt-in `AutofixOptions.recompute_normals` (default `false`) preserving artist/CAD custom normals unless explicitly requested.
+- **Multi-Session Concurrent MCP HTTP Server (`crates/bary-mcp/src/state.rs`, `server.rs`)**:
+  - Added `SessionPool` (`RwLock<HashMap<String, SharedEngine>>`) with `Mcp-Session-Id` header routing plus `GET /mcp/sessions` and `DELETE /mcp/sessions/{id}` endpoints for isolated concurrent RL/agent rollouts.
+- **Binary `.barys` v3 Project Format (`crates/bary-command/src/snapshot_pool.rs`)**:
+  - Magic `BARYS3\0\0`: deflate-fast JSON metadata + packed little-endian `Vertex`/`u32`/raw RGBA8 binary blobs with mesh & texture deduplication. Backward-compatible with v2 gzip and v1 JSON.
+  - Cuts real 15-texture hero GLB `.barys` save time from `5,450 ms` → **`102.5 ms` (`53×` faster)**; 40× identical spheres compress `213×` smaller than plain JSON (`33.4 KB`).
+- **True Two-Level TLAS/BLAS + Emissive Mesh Light CDF (`crates/bary-render/src/pathtracer.rs`, `pathtrace.wgsl`)**:
+  - Per-mesh `BlasKey`-cached SAH BLAS with zero-copy `tri_buf` reuse across animation frames (`0` BLAS rebuilds on transform animation) and compact SAH TLAS over visible instances.
+  - Unified Emissive Mesh Triangle Light CDF (`kind == 5`) with Veach MIS (`alpha_meta.y == 1`) illuminating dark scenes with zero analytic lights while maintaining `3.75×` warm speedup (`2.39 s` vs Blender 5.3.1 Cycles `8.94 s`, PSNR `25.07 dB`, SSIM `0.9077`) on the 15-texture Hero Studio benchmark.
+- **Zero-Dependency Float32 OpenEXR (`.exr`) & NumPy (`.npy`) 6-AOV Export (`crates/bary-io/src/aov_io.rs`, `crates/bary-mcp/src/tools.rs`)**:
+  - Extended `cinema_render_aov` with `format: "png" | "exr" | "npy" | "all"` outputting linear HDR `beauty_hdr`, `albedo`, `normal`, metric `depth`, `motion`, and `uint32` `entity_id` in both IEEE-754 float32 `.npy` tensors and OpenEXR 2.0 (5 single-layer `.exr` files + combined 6-pass multi-layer `aovs_float32.exr`, verified in Blender 5.3.1 C++ OpenEXR & Compositor).
+- **Linux Vulkan/Lavapipe Docker & Windows x86_64 Targets (`Dockerfile`, `.github/workflows/{ci,release}.yml`)**:
+  - Added multi-stage `Dockerfile` (`bary-lite` zero-GPU + `bary` Vulkan/Mesa Lavapipe/NVIDIA ICD), Linux Mesa Lavapipe GPU CI tests, and `windows-x86_64` CI + `.zip` release artifacts.
 
 ### Removed
 - **Desktop workbench**: removed the `bary-app` crate (`bary-studio` binary) and the `winit`, `egui`, `egui-wgpu`, `egui-winit`, `egui_dock` dependencies. The project is now headless-first: AI authors via `bary` / `bary-lite`, humans review through the Web HTML exporter and `bary-web`.
@@ -17,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Licensing unified to MIT OR Apache-2.0 for all crates**, including `bary-render`; added `LICENSE-APACHE`. The previous AGPLv3 / commercial dual-license wording is removed. `LICENSE-COMMERCIAL.md` now describes paid services (cloud render, web hosting, enterprise cluster, support) instead of code licensing.
 - Examples `cinema_benchmarks`, `killer_demo_30s`, `rust_sdk_pathtrace` moved to `crates/bary-mcp/examples` (require the `gpu` feature).
+- Workspace tests expanded to **135** full-workspace tests + **21** zero-GPU `--no-default-features` tests (0 warnings with `RUSTFLAGS="-D warnings"`). Verified `release-lite` macOS arm64 sizes: `bary-lite` **`2.24 MiB`**, `bary` **`3.83 MiB`**.
 
 ## [2.0.0] - 2026-12-26
 
