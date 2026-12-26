@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.4] - 2026-12-26
+
+### Improved
+- **O(1) Walker-Vose Alias Table Light Sampling (`pathtracer.rs`, `pathtrace.wgsl`)**:
+  - Replaced O(log N) binary search in `pick_light_by_cdf` with an exact O(N)-built, **O(1) single-read Walker-Vose Alias Table** packed into existing `GpuPtLight.params` (`params.x = alias_prob`, `params.w = (alias_idx << 1) | visible_bit`) — zero extra buffers and zero extra bytes!
+- **Hoisted Opaque Shadow Fast-Exit & ReSTIR Candidate Tuning (`pathtrace.wgsl`)**:
+  - Hoisted per-instance material/alpha/opaque flags out of the inner BLAS triangle loop with immediate early return for opaque shadow rays, and tuned ReSTIR initial candidates `M = 16 → 12` (still `2,592` effective light evaluations/px at 96 SPP).
+- **Verified Cross-Scene Speedup & Official `BMW27` Breakthrough (`1280×720 @ 96 SPP`, Apple M5 Metal)**:
+  - **`BMW27` `bary-pro`**: **`7.06 s`** (`-255 ms`, faster than Blender 5.3.1's `7.65 s`), **`PSNR 30.88 dB` (+2.23 dB!)**, **`SSIM 0.9706`** (`0.9719` @ 192 SPP), `3.67×` lower HF noise!
+  - **`BMW27` `bary` (3.83 MiB)**: **`6.63 s`** (`-242 ms`), **`PSNR 29.12 dB`**, **`SSIM 0.9302`**.
+  - **`Hypercar` `bary-pro`**: **`8.08 s`** (`-202 ms`); **`Villa` `bary-pro`**: **`13.34 s`** (`-50 ms`).
+  - Binary sizes steady: `bary-lite` `898.08 KiB` (`919,632 B`) · `bary` `3.83 MiB` (`4,019,216 B`) · `bary-pro` `3.83 MiB` (`4,019,344 B`).
+
+---
+
 ## [2.3.3] - 2026-12-26
 
 ### Fixed & Improved

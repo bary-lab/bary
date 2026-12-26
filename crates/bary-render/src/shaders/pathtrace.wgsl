@@ -948,7 +948,9 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                     var bcurr = blas_root_idx;
                     var has_bcurr = true;
                     var b_iter = 0u;
-                    let alpha_mode = materials[inst_mat].alpha_meta.x;
+                    let inst_mat_data = materials[inst_mat];
+                    let alpha_mode = inst_mat_data.alpha_meta.x;
+                    let inst_is_opaque = (inst_mat_data.params.z < 0.10) && (alpha_mode != 2u);
 
                     while (has_bcurr && b_iter < MAX_BVH_ITERS) {
                         b_iter += 1u;
@@ -985,14 +987,21 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                                             let t_uv1 = vec2<f32>(triangles[ti].e2.w, triangles[ti].n0.w);
                                             let t_uv2 = triangles[ti].uv2.xy;
                                             let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
-                                            var eff_alpha = materials[inst_mat].proc_extra2.z;
-                                            let alb_tid = materials[inst_mat].tex_ids.x;
+                                            var eff_alpha = inst_mat_data.proc_extra2.z;
+                                            let alb_tid = inst_mat_data.tex_ids.x;
                                             if (alb_tid != INVALID_TEX_ID) {
                                                 eff_alpha *= sample_pt_texture(alb_tid, hit_uv, false).a;
                                             }
-                                            if (eff_alpha < materials[inst_mat].proc_extra2.w) {
+                                            if (eff_alpha < inst_mat_data.proc_extra2.w) {
                                                 continue;
                                             }
+                                        }
+                                        if (any_hit_opaque && inst_is_opaque) {
+                                            out.hit = true;
+                                            out.t = t;
+                                            out.mat_idx = inst_mat;
+                                            out.inst_idx = ii;
+                                            return out;
                                         }
                                         out.hit = true;
                                         best_t = t;
@@ -1001,14 +1010,6 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                                         best_tri = ti;
                                         best_inst = ii;
                                         best_mat = inst_mat;
-                                        if (any_hit_opaque) {
-                                            if (materials[inst_mat].params.z < 0.10 && alpha_mode != 2u) {
-                                                out.t = best_t;
-                                                out.mat_idx = inst_mat;
-                                                out.inst_idx = ii;
-                                                return out;
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -1270,7 +1271,8 @@ fn intersect_area_lights(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, is_primary: b
         if (kind < 3u) {
             continue;
         }
-        if (is_primary && l.params.w < 0.5) {
+        let l_visible = (u32(l.params.w + 0.5) & 1u) != 0u;
+        if (is_primary && !l_visible) {
             continue;
         }
         let ln = l.dir_area.xyz;
@@ -1307,7 +1309,7 @@ fn intersect_area_lights(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, is_primary: b
             let area = max(l.dir_area.w, 1e-5);
             let p_light = l.color_int.w / total_power;
             lh.pdf_solid_angle = p_light * (t * t) / max(area * cos_emit, 1e-6);
-            lh.visible_to_camera = l.params.w > 0.5;
+            lh.visible_to_camera = l_visible;
         }
     }
     return lh;
@@ -1496,19 +1498,20 @@ struct LightSample {
     is_delta: bool,
 };
 
+/// O(1) Walker-Vose Alias Table power-weighted light selection (1 memory read vs O(log N) binary search!).
 fn pick_light_by_cdf(u: f32) -> u32 {
     let n = pt.extra.x;
-    var lo = 0u;
-    var hi = n - 1u;
-    while (lo < hi) {
-        let mid = (lo + hi) >> 1u;
-        if (lights[mid].params.x < u) {
-            lo = mid + 1u;
-        } else {
-            hi = mid;
-        }
+    if (n <= 1u) {
+        return 0u;
     }
-    return lo;
+    let scaled = clamp(u, 0.0, 0.9999999) * f32(n);
+    let idx = min(u32(scaled), n - 1u);
+    let frac_u = scaled - f32(idx);
+    let lp = lights[idx].params;
+    if (frac_u < lp.x) {
+        return idx;
+    }
+    return min(u32(lp.w + 0.5) >> 1u, n - 1u);
 }
 
 fn sample_single_light_det(light_idx: u32, p: vec3<f32>, u1: f32, u2: f32) -> LightSample {
@@ -2624,8 +2627,8 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let opaque_weight = 1.0 - transmission;
     let entity_id = f32(inst.info.y);
 
-    // 1. Draw M = 16 Initial RIS Light Candidates
-    let m_init = min(max(n_lights, 4u), 16u);
+    // 1. Draw M = 12 Initial RIS Light Candidates (backed by O(1) Walker-Vose Alias Table)
+    let m_init = min(max(n_lights, 4u), 12u);
     var w_sum = 0.0;
     var best_l = 0u;
     var best_u1 = 0.5;

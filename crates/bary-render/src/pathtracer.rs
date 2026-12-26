@@ -2650,17 +2650,54 @@ fn pack_pt_lights_and_emissive(
         }
     }
 
-    // Build normalized power CDF for O(log N) power-weighted light sampling & RIS
+    // Build exact O(N) Walker-Vose Alias Table for O(1) single-read GPU power-weighted light sampling!
+    // Packs `alias_prob` in `params[0]` and `(alias_idx << 1) | visible_bit` in `params[3]` (zero extra bytes).
     let total_power: f32 = out.iter().map(|l| l.color_int[3]).sum();
     let count = out.len() as u32;
-    if total_power > 1e-6 {
-        let mut acc = 0.0f32;
-        for l in &mut out {
-            acc += l.color_int[3] / total_power;
-            l.params[0] = acc.min(1.0);
+    if count > 0 {
+        let n = out.len();
+        let inv_mean = if total_power > 1e-6 {
+            (n as f32) / total_power
+        } else {
+            0.0
+        };
+        let mut scaled = vec![1.0f32; n];
+        let mut small = Vec::with_capacity(n);
+        let mut large = Vec::with_capacity(n);
+        for (i, l) in out.iter().enumerate() {
+            let p = if inv_mean > 0.0 {
+                (l.color_int[3] * inv_mean).max(0.0)
+            } else {
+                1.0
+            };
+            scaled[i] = p;
+            if p < 1.0 {
+                small.push(i);
+            } else {
+                large.push(i);
+            }
         }
-        if let Some(last) = out.last_mut() {
-            last.params[0] = 1.0;
+        let mut alias_prob = vec![1.0f32; n];
+        let mut alias_idx = (0..n).collect::<Vec<usize>>();
+        while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+            alias_prob[s] = scaled[s].clamp(0.0, 1.0);
+            alias_idx[s] = l;
+            scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+            if scaled[l] < 1.0 {
+                small.push(l);
+            } else {
+                large.push(l);
+            }
+        }
+        for i in small.into_iter().chain(large) {
+            alias_prob[i] = 1.0;
+            alias_idx[i] = i;
+        }
+        for (i, l) in out.iter_mut().enumerate() {
+            let vis_bit = if l.params[3] > 0.5 { 1u32 } else { 0u32 };
+            let packed = ((alias_idx[i] as u32) << 1) | vis_bit;
+            l.params[0] = alias_prob[i];
+            l.params[3] = packed as f32;
         }
     }
     if out.is_empty() {
