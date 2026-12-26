@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.8] - 2026-12-26
+
+### Added
+- **Sci-Fi Animated WebP Showcase #1 — Precision Articulated Mechanical Cyber-Fish (`examples/scifi_cyber_fish.py`, `docs/assets/v24_cyber_fish_pro.webp`)**:
+  - Built 100% natively through Bary Studio MCP (`131` articulated CAD parts, `70,506` tris built in `171 ms`): 13 spline-lofted alternating aerospace-titanium & gunmetal armored vertebrae, carbon-fiber underbelly, counter-rotating rose-gold involute micro-gears, glowing bionic optical eye & gill vents, dispersive sapphire-crystal dorsal/pectoral/forked-caudal hydrofoils, and volumetric cyber-tank stage.
+  - Rendered **36 seamless loop frames (`720×405 @ 36 SPP`)** with **`bary-pro`** (Apple Metal + zero-BLAS-rebuild TLAS refit + Intel OIDN 2.5.1 + Blender 5.3.1 AgX Punchy) in **`26.4 s` (`0.73 s/frame`)**, encoded as a crisp **`700.5 KiB`** looping animated WebP ready for `README.md` and GitHub Pages.
+
+---
+
 ## [2.3.7] - 2026-12-26
 
 ### Improved
