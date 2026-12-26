@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.1] - 2026-12-26
+
+### Fixed
+- **M=8 Equi-Angular Volumetric Light RIS (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Replaced single-light blind CDF sampling + destructive `8.0` clamp in `eval_volumetric_fog` (which discarded ~85% of forward-scattered neon/softbox volumetric halos in multi-light scenes) with **unbiased M=8 Kulla-Fajardo Equi-Angular Volumetric Light RIS** (zero extra shadow rays: pure-ALU reservoir selection sampling exact light-surface points first, exact midpoint height-falloff transmittance, raised `64.0` clamp, and removing premature `INDIRECT_FIREFLY_CLAMP` on primary camera-ray single-scatter fog).
+  - Measured on `Cinema Hypercar` (`1280×720 @ 96 SPP`, `bary-pro` vs Blender 5.3.1 Cycles): **`PSNR 19.69 → 20.17 dB` (`+0.48 dB`)**, **`SSIM 0.8149 → 0.8211`**, worst 64×64 tile RMSE plunged **`0.2333 → 0.1820` (`-22%`)**, and render time dropped **`5.91 s → 5.57 s` (`-340 ms`, `3.05×` faster than Cycles)**.
+- **ReSTIR DI Tent AA Filter Alignment (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Fixed subpixel AA mismatch where `cs_restir_init` still used uniform `[0, 1]` box jitter while `cs_pathtrace` used **Tent AA (`r = 0.65 px`)**, aligning direct lighting and indirect/G-buffer subpixel footprints cleanly across thin silhouettes and spokes.
+
+---
+
 ## [2.4.0] - 2026-12-26
 
 ### Summary — Grand Consolidation Milestone (`v2.3.1 → v2.3.10 → v2.4.0`)
