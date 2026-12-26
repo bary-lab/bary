@@ -1,21 +1,21 @@
+#[cfg(feature = "full-tools")]
 use crate::audit::{AutofixOptions, run_scene_audit, run_scene_autofix};
 use crate::protocol::{ToolCallOutput, ToolDefinition};
 use crate::state::SharedEngine;
 use base64::Engine as _;
 use bary_command::{Command, CommandSource};
 #[cfg(feature = "full-tools")]
-use bary_geo::{CinemaAssetSpec, GeoNodeGraph, PrimitiveSpec, RigidBodyState, SculptStroke};
-use bary_geo::BooleanOp;
+use bary_geo::{BooleanOp, CinemaAssetSpec, GeoNodeGraph, PrimitiveSpec, RigidBodyState, SculptStroke};
 #[cfg(feature = "full-tools")]
 use bary_math::Ray;
 use bary_math::Vec3;
 use crate::render_types::{OffscreenRenderRequest, PathTraceConfig, ShadingMode};
 #[cfg(feature = "full-tools")]
 use bary_scene::{
-    InterpolationMode, LightId, LightKind, ProceduralSurface, ShaderNodeGraph, SpatialRelation,
-    TrackTarget,
+    CameraId, InterpolationMode, LightId, LightKind, MaterialId, ProceduralSurface,
+    ShaderNodeGraph, SkyModel, SpatialRelation, ToneMapper, TrackTarget,
 };
-use bary_scene::{Camera, CameraId, EntityId, MaterialId, SkyModel, ToneMapper};
+use bary_scene::{Camera, EntityId};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -1236,7 +1236,6 @@ pub fn is_known_tool(name: &str) -> bool {
                 | "bary_render"
                 | "bary_scene"
                 | "bary_spec"
-                | "mesh_cleanup"
                 | "scene_summary"
                 | "scene_inspect"
                 | "scene_undo"
@@ -1245,30 +1244,9 @@ pub fn is_known_tool(name: &str) -> bool {
                 | "scene_restore"
                 | "scene_save"
                 | "scene_clear"
-                | "entity_transform"
-                | "entity_set_parent"
-                | "entity_set_tags"
-                | "material_update"
-                | "material_assign"
-                | "camera_update"
-                | "camera_frame_targets"
                 | "viewport_render"
-                | "io_import"
                 | "io_export"
-                | "mesh_extrude_faces"
-                | "mesh_inset_faces"
-                | "mesh_bevel"
-                | "mesh_subdivide"
-                | "mesh_smooth"
-                | "mesh_mirror"
-                | "mesh_boolean"
                 | "pathtrace_render"
-                | "anim_configure"
-                | "ai_audit_scene"
-                | "ai_autofix_scene"
-                | "cinema_create_material"
-                | "cinema_add_area_light"
-                | "cinema_set_environment"
                 | "cinema_render_sequence"
         )
     }
@@ -1399,6 +1377,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             }],
             is_error: None,
         }),
+        #[cfg(feature = "full-tools")]
         "mesh_cleanup" => {
             let eid = EntityId(req_u64(&args, "entity_id")?);
             let weld_eps = opt_f32(&args, "weld_eps").unwrap_or(1e-4);
@@ -1719,6 +1698,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "entity_transform" => {
             let cmd = Command::TransformEntity {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -1752,6 +1732,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "entity_set_parent" => {
             let cmd = Command::SetParent {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -1759,6 +1740,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "entity_set_tags" => {
             let cmd = Command::SetTags {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -1792,6 +1774,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "material_update" => {
             let mid = MaterialId(req_u64(&args, "material_id")?);
             let cmd = Command::UpdateMaterial {
@@ -1845,6 +1828,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             }
             Ok(ToolCallOutput::text(res))
         }
+        #[cfg(feature = "full-tools")]
         "material_assign" => {
             let cmd = Command::AssignMaterial {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -1911,6 +1895,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "camera_update" => {
             let cmd = Command::UpdateCamera {
                 camera_id: args.get("camera_id").and_then(|v| v.as_u64()).map(CameraId),
@@ -1924,6 +1909,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "camera_frame_targets" => {
             let entity_ids = args
                 .get("entity_ids")
@@ -2142,6 +2128,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 Ok(ToolCallOutput::text(meta))
             }
         }
+        #[cfg(feature = "full-tools")]
         "io_import" => {
             let path = req_str(&args, "path")?;
             let mut imported = Vec::new();
@@ -2173,6 +2160,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             bary_io::export_asset(eng.scene(), path).map_err(|e| e.to_string())?;
             Ok(ToolCallOutput::text(json!({ "exported": path })))
         }
+        #[cfg(feature = "full-tools")]
         "mesh_extrude_faces" => {
             let cmd = Command::MeshExtrude {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -2185,6 +2173,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "mesh_inset_faces" => {
             let cmd = Command::MeshInset {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -2197,6 +2186,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "mesh_bevel" => {
             let cmd = Command::MeshBevel {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -2205,6 +2195,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "mesh_subdivide" => {
             let cmd = Command::MeshSubdivide {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -2212,6 +2203,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "mesh_smooth" => {
             let cmd = Command::MeshSmooth {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -2220,6 +2212,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "mesh_mirror" => {
             let cmd = Command::MeshMirror {
                 entity_id: EntityId(req_u64(&args, "entity_id")?),
@@ -2231,6 +2224,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
         }
+        #[cfg(feature = "full-tools")]
         "mesh_boolean" => {
             let op: BooleanOp = serde_json::from_value(
                 args.get("op")
@@ -2485,6 +2479,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 Command::AnimSetTime { time },
             )?))
         }
+        #[cfg(feature = "full-tools")]
         "anim_configure" => {
             Ok(ToolCallOutput::text(exec_one(
                 shared,
@@ -2648,6 +2643,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 Command::PhysicsBakeToKeyframes { frames, fps },
             )?))
         }
+        #[cfg(feature = "full-tools")]
         "ai_audit_scene" => {
             let check_exp = args
                 .get("check_render_exposure")
@@ -2656,6 +2652,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let report = run_scene_audit(shared, check_exp)?;
             Ok(ToolCallOutput::text(report))
         }
+        #[cfg(feature = "full-tools")]
         "ai_autofix_scene" => {
             let opts = AutofixOptions {
                 check_render_exposure: args
@@ -2894,6 +2891,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 },
             )?))
         }
+        #[cfg(feature = "full-tools")]
         "cinema_create_material" => {
             #[cfg(feature = "full-tools")]
             let procedural_surface: Option<ProceduralSurface> = args
@@ -2980,6 +2978,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             }
             Ok(ToolCallOutput::text(out_res))
         }
+        #[cfg(feature = "full-tools")]
         "cinema_set_environment" => {
             let sky_model: Option<SkyModel> = args
                 .get("sky_model")
@@ -3337,6 +3336,7 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing string argument '{key}'"))
 }
 
+#[cfg(feature = "full-tools")]
 fn req_u64(args: &Value, key: &str) -> Result<u64, String> {
     args.get(key)
         .and_then(|v| v.as_u64())
@@ -3359,6 +3359,7 @@ fn opt_vec3(args: &Value, key: &str) -> Option<[f32; 3]> {
     ])
 }
 
+#[cfg(feature = "full-tools")]
 fn opt_vec4(args: &Value, key: &str) -> Option<[f32; 4]> {
     let arr = args.get(key)?.as_array()?;
     if arr.len() == 3 {
@@ -3380,6 +3381,7 @@ fn opt_vec4(args: &Value, key: &str) -> Option<[f32; 4]> {
     ])
 }
 
+#[cfg(feature = "full-tools")]
 fn opt_string_vec(args: &Value, key: &str) -> Option<Vec<String>> {
     let arr = args.get(key)?.as_array()?;
     Some(
@@ -3389,6 +3391,7 @@ fn opt_string_vec(args: &Value, key: &str) -> Option<Vec<String>> {
     )
 }
 
+#[cfg(feature = "full-tools")]
 fn opt_usize_vec(args: &Value, key: &str) -> Option<Vec<usize>> {
     let arr = args.get(key)?.as_array()?;
     Some(

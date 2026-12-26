@@ -6,14 +6,16 @@
 //! (`STL`, `3MF`, `SVG`, `GLB`, `OBJ`, `USD`, `HTML`, `PNG`) in one compact script via
 //! `bary run` / `bary eval` / `bary-lite` or the `bary_run` MCP tool.
 
+use crate::audit::{AutofixOptions, run_scene_audit, run_scene_autofix};
 use crate::state::SharedEngine;
 use crate::tools;
 use bary_command::{Command, CommandResult, CommandSource};
-use bary_geo::{CinemaAssetSpec, PrimitiveSpec};
+use bary_geo::{BooleanOp, CinemaAssetSpec, PrimitiveSpec};
 use bary_math::Vec3;
-use bary_scene::{CameraId, EntityId, InterpolationMode, TrackTarget};
+use bary_scene::{CameraId, EntityId, InterpolationMode, MaterialId, SkyModel, ToneMapper, TrackTarget};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Instant;
 
 fn exec_cmd(shared: &SharedEngine, cmd: Command) -> Result<CommandResult, String> {
@@ -932,7 +934,7 @@ fn run_creator(
         }
         "clear" | "reset" => {
             let reset_studio = stage.bool_arg(state, 0, &["studio", "reset_studio"], false);
-            call_json(shared, "scene_clear", json!({ "reset_studio": reset_studio }))?;
+            exec_cmd(shared, Command::ClearScene { reset_studio })?;
             state.vars.clear();
             state.mat_cache.clear();
             Ok(None)
@@ -1233,81 +1235,77 @@ fn run_creator(
             let path = stage
                 .str_arg(state, 0, &["path", "file"])
                 .ok_or_else(|| "import() requires a file path".to_string())?;
-            let res = call_json(shared, "io_import", json!({ "path": path }))?;
-            let first = res["entity_ids"]
-                .as_array()
-                .or_else(|| res["imported_entity_ids"].as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_u64())
-                .map(EntityId);
-            Ok(first)
+            let mut imported = Vec::new();
+            {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.commit_external_mutation(
+                    format!("Import {path}"),
+                    CommandSource::Script,
+                    |scene| {
+                        imported = bary_io::import_asset(scene, Path::new(&path)).map_err(|e| {
+                            bary_command::CommandError::Scene(
+                                bary_scene::SceneError::InvalidArgument(e.to_string()),
+                            )
+                        })?;
+                        Ok(())
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            shared.notify_changed();
+            Ok(imported.first().copied())
         }
         "env" | "sky" | "studio" => {
             let preset = stage
                 .str_arg(state, 0, &["preset", "sky", "sky_model"])
                 .unwrap_or_else(|| "luxury_studio".to_string());
-            let mut env_args = Map::new();
-            match preset.as_str() {
-                "luxury_studio" => {
-                    env_args.insert("sky_model".into(), json!("studio_softbox_dome"));
-                    env_args.insert("ambient_intensity".into(), json!(0.35));
-                    env_args.insert("tone_mapper".into(), json!("agx_punchy"));
-                }
-                "golden_hour" | "sunset" => {
-                    env_args.insert("sky_model".into(), json!("nishita_physical"));
-                    env_args.insert("sun_elevation_deg".into(), json!(14.0));
-                    env_args.insert("sun_azimuth_deg".into(), json!(140.0));
-                    env_args.insert("ambient_intensity".into(), json!(0.90));
-                    env_args.insert("fog_density".into(), json!(0.003));
-                    env_args.insert("tone_mapper".into(), json!("agx_punchy"));
-                }
-                "daylight" | "nishita" => {
-                    env_args.insert("sky_model".into(), json!("nishita_physical"));
-                    env_args.insert("sun_elevation_deg".into(), json!(34.0));
-                    env_args.insert("sun_azimuth_deg".into(), json!(145.0));
-                    env_args.insert("ambient_intensity".into(), json!(0.90));
-                    env_args.insert("tone_mapper".into(), json!("agx_punchy"));
-                }
-                "neon_noir" | "night" => {
-                    env_args.insert("sky_model".into(), json!("night_city_glow"));
-                    env_args.insert("ambient_intensity".into(), json!(0.22));
-                    env_args.insert("fog_density".into(), json!(0.018));
-                    env_args.insert("tone_mapper".into(), json!("agx_punchy"));
-                }
-                "black_studio" | "dark" => {
-                    env_args.insert("sky_model".into(), json!("black_studio"));
-                    env_args.insert("ambient_intensity".into(), json!(0.08));
-                    env_args.insert("tone_mapper".into(), json!("agx_punchy"));
-                }
-                other => {
-                    env_args.insert("sky_model".into(), json!(other));
-                }
-            }
+            let (sky_model, mut sun_elevation_deg, mut sun_azimuth_deg, mut ambient_intensity, mut fog_density, tone_mapper) =
+                match preset.as_str() {
+                    "luxury_studio" | "studio_softbox_dome" => (Some(SkyModel::StudioSoftboxDome), None, None, Some(0.35), None, Some(ToneMapper::AgxPunchy)),
+                    "golden_hour" | "sunset" => (Some(SkyModel::NishitaPhysical), Some(14.0), Some(140.0), Some(0.90), Some(0.003), Some(ToneMapper::AgxPunchy)),
+                    "daylight" | "nishita" | "nishita_physical" => (Some(SkyModel::NishitaPhysical), Some(34.0), Some(145.0), Some(0.90), None, Some(ToneMapper::AgxPunchy)),
+                    "neon_noir" | "night" | "night_city_glow" => (Some(SkyModel::NightCityGlow), None, None, Some(0.22), Some(0.018), Some(ToneMapper::AgxPunchy)),
+                    "black_studio" | "dark" => (Some(SkyModel::BlackStudio), None, None, Some(0.08), None, Some(ToneMapper::AgxPunchy)),
+                    "studio_gradient" => (Some(SkyModel::StudioGradient), None, None, None, None, Some(ToneMapper::AgxPunchy)),
+                    _ => (Some(SkyModel::StudioSoftboxDome), None, None, None, None, Some(ToneMapper::AgxPunchy)),
+                };
             if let Some(v) = stage.opt_num(state, 99, &["elev", "elevation", "sun_elevation_deg"]) {
-                env_args.insert("sun_elevation_deg".into(), json!(v));
+                sun_elevation_deg = Some(v);
             }
             if let Some(v) = stage.opt_num(state, 99, &["azim", "azimuth", "sun_azimuth_deg"]) {
-                env_args.insert("sun_azimuth_deg".into(), json!(v));
+                sun_azimuth_deg = Some(v);
             }
             if let Some(v) = stage.opt_num(state, 99, &["fog", "fog_density"]) {
-                env_args.insert("fog_density".into(), json!(v));
-            }
-            if let Some(v) = stage.opt_num(state, 99, &["exp", "exposure"]) {
-                env_args.insert("exposure".into(), json!(v));
-            }
-            if let Some(v) = stage.opt_num(state, 99, &["bloom", "bloom_intensity"]) {
-                env_args.insert("bloom_intensity".into(), json!(v));
+                fog_density = Some(v);
             }
             if let Some(v) = stage.opt_num(state, 99, &["ambient", "ambient_intensity"]) {
-                env_args.insert("ambient_intensity".into(), json!(v));
+                ambient_intensity = Some(v);
             }
-            if let Some(v) = stage.opt_num(state, 99, &["vignette"]) {
-                env_args.insert("vignette".into(), json!(v));
-            }
-            if let Some(hdri) = stage.str_arg(state, 99, &["hdri", "hdri_path"]) {
-                env_args.insert("hdri_path".into(), json!(hdri));
-            }
-            call_json(shared, "cinema_set_environment", Value::Object(env_args))?;
+            exec_cmd(
+                shared,
+                Command::SetCinemaEnvironment {
+                    sky_model,
+                    sun_elevation_deg,
+                    sun_azimuth_deg,
+                    turbidity: None,
+                    ozone: None,
+                    hdri_path: stage.str_arg(state, 99, &["hdri", "hdri_path"]),
+                    fog_density,
+                    fog_height_falloff: None,
+                    fog_anisotropy: None,
+                    fog_albedo: None,
+                    tone_mapper,
+                    exposure: stage.opt_num(state, 99, &["exp", "exposure"]),
+                    ambient_intensity,
+                    bloom_intensity: stage.opt_num(state, 99, &["bloom", "bloom_intensity"]),
+                    bloom_threshold: None,
+                    vignette: stage.opt_num(state, 99, &["vignette"]),
+                    chromatic_aberration: None,
+                    film_grain: None,
+                    bokeh_blades: None,
+                    shutter_angle: None,
+                },
+            )?;
             Ok(None)
         }
         "light" | "softbox" => {
@@ -1322,31 +1320,36 @@ fn run_creator(
             let spread = stage.num(state, 99, &["spread", "spread_deg"], 120.0);
             let is_disk = stage.bool_arg(state, 99, &["disk", "is_disk"], false);
             let visible = stage.bool_arg(state, 99, &["visible", "visible_to_camera"], false);
-            call_json(
+            exec_cmd(
                 shared,
-                "cinema_add_area_light",
-                json!({
-                    "name": name,
-                    "is_disk": is_disk,
-                    "position": pos,
-                    "target": target,
-                    "size": size,
-                    "color": color,
-                    "intensity": intensity,
-                    "spread_deg": spread,
-                    "visible_to_camera": visible
-                }),
+                Command::CreateAreaLight {
+                    name,
+                    is_disk,
+                    position: pos,
+                    target,
+                    size,
+                    color,
+                    intensity,
+                    spread_deg: spread,
+                    visible_to_camera: visible,
+                },
             )?;
             Ok(None)
         }
         "frame" => {
             let padding = stage.num(state, 0, &["padding", "pad"], 1.35);
-            let mut fargs = json!({ "padding": padding });
-            if stage.kw_val(&["dir", "view_direction"]).is_some() {
-                let d = stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85]);
-                fargs["view_direction"] = json!(d);
-            }
-            call_json(shared, "camera_frame_targets", fargs)?;
+            let view_direction = stage.kw_val(&["dir", "view_direction"]).map(|_| {
+                stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85])
+            });
+            exec_cmd(
+                shared,
+                Command::FrameTargets {
+                    camera_id: None,
+                    entity_ids: Vec::new(),
+                    view_direction,
+                    padding,
+                },
+            )?;
             Ok(None)
         }
         "cam" | "camera" => {
@@ -1354,42 +1357,55 @@ fn run_creator(
                 && mode.eq_ignore_ascii_case("auto")
             {
                 let padding = stage.num(state, 1, &["padding", "pad"], 1.35);
-                let mut fargs = json!({ "padding": padding });
-                if stage.kw_val(&["dir", "view_direction"]).is_some() {
-                    let d =
-                        stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85]);
-                    fargs["view_direction"] = json!(d);
-                }
-                call_json(shared, "camera_frame_targets", fargs)?;
+                let view_direction = stage.kw_val(&["dir", "view_direction"]).map(|_| {
+                    stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85])
+                });
+                exec_cmd(
+                    shared,
+                    Command::FrameTargets {
+                        camera_id: None,
+                        entity_ids: Vec::new(),
+                        view_direction,
+                        padding,
+                    },
+                )?;
                 if let Some(fov) = stage.opt_num(state, 99, &["fov", "fov_y_deg"]) {
-                    call_json(shared, "camera_update", json!({ "fov_y_deg": fov }))?;
+                    exec_cmd(
+                        shared,
+                        Command::UpdateCamera {
+                            camera_id: None,
+                            position: None,
+                            target: None,
+                            fov_y_deg: Some(fov),
+                            set_active: false,
+                        },
+                    )?;
                 }
                 return Ok(None);
             }
             let pos = stage.vec3_arg(state, 0, &["pos", "position"], [-2.6, 2.0, 3.4]);
             let target = stage.vec3_arg(state, 1, &["target", "at"], [0.0, 0.5, 0.0]);
             let fov = stage.num(state, 2, &["fov", "fov_y_deg"], 38.0);
-            call_json(
+            exec_cmd(
                 shared,
-                "camera_update",
-                json!({ "position": pos, "target": target, "fov_y_deg": fov }),
+                Command::UpdateCamera {
+                    camera_id: None,
+                    position: Some(pos),
+                    target: Some(target),
+                    fov_y_deg: Some(fov),
+                    set_active: false,
+                },
             )?;
             Ok(None)
         }
         "audit" => {
             let autofix = stage.bool_arg(state, 0, &["autofix", "fix"], true);
             let res = if autofix {
-                call_json(
-                    shared,
-                    "ai_autofix_scene",
-                    json!({ "check_render_exposure": false }),
-                )?
+                let rep = run_scene_autofix(shared, AutofixOptions::default())?;
+                serde_json::to_value(rep).map_err(|e| e.to_string())?
             } else {
-                call_json(
-                    shared,
-                    "ai_audit_scene",
-                    json!({ "check_render_exposure": false }),
-                )?
+                let rep = run_scene_audit(shared, false)?;
+                serde_json::to_value(rep).map_err(|e| e.to_string())?
             };
             state.audit_report = Some(res);
             Ok(None)
@@ -1405,10 +1421,13 @@ fn run_creator(
             let fps = stage.num(state, 1, &["fps"], 30.0).max(1.0);
             let angle_deg = stage.num(state, 2, &["angle", "deg"], 90.0);
             let dur = (frames - 1) as f32 / fps;
-            call_json(
+            exec_cmd(
                 shared,
-                "anim_configure",
-                json!({ "fps": fps, "duration": dur, "looping": false }),
+                Command::AnimConfigure {
+                    fps: Some(fps),
+                    duration: Some(dur),
+                    looping: Some(false),
+                },
             )?;
             let (cam_id, start_pos, target) = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -1683,11 +1702,7 @@ fn apply_pipe_modifier(
                 .str_arg(state, 0, &["parent", "to"])
                 .ok_or_else(|| "parent() requires an entity/variable".to_string())?;
             let pid = state.resolve_entity(shared, &key)?;
-            call_json(
-                shared,
-                "entity_set_parent",
-                json!({ "entity_id": current.0, "parent_id": pid.0 }),
-            )?;
+            exec_cmd(shared, Command::SetParent { entity_id: current, parent: Some(pid) })?;
             Ok(current)
         }
         "tag" | "tags" => {
@@ -1697,49 +1712,22 @@ fn apply_pipe_modifier(
                     tags.push(s);
                 }
             }
-            call_json(
-                shared,
-                "entity_set_tags",
-                json!({ "entity_id": current.0, "tags": tags }),
-            )?;
+            exec_cmd(shared, Command::SetTags { entity_id: current, tags })?;
             Ok(current)
         }
         "pos" | "at" => {
             let p = stage.vec3_arg(state, 0, &["pos", "p"], [0.0, 0.0, 0.0]);
-            call_json(
-                shared,
-                "entity_transform",
-                json!({ "entity_id": current.0, "translation": p }),
-            )?;
+            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some(p), rotation_deg: None, scale: None, relative: false })?;
             Ok(current)
         }
         "move" | "translate" => {
             let d = stage.vec3_arg(state, 0, &["delta", "d"], [0.0, 0.0, 0.0]);
-            let cur = {
-                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
-                eng.scene()
-                    .entities
-                    .get(&current)
-                    .map(|e| e.transform.translation.to_array())
-                    .unwrap_or([0.0; 3])
-            };
-            call_json(
-                shared,
-                "entity_transform",
-                json!({
-                    "entity_id": current.0,
-                    "translation": [cur[0] + d[0], cur[1] + d[1], cur[2] + d[2]]
-                }),
-            )?;
+            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some(d), rotation_deg: None, scale: None, relative: true })?;
             Ok(current)
         }
         "rot" | "rotate" => {
             let r = stage.vec3_arg(state, 0, &["deg", "rot"], [0.0, 0.0, 0.0]);
-            call_json(
-                shared,
-                "entity_transform",
-                json!({ "entity_id": current.0, "rotation_deg": r }),
-            )?;
+            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: None, rotation_deg: Some(r), scale: None, relative: false })?;
             Ok(current)
         }
         "scale" => {
@@ -1750,38 +1738,18 @@ fn apply_pipe_modifier(
             } else {
                 stage.vec3_arg(state, 0, &["s", "scale"], [1.0, 1.0, 1.0])
             };
-            call_json(
-                shared,
-                "entity_transform",
-                json!({ "entity_id": current.0, "scale": s }),
-            )?;
+            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: None, rotation_deg: None, scale: Some(s), relative: false })?;
             Ok(current)
         }
         "ground" => {
-            let min_y = {
+            let (min_y, cur) = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
-                eng.scene()
-                    .world_aabb(current)
-                    .map(|b| b.min.y)
-                    .unwrap_or(0.0)
-            };
-            let cur = {
-                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
-                eng.scene()
-                    .entities
-                    .get(&current)
-                    .map(|e| e.transform.translation.to_array())
-                    .unwrap_or([0.0; 3])
+                let my = eng.scene().world_aabb(current).map(|b| b.min.y).unwrap_or(0.0);
+                let c = eng.scene().entities.get(&current).map(|e| e.transform.translation.to_array()).unwrap_or([0.0; 3]);
+                (my, c)
             };
             let gap = stage.num(state, 0, &["gap", "y"], 0.0);
-            call_json(
-                shared,
-                "entity_transform",
-                json!({
-                    "entity_id": current.0,
-                    "translation": [cur[0], cur[1] - min_y + gap, cur[2]]
-                }),
-            )?;
+            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some([cur[0], cur[1] - min_y + gap, cur[2]]), rotation_deg: None, scale: None, relative: false })?;
             Ok(current)
         }
         "place" => {
@@ -1833,18 +1801,14 @@ fn apply_pipe_modifier(
                 cur_pos.y + delta.y + dy,
                 cur_pos.z + delta.z + dz,
             ];
-            call_json(
-                shared,
-                "entity_transform",
-                json!({ "entity_id": current.0, "translation": next_pos }),
-            )?;
+            exec_cmd(shared, Command::TransformEntity { entity_id: current, translation: Some(next_pos), rotation_deg: None, scale: None, relative: false })?;
             Ok(current)
         }
         "cut" | "sub" | "diff" | "union" | "add" | "intersect" => {
-            let op = match stage.name.as_str() {
-                "cut" | "sub" | "diff" => "difference",
-                "union" | "add" => "union",
-                _ => "intersection",
+            let boolean_op = match stage.name.as_str() {
+                "cut" | "sub" | "diff" => BooleanOp::Difference,
+                "union" | "add" => BooleanOp::Union,
+                _ => BooleanOp::Intersection,
             };
             let keep = stage.bool_arg(state, 1, &["keep"], false);
             let operand_expr = stage
@@ -1852,7 +1816,7 @@ fn apply_pipe_modifier(
                 .first()
                 .or_else(|| stage.kw_val(&["cutter", "with", "target"]))
                 .cloned();
-            let (cutter_id, delete_after) = if let Some(ExprVal::Chain(inline_chain)) = operand_expr
+            let (cutter_id, delete_cutter) = if let Some(ExprVal::Chain(inline_chain)) = operand_expr
             {
                 let cid = run_inline_chain(shared, state, &inline_chain)?;
                 (cid, true)
@@ -1867,44 +1831,40 @@ fn apply_pipe_modifier(
                     })?;
                 (state.resolve_entity(shared, &key)?, !keep)
             };
-            call_json(
+            exec_cmd(
                 shared,
-                "mesh_boolean",
-                json!({
-                    "target_entity_id": current.0,
-                    "cutter_entity_id": cutter_id.0,
-                    "op": op,
-                    "delete_cutter": delete_after
-                }),
+                Command::MeshBoolean {
+                    target_entity_id: current,
+                    cutter_entity_id: cutter_id,
+                    boolean_op,
+                    delete_cutter,
+                },
             )?;
             Ok(current)
         }
         "bevel" | "chamfer" => {
             let width = stage.num(state, 0, &["r", "w", "width", "radius"], 0.08);
-            let segs = stage.u32_arg(state, 1, &["segs", "segments"], 1);
-            call_json(
-                shared,
-                "mesh_bevel",
-                json!({ "entity_id": current.0, "width": width, "segments": segs }),
-            )?;
+            let segments = stage.u32_arg(state, 1, &["segs", "segments"], 1);
+            exec_cmd(shared, Command::MeshBevel { entity_id: current, width, segments })?;
             Ok(current)
         }
         "extrude" => {
             let normal = face_selector_to_normal(state, stage, 0).unwrap_or([0.0, 1.0, 0.0]);
-            let dist = stage
+            let distance = stage
                 .opt_num(state, 1, &["dist", "distance", "d", "h"])
                 .or_else(|| stage.opt_num(state, 0, &[]))
                 .unwrap_or(0.4);
             let min_dot = stage.num(state, 99, &["min_dot"], 0.85);
-            call_json(
+            exec_cmd(
                 shared,
-                "mesh_extrude_faces",
-                json!({
-                    "entity_id": current.0,
-                    "normal_filter": normal,
-                    "min_dot": min_dot,
-                    "distance": dist
-                }),
+                Command::MeshExtrude {
+                    entity_id: current,
+                    face_indices: Vec::new(),
+                    normal_filter: Some(normal),
+                    min_dot,
+                    distance,
+                    direction: None,
+                },
             )?;
             Ok(current)
         }
@@ -1916,16 +1876,16 @@ fn apply_pipe_modifier(
                 .unwrap_or(0.15);
             let depth = stage.num(state, 2, &["depth", "d"], 0.0);
             let min_dot = stage.num(state, 99, &["min_dot"], 0.85);
-            call_json(
+            exec_cmd(
                 shared,
-                "mesh_inset_faces",
-                json!({
-                    "entity_id": current.0,
-                    "normal_filter": normal,
-                    "min_dot": min_dot,
-                    "thickness": thickness,
-                    "depth": depth
-                }),
+                Command::MeshInset {
+                    entity_id: current,
+                    face_indices: Vec::new(),
+                    normal_filter: Some(normal),
+                    min_dot,
+                    thickness,
+                    depth,
+                },
             )?;
             Ok(current)
         }
@@ -1939,29 +1899,21 @@ fn apply_pipe_modifier(
         }
         "subdiv" | "smooth_subdiv" => {
             let iterations = stage.u32_arg(state, 0, &["iterations", "levels", "n"], 1);
-            call_json(
-                shared,
-                "mesh_subdivide",
-                json!({ "entity_id": current.0, "iterations": iterations }),
-            )?;
+            exec_cmd(shared, Command::MeshSubdivide { entity_id: current, iterations })?;
             Ok(current)
         }
         "smooth" => {
             let iterations = stage.u32_arg(state, 0, &["iterations", "n"], 3);
             let factor = stage.num(state, 1, &["factor", "f"], 0.4);
-            call_json(
-                shared,
-                "mesh_smooth",
-                json!({ "entity_id": current.0, "iterations": iterations, "factor": factor }),
-            )?;
+            exec_cmd(shared, Command::MeshSmooth { entity_id: current, iterations, factor })?;
             Ok(current)
         }
         "mirror" => {
             let axis = if let Some(s) = stage.str_arg(state, 0, &["axis"]) {
                 match s.to_ascii_lowercase().as_str() {
-                    "x" => 0u64,
-                    "y" => 1u64,
-                    "z" => 2u64,
+                    "x" => 0u8,
+                    "y" => 1u8,
+                    "z" => 2u8,
                     other => {
                         return Err(format!(
                             "mirror() axis must be 'x', 'y', 'z' (or 0/1/2), got '{other}'"
@@ -1969,23 +1921,28 @@ fn apply_pipe_modifier(
                     }
                 }
             } else {
-                stage.u32_arg(state, 0, &["axis"], 0).min(2) as u64
+                stage.u32_arg(state, 0, &["axis"], 0).min(2) as u8
             };
-            let keep = stage.bool_arg(state, 1, &["keep", "keep_original"], true);
-            call_json(
-                shared,
-                "mesh_mirror",
-                json!({ "entity_id": current.0, "axis": axis, "keep_original": keep }),
-            )?;
+            let keep_original = stage.bool_arg(state, 1, &["keep", "keep_original"], true);
+            exec_cmd(shared, Command::MeshMirror { entity_id: current, axis, keep_original })?;
             Ok(current)
         }
         "weld" | "clean" => {
             let eps = stage.num(state, 0, &["eps", "tolerance"], 1e-4);
-            call_json(
-                shared,
-                "mesh_cleanup",
-                json!({ "entity_id": current.0, "weld_eps": eps }),
-            )?;
+            {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.commit_external_mutation("Clean Mesh", CommandSource::Script, |scene| {
+                    let mid = scene.entities.get(&current).and_then(|e| e.mesh_id).ok_or(
+                        bary_command::CommandError::Scene(bary_scene::SceneError::EntityNotFound(current)),
+                    )?;
+                    if let Some(asset) = scene.meshes.get_mut(&mid) {
+                        asset.mesh.clean_mesh(eps, 1e-10);
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+            }
+            shared.notify_changed();
             Ok(current)
         }
         "mat" | "material" => {
@@ -2023,84 +1980,63 @@ fn apply_pipe_modifier(
                 let mname = preset
                     .clone()
                     .unwrap_or_else(|| state.auto_name("Material"));
-                let mut margs = Map::new();
-                margs.insert("name".into(), json!(mname));
+                let (mut p_opt, mut bc, mut met, mut rgh, mut m_ior, mut m_tr, mut m_cc, mut m_disp) =
+                    (None, None, None, None, None, None, None, None);
                 if let Some(ref p) = preset {
                     match p.as_str() {
-                        "rose_gold" => {
-                            margs.insert("base_color".into(), json!([0.96, 0.67, 0.48, 1.0]));
-                            margs.insert("metallic".into(), json!(1.0));
-                            margs.insert("roughness".into(), json!(0.12));
-                        }
-                        "blued_steel" => {
-                            margs.insert("base_color".into(), json!([0.08, 0.24, 0.86, 1.0]));
-                            margs.insert("metallic".into(), json!(0.98));
-                            margs.insert("roughness".into(), json!(0.09));
-                            margs.insert("clearcoat".into(), json!(0.6));
-                        }
-                        "sapphire" => {
-                            margs.insert("preset".into(), json!("crystal_glass"));
-                            margs.insert("ior".into(), json!(1.42));
-                            margs.insert("dispersion".into(), json!(0.022));
-                        }
-                        "ruby" => {
-                            margs.insert("base_color".into(), json!([0.94, 0.08, 0.18, 1.0]));
-                            margs.insert("roughness".into(), json!(0.03));
-                            margs.insert("ior".into(), json!(1.77));
-                            margs.insert("transmission".into(), json!(0.92));
-                            margs.insert("dispersion".into(), json!(0.03));
-                        }
-                        "chrome" => {
-                            margs.insert("base_color".into(), json!([0.95, 0.96, 0.98, 1.0]));
-                            margs.insert("metallic".into(), json!(1.0));
-                            margs.insert("roughness".into(), json!(0.04));
-                        }
+                        "rose_gold" => { bc = Some([0.96, 0.67, 0.48, 1.0]); met = Some(1.0); rgh = Some(0.12); }
+                        "blued_steel" => { bc = Some([0.08, 0.24, 0.86, 1.0]); met = Some(0.98); rgh = Some(0.09); m_cc = Some(0.6); }
+                        "sapphire" => { p_opt = Some("crystal_glass".to_string()); m_ior = Some(1.42); m_disp = Some(0.022); }
+                        "ruby" => { bc = Some([0.94, 0.08, 0.18, 1.0]); rgh = Some(0.03); m_ior = Some(1.77); m_tr = Some(0.92); m_disp = Some(0.03); }
+                        "chrome" => { bc = Some([0.95, 0.96, 0.98, 1.0]); met = Some(1.0); rgh = Some(0.04); }
                         other => {
                             if let Some(hex_rgb) = parse_hex_rgb(other) {
-                                margs.insert(
-                                    "base_color".into(),
-                                    json!([hex_rgb[0], hex_rgb[1], hex_rgb[2], 1.0]),
-                                );
+                                bc = Some([hex_rgb[0], hex_rgb[1], hex_rgb[2], 1.0]);
                             } else {
-                                margs.insert("preset".into(), json!(other));
+                                p_opt = Some(other.to_string());
                             }
                         }
                     }
                 }
-                if let Some(c) = color {
-                    margs.insert("base_color".into(), json!([c[0], c[1], c[2], 1.0]));
-                }
-                if let Some(v) = rough {
-                    margs.insert("roughness".into(), json!(v));
-                }
-                if let Some(v) = metal {
-                    margs.insert("metallic".into(), json!(v));
-                }
-                if let Some(v) = ior {
-                    margs.insert("ior".into(), json!(v));
-                }
-                if let Some(v) = trans {
-                    margs.insert("transmission".into(), json!(v));
-                }
-                if let Some(v) = disp {
-                    margs.insert("dispersion".into(), json!(v));
-                }
-                if let Some(v) = clearcoat {
-                    margs.insert("clearcoat".into(), json!(v));
-                }
-                let res = call_json(shared, "cinema_create_material", Value::Object(margs))?;
-                let mid = res["material_id"]
-                    .as_u64()
-                    .ok_or_else(|| "failed to create material".to_string())?;
-                if emit_col.is_some() || emit_str.is_some() {
-                    let ec = emit_col.unwrap_or([1.0, 0.85, 0.6]);
-                    let es = emit_str.unwrap_or(6.0);
-                    call_json(
-                        shared,
-                        "material_update",
-                        json!({ "material_id": mid, "emissive": ec, "emissive_strength": es }),
-                    )?;
-                }
+                if let Some(c) = color { bc = Some([c[0], c[1], c[2], 1.0]); }
+                if rough.is_some() { rgh = rough; }
+                if metal.is_some() { met = metal; }
+                if ior.is_some() { m_ior = ior; }
+                if trans.is_some() { m_tr = trans; }
+                if disp.is_some() { m_disp = disp; }
+                if clearcoat.is_some() { m_cc = clearcoat; }
+                let (emissive, emissive_strength) = if emit_col.is_some() || emit_str.is_some() {
+                    (Some(emit_col.unwrap_or([1.0, 0.85, 0.6])), Some(emit_str.unwrap_or(6.0)))
+                } else {
+                    (None, None)
+                };
+                let res = exec_cmd(
+                    shared,
+                    Command::CreateCinemaMaterial {
+                        name: mname,
+                        preset: p_opt,
+                        base_color: bc,
+                        metallic: met,
+                        roughness: rgh,
+                        emissive,
+                        emissive_strength,
+                        ior: m_ior,
+                        transmission: m_tr,
+                        clearcoat: m_cc,
+                        clearcoat_roughness: None,
+                        subsurface: None,
+                        subsurface_color: None,
+                        subsurface_radius: None,
+                        anisotropy: None,
+                        sheen: None,
+                        sheen_tint: None,
+                        absorption_color: None,
+                        absorption_distance: None,
+                        dispersion: m_disp,
+                        procedural_surface: None,
+                    },
+                )?;
+                let mid = res.material_id.ok_or_else(|| "failed to create material".to_string())?.0;
                 if !has_overrides
                     && let Some(p) = preset
                 {
@@ -2109,11 +2045,7 @@ fn apply_pipe_modifier(
                 mid
             };
 
-            call_json(
-                shared,
-                "material_assign",
-                json!({ "entity_id": current.0, "material_id": mat_id }),
-            )?;
+            exec_cmd(shared, Command::AssignMaterial { entity_id: current, material_id: MaterialId(mat_id) })?;
             Ok(current)
         }
         "array" => {
