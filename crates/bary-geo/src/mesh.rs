@@ -266,13 +266,7 @@ impl TriMesh {
     /// Count geometrically connected triangle shells using spatially quantized vertex positions
     /// (so split UV/normal seams belong to the same solid shell).
     pub fn connected_component_count(&self) -> usize {
-        let quantize = |p: Vec3| -> (i64, i64, i64) {
-            (
-                (p.x as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-                (p.y as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-                (p.z as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-            )
-        };
+        let quantize = quantize_pos_1e5;
         let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
         let mut parent: Vec<usize> = Vec::new();
 
@@ -338,13 +332,7 @@ impl TriMesh {
 
     /// Compute the quantized Euler characteristic `V - E + F` over valid non-degenerate triangles.
     pub fn euler_characteristic(&self) -> i64 {
-        let quantize = |p: Vec3| -> (i64, i64, i64) {
-            (
-                (p.x as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-                (p.y as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-                (p.z as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-            )
-        };
+        let quantize = quantize_pos_1e5;
         let mut verts = std::collections::HashSet::new();
         let mut edges = std::collections::HashSet::new();
         let mut faces = 0i64;
@@ -757,13 +745,7 @@ impl TriMesh {
             .filter(|v| !v.pos().is_finite())
             .count();
 
-        let quantize = |p: Vec3| -> (i64, i64, i64) {
-            (
-                (p.x as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-                (p.y as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-                (p.z as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
-            )
-        };
+        let quantize = quantize_pos_1e5;
         type QuantizedEdge = ((i64, i64, i64), (i64, i64, i64));
         let mut edge_counts: HashMap<QuantizedEdge, usize> = HashMap::new();
         let mut degenerate_triangles = 0usize;
@@ -788,8 +770,21 @@ impl TriMesh {
                 degenerate_triangles += 1;
                 continue;
             }
-            let cross_sq = (p1 - p0).cross(p2 - p0).length_squared();
-            if !cross_sq.is_finite() || cross_sq < 1e-12 {
+            let e1 = [
+                p1.x as f64 - p0.x as f64,
+                p1.y as f64 - p0.y as f64,
+                p1.z as f64 - p0.z as f64,
+            ];
+            let e2 = [
+                p2.x as f64 - p0.x as f64,
+                p2.y as f64 - p0.y as f64,
+                p2.z as f64 - p0.z as f64,
+            ];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            let cross_sq = cx * cx + cy * cy + cz * cz;
+            if !cross_sq.is_finite() || cross_sq < 1e-18 {
                 degenerate_triangles += 1;
                 continue;
             }
@@ -837,4 +832,13 @@ impl TriMesh {
             degenerate_triangles: diag.degenerate_triangles,
         }
     }
+}
+
+#[inline]
+fn quantize_pos_1e5(p: Vec3) -> (i64, i64, i64) {
+    (
+        (p.x as f64 * 1e5).round().clamp(-1e15, 1e15) as i64,
+        (p.y as f64 * 1e5).round().clamp(-1e15, 1e15) as i64,
+        (p.z as f64 * 1e5).round().clamp(-1e15, 1e15) as i64,
+    )
 }

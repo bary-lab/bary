@@ -623,7 +623,7 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
             let p2 = poly.vertices[k + 1];
             let cross = p1.pos.sub(p0.pos).cross(p2.pos.sub(p0.pos));
             let area2_sq = cross.length_squared();
-            if !area2_sq.is_finite() || area2_sq <= 1e-16 {
+            if !area2_sq.is_finite() || area2_sq <= 1e-18 {
                 continue;
             }
             let base = vertices.len() as u32;
@@ -666,13 +666,13 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
     }
     let mut mesh = TriMesh::from_parts(vertices, indices);
     // Automatic post-boolean hygiene pipeline:
-    // 1. Strip micro-slivers & weld vertices on f64 spatial grid
-    mesh.remove_degenerate_triangles(1e-8);
-    mesh.weld_vertices(2e-5);
-    mesh.remove_degenerate_triangles(1e-8);
+    // 1. Strip genuine zero-area slivers (<= 1e-12 area) & weld BSP-epsilon vertex pairs (3.5 * PLANE_EPS)
+    mesh.remove_degenerate_triangles(1e-12);
+    mesh.weld_vertices(3.5e-5);
+    mesh.remove_degenerate_triangles(1e-12);
     mesh.compact_vertices();
 
-    // 2. Stitch BSP T-junctions along boundary edges to restore watertight manifold connectivity!
+    // 2. Manifold-safe T-junction stitching along boundary edges to restore watertight connectivity!
     stitch_t_junctions(&mut mesh, 2.5e-4);
     mesh.remove_degenerate_triangles(1e-12);
     mesh.compact_vertices();
@@ -711,18 +711,21 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
     mesh
 }
 
-/// Stitch T-junctions on boundary edges where a welded vertex lies strictly on an adjacent edge.
+/// Stitch T-junctions on boundary edges where a welded boundary vertex lies strictly on an
+/// adjacent boundary edge, with live manifold, non-degeneracy, and orientation preservation guards.
 fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
     let tol2 = tol * tol;
-    for _pass in 0..16 {
+    for _pass in 0..20 {
         let n_verts = mesh.vertices.len();
         if n_verts == 0 || mesh.indices.len() < 3 {
             break;
         }
         let mut dir_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len());
+        let mut undir_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len());
         for tri in mesh.indices.chunks_exact(3) {
             for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
                 *dir_edges.entry((a, b)).or_insert(0) += 1;
+                *undir_edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
             }
         }
         let mut boundary_edges: HashSet<(u32, u32)> = HashSet::new();
@@ -765,11 +768,19 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                 }
                 let pa = DVec3::from_vec3(mesh.vertices[a as usize].pos());
                 let pb = DVec3::from_vec3(mesh.vertices[b as usize].pos());
+                let pc = DVec3::from_vec3(mesh.vertices[c as usize].pos());
+                let orig_cross = pb.sub(pa).cross(pc.sub(pa));
+                let orig_n_len2 = orig_cross.length_squared();
+                if !orig_n_len2.is_finite() || orig_n_len2 <= 1e-16 {
+                    continue;
+                }
+                let orig_n = orig_cross.normalize_or(DVec3 { x: 0.0, y: 1.0, z: 0.0 });
                 let ab = pb.sub(pa);
                 let ab_len2 = ab.length_squared();
                 if ab_len2 <= 1e-12 {
                     continue;
                 }
+                let ab_len = ab_len2.sqrt();
                 let min_x = pa.x.min(pb.x) - tol;
                 let max_x = pa.x.max(pb.x) + tol;
                 let min_y = pa.y.min(pb.y) - tol;
@@ -778,11 +789,22 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                 let max_z = pa.z.max(pb.z) + tol;
 
                 let mut best_v: Option<u32> = None;
-                let mut best_t = 0.5f64;
+                let mut best_is_exact = false;
                 let mut best_mid_err = f64::INFINITY;
 
                 for &cand in &b_list {
                     if cand == a || cand == b || cand == c {
+                        continue;
+                    }
+                    // Live manifold guard: interior split chord (cand, c) MUST NOT already exist,
+                    // and neither outer split half-edge may already exist in the same direction!
+                    let chord = (cand.min(c), cand.max(c));
+                    if undir_edges.get(&chord).copied().unwrap_or(0) > 0 {
+                        continue;
+                    }
+                    if dir_edges.get(&(a, cand)).copied().unwrap_or(0) > 0
+                        || dir_edges.get(&(cand, b)).copied().unwrap_or(0) > 0
+                    {
                         continue;
                     }
                     let pp = DVec3::from_vec3(mesh.vertices[cand as usize].pos());
@@ -797,23 +819,51 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                     }
                     let ap = pp.sub(pa);
                     let t = ap.dot(ab) / ab_len2;
-                    let ab_len = ab_len2.sqrt();
                     if t * ab_len <= 2.5e-5 || (1.0 - t) * ab_len <= 2.5e-5 {
                         continue;
                     }
                     let proj = pa.lerp(pb, t);
                     let d2 = pp.sub(proj).length_squared();
-                    if d2 <= tol2 {
-                        let mid_err = (t - 0.5).abs();
-                        if mid_err < best_mid_err {
-                            best_mid_err = mid_err;
-                            best_v = Some(cand);
-                            best_t = t;
-                        }
+                    if d2 > tol2 {
+                        continue;
+                    }
+                    // Non-degeneracy & orientation guard on BOTH resulting split triangles!
+                    let c1 = pp.sub(pa).cross(pc.sub(pa));
+                    let c2 = pb.sub(pp).cross(pc.sub(pp));
+                    let l1 = c1.length_squared();
+                    let l2 = c2.length_squared();
+                    if l1 <= 1e-16 || l2 <= 1e-16 {
+                        continue;
+                    }
+                    if c1.dot(orig_n) <= 0.0 || c2.dot(orig_n) <= 0.0 {
+                        continue;
+                    }
+                    let exact_pair =
+                        boundary_edges.contains(&(cand, a)) || boundary_edges.contains(&(b, cand));
+                    let mid_err = (t - 0.5).abs();
+                    if (exact_pair && !best_is_exact)
+                        || (exact_pair == best_is_exact && mid_err < best_mid_err)
+                    {
+                        best_is_exact = exact_pair;
+                        best_mid_err = mid_err;
+                        best_v = Some(cand);
                     }
                 }
-                let _ = best_t;
                 if let Some(p_idx) = best_v {
+                    // Update live edge counts so subsequent triangles in this pass stay manifold!
+                    if let Some(v) = dir_edges.get_mut(&(a, b)) {
+                        *v = v.saturating_sub(1);
+                    }
+                    if let Some(v) = undir_edges.get_mut(&(a.min(b), a.max(b))) {
+                        *v = v.saturating_sub(1);
+                    }
+                    *dir_edges.entry((a, p_idx)).or_insert(0) += 1;
+                    *dir_edges.entry((p_idx, b)).or_insert(0) += 1;
+                    *dir_edges.entry((p_idx, c)).or_insert(0) += 1;
+                    *dir_edges.entry((c, p_idx)).or_insert(0) += 1;
+                    *undir_edges.entry((a.min(p_idx), a.max(p_idx))).or_insert(0) += 1;
+                    *undir_edges.entry((p_idx.min(b), p_idx.max(b))).or_insert(0) += 1;
+                    *undir_edges.entry((p_idx.min(c), p_idx.max(c))).or_insert(0) += 2;
                     new_indices.extend_from_slice(&[a, p_idx, c, p_idx, b, c]);
                     split_done = true;
                     any_split = true;
@@ -1024,7 +1074,7 @@ fn ear_clip_2d(
             let prev = rem[(i + m - 1) % m];
             let curr = rem[i];
             let next = rem[(i + 1) % m];
-            if cross2(prev.1, curr.1, next.1) <= 2e-7 {
+            if cross2(prev.1, curr.1, next.1) <= 1.2e-6 {
                 continue;
             }
             // Manifold guard: never introduce an interior chord that already exists elsewhere
@@ -1054,7 +1104,7 @@ fn ear_clip_2d(
             return None;
         }
     }
-    if rem.len() == 3 && cross2(rem[0].1, rem[1].1, rem[2].1) > 2e-7 {
+    if rem.len() == 3 && cross2(rem[0].1, rem[1].1, rem[2].1) > 1.2e-6 {
         out.push([rem[0].0, rem[1].0, rem[2].0]);
         Some(out)
     } else {
@@ -1304,5 +1354,32 @@ mod determinism_tests {
         assert_eq!(diag.boundary_edges, 0, "expected 0 boundary edges: {diag:?}");
         assert_eq!(a.vertices.len(), b.vertices.len(), "vertex count must be deterministic");
         assert_eq!(a.indices, b.indices, "CSG triangulation must be bit-for-bit deterministic");
+    }
+
+    #[test]
+    fn csg_7hole_plate53_and_default32_flanges_are_watertight_genus_7() {
+        for (outer_s, bore_s, bolt_s) in [(32u32, 24u32, 16u32), (32, 32, 32)] {
+            let mut flange = build_cylinder(1.0, 0.22, outer_s);
+            let bore = build_cylinder(0.32, 0.5, bore_s);
+            flange = csg_boolean(&flange, &bore, BooleanOp::Difference);
+            let bolt = build_cylinder(0.10, 0.5, bolt_s);
+            for i in 0..6 {
+                let ang = (i as f32) * std::f32::consts::TAU / 6.0;
+                let tr = Mat4::from_translation(Vec3::new(0.68 * ang.cos(), 0.0, 0.68 * ang.sin()));
+                flange = csg_boolean(&flange, &bolt.transformed(tr), BooleanOp::Difference);
+            }
+            let diag = flange.topology_diagnostics();
+            assert!(
+                diag.is_watertight_manifold(),
+                "7-hole flange ({outer_s}/{bore_s}/{bolt_s}) must be watertight: {diag:?}"
+            );
+            assert_eq!(diag.non_manifold_edges, 0);
+            assert_eq!(diag.boundary_edges, 0);
+            assert_eq!(diag.degenerate_triangles, 0);
+            let shells = flange.connected_component_count() as i64;
+            let chi = flange.euler_characteristic();
+            let genus = (2 * shells - chi) / 2;
+            assert_eq!(genus, 7, "expected genus=7 for center bore + 6 bolts (chi={chi}, shells={shells})");
+        }
     }
 }
