@@ -8,7 +8,7 @@
 //! - Fast 5x5 Edge-Avoiding Bilateral/À-Trous Denoiser on Albedo + Normal + Depth G-Buffer
 //! - Exact Blender 5.3.1 Calibrated 25-Stop AgX Punchy Tonemapper!
 
-use bary_geo::{MeshBvh, TriMesh};
+use bary_geo::{BvhNode, MeshBvh, TriMesh};
 use bary_math::{Aabb, Ray, Vec3};
 use bary_scene::{Camera, EntityId, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel};
 use std::f32::consts::{PI, TAU};
@@ -19,14 +19,14 @@ const INF: f32 = 1e24;
 #[derive(Clone)]
 struct CpuMat {
     albedo: Vec3,
+    glass_tint: Vec3,
     metallic: f32,
     roughness: f32,
     ior: f32,
     transmission: f32,
     clearcoat: f32,
     emissive: Vec3,
-    abs_color: Vec3,
-    abs_dist: f32,
+    sigma_a: Vec3,
     proc_marble: bool,
     proc_sec: Vec3,
     proc_scale: f32,
@@ -105,7 +105,6 @@ fn rand_f32(seed: &mut u32) -> f32 {
     (*seed as f32) * (1.0 / 4_294_967_296.0)
 }
 
-#[inline]
 fn make_onb(n: Vec3) -> (Vec3, Vec3, Vec3) {
     let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
     let t = up.cross(n).normalize_or(Vec3::X);
@@ -113,7 +112,6 @@ fn make_onb(n: Vec3) -> (Vec3, Vec3, Vec3) {
     (t, b, n)
 }
 
-#[inline]
 fn sample_cosine_hemi(n: Vec3, seed: &mut u32) -> Vec3 {
     let r1 = rand_f32(seed);
     let r2 = rand_f32(seed);
@@ -124,16 +122,28 @@ fn sample_cosine_hemi(n: Vec3, seed: &mut u32) -> Vec3 {
 }
 
 #[inline]
-fn sample_ggx_half(n: Vec3, alpha: f32, seed: &mut u32) -> Vec3 {
-    let u1 = rand_f32(seed).clamp(1e-5, 0.9999);
-    let u2 = rand_f32(seed);
-    let a2 = alpha * alpha;
-    let cos2 = (1.0 - u1) / (1.0 + (a2 - 1.0) * u1).max(1e-6);
-    let cos_t = cos2.clamp(0.0, 1.0).sqrt();
-    let sin_t = (1.0 - cos2).max(0.0).sqrt();
-    let phi = TAU * u2;
+fn ggx_lambda(ndotv: f32, alpha: f32) -> f32 {
+    let c = ndotv.max(1e-4);
+    let tan2 = (1.0 - c * c).max(0.0) / (c * c);
+    0.5 * ((1.0 + alpha * alpha * tan2).sqrt() - 1.0)
+}
+
+/// Heitz (2018) exact GGX Visible Normal Distribution Function (VNDF) importance sampler.
+/// Eliminates grazing backfacing microfacets (black specular pinholes) & preserves energy on rough metals.
+#[inline(never)]
+fn sample_ggx_vndf(n: Vec3, wo: Vec3, alpha: f32, seed: &mut u32) -> Vec3 {
     let (t, b, nn) = make_onb(n);
-    (t * (sin_t * phi.cos()) + b * (sin_t * phi.sin()) + nn * cos_t).normalize_or(nn)
+    let vh = Vec3::new(alpha * wo.dot(t), alpha * wo.dot(b), wo.dot(nn).max(1e-4)).normalize_or(Vec3::Z);
+    let len2 = vh.x * vh.x + vh.y * vh.y;
+    let t1 = if len2 > 1e-8 { Vec3::new(-vh.y, vh.x, 0.0) / len2.sqrt() } else { Vec3::X };
+    let t2 = vh.cross(t1);
+    let r = rand_f32(seed).clamp(1e-5, 0.9999).sqrt();
+    let phi = TAU * rand_f32(seed);
+    let p1 = r * phi.cos();
+    let s = 0.5 * (1.0 + vh.z);
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * (r * phi.sin());
+    let nh = t1 * p1 + t2 * p2 + vh * (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
+    (t * (alpha * nh.x) + b * (alpha * nh.y) + nn * nh.z.max(1e-4)).normalize_or(nn)
 }
 
 #[inline]
@@ -141,7 +151,6 @@ fn fresnel_schlick(cos_t: f32, f0: Vec3) -> Vec3 {
     f0 + (Vec3::ONE - f0) * (1.0 - cos_t.clamp(0.0, 1.0)).powi(5)
 }
 
-#[inline]
 fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     let ci = cos_i.clamp(0.0, 1.0);
     let sin2_t = eta * eta * (1.0 - ci * ci).max(0.0);
@@ -154,7 +163,7 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     0.5 * (rs * rs + rp * rp)
 }
 
-#[inline]
+#[inline(never)]
 fn ggx_eval(n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32, cc: f32) -> Vec3 {
     let ndotl = n.dot(wi);
     let ndotv = n.dot(wo).max(1e-4);
@@ -277,14 +286,15 @@ impl CpuEnv {
             zen: srgb3(env.sky_zenith),
             hor: srgb3(env.sky_horizon),
             gnd: srgb3(env.ground_color),
-            sun: Vec3::new(elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize_or(Vec3::Y),
+            // Exact Blender/GPU azimuth convention: (-cos(e)*cos(a), sin(e), +cos(e)*sin(a))
+            sun: Vec3::new(-elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize_or(Vec3::Y),
         }
     }
 
     fn eval(&self, dir: Vec3) -> Vec3 {
         let y = dir.y.clamp(-1.0, 1.0);
         match self.model {
-            SkyModel::BlackStudio => self.gnd * 0.05,
+            SkyModel::BlackStudio => self.gnd * 0.04,
             SkyModel::StudioSoftboxDome => {
                 let base = self.gnd.lerp(self.hor, ((y + 0.3) / 0.7).clamp(0.0, 1.0));
                 let top = ((y - 0.55) / 0.40).clamp(0.0, 1.0) * (self.zen + Vec3::splat(0.18)) * 2.2;
@@ -300,74 +310,232 @@ impl CpuEnv {
                 let sun_glow = Vec3::new(1.3, 0.85, 0.45) * dir.dot(self.sun).max(0.0).powi(8) * 1.4;
                 (sky_base + sun_glow) * self.amb * 1.5
             }
-            _ => {
-                let up = self.hor.lerp(self.zen, y.max(0.0).powf(0.5));
-                let lo = (self.hor * 0.45).lerp(self.gnd, (-y * 3.0).clamp(0.0, 1.0));
-                (if y >= 0.0 { up } else { lo }) * self.amb * 1.35
+            SkyModel::NightCityGlow | SkyModel::StudioGradient => {
+                let is_night = self.model == SkyModel::NightCityGlow;
+                let up = self.hor.lerp(self.zen, y.max(0.0).powf(if is_night { 0.42 } else { 0.5 }));
+                let lo = (self.hor * if is_night { 0.35 } else { 0.45 }).lerp(self.gnd, (-y * 3.0).clamp(0.0, 1.0));
+                let mut col = if y >= 0.0 { up } else { lo };
+                if is_night {
+                    col += (-y.abs() * 9.0).exp() * Vec3::new(0.24, 0.08, 0.22);
+                    col * self.amb.max(0.12)
+                } else {
+                    col * self.amb * 1.35
+                }
             }
         }
     }
 }
 
-fn trace_cpu_scene(insts: &[CpuInstance], ro: Vec3, rd: Vec3, max_t: f32) -> Option<CpuHit> {
-    let ray = Ray::new(ro, rd);
-    let mut best_t = max_t;
-    let mut best: Option<CpuHit> = None;
+/// Compact O(log N) Top-Level Acceleration Structure (TLAS) over `CpuInstance` AABBs
+/// reusing `bary_geo::BvhNode` so 20-500 part CAD/architectural assemblies skip linear scans.
+struct CpuTlas {
+    nodes: Vec<BvhNode>,
+    order: Vec<u32>,
+}
 
-    for inst in insts {
-        if let Some((t_min, _)) = ray.intersect_aabb(&inst.world_aabb, 1e-4, best_t) {
-            if t_min >= best_t {
-                continue;
+impl CpuTlas {
+    fn build(insts: &[CpuInstance]) -> Self {
+        let mut order: Vec<u32> = (0..insts.len() as u32).collect();
+        let mut nodes = Vec::with_capacity(insts.len() * 2);
+        if !order.is_empty() {
+            Self::build_rec(insts, &mut order, 0, insts.len(), &mut nodes, 0);
+        }
+        Self { nodes, order }
+    }
+
+    fn build_rec(
+        insts: &[CpuInstance],
+        order: &mut [u32],
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<BvhNode>,
+        depth: usize,
+    ) -> u32 {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut cmin = bmin;
+        let mut cmax = bmax;
+        for &idx in &order[start..end] {
+            let b = insts[idx as usize].world_aabb;
+            bmin = bmin.min(b.min);
+            bmax = bmax.max(b.max);
+            let c = (b.min + b.max) * 0.5;
+            cmin = cmin.min(c);
+            cmax = cmax.max(c);
+        }
+        let count = end - start;
+        let ext = cmax - cmin;
+        let idx = nodes.len() as u32;
+        if count <= 2 || depth >= 16 || ext.max_element() < 1e-5 {
+            nodes.push(BvhNode {
+                aabb_min: bmin.to_array(),
+                left_or_first: start as u32,
+                aabb_max: bmax.to_array(),
+                tri_count: count as u32,
+            });
+            return idx;
+        }
+        let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
+        let mid_val = (cmin[axis] + cmax[axis]) * 0.5;
+        let (mut i, mut j) = (start, end);
+        while i < j {
+            let b = insts[order[i] as usize].world_aabb;
+            if (b.min[axis] + b.max[axis]) * 0.5 < mid_val {
+                i += 1;
+            } else {
+                j -= 1;
+                order.swap(i, j);
             }
-            if let Some(h) = inst.bvh.intersect_ray(&inst.mesh, &ray, 1e-4, best_t) {
-                best_t = h.t;
-                let base = h.triangle_index as usize * 3;
-                let v0 = inst.mesh.vertices[inst.mesh.indices[base] as usize];
-                let v1 = inst.mesh.vertices[inst.mesh.indices[base + 1] as usize];
-                let v2 = inst.mesh.vertices[inst.mesh.indices[base + 2] as usize];
-                let u = h.barycentrics[0];
-                let v = h.barycentrics[1];
-                let w = 1.0 - u - v;
-                let sn = (v0.norm() * w + v1.norm() * u + v2.norm() * v).normalize_or(h.normal);
-                let gn = h.normal.normalize_or(Vec3::Y);
-                let front_face = rd.dot(gn) < 0.0;
-                let gn_f = if front_face { gn } else { -gn };
-                let sn_f = if sn.dot(gn_f) < 0.0 { -sn } else { sn };
-                best = Some(CpuHit {
-                    t: h.t,
-                    pos: ro + rd * h.t,
-                    normal: sn_f,
-                    geom_normal: gn_f,
-                    front_face,
-                    mat_idx: inst.mat_idx,
-                    entity_id: inst.entity_id,
-                });
+        }
+        let mid = if i == start || i == end { (start + end) / 2 } else { i };
+        nodes.push(BvhNode {
+            aabb_min: bmin.to_array(),
+            left_or_first: 0,
+            aabb_max: bmax.to_array(),
+            tri_count: 0,
+        });
+        Self::build_rec(insts, order, start, mid, nodes, depth + 1);
+        let right = Self::build_rec(insts, order, mid, end, nodes, depth + 1);
+        nodes[idx as usize].left_or_first = right;
+        idx
+    }
+
+    #[inline]
+    fn aabb_near(neg_orig_inv: Vec3, inv_dir: Vec3, bmin: Vec3, bmax: Vec3, t_max: f32) -> f32 {
+        let t0 = bmin * inv_dir + neg_orig_inv;
+        let t1 = bmax * inv_dir + neg_orig_inv;
+        let lo = t0.min(t1);
+        let hi = t0.max(t1);
+        let near = lo.x.max(lo.y).max(lo.z).max(1e-4);
+        let far = hi.x.min(hi.y).min(hi.z).min(t_max);
+        if far >= near { near } else { INF }
+    }
+
+    /// Unified compact TLAS traversal for both closest-hit and shadow-occlusion queries.
+    /// `on_leaf` receives `(instance_index, neg_orig_inv, inv_dir, &mut best_t)` and returns `true` to early-exit.
+    #[inline(never)]
+    fn traverse(
+        &self,
+        ro: Vec3,
+        rd: Vec3,
+        max_t: f32,
+        on_leaf: &mut dyn FnMut(usize, Vec3, Vec3, &mut f32) -> bool,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv_dir = Vec3::new(
+            if rd.x.abs() > 1e-12 { 1.0 / rd.x } else { 1e12_f32.copysign(rd.x) },
+            if rd.y.abs() > 1e-12 { 1.0 / rd.y } else { 1e12_f32.copysign(rd.y) },
+            if rd.z.abs() > 1e-12 { 1.0 / rd.z } else { 1e12_f32.copysign(rd.z) },
+        );
+        let neg_orig_inv = -ro * inv_dir;
+        let r0 = &self.nodes[0];
+        if Self::aabb_near(neg_orig_inv, inv_dir, Vec3::from_array(r0.aabb_min), Vec3::from_array(r0.aabb_max), max_t) >= max_t {
+            return;
+        }
+        let mut best_t = max_t;
+        let mut stack = [(0u32, 0.0f32); 32];
+        let mut sp = 0usize;
+        let mut curr = 0usize;
+        loop {
+            let node = &self.nodes[curr];
+            if node.tri_count > 0 {
+                let s = node.left_or_first as usize;
+                for &ii in &self.order[s..s + node.tri_count as usize] {
+                    if on_leaf(ii as usize, neg_orig_inv, inv_dir, &mut best_t) {
+                        return;
+                    }
+                }
+            } else {
+                let mut near_i = curr + 1;
+                let mut far_i = node.left_or_first as usize;
+                let nl = &self.nodes[near_i];
+                let nr = &self.nodes[far_i];
+                let mut near_t = Self::aabb_near(neg_orig_inv, inv_dir, Vec3::from_array(nl.aabb_min), Vec3::from_array(nl.aabb_max), best_t);
+                let mut far_t = Self::aabb_near(neg_orig_inv, inv_dir, Vec3::from_array(nr.aabb_min), Vec3::from_array(nr.aabb_max), best_t);
+                if far_t < near_t {
+                    std::mem::swap(&mut near_t, &mut far_t);
+                    std::mem::swap(&mut near_i, &mut far_i);
+                }
+                if near_t < best_t {
+                    if far_t < best_t && sp < 32 {
+                        stack[sp] = (far_i as u32, far_t);
+                        sp += 1;
+                    }
+                    curr = near_i;
+                    continue;
+                }
+            }
+            loop {
+                if sp == 0 {
+                    return;
+                }
+                sp -= 1;
+                if stack[sp].1 < best_t {
+                    curr = stack[sp].0 as usize;
+                    break;
+                }
             }
         }
     }
+}
+
+fn trace_cpu_scene(insts: &[CpuInstance], tlas: &CpuTlas, ro: Vec3, rd: Vec3, max_t: f32) -> Option<CpuHit> {
+    let ray = Ray::new(ro, rd);
+    let mut best: Option<CpuHit> = None;
+    tlas.traverse(ro, rd, max_t, &mut |ii, noi, inv_d, best_t| {
+        let inst = &insts[ii];
+        if CpuTlas::aabb_near(noi, inv_d, inst.world_aabb.min, inst.world_aabb.max, *best_t) < *best_t
+            && let Some(h) = inst.bvh.intersect_ray(&inst.mesh, &ray, 1e-4, *best_t)
+        {
+            *best_t = h.t;
+            let base = h.triangle_index as usize * 3;
+            let v0 = inst.mesh.vertices[inst.mesh.indices[base] as usize];
+            let v1 = inst.mesh.vertices[inst.mesh.indices[base + 1] as usize];
+            let v2 = inst.mesh.vertices[inst.mesh.indices[base + 2] as usize];
+            let (u, v) = (h.barycentrics[0], h.barycentrics[1]);
+            let sn = (v0.norm() * (1.0 - u - v) + v1.norm() * u + v2.norm() * v).normalize_or(h.normal);
+            let gn = h.normal.normalize_or(Vec3::Y);
+            let front_face = rd.dot(gn) < 0.0;
+            let gn_f = if front_face { gn } else { -gn };
+            best = Some(CpuHit {
+                t: h.t,
+                pos: ro + rd * h.t,
+                normal: if sn.dot(gn_f) < 0.0 { -sn } else { sn },
+                geom_normal: gn_f,
+                front_face,
+                mat_idx: inst.mat_idx,
+                entity_id: inst.entity_id,
+            });
+        }
+        false
+    });
     best
 }
 
-fn is_occluded_cpu(insts: &[CpuInstance], mats: &[CpuMat], ro: Vec3, rd: Vec3, max_t: f32) -> f32 {
+fn is_occluded_cpu(insts: &[CpuInstance], tlas: &CpuTlas, mats: &[CpuMat], ro: Vec3, rd: Vec3, max_t: f32) -> f32 {
     let ray = Ray::new(ro, rd);
     let mut vis = 1.0f32;
-    for inst in insts {
-        if ray.intersect_aabb(&inst.world_aabb, 1e-4, max_t).is_none() {
-            continue;
+    tlas.traverse(ro, rd, max_t, &mut |ii, noi, inv_d, best_t| {
+        let inst = &insts[ii];
+        if CpuTlas::aabb_near(noi, inv_d, inst.world_aabb.min, inst.world_aabb.max, *best_t) >= *best_t {
+            return false;
         }
         let m = &mats[inst.mat_idx];
-        if m.transmission <= 0.3 {
-            // Fast any-hit early-out on opaque blockers (2-4x faster shadow rays!)
-            if inst.bvh.intersect_any(&inst.mesh, &ray, 1e-4, max_t) {
-                return 0.0;
+        if inst.bvh.intersect_any(&inst.mesh, &ray, 1e-4, *best_t) {
+            if m.transmission <= 0.3 {
+                vis = 0.0;
+                return true;
             }
-        } else if inst.bvh.intersect_any(&inst.mesh, &ray, 1e-4, max_t) {
             vis *= m.transmission * 0.72;
             if vis < 0.02 {
-                return 0.0;
+                vis = 0.0;
+                return true;
             }
         }
-    }
+        false
+    });
     vis
 }
 
@@ -408,6 +576,27 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
             area,
             radiance: rad,
             power: pwr.max(0.05),
+        });
+    }
+    // Synthesize physical Nishita directional sun (GPU parity!) when NishitaPhysical is active without explicit sun
+    let has_dir = out.iter().any(|l| l.kind == 0);
+    if !has_dir && scene.environment.sky_model == SkyModel::NishitaPhysical {
+        let elev = scene.environment.sun_elevation_deg.to_radians();
+        let azim = scene.environment.sun_azimuth_deg.to_radians();
+        let to_sun = Vec3::new(-elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize_or(Vec3::Y);
+        let warm = (1.0 - to_sun.y.clamp(0.0, 1.0)).powi(2);
+        let sun_rad = Vec3::new(3.8 + 1.2 * warm, 3.4 - 0.8 * warm, 2.9 - 1.5 * warm) * scene.environment.ambient_intensity.max(0.5);
+        out.push(CpuLight {
+            kind: 0,
+            pos: Vec3::ZERO,
+            dir: -to_sun,
+            u_axis: Vec3::X,
+            v_axis: Vec3::Z,
+            hw: 0.0,
+            hh: 0.0,
+            area: 1.0,
+            radiance: sun_rad,
+            power: luma(sun_rad) * 12.0,
         });
     }
     // Synthesize balanced studio 3-point softbox rig if scene has no explicit lights
@@ -478,16 +667,24 @@ pub fn render_cpu_pathtrace(
             }
             _ => (false, Vec3::splat(0.5), 1.0),
         };
+        let albedo = srgb3([m.base_color[0], m.base_color[1], m.base_color[2]]);
+        let abs_color = srgb3(m.absorption_color).max(Vec3::splat(0.01));
+        let abs_dist = m.absorption_distance.max(0.02);
+        let sigma_a = if m.transmission > 0.1 && abs_dist < 15.0 {
+            Vec3::new(-abs_color.x.ln(), -abs_color.y.ln(), -abs_color.z.ln()) / abs_dist
+        } else {
+            Vec3::ZERO
+        };
         CpuMat {
-            albedo: srgb3([m.base_color[0], m.base_color[1], m.base_color[2]]),
+            albedo,
+            glass_tint: Vec3::new(albedo.x.max(0.02).sqrt(), albedo.y.max(0.02).sqrt(), albedo.z.max(0.02).sqrt()),
             metallic: m.metallic.clamp(0.0, 1.0),
             roughness: m.roughness.clamp(0.02, 1.0),
             ior: m.ior.clamp(1.01, 2.8),
             transmission: m.transmission.clamp(0.0, 1.0),
             clearcoat: m.clearcoat.clamp(0.0, 1.0),
             emissive: srgb3(m.emissive) * m.emissive_strength,
-            abs_color: srgb3(m.absorption_color).max(Vec3::splat(0.01)),
-            abs_dist: m.absorption_distance.max(0.02),
+            sigma_a,
             proc_marble,
             proc_sec,
             proc_scale,
@@ -550,8 +747,10 @@ pub fn render_cpu_pathtrace(
     let exposure = scene.environment.exposure.max(0.05);
 
     let cpu_env = CpuEnv::from_scene(scene);
+    let tlas = CpuTlas::build(&insts);
     let env_ref = &cpu_env;
     let insts_ref = &insts;
+    let tlas_ref = &tlas;
     let mats_ref = &mats;
     let lights_ref = &lights;
 
@@ -612,7 +811,7 @@ pub fn render_cpu_pathtrace(
                         let mut rad = Vec3::ZERO;
 
                         for b in 0..bounces {
-                            let Some(hit) = trace_cpu_scene(insts_ref, ro, rd, INF) else {
+                            let Some(hit) = trace_cpu_scene(insts_ref, tlas_ref, ro, rd, INF) else {
                                 if b == 0 {
                                     sum_alb += Vec3::ONE;
                                     sum_nrm -= rd;
@@ -636,9 +835,8 @@ pub fn render_cpu_pathtrace(
                                 }
                             }
 
-                            if !hit.front_face && m.transmission > 0.1 && m.abs_dist < 15.0 {
-                                let sigma = Vec3::new(-m.abs_color.x.ln(), -m.abs_color.y.ln(), -m.abs_color.z.ln()) / m.abs_dist;
-                                throughput *= Vec3::new((-sigma.x * hit.t).exp(), (-sigma.y * hit.t).exp(), (-sigma.z * hit.t).exp());
+                            if !hit.front_face && m.sigma_a.max_element() > 0.0 {
+                                throughput *= (-m.sigma_a * hit.t).exp();
                             }
 
                             rad += throughput * m.emissive;
@@ -667,8 +865,13 @@ pub fn render_cpu_pathtrace(
                                         (to_l / d, (d - 0.004).max(0.001), l.radiance / d2)
                                     }
                                     _ => {
-                                        let sx = (rand_f32(&mut seed) * 2.0 - 1.0) * l.hw;
-                                        let sy = (rand_f32(&mut seed) * 2.0 - 1.0) * l.hh;
+                                        let (sx, sy) = if l.kind == 3 {
+                                            let rr = rand_f32(&mut seed).sqrt() * l.hw;
+                                            let phi = TAU * rand_f32(&mut seed);
+                                            (rr * phi.cos(), rr * phi.sin())
+                                        } else {
+                                            ((rand_f32(&mut seed) * 2.0 - 1.0) * l.hw, (rand_f32(&mut seed) * 2.0 - 1.0) * l.hh)
+                                        };
                                         let lp = l.pos + l.u_axis * sx + l.v_axis * sy;
                                         let to_l = lp - hit.pos;
                                         let d2 = to_l.length_squared().max(1e-4);
@@ -680,7 +883,7 @@ pub fn render_cpu_pathtrace(
                                 };
                                 let ndotl = hit.normal.dot(wi);
                                 if ndotl > 1e-4 && luma(l_contrib) > 1e-6 {
-                                    let vis = is_occluded_cpu(insts_ref, mats_ref, hit.pos + hit.geom_normal * 0.0015, wi, dist);
+                                    let vis = is_occluded_cpu(insts_ref, tlas_ref, mats_ref, hit.pos + hit.geom_normal * 0.0015, wi, dist);
                                     if vis > 0.01 {
                                         let f = ggx_eval(hit.normal, wo, wi, albedo, m.metallic, m.roughness, m.clearcoat);
                                         let c = throughput * (1.0 - m.transmission) * f * l_contrib * (vis * ndotl / p_pick);
@@ -690,11 +893,12 @@ pub fn render_cpu_pathtrace(
                                 }
                             }
 
-                            // BSDF next bounce
+                            // BSDF next bounce (Heitz 2018 exact GGX VNDF + Smith G2/G1 weight)
                             let eff_trans = m.transmission * (1.0 - m.metallic);
                             if eff_trans > 0.05 && rand_f32(&mut seed) < eff_trans {
                                 let eta = if hit.front_face { 1.0 / m.ior } else { m.ior };
-                                let hn = if m.roughness < 0.05 { hit.normal } else { sample_ggx_half(hit.normal, m.roughness * m.roughness, &mut seed) };
+                                let alpha = (m.roughness * m.roughness).max(0.002);
+                                let hn = if m.roughness < 0.05 { hit.normal } else { sample_ggx_vndf(hit.normal, wo, alpha, &mut seed) };
                                 let ci = wo.dot(hn).clamp(0.0, 1.0);
                                 let fr = fresnel_dielectric(ci, eta);
                                 let sin2_t = eta * eta * (1.0 - ci * ci).max(0.0);
@@ -705,7 +909,7 @@ pub fn render_cpu_pathtrace(
                                     let ct = (1.0 - sin2_t).sqrt();
                                     rd = (-wo * eta + hn * (eta * ci - ct)).normalize_or(-hit.geom_normal);
                                     ro = hit.pos - hit.geom_normal * 0.0015;
-                                    throughput *= Vec3::new(albedo.x.max(0.02).sqrt(), albedo.y.max(0.02).sqrt(), albedo.z.max(0.02).sqrt());
+                                    throughput *= m.glass_tint;
                                 }
                             } else {
                                 let f0 = Vec3::splat(0.04).lerp(albedo, m.metallic);
@@ -714,13 +918,17 @@ pub fn render_cpu_pathtrace(
                                 let spec_p = luma(fv).max(m.metallic * 0.85 + 0.12).clamp(0.12, 0.92);
                                 if rand_f32(&mut seed) < spec_p {
                                     let a = (m.roughness * m.roughness).max(0.003);
-                                    let hn = sample_ggx_half(hit.normal, a, &mut seed);
+                                    let hn = sample_ggx_vndf(hit.normal, wo, a, &mut seed);
                                     let wi = (-wo - hn * (2.0 * (-wo).dot(hn))).normalize_or(hit.normal);
-                                    if wi.dot(hit.geom_normal) <= 0.001 {
+                                    let ndotl = hit.normal.dot(wi);
+                                    if ndotl <= 1e-4 || wi.dot(hit.geom_normal) <= 0.001 {
                                         break;
                                     }
                                     let fh = fresnel_schlick(wo.dot(hn).max(0.0), f0);
-                                    throughput *= (fh / spec_p).min(Vec3::splat(4.0));
+                                    let l_o = ggx_lambda(ndotv, a);
+                                    let l_i = ggx_lambda(ndotl, a);
+                                    let g2_g1 = (1.0 + l_o) / (1.0 + l_o + l_i);
+                                    throughput *= (fh * (g2_g1 / spec_p)).min(Vec3::splat(4.0));
                                     rd = wi;
                                 } else {
                                     rd = sample_cosine_hemi(hit.normal, &mut seed);
@@ -751,20 +959,24 @@ pub fn render_cpu_pathtrace(
             }
             local_bands.push((y0, px_band));
         }
-        let mut dst = gbuf_mtx.lock().unwrap();
-        for (y0, px_band) in local_bands {
-            let off = y0 * w;
-            dst[off..off + px_band.len()].copy_from_slice(&px_band);
+        if let Ok(mut dst) = gbuf_mtx.lock() {
+            for (y0, px_band) in local_bands {
+                let off = y0 * w;
+                dst[off..off + px_band.len()].copy_from_slice(&px_band);
+            }
         }
     });
-    let mut gbuf = gbuf_mtx.into_inner().unwrap();
+    let Ok(mut gbuf) = gbuf_mtx.into_inner() else {
+        return vec![0u8; w * h * 4];
+    };
 
     // 2. Parallel Multi-Core Albedo-Demodulated 3-pass 5x5 Edge-Avoiding À-Trous Denoiser
     //    (preserves crisp texture/material boundaries while eliminating low-SPP noise 8x faster!)
     if denoise {
+        let eff_alb = |a: Vec3| a.lerp(Vec3::ONE, 0.25).max(Vec3::splat(0.12));
         let mut ping: Vec<Vec3> = gbuf
             .iter()
-            .map(|p| if p.ent == 0 { p.hdr } else { p.hdr / p.alb.max(Vec3::splat(0.05)) })
+            .map(|p| if p.ent == 0 { p.hdr } else { p.hdr / eff_alb(p.alb) })
             .collect();
         let mut pong = vec![Vec3::ZERO; w * h];
         const K5: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
@@ -801,13 +1013,15 @@ pub fn render_cpu_pathtrace(
                                 if sp.ent != cp.ent {
                                     continue;
                                 }
+                                let s_col = ping_ref[sidx];
+                                let s_lum = luma(s_col);
                                 let kw = K5[(dx + 2) as usize] * K5[(dy + 2) as usize];
                                 let wn = cp.nrm.dot(sp.nrm).max(0.0).powi(10);
                                 let wa = (-(cp.alb - sp.alb).length_squared() * 6.0).exp();
-                                let dl = (c_lum - luma(ping_ref[sidx])).abs() / (c_lum * 0.85 + 0.22);
+                                let dl = (c_lum - s_lum).abs() / (c_lum.max(s_lum) * 0.70 + 0.25);
                                 let wl = (-dl.min(10.0)).exp();
                                 let wt = kw * wn * wa * wl;
-                                sum += ping_ref[sidx] * wt;
+                                sum += s_col * wt;
                                 wsum += wt;
                             }
                         }
@@ -815,12 +1029,14 @@ pub fn render_cpu_pathtrace(
                     }
                 }
                 let off = y0 * w;
-                pong_mtx.lock().unwrap()[off..off + local.len()].copy_from_slice(&local);
+                if let Ok(mut dst) = pong_mtx.lock() {
+                    dst[off..off + local.len()].copy_from_slice(&local);
+                }
             });
             std::mem::swap(&mut ping, &mut pong);
         }
         for (p, &c) in gbuf.iter_mut().zip(ping.iter()) {
-            p.hdr = if p.ent == 0 { c } else { c * p.alb.max(Vec3::splat(0.05)) };
+            p.hdr = if p.ent == 0 { c } else { c * eff_alb(p.alb) };
         }
     }
 
@@ -835,4 +1051,48 @@ pub fn render_cpu_pathtrace(
         out[q + 3] = 255;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bary_geo::PrimitiveSpec;
+    use bary_math::Transform;
+    use bary_scene::CameraId;
+
+    #[test]
+    fn cpu_tlas_and_vndf_nishita_render_cleanly() {
+        let mut scene = Scene::new_empty("tlas_vndf_test");
+        scene.environment.sky_model = SkyModel::NishitaPhysical;
+        scene.environment.sun_elevation_deg = 30.0;
+        scene.environment.sun_azimuth_deg = 0.0; // GPU/Blender: (-cos30, sin30, 0) => -X lit!
+        let mut copper = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Copper");
+        copper.base_color = [0.95, 0.55, 0.35, 1.0];
+        copper.metallic = 1.0;
+        copper.roughness = 0.2;
+        let mat_id = scene.add_material(copper);
+        // 16 instances to exercise multi-level CpuTlas!
+        for gx in -1..=2 {
+            for gz in -1..=2 {
+                scene.create_primitive_entity(
+                    format!("s_{gx}_{gz}"),
+                    PrimitiveSpec::UvSphere { radius: 0.45, segments: 24, rings: 16 },
+                    Transform::from_translation(Vec3::new(gx as f32 * 1.1, 0.45, gz as f32 * 1.1)),
+                    Some(mat_id),
+                    vec![],
+                );
+            }
+        }
+        let mut cam = Camera::default_perspective(CameraId(1));
+        cam.position = Vec3::new(0.5, 4.0, 6.0);
+        cam.target = Vec3::new(0.5, 0.45, 0.5);
+        let rgba = render_cpu_pathtrace(&scene, &cam, 64, 48, 8, 4, true);
+        assert_eq!(rgba.len(), 64 * 48 * 4);
+        let mean_lum: f32 = rgba.chunks_exact(4).map(|p| p[0] as f32 + p[1] as f32 + p[2] as f32).sum::<f32>()
+            / (64.0 * 48.0 * 3.0 * 255.0);
+        assert!(mean_lum > 0.12 && mean_lum < 0.95, "unexpected mean_lum={mean_lum}");
+        // Verify Nishita sun direction matches GPU/Blender (-X at azimuth 0)
+        let env = CpuEnv::from_scene(&scene);
+        assert!(env.sun.x < -0.5 && env.sun.y > 0.4, "sun={:?}", env.sun);
+    }
 }

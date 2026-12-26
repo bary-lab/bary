@@ -170,7 +170,9 @@ impl MeshBvh {
         let verts = &mesh.vertices;
         let indices = &mesh.indices;
 
-        aabb_near_fast(neg_orig_inv, inv_dir, nodes[0].aabb_min, nodes[0].aabb_max, t_min, t_max)?;
+        if aabb_near_fast(neg_orig_inv, inv_dir, nodes[0].aabb_min, nodes[0].aabb_max, t_min, t_max) > t_max {
+            return None;
+        }
 
         let mut best_t = t_max;
         let mut best_hit: Option<(f32, u32, f32, f32)> = None;
@@ -212,66 +214,44 @@ impl MeshBvh {
                         best_hit = Some((t, tri_idx, u, v));
                     }
                 }
-                let mut found = false;
-                while stack_ptr > 0 {
-                    stack_ptr -= 1;
-                    let (idx, t_near) = stack[stack_ptr];
-                    if t_near < best_t {
-                        curr = idx as usize;
-                        found = true;
-                        break;
-                    }
+            } else {
+                let mut near_i = curr + 1;
+                let mut far_i = node.left_or_first as usize;
+                let mut near_t = if near_i < nodes.len() {
+                    aabb_near_fast(neg_orig_inv, inv_dir, nodes[near_i].aabb_min, nodes[near_i].aabb_max, t_min, best_t)
+                } else {
+                    f32::INFINITY
+                };
+                let mut far_t = if far_i < nodes.len() {
+                    aabb_near_fast(neg_orig_inv, inv_dir, nodes[far_i].aabb_min, nodes[far_i].aabb_max, t_min, best_t)
+                } else {
+                    f32::INFINITY
+                };
+                if far_t < near_t {
+                    std::mem::swap(&mut near_t, &mut far_t);
+                    std::mem::swap(&mut near_i, &mut far_i);
                 }
-                if !found {
+                if near_t <= best_t {
+                    if far_t <= best_t && stack_ptr < stack.len() {
+                        stack[stack_ptr] = (far_i as u32, far_t);
+                        stack_ptr += 1;
+                    }
+                    curr = near_i;
+                    continue;
+                }
+            }
+            let mut found = false;
+            while stack_ptr > 0 {
+                stack_ptr -= 1;
+                let (idx, t_near) = stack[stack_ptr];
+                if t_near < best_t {
+                    curr = idx as usize;
+                    found = true;
                     break;
                 }
-            } else {
-                let left = curr + 1;
-                let right = node.left_or_first as usize;
-                let hl = if left < nodes.len() {
-                    aabb_near_fast(neg_orig_inv, inv_dir, nodes[left].aabb_min, nodes[left].aabb_max, t_min, best_t)
-                } else {
-                    None
-                };
-                let hr = if right < nodes.len() {
-                    aabb_near_fast(neg_orig_inv, inv_dir, nodes[right].aabb_min, nodes[right].aabb_max, t_min, best_t)
-                } else {
-                    None
-                };
-                match (hl, hr) {
-                    (Some(tl), Some(tr)) => {
-                        if tl < tr {
-                            if stack_ptr < stack.len() {
-                                stack[stack_ptr] = (right as u32, tr);
-                                stack_ptr += 1;
-                            }
-                            curr = left;
-                        } else {
-                            if stack_ptr < stack.len() {
-                                stack[stack_ptr] = (left as u32, tl);
-                                stack_ptr += 1;
-                            }
-                            curr = right;
-                        }
-                    }
-                    (Some(_), None) => curr = left,
-                    (None, Some(_)) => curr = right,
-                    (None, None) => {
-                        let mut found = false;
-                        while stack_ptr > 0 {
-                            stack_ptr -= 1;
-                            let (idx, t_near) = stack[stack_ptr];
-                            if t_near < best_t {
-                                curr = idx as usize;
-                                found = true;
-                                break;
-                            }
-                        }
-                        if !found {
-                            break;
-                        }
-                    }
-                }
+            }
+            if !found {
+                break;
             }
         }
 
@@ -287,14 +267,14 @@ fn aabb_near_fast(
     bmax: [f32; 3],
     t_min: f32,
     t_max: f32,
-) -> Option<f32> {
+) -> f32 {
     let t0 = Vec3::from_array(bmin) * inv_dir + neg_orig_inv;
     let t1 = Vec3::from_array(bmax) * inv_dir + neg_orig_inv;
     let lo = t0.min(t1);
     let hi = t0.max(t1);
     let near = lo.x.max(lo.y).max(lo.z).max(t_min);
     let far = hi.x.min(hi.y).min(hi.z).min(t_max);
-    if far >= near { Some(near) } else { None }
+    if far >= near { near } else { f32::INFINITY }
 }
 
 fn push_leaf(
