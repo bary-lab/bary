@@ -1,19 +1,19 @@
 {
   "mcpServers": {
-    "bary-mcp": {
-      "command": "bary-mcp",
-      "args": ["--stdio"],
-      "description": "Headless GPU Cinema Path Tracer & 73-tool AI MCP Server (< 10 MB, zero desktop GUI overhead)."
+    "bary": {
+      "command": "bary",
+      "args": ["mcp"],
+      "description": "3.7 MiB AI-Native GPU Cinema Path Tracer, CAD Engine & Slim MCP Server (< 1,000 tokens)."
     },
     "bary-lite": {
       "command": "bary-lite",
-      "args": ["--stdio"],
-      "description": "Zero-GPU Pure-CPU CAD & Bary-Pipe MCP Server (~2-3 MB, STL/3MF/GLB/SVG/HTML — ideal for containers & CI)."
+      "args": ["mcp"],
+      "description": "2.2 MiB Zero-GPU Pure-CPU CAD & Bary-Pipe MCP Server (STL/3MF/GLB/SVG/HTML — ideal for containers & CI)."
     },
-    "bary-studio-live-workbench": {
+    "bary-studio-live": {
       "command": "bary-studio",
       "args": ["mcp", "--stdio", "--connect", "http://127.0.0.1:3721/mcp"],
-      "description": "Connects Antigravity / Claude Desktop / Cursor into a live running Bary Studio Desktop Workbench window."
+      "description": "Connects Antigravity / Claude Code / Cursor into a live running Bary Studio Desktop Workbench window."
     }
   }
 }

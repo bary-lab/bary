@@ -73,6 +73,10 @@ enum Commands {
         /// Optional `.barys` project file to preload
         #[arg(long)]
         project: Option<String>,
+
+        /// Expose full 78-tool fine-grained MCP catalog instead of default 5-tool Slim mode (< 1,000 tokens)
+        #[arg(long, default_value_t = false)]
+        full_tools: bool,
     },
     /// Render a scene headlessly on the native GPU and save a PNG
     Render {
@@ -159,6 +163,7 @@ fn main() -> anyhow::Result<()> {
             http,
             connect,
             project,
+            full_tools,
         }) => {
             if let Some(target) = connect {
                 run_stdio_to_http_bridge(&target)?;
@@ -176,7 +181,12 @@ fn main() -> anyhow::Result<()> {
                 Arc::new(backend),
                 None,
             );
-            let dispatcher = McpDispatcher::new(shared);
+            let profile = if full_tools {
+                bary_mcp::McpToolProfile::Full
+            } else {
+                bary_mcp::McpToolProfile::Slim
+            };
+            let dispatcher = McpDispatcher::with_profile(shared, profile);
 
             if let Some(addr) = http {
                 let rt = tokio::runtime::Builder::new_multi_thread()

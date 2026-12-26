@@ -9,8 +9,8 @@ gpu = ["dep:bary-render"]
 http = ["dep:tokio", "dep:axum", "dep:tracing"]
 
 [[bin]]
-name = "bary-mcp"
-path = "src/bin/bary_mcp.rs"
+name = "bary"
+path = "src/bin/bary.rs"
 required-features = ["gpu"]
 
 [[bin]]

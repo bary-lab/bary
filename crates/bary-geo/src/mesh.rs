@@ -227,6 +227,159 @@ impl TriMesh {
         vol6 / 6.0
     }
 
+    /// Compute total surface area of all valid finite triangles in double precision.
+    pub fn surface_area(&self) -> f64 {
+        let mut area2 = 0.0f64;
+        for tri in self.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= self.vertices.len() || i1 >= self.vertices.len() || i2 >= self.vertices.len()
+            {
+                continue;
+            }
+            let p0 = self.vertices[i0].pos();
+            let p1 = self.vertices[i1].pos();
+            let p2 = self.vertices[i2].pos();
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
+            let e1 = [
+                p1.x as f64 - p0.x as f64,
+                p1.y as f64 - p0.y as f64,
+                p1.z as f64 - p0.z as f64,
+            ];
+            let e2 = [
+                p2.x as f64 - p0.x as f64,
+                p2.y as f64 - p0.y as f64,
+                p2.z as f64 - p0.z as f64,
+            ];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            let mag = (cx * cx + cy * cy + cz * cz).sqrt();
+            if mag.is_finite() {
+                area2 += mag;
+            }
+        }
+        area2 * 0.5
+    }
+
+    /// Count geometrically connected triangle shells using spatially quantized vertex positions
+    /// (so split UV/normal seams belong to the same solid shell).
+    pub fn connected_component_count(&self) -> usize {
+        let quantize = |p: Vec3| -> (i64, i64, i64) {
+            (
+                (p.x as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+                (p.y as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+                (p.z as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+            )
+        };
+        let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        let mut parent: Vec<usize> = Vec::new();
+
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+
+        fn get_vid(
+            vert_map: &mut HashMap<(i64, i64, i64), usize>,
+            parent: &mut Vec<usize>,
+            q: (i64, i64, i64),
+        ) -> usize {
+            if let Some(&id) = vert_map.get(&q) {
+                id
+            } else {
+                let id = parent.len();
+                parent.push(id);
+                vert_map.insert(q, id);
+                id
+            }
+        }
+
+        let mut any_tri = false;
+        for tri in self.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= self.vertices.len() || i1 >= self.vertices.len() || i2 >= self.vertices.len()
+            {
+                continue;
+            }
+            let p0 = self.vertices[i0].pos();
+            let p1 = self.vertices[i1].pos();
+            let p2 = self.vertices[i2].pos();
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
+            let v0 = get_vid(&mut vert_map, &mut parent, quantize(p0));
+            let v1 = get_vid(&mut vert_map, &mut parent, quantize(p1));
+            let v2 = get_vid(&mut vert_map, &mut parent, quantize(p2));
+            union(&mut parent, v0, v1);
+            union(&mut parent, v1, v2);
+            any_tri = true;
+        }
+        if !any_tri {
+            return 0;
+        }
+        let mut roots = std::collections::HashSet::new();
+        for i in 0..parent.len() {
+            roots.insert(find(&mut parent, i));
+        }
+        roots.len()
+    }
+
+    /// Compute the quantized Euler characteristic `V - E + F` over valid non-degenerate triangles.
+    pub fn euler_characteristic(&self) -> i64 {
+        let quantize = |p: Vec3| -> (i64, i64, i64) {
+            (
+                (p.x as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+                (p.y as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+                (p.z as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
+            )
+        };
+        let mut verts = std::collections::HashSet::new();
+        let mut edges = std::collections::HashSet::new();
+        let mut faces = 0i64;
+        for tri in self.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= self.vertices.len()
+                || i1 >= self.vertices.len()
+                || i2 >= self.vertices.len()
+                || i0 == i1
+                || i1 == i2
+                || i2 == i0
+            {
+                continue;
+            }
+            let p0 = self.vertices[i0].pos();
+            let p1 = self.vertices[i1].pos();
+            let p2 = self.vertices[i2].pos();
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
+            let q = [quantize(p0), quantize(p1), quantize(p2)];
+            if q[0] == q[1] || q[1] == q[2] || q[2] == q[0] {
+                continue;
+            }
+            verts.insert(q[0]);
+            verts.insert(q[1]);
+            verts.insert(q[2]);
+            for (a, b) in [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])] {
+                edges.insert(if a < b { (a, b) } else { (b, a) });
+            }
+            faces += 1;
+        }
+        verts.len() as i64 - edges.len() as i64 + faces
+    }
+
     /// Recalculate outward vertex normals safely (flips global winding if a closed mesh is inside-out,
     /// and never divides by zero or produces NaN normals).
     pub fn recalculate_normals_outward(&mut self) -> bool {

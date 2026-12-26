@@ -14,15 +14,46 @@ use std::io::{BufRead, Write};
 #[cfg(feature = "http")]
 use std::net::SocketAddr;
 
+/// Controls how many tools `tools/list` advertises to the MCP client.
+/// Note: `tools/call` always accepts both Slim and Full tools for compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpToolProfile {
+    /// 5 compact tools (< 1,000 tokens total) — optimal for Claude Code, Cursor, Codex.
+    Slim,
+    /// Full 78-tool fine-grained scene graph, rigging, physics, and AOV catalog.
+    Full,
+}
+
 /// Handles MCP JSON-RPC 2.0 protocol lifecycle, tools, and resources.
 #[derive(Clone)]
 pub struct McpDispatcher {
     shared: SharedEngine,
+    profile: McpToolProfile,
 }
 
 impl McpDispatcher {
+    /// Create a dispatcher advertising the full fine-grained tool catalog.
     pub fn new(shared: SharedEngine) -> Self {
-        Self { shared }
+        Self {
+            shared,
+            profile: McpToolProfile::Full,
+        }
+    }
+
+    /// Create a low-token Slim MCP dispatcher (5 tools, < 1,000 tokens).
+    pub fn new_slim(shared: SharedEngine) -> Self {
+        Self {
+            shared,
+            profile: McpToolProfile::Slim,
+        }
+    }
+
+    pub fn with_profile(shared: SharedEngine, profile: McpToolProfile) -> Self {
+        Self { shared, profile }
+    }
+
+    pub fn profile(&self) -> McpToolProfile {
+        self.profile
     }
 
     pub fn shared(&self) -> &SharedEngine {
@@ -76,14 +107,17 @@ impl McpDispatcher {
                         "name": "bary-studio-mcp",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Bary Studio AI-native 3D creation & cinema engine. Prefer `bary_run` (Bary-Pipe declarative DSL) to build, CSG-cut, snap (`| place(on=\"$base.top\")`), shade, light, audit, export (.stl/.3mf/.svg/.glb/.html), and path-trace in a single fast call! For fine-grained control, use explicit EntityId/MaterialId tools and `scene_batch`."
+                    "instructions": "Bary AI-native 3D/CAD & GPU cinema path-tracing engine. Use `bary_run` (Bary-Pipe DSL) to build, CSG-cut, bevel/shell/extrude, snap (`| place(on=\"$base.top\")`), shade, light, export (.stl/.3mf/.svg/.glb/.usda/.html), and GPU path-trace in one call. Use `bary_eval` for millisecond topology/watertight/penetration diagnostics and deterministic autofix; call `bary_spec` or read `bary://spec/pipe` for syntax."
                 }),
             )),
             "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
-            "tools/list" => Some(JsonRpcResponse::ok(
-                id,
-                json!({ "tools": tools::list_tools() }),
-            )),
+            "tools/list" => {
+                let list = match self.profile {
+                    McpToolProfile::Slim => tools::list_tools_slim(),
+                    McpToolProfile::Full => tools::list_tools(),
+                };
+                Some(JsonRpcResponse::ok(id, json!({ "tools": list })))
+            }
             "tools/call" => {
                 let Some(params) = req.params.as_ref().and_then(|v| v.as_object()) else {
                     return Some(JsonRpcResponse::err(
@@ -142,6 +176,12 @@ impl McpDispatcher {
                             "name": "Recent Command & AI Activity Log",
                             "mimeType": "application/json",
                             "description": "Ordered log of recent UI and MCP commands with Undo/Redo depth."
+                        },
+                        {
+                            "uri": "bary://spec/pipe",
+                            "name": "Bary-Pipe DSL Specification",
+                            "mimeType": "text/plain",
+                            "description": "Compact (~850 token) grammar, CAD modifiers, material presets, and export/render reference for Bary-Pipe."
                         }
                     ]
                 }),
@@ -204,6 +244,16 @@ impl McpDispatcher {
                             }),
                         ))
                     }
+                    "bary://spec/pipe" => Some(JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "text/plain",
+                                "text": crate::eval::BARY_PIPE_SPEC,
+                            }]
+                        }),
+                    )),
                     _ => Some(JsonRpcResponse::err(
                         id,
                         -32002,

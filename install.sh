@@ -1,14 +1,14 @@
 #!/usr/bin/env sh
-# One-line zero-friction installer for Bary Studio (bary-lite, bary-mcp, bary-studio)
+# One-line zero-friction installer for Bary (bary, bary-lite, bary-studio)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier lite
-#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary-studio/main/install.sh | sh -s -- --tier studio
+#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
+#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier studio
 
 set -eu
 
-REPO="bary-lab/bary-studio"
-TIER="mcp"
+REPO="bary-lab/bary"
+TIER="bary"
 INSTALL_DIR="${BARY_INSTALL_DIR:-$HOME/.local/bin}"
 
 while [ $# -gt 0 ]; do
@@ -22,11 +22,11 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install.sh [--tier lite|mcp|studio|all] [--dir /path/to/bin]"
+      echo "Usage: install.sh [--tier bary|lite|studio|all] [--dir /path/to/bin]"
+      echo "  bary   : Headless GPU Cinema Path Tracer + CAD + Slim MCP (~3.7 MiB, default)"
       echo "  lite   : Zero-GPU pure-CPU CAD + Bary-Pipe + STL/3MF/GLB/SVG (~2.2 MiB)"
-      echo "  mcp    : Headless GPU Cinema Path Tracer + 73 MCP Tools (~3.7 MiB, default)"
-      echo "  studio : Full native Desktop 3D Workbench + Cinema Engine (~12.5 MiB)"
-      echo "  all    : Install bary-lite, bary-mcp, and bary-studio"
+      echo "  studio : Optional native Desktop 3D Workbench + Cinema Engine (~12.5 MiB)"
+      echo "  all    : Install bary, bary-lite, and bary-studio"
       exit 0
       ;;
     *)
@@ -42,7 +42,7 @@ case "$OS" in
   Darwin) OS_TAG="macos" ;;
   Linux)  OS_TAG="linux" ;;
   *)
-    echo "Unsupported OS: $OS (build from source with: cargo build --release)"
+    echo "Unsupported OS: $OS (build from source with: cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary)"
     exit 1
     ;;
 esac
@@ -79,24 +79,24 @@ install_one() {
 }
 
 case "$TIER" in
-  lite)   install_one "bary-lite" ;;
-  mcp)    install_one "bary-mcp" ;;
-  studio) install_one "bary-studio" ;;
+  lite)      install_one "bary-lite" ;;
+  bary|mcp)  install_one "bary" ;;
+  studio)    install_one "bary-studio" ;;
   all)
+    install_one "bary"
     install_one "bary-lite"
-    install_one "bary-mcp"
     install_one "bary-studio"
     ;;
   *)
-    echo "Unknown tier: $TIER (expected lite, mcp, studio, or all)"
+    echo "Unknown tier: $TIER (expected bary, lite, studio, or all)"
     exit 1
     ;;
 esac
 
 echo ""
 echo "Ready! Ensure ${INSTALL_DIR} is in your PATH."
-echo "Try Bary-Pipe in 1 line:"
-echo "  bary-mcp run 'clear(); \$p = bevel_box(2,0.25,2) | ground() | mat(\"nero_marble\"); gear(36,0.6,0.08) | place(on=\"\$p.top\") | mat(\"rose_gold\"); env(\"luxury_studio\"); export(\"gear.stl\"); export(\"gear.svg\"); render(\"hero.png\", w=1280, h=720, spp=64)'"
+echo "Try Bary in 1 line:"
+echo "  bary run 'clear(); \$p = bevel_box(2,0.25,2) | ground() | mat(\"nero_marble\"); gear(36,0.6,0.08) | place(on=\"\$p.top\") | mat(\"rose_gold\"); env(\"luxury_studio\"); cam(\"auto\"); export(\"gear.stl\"); export(\"gear.svg\"); render(\"hero.png\", w=1280, h=720, spp=64)'"
 echo ""
-echo "Claude Code MCP one-liner:"
-echo "  claude mcp add bary -- ${INSTALL_DIR}/bary-mcp"
+echo "Claude Code MCP one-liner (< 1,000 token slim mode):"
+echo "  claude mcp add bary -- ${INSTALL_DIR}/bary mcp"

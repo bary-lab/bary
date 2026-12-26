@@ -43,26 +43,26 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build bary-lite (Zero-GPU Pure-CPU ~2 MB)
+      - name: Build bary-lite (Zero-GPU Pure-CPU ~2.2 MiB)
         run: cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
 
-      - name: Build bary-mcp (Headless GPU Cinema MCP < 10 MB)
-        run: cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary-mcp
+      - name: Build bary (Headless GPU Cinema Engine & Slim MCP ~3.7 MiB)
+        run: cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
 
-      - name: Build bary-studio (Full Desktop Workbench)
+      - name: Build bary-studio (Optional Desktop Workbench)
         run: cargo build --release --bin bary-studio
 
       - name: Package tarballs & checksums
         run: |
           mkdir -p dist
           cp target/release-lite/bary-lite dist/
-          cp target/release-lite/bary-mcp dist/
+          cp target/release-lite/bary dist/
           cp target/release/bary-studio dist/
           ls -lh dist/
           tar -czf "dist/bary-lite-${{ matrix.target_label }}.tar.gz" -C dist bary-lite
-          tar -czf "dist/bary-mcp-${{ matrix.target_label }}.tar.gz" -C dist bary-mcp
+          tar -czf "dist/bary-${{ matrix.target_label }}.tar.gz" -C dist bary
           tar -czf "dist/bary-studio-${{ matrix.target_label }}.tar.gz" -C dist bary-studio
-          rm -f dist/bary-lite dist/bary-mcp dist/bary-studio
+          rm -f dist/bary-lite dist/bary dist/bary-studio
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

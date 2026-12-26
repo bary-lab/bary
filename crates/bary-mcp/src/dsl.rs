@@ -1,29 +1,28 @@
-//! `Bary-Pipe` — Declarative AI-Native 3D Modeling, Cinema Lighting & Rendering Pipe DSL.
+//! `Bary-Pipe` v2.1 — Declarative AI-Native 3D Modeling, Parametric CAD, Cinema Lighting & Rendering Pipe DSL.
 //!
-//! Lets LLMs (Claude Code, Cursor, Codex) and developers author complete CAD parts,
-//! boolean assemblies, architectural scenes, studio lighting, 60-frame camera orbits,
-//! and multi-format exports (`STL`, `3MF`, `SVG`, `GLB`, `HTML`, `PNG`) in a single
-//! compact pipe script via the `bary_run` MCP tool or `bary-mcp run` / `bary-lite run` CLI!
-//!
-//! Example:
-//! ```text
-//! clear()
-//! $base = bevel_box(2.4, 0.28, 2.4, r=0.03) | ground() | mat("nero_marble")
-//! $gear = gear(teeth=36, r=0.65, thick=0.09, spokes=5) | place(on="$base.top") | mat("brushed_gold")
-//! env("luxury_studio", exp=0.2)
-//! cam(pos=[-2.0, 1.9, 2.8], target=[0, 0.35, 0], fov=36)
-//! audit(autofix=true)
-//! export("gear.stl")
-//! export("gear.svg")
-//! render("gear_hero.png", w=1280, h=720, spp=64)
-//! ```
+//! Lets LLMs (Claude Code, Cursor, Codex) and developers author complete parametric CAD parts,
+//! inline piped CSG booleans, Half-Edge bevels/shells/extrusions, architectural scenes,
+//! studio lighting, 60-frame camera orbits, deterministic audits, and multi-format exports
+//! (`STL`, `3MF`, `SVG`, `GLB`, `OBJ`, `USD`, `HTML`, `PNG`) in one compact script via
+//! `bary run` / `bary eval` / `bary-lite` or the `bary_run` MCP tool.
 
 use crate::state::SharedEngine;
 use crate::tools;
+use bary_command::CommandSource;
+use bary_math::Vec3;
 use bary_scene::EntityId;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::time::Instant;
+
+/// Execution options controlling whether renders and disk exports are performed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PipeOptions {
+    /// Skip `render()` and `render_video()` commands (used by zero-GPU `bary eval`).
+    pub skip_renders: bool,
+    /// Skip `export()` disk writes (used by dry-run `bary eval`).
+    pub skip_exports: bool,
+}
 
 // ============================================================================
 // AST & Tokenizer
@@ -43,8 +42,20 @@ enum Token {
     RParen,
     LBracket,
     RBracket,
+    Plus,
+    Minus,
+    Star,
+    Slash,
     Semi,
     Newline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +65,9 @@ enum ExprVal {
     Bool(bool),
     Var(String),
     List(Vec<ExprVal>),
-    Call(CallExpr),
+    Chain(Vec<CallExpr>),
+    UnaryNeg(Box<ExprVal>),
+    BinOp(BinOp, Box<ExprVal>, Box<ExprVal>),
 }
 
 #[derive(Debug, Clone)]
@@ -65,9 +78,9 @@ struct CallExpr {
 }
 
 #[derive(Debug, Clone)]
-struct Statement {
-    bind: Option<String>,
-    chain: Vec<CallExpr>,
+enum Statement {
+    BindExpr { name: String, expr: ExprVal },
+    Pipe { bind: Option<String>, chain: Vec<CallExpr> },
 }
 
 fn tokenize(src: &str) -> Result<Vec<Token>, String> {
@@ -114,6 +127,26 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
         }
         if c == ';' {
             out.push(Token::Semi);
+            i += 1;
+            continue;
+        }
+        if c == '+' {
+            out.push(Token::Plus);
+            i += 1;
+            continue;
+        }
+        if c == '-' {
+            out.push(Token::Minus);
+            i += 1;
+            continue;
+        }
+        if c == '*' {
+            out.push(Token::Star);
+            i += 1;
+            continue;
+        }
+        if c == '/' {
+            out.push(Token::Slash);
             i += 1;
             continue;
         }
@@ -175,7 +208,9 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             i += 1;
             let start = i;
             while i < n
-                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                && ((bytes[i] as char).is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'.')
             {
                 i += 1;
             }
@@ -186,14 +221,9 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if c.is_ascii_digit()
-            || ((c == '-' || c == '+')
-                && i + 1 < n
-                && ((bytes[i + 1] as char).is_ascii_digit() || bytes[i + 1] == b'.'))
+            || (c == '.' && i + 1 < n && (bytes[i + 1] as char).is_ascii_digit())
         {
             let start = i;
-            if c == '-' || c == '+' {
-                i += 1;
-            }
             while i < n && ((bytes[i] as char).is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
@@ -228,7 +258,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
         return Err(format!("unexpected character '{c}' in Bary-Pipe script"));
     }
 
-    // Collapse newlines immediately before a leading `|` so multiline pipe chains work naturally!
+    // Collapse newlines immediately before a leading `|` so multiline pipe chains work naturally.
     let mut cleaned = Vec::with_capacity(out.len());
     for tok in out {
         if tok == Token::Pipe {
@@ -272,25 +302,40 @@ impl Parser {
         let mut stmts = Vec::new();
         self.skip_seps();
         while self.peek().is_some() {
-            let bind = if let (Some(Token::Var(v)), Some(Token::Eq)) =
+            if let (Some(Token::Var(v)), Some(Token::Eq)) =
                 (self.peek().cloned(), self.peek_at(1))
             {
                 self.pos += 2;
-                Some(v)
+                let is_pipe_rhs = matches!(self.peek(), Some(Token::Ident(_)))
+                    || (matches!(self.peek(), Some(Token::Var(_)))
+                        && matches!(self.peek_at(1), Some(Token::Pipe)));
+                if is_pipe_rhs {
+                    let chain = self.parse_pipe_chain()?;
+                    stmts.push(Statement::Pipe {
+                        bind: Some(v),
+                        chain,
+                    });
+                } else {
+                    let expr = self.parse_expr()?;
+                    stmts.push(Statement::BindExpr { name: v, expr });
+                }
             } else {
-                None
-            };
-
-            let mut chain = Vec::new();
-            chain.push(self.parse_stage()?);
-            while matches!(self.peek(), Some(Token::Pipe)) {
-                self.pos += 1;
-                chain.push(self.parse_stage()?);
+                let chain = self.parse_pipe_chain()?;
+                stmts.push(Statement::Pipe { bind: None, chain });
             }
-            stmts.push(Statement { bind, chain });
             self.skip_seps();
         }
         Ok(stmts)
+    }
+
+    fn parse_pipe_chain(&mut self) -> Result<Vec<CallExpr>, String> {
+        let mut chain = Vec::new();
+        chain.push(self.parse_stage()?);
+        while matches!(self.peek(), Some(Token::Pipe)) {
+            self.pos += 1;
+            chain.push(self.parse_stage()?);
+        }
+        Ok(chain)
     }
 
     fn parse_stage(&mut self) -> Result<CallExpr, String> {
@@ -327,10 +372,10 @@ impl Parser {
                 (self.peek().cloned(), self.peek_at(1))
             {
                 self.pos += 2;
-                let val = self.parse_value()?;
+                let val = self.parse_expr()?;
                 kw.push((k, val));
             } else {
-                pos.push(self.parse_value()?);
+                pos.push(self.parse_expr()?);
             }
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.pos += 1;
@@ -344,15 +389,91 @@ impl Parser {
         }
     }
 
-    fn parse_value(&mut self) -> Result<ExprVal, String> {
+    fn parse_expr(&mut self) -> Result<ExprVal, String> {
+        self.parse_add()
+    }
+
+    fn parse_add(&mut self) -> Result<ExprVal, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Plus) => BinOp::Add,
+                Some(Token::Minus) => BinOp::Sub,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_mul()?;
+            lhs = ExprVal::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<ExprVal, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Star) => BinOp::Mul,
+                Some(Token::Slash) => BinOp::Div,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            lhs = ExprVal::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<ExprVal, String> {
+        match self.peek() {
+            Some(Token::Minus) => {
+                self.pos += 1;
+                let inner = self.parse_unary()?;
+                Ok(ExprVal::UnaryNeg(Box::new(inner)))
+            }
+            Some(Token::Plus) => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<ExprVal, String> {
         match self.next() {
             Some(Token::Num(n)) => Ok(ExprVal::Num(n)),
             Some(Token::Str(s)) => Ok(ExprVal::Str(s)),
             Some(Token::Bool(b)) => Ok(ExprVal::Bool(b)),
-            Some(Token::Var(v)) => Ok(ExprVal::Var(v)),
+            Some(Token::Var(v)) => {
+                if matches!(self.peek(), Some(Token::Pipe)) {
+                    let mut chain = vec![CallExpr {
+                        name: "__ref".to_string(),
+                        pos: vec![ExprVal::Var(v)],
+                        kw: Vec::new(),
+                    }];
+                    while matches!(self.peek(), Some(Token::Pipe)) {
+                        self.pos += 1;
+                        chain.push(self.parse_stage()?);
+                    }
+                    Ok(ExprVal::Chain(chain))
+                } else {
+                    Ok(ExprVal::Var(v))
+                }
+            }
+            Some(Token::LParen) => {
+                let inner = self.parse_expr()?;
+                match self.next() {
+                    Some(Token::RParen) => Ok(inner),
+                    other => Err(format!("expected ')' in expression, got {other:?}")),
+                }
+            }
             Some(Token::Ident(id)) => {
                 if matches!(self.peek(), Some(Token::LParen)) {
-                    Ok(ExprVal::Call(self.parse_call_args(id)?))
+                    let mut chain = vec![self.parse_call_args(id)?];
+                    while matches!(self.peek(), Some(Token::Pipe)) {
+                        self.pos += 1;
+                        chain.push(self.parse_stage()?);
+                    }
+                    Ok(ExprVal::Chain(chain))
                 } else {
                     Ok(ExprVal::Str(id))
                 }
@@ -360,7 +481,7 @@ impl Parser {
             Some(Token::LBracket) => {
                 let mut items = Vec::new();
                 while !matches!(self.peek(), Some(Token::RBracket) | None) {
-                    items.push(self.parse_value()?);
+                    items.push(self.parse_expr()?);
                     if matches!(self.peek(), Some(Token::Comma)) {
                         self.pos += 1;
                     } else {
@@ -372,14 +493,95 @@ impl Parser {
                     other => Err(format!("expected ']', got {other:?}")),
                 }
             }
-            other => Err(format!("unexpected token in argument: {other:?}")),
+            other => Err(format!("unexpected token in expression: {other:?}")),
         }
     }
 }
 
 // ============================================================================
-// Argument Extraction Helpers
+// Runtime Scalar Values & Expression Evaluation
 // ============================================================================
+
+#[derive(Debug, Clone)]
+enum ScalarVal {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    List(Vec<ScalarVal>),
+}
+
+impl ScalarVal {
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            ScalarVal::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            ScalarVal::Num(n) => json!(n),
+            ScalarVal::Str(s) => json!(s),
+            ScalarVal::Bool(b) => json!(b),
+            ScalarVal::List(items) => Value::Array(items.iter().map(|i| i.to_json()).collect()),
+        }
+    }
+}
+
+fn eval_scalar(state: &ExecState, expr: &ExprVal) -> Result<Option<ScalarVal>, String> {
+    match expr {
+        ExprVal::Num(n) => Ok(Some(ScalarVal::Num(*n))),
+        ExprVal::Str(s) => Ok(Some(ScalarVal::Str(s.clone()))),
+        ExprVal::Bool(b) => Ok(Some(ScalarVal::Bool(*b))),
+        ExprVal::Var(v) => {
+            if let Some(val) = state.scalars.get(v) {
+                Ok(Some(val.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        ExprVal::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(v) = eval_scalar(state, item)? else {
+                    return Ok(None);
+                };
+                out.push(v);
+            }
+            Ok(Some(ScalarVal::List(out)))
+        }
+        ExprVal::UnaryNeg(inner) => {
+            let Some(ScalarVal::Num(n)) = eval_scalar(state, inner)? else {
+                return Err("unary '-' requires a numeric expression".to_string());
+            };
+            Ok(Some(ScalarVal::Num(-n)))
+        }
+        ExprVal::BinOp(op, lhs, rhs) => {
+            let Some(ScalarVal::Num(a)) = eval_scalar(state, lhs)? else {
+                return Err("arithmetic operator requires numeric left operand".to_string());
+            };
+            let Some(ScalarVal::Num(b)) = eval_scalar(state, rhs)? else {
+                return Err("arithmetic operator requires numeric right operand".to_string());
+            };
+            let res = match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => {
+                    if b.abs() <= 1e-12 {
+                        return Err("division by zero in Bary-Pipe expression".to_string());
+                    }
+                    a / b
+                }
+            };
+            if !res.is_finite() {
+                return Err("non-finite arithmetic result in Bary-Pipe expression".to_string());
+            }
+            Ok(Some(ScalarVal::Num(res)))
+        }
+        ExprVal::Chain(_) => Ok(None),
+    }
+}
 
 impl CallExpr {
     fn kw_val(&self, keys: &[&str]) -> Option<&ExprVal> {
@@ -391,90 +593,91 @@ impl CallExpr {
         None
     }
 
-    fn num(&self, idx: usize, keys: &[&str], default: f32) -> f32 {
-        if let Some(ExprVal::Num(n)) = self.kw_val(keys) {
-            return *n as f32;
-        }
-        if let Some(ExprVal::Num(n)) = self.pos.get(idx) {
-            return *n as f32;
-        }
-        default
+    fn opt_num(&self, state: &ExecState, idx: usize, keys: &[&str]) -> Option<f32> {
+        let expr = self.kw_val(keys).or_else(|| self.pos.get(idx))?;
+        eval_scalar(state, expr)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_f64())
+            .map(|n| n as f32)
     }
 
-    fn opt_num(&self, idx: usize, keys: &[&str]) -> Option<f32> {
-        if let Some(ExprVal::Num(n)) = self.kw_val(keys) {
-            return Some(*n as f32);
-        }
-        if let Some(ExprVal::Num(n)) = self.pos.get(idx) {
-            return Some(*n as f32);
-        }
-        None
+    fn num(&self, state: &ExecState, idx: usize, keys: &[&str], default: f32) -> f32 {
+        self.opt_num(state, idx, keys).unwrap_or(default)
     }
 
-    fn u32_arg(&self, idx: usize, keys: &[&str], default: u32) -> u32 {
-        self.num(idx, keys, default as f32).max(0.0).round() as u32
+    fn u32_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: u32) -> u32 {
+        self.num(state, idx, keys, default as f32).max(0.0).round() as u32
     }
 
-    fn bool_arg(&self, idx: usize, keys: &[&str], default: bool) -> bool {
-        if let Some(ExprVal::Bool(b)) = self.kw_val(keys) {
-            return *b;
+    fn bool_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: bool) -> bool {
+        let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx)) else {
+            return default;
+        };
+        match eval_scalar(state, expr).ok().flatten() {
+            Some(ScalarVal::Bool(b)) => b,
+            _ => default,
         }
-        if let Some(ExprVal::Bool(b)) = self.pos.get(idx) {
-            return *b;
-        }
-        default
     }
 
-    fn str_arg(&self, idx: usize, keys: &[&str]) -> Option<String> {
-        let v = self.kw_val(keys).or_else(|| self.pos.get(idx))?;
-        match v {
+    fn str_arg(&self, state: &ExecState, idx: usize, keys: &[&str]) -> Option<String> {
+        let expr = self.kw_val(keys).or_else(|| self.pos.get(idx))?;
+        match expr {
             ExprVal::Str(s) => Some(s.clone()),
-            ExprVal::Var(v) => Some(format!("${v}")),
-            _ => None,
+            ExprVal::Var(v) => {
+                if let Some(ScalarVal::Str(s)) = state.scalars.get(v) {
+                    Some(s.clone())
+                } else {
+                    Some(format!("${v}"))
+                }
+            }
+            _ => match eval_scalar(state, expr).ok().flatten() {
+                Some(ScalarVal::Str(s)) => Some(s),
+                _ => None,
+            },
         }
     }
 
-    fn vec3_arg(&self, idx: usize, keys: &[&str], default: [f32; 3]) -> [f32; 3] {
-        if let Some(v) = self.kw_val(keys).or_else(|| self.pos.get(idx))
-            && let Some(arr) = expr_to_vec3(v)
+    fn vec3_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: [f32; 3]) -> [f32; 3] {
+        if let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx))
+            && let Some(arr) = expr_to_vec3(state, expr)
         {
             return arr;
         }
-        // Also support 3 positional numbers `pos(x, y, z)`
         if self.pos.len() >= idx + 3
-            && let (Some(ExprVal::Num(x)), Some(ExprVal::Num(y)), Some(ExprVal::Num(z))) = (
-                self.pos.get(idx),
-                self.pos.get(idx + 1),
-                self.pos.get(idx + 2),
+            && let (Some(x), Some(y), Some(z)) = (
+                self.opt_num(state, idx, &[]),
+                self.opt_num(state, idx + 1, &[]),
+                self.opt_num(state, idx + 2, &[]),
             )
         {
-            return [*x as f32, *y as f32, *z as f32];
+            return [x, y, z];
         }
         default
     }
 
-    fn vec2_arg(&self, idx: usize, keys: &[&str], default: [f32; 2]) -> [f32; 2] {
-        if let Some(ExprVal::List(items)) = self.kw_val(keys).or_else(|| self.pos.get(idx))
+    fn vec2_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: [f32; 2]) -> [f32; 2] {
+        if let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx))
+            && let Some(ScalarVal::List(items)) = eval_scalar(state, expr).ok().flatten()
             && items.len() >= 2
-            && let (ExprVal::Num(a), ExprVal::Num(b)) = (&items[0], &items[1])
+            && let (Some(a), Some(b)) = (items[0].as_f64(), items[1].as_f64())
         {
-            return [*a as f32, *b as f32];
+            return [a as f32, b as f32];
         }
         default
     }
 }
 
-fn expr_to_vec3(v: &ExprVal) -> Option<[f32; 3]> {
-    match v {
-        ExprVal::List(items) if items.len() >= 3 => {
-            if let (ExprVal::Num(a), ExprVal::Num(b), ExprVal::Num(c)) =
-                (&items[0], &items[1], &items[2])
-            {
-                return Some([*a as f32, *b as f32, *c as f32]);
-            }
-            None
+fn expr_to_vec3(state: &ExecState, v: &ExprVal) -> Option<[f32; 3]> {
+    match eval_scalar(state, v).ok().flatten()? {
+        ScalarVal::List(items) if items.len() >= 3 => {
+            Some([
+                items[0].as_f64()? as f32,
+                items[1].as_f64()? as f32,
+                items[2].as_f64()? as f32,
+            ])
         }
-        ExprVal::Str(hex) => parse_hex_rgb(hex),
+        ScalarVal::Str(hex) => parse_hex_rgb(&hex),
         _ => None,
     }
 }
@@ -496,20 +699,76 @@ fn parse_hex_rgb(s: &str) -> Option<[f32; 3]> {
     None
 }
 
-fn expr_to_profile2(v: &ExprVal) -> Option<Vec<[f32; 2]>> {
-    let ExprVal::List(rows) = v else {
+fn expr_to_profile2(state: &ExecState, v: &ExprVal) -> Option<Vec<[f32; 2]>> {
+    let ScalarVal::List(rows) = eval_scalar(state, v).ok().flatten()? else {
         return None;
     };
     let mut pts = Vec::with_capacity(rows.len());
     for row in rows {
-        if let ExprVal::List(pair) = row
+        if let ScalarVal::List(pair) = row
             && pair.len() >= 2
-            && let (ExprVal::Num(r), ExprVal::Num(y)) = (&pair[0], &pair[1])
+            && let (Some(r), Some(y)) = (pair[0].as_f64(), pair[1].as_f64())
         {
-            pts.push([*r as f32, *y as f32]);
+            pts.push([r as f32, y as f32]);
         }
     }
     if pts.len() >= 2 { Some(pts) } else { None }
+}
+
+fn expr_to_stations3(state: &ExecState, v: &ExprVal) -> Option<Vec<Vec<[f32; 3]>>> {
+    let ScalarVal::List(stations_raw) = eval_scalar(state, v).ok().flatten()? else {
+        return None;
+    };
+    let mut stations = Vec::with_capacity(stations_raw.len());
+    for st in stations_raw {
+        let ScalarVal::List(ring_raw) = st else {
+            return None;
+        };
+        let mut ring = Vec::with_capacity(ring_raw.len());
+        for pt in ring_raw {
+            if let ScalarVal::List(coords) = pt
+                && coords.len() >= 3
+                && let (Some(x), Some(y), Some(z)) =
+                    (coords[0].as_f64(), coords[1].as_f64(), coords[2].as_f64())
+            {
+                ring.push([x as f32, y as f32, z as f32]);
+            }
+        }
+        if ring.len() >= 3 {
+            stations.push(ring);
+        }
+    }
+    if stations.len() >= 2 {
+        Some(stations)
+    } else {
+        None
+    }
+}
+
+fn face_selector_to_normal(state: &ExecState, stage: &CallExpr, idx: usize) -> Option<[f32; 3]> {
+    if let Some(expr) = stage
+        .kw_val(&["face", "dir", "normal", "side"])
+        .or_else(|| stage.pos.get(idx))
+    {
+        if let Some(v) = expr_to_vec3(state, expr) {
+            return Some(v);
+        }
+        if let Some(s) = match expr {
+            ExprVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        } {
+            return match s.to_ascii_lowercase().as_str() {
+                "top" | "+y" | "up" => Some([0.0, 1.0, 0.0]),
+                "bottom" | "-y" | "down" => Some([0.0, -1.0, 0.0]),
+                "front" | "+z" => Some([0.0, 0.0, 1.0]),
+                "back" | "-z" => Some([0.0, 0.0, -1.0]),
+                "right" | "+x" => Some([1.0, 0.0, 0.0]),
+                "left" | "-x" => Some([-1.0, 0.0, 0.0]),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -518,22 +777,28 @@ fn expr_to_profile2(v: &ExprVal) -> Option<Vec<[f32; 2]>> {
 
 struct ExecState {
     vars: HashMap<String, EntityId>,
+    scalars: HashMap<String, ScalarVal>,
     mat_cache: HashMap<String, u64>,
     exports: Vec<Value>,
     renders: Vec<Value>,
     audit_report: Option<Value>,
+    eval_report: Option<Value>,
     next_auto_idx: u32,
+    opts: PipeOptions,
 }
 
 impl ExecState {
-    fn new() -> Self {
+    fn new(opts: PipeOptions) -> Self {
         Self {
             vars: HashMap::new(),
+            scalars: HashMap::new(),
             mat_cache: HashMap::new(),
             exports: Vec::new(),
             renders: Vec::new(),
             audit_report: None,
+            eval_report: None,
             next_auto_idx: 1,
+            opts,
         }
     }
 
@@ -585,6 +850,22 @@ fn call_json(shared: &SharedEngine, tool: &str, args: Value) -> Result<Value, St
     Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({ "raw": text })))
 }
 
+fn run_inline_chain(
+    shared: &SharedEngine,
+    state: &mut ExecState,
+    chain: &[CallExpr],
+) -> Result<EntityId, String> {
+    let first = chain
+        .first()
+        .ok_or_else(|| "empty inline pipe chain".to_string())?;
+    let mut cur = run_creator(shared, state, first, None)?
+        .ok_or_else(|| format!("inline operand '{}()' did not create an entity", first.name))?;
+    for mod_stage in chain.iter().skip(1) {
+        cur = apply_pipe_modifier(shared, state, cur, mod_stage)?;
+    }
+    Ok(cur)
+}
+
 fn run_creator(
     shared: &SharedEngine,
     state: &mut ExecState,
@@ -592,9 +873,9 @@ fn run_creator(
     preferred_name: Option<&str>,
 ) -> Result<Option<EntityId>, String> {
     let name_opt = stage
-        .str_arg(99, &["name"])
+        .str_arg(state, 99, &["name"])
         .or_else(|| preferred_name.map(String::from));
-    let mut make_name = |pfx: &str| name_opt.clone().unwrap_or_else(|| state.auto_name(pfx));
+    let make_name = |st: &mut ExecState, pfx: &str| name_opt.clone().unwrap_or_else(|| st.auto_name(pfx));
 
     match stage.name.as_str() {
         "__ref" => {
@@ -604,7 +885,7 @@ fn run_creator(
             Err("invalid variable reference".to_string())
         }
         "clear" | "reset" => {
-            let reset_studio = stage.bool_arg(0, &["studio", "reset_studio"], false);
+            let reset_studio = stage.bool_arg(state, 0, &["studio", "reset_studio"], false);
             call_json(shared, "scene_clear", json!({ "reset_studio": reset_studio }))?;
             state.vars.clear();
             state.mat_cache.clear();
@@ -612,126 +893,154 @@ fn run_creator(
         }
         "box" | "cube" => {
             let (w, h, d) = if stage.name == "cube" && stage.pos.len() == 1 {
-                let s = stage.num(0, &["size", "s"], 1.0);
+                let s = stage.num(state, 0, &["size", "s"], 1.0);
                 (s, s, s)
             } else {
                 (
-                    stage.num(0, &["w", "width"], 1.0),
-                    stage.num(1, &["h", "height"], 1.0),
-                    stage.num(2, &["d", "depth"], 1.0),
+                    stage.num(state, 0, &["w", "width"], 1.0),
+                    stage.num(state, 1, &["h", "height"], 1.0),
+                    stage.num(state, 2, &["d", "depth"], 1.0),
                 )
             };
             let res = call_json(
                 shared,
                 "entity_create_primitive",
                 json!({
-                    "name": make_name("Box"),
+                    "name": make_name(state, "Box"),
                     "primitive": { "kind": "cube", "size": [w, h, d] }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "bevel_box" | "rbox" => {
-            let w = stage.num(0, &["w", "width"], 1.0);
-            let h = stage.num(1, &["h", "height"], 1.0);
-            let d = stage.num(2, &["d", "depth"], 1.0);
-            let r = stage.num(3, &["r", "bevel", "radius"], 0.03);
-            let segs = stage.u32_arg(4, &["segs", "segments"], 3);
+            let w = stage.num(state, 0, &["w", "width"], 1.0);
+            let h = stage.num(state, 1, &["h", "height"], 1.0);
+            let d = stage.num(state, 2, &["d", "depth"], 1.0);
+            let r = stage.num(state, 3, &["r", "bevel", "radius"], 0.03);
+            let segs = stage.u32_arg(state, 4, &["segs", "segments"], 3);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
                 json!({
-                    "name": make_name("BevelBox"),
+                    "name": make_name(state, "BevelBox"),
                     "asset": { "asset": "beveled_box", "size": [w, h, d], "bevel": r, "segments": segs }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "sphere" => {
-            let r = stage.num(0, &["r", "radius"], 0.5);
-            let segs = stage.u32_arg(1, &["segs", "segments"], 32);
-            let rings = stage.u32_arg(2, &["rings"], 16);
+            let r = stage.num(state, 0, &["r", "radius"], 0.5);
+            let segs = stage.u32_arg(state, 1, &["segs", "segments"], 32);
+            let rings = stage.u32_arg(state, 2, &["rings"], 16);
             let res = call_json(
                 shared,
                 "entity_create_primitive",
                 json!({
-                    "name": make_name("Sphere"),
+                    "name": make_name(state, "Sphere"),
                     "primitive": { "kind": "uv_sphere", "radius": r, "segments": segs, "rings": rings }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
-        "cylinder" | "cyl" => {
-            let r = stage.num(0, &["r", "radius"], 0.5);
-            let h = stage.num(1, &["h", "height"], 1.0);
-            let segs = stage.u32_arg(2, &["segs", "segments"], 36);
+        "icosphere" | "ico" => {
+            let r = stage.num(state, 0, &["r", "radius"], 0.5);
+            let subdiv = stage.u32_arg(state, 1, &["subdiv", "subdivisions"], 2);
             let res = call_json(
                 shared,
                 "entity_create_primitive",
                 json!({
-                    "name": make_name("Cylinder"),
+                    "name": make_name(state, "IcoSphere"),
+                    "primitive": { "kind": "ico_sphere", "radius": r, "subdivisions": subdiv }
+                }),
+            )?;
+            Ok(res["entity_id"].as_u64().map(EntityId))
+        }
+        "capsule" => {
+            let r = stage.num(state, 0, &["r", "radius"], 0.35);
+            let h = stage.num(state, 1, &["h", "height"], 1.2);
+            let segs = stage.u32_arg(state, 2, &["segs", "segments"], 28);
+            let rings = stage.u32_arg(state, 3, &["rings"], 8);
+            let res = call_json(
+                shared,
+                "entity_create_primitive",
+                json!({
+                    "name": make_name(state, "Capsule"),
+                    "primitive": { "kind": "capsule", "radius": r, "height": h, "segments": segs, "rings": rings }
+                }),
+            )?;
+            Ok(res["entity_id"].as_u64().map(EntityId))
+        }
+        "cylinder" | "cyl" => {
+            let r = stage.num(state, 0, &["r", "radius"], 0.5);
+            let h = stage.num(state, 1, &["h", "height"], 1.0);
+            let segs = stage.u32_arg(state, 2, &["segs", "segments"], 36);
+            let res = call_json(
+                shared,
+                "entity_create_primitive",
+                json!({
+                    "name": make_name(state, "Cylinder"),
                     "primitive": { "kind": "cylinder", "radius": r, "height": h, "segments": segs }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "cone" => {
-            let r = stage.num(0, &["r", "radius"], 0.5);
-            let h = stage.num(1, &["h", "height"], 1.0);
-            let segs = stage.u32_arg(2, &["segs", "segments"], 36);
+            let r = stage.num(state, 0, &["r", "radius"], 0.5);
+            let h = stage.num(state, 1, &["h", "height"], 1.0);
+            let segs = stage.u32_arg(state, 2, &["segs", "segments"], 36);
             let res = call_json(
                 shared,
                 "entity_create_primitive",
                 json!({
-                    "name": make_name("Cone"),
+                    "name": make_name(state, "Cone"),
                     "primitive": { "kind": "cone", "radius": r, "height": h, "segments": segs }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "torus" => {
-            let major = stage.num(0, &["R", "major", "major_radius"], 0.6);
-            let minor = stage.num(1, &["r", "minor", "minor_radius"], 0.18);
+            let major = stage.num(state, 0, &["R", "major", "major_radius"], 0.6);
+            let minor = stage.num(state, 1, &["r", "minor", "minor_radius"], 0.18);
             let res = call_json(
                 shared,
                 "entity_create_primitive",
                 json!({
-                    "name": make_name("Torus"),
+                    "name": make_name(state, "Torus"),
                     "primitive": { "kind": "torus", "major_radius": major, "minor_radius": minor, "major_segments": 48, "minor_segments": 24 }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "plane" => {
-            let w = stage.num(0, &["w", "width"], 8.0);
-            let d = stage.num(1, &["d", "depth"], 8.0);
+            let w = stage.num(state, 0, &["w", "width"], 8.0);
+            let d = stage.num(state, 1, &["d", "depth"], 8.0);
             let res = call_json(
                 shared,
                 "entity_create_primitive",
                 json!({
-                    "name": make_name("Plane"),
+                    "name": make_name(state, "Plane"),
                     "primitive": { "kind": "plane", "width": w, "depth": d, "subdivisions_x": 1, "subdivisions_z": 1 }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
-        "lathe" => {
+        "lathe" | "revolve" => {
             let profile = stage
                 .kw_val(&["profile", "pts"])
                 .or_else(|| stage.pos.first())
-                .and_then(expr_to_profile2)
+                .and_then(|v| expr_to_profile2(state, v))
                 .ok_or_else(|| "lathe() requires profile=[[r0,y0],[r1,y1],...]".to_string())?;
-            let segs = stage.u32_arg(1, &["segs", "segments"], 64);
-            let flutes = stage.u32_arg(2, &["flutes", "flute_count"], 0);
-            let amp = stage.num(3, &["amp", "flute_amp"], 0.0);
-            let y_min = stage.num(4, &["y_min", "flute_y_min"], -1e6);
-            let y_max = stage.num(5, &["y_max", "flute_y_max"], 1e6);
-            let cap = stage.bool_arg(6, &["cap", "cap_ends"], true);
+            let segs = stage.u32_arg(state, 1, &["segs", "segments"], 64);
+            let flutes = stage.u32_arg(state, 2, &["flutes", "flute_count"], 0);
+            let amp = stage.num(state, 3, &["amp", "flute_amp"], 0.0);
+            let y_min = stage.num(state, 4, &["y_min", "flute_y_min"], -1e6);
+            let y_max = stage.num(state, 5, &["y_max", "flute_y_max"], 1e6);
+            let cap = stage.bool_arg(state, 6, &["cap", "cap_ends"], true);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
                 json!({
-                    "name": make_name("Lathe"),
+                    "name": make_name(state, "Lathe"),
                     "asset": {
                         "asset": "lathe",
                         "profile": profile,
@@ -746,18 +1055,45 @@ fn run_creator(
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
-        "gear" => {
-            let teeth = stage.u32_arg(0, &["teeth", "t"], 32);
-            let r = stage.num(1, &["r", "pitch_radius", "radius"], 0.5);
-            let thick = stage.num(2, &["thick", "thickness", "h"], 0.08);
-            let spokes = stage.u32_arg(3, &["spokes", "s"], 5);
-            let bore = stage.num(4, &["bore", "bore_radius"], r * 0.16);
-            let bevel = stage.num(5, &["bevel"], 0.008);
+        "loft" => {
+            let stations = stage
+                .kw_val(&["stations", "sections"])
+                .or_else(|| stage.pos.first())
+                .and_then(|v| expr_to_stations3(state, v))
+                .ok_or_else(|| "loft() requires stations=[[[x,y,z],...], ...]".to_string())?;
+            let subdiv_u = stage.u32_arg(state, 1, &["subdiv_u", "su"], 2);
+            let subdiv_v = stage.u32_arg(state, 2, &["subdiv_v", "sv"], 2);
+            let closed = stage.bool_arg(state, 3, &["closed", "closed_loop"], true);
+            let cap = stage.bool_arg(state, 4, &["cap", "cap_ends"], true);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
                 json!({
-                    "name": make_name("Gear"),
+                    "name": make_name(state, "Loft"),
+                    "asset": {
+                        "asset": "spline_loft",
+                        "stations": stations,
+                        "subdiv_u": subdiv_u,
+                        "subdiv_v": subdiv_v,
+                        "closed_loop": closed,
+                        "cap_ends": cap
+                    }
+                }),
+            )?;
+            Ok(res["entity_id"].as_u64().map(EntityId))
+        }
+        "gear" => {
+            let teeth = stage.u32_arg(state, 0, &["teeth", "t"], 32);
+            let r = stage.num(state, 1, &["r", "pitch_radius", "radius"], 0.5);
+            let thick = stage.num(state, 2, &["thick", "thickness", "h"], 0.08);
+            let spokes = stage.u32_arg(state, 3, &["spokes", "s"], 5);
+            let bore = stage.num(state, 4, &["bore", "bore_radius"], r * 0.16);
+            let bevel = stage.num(state, 5, &["bevel"], 0.008);
+            let res = call_json(
+                shared,
+                "cinema_create_asset",
+                json!({
+                    "name": make_name(state, "Gear"),
                     "asset": {
                         "asset": "involute_gear",
                         "teeth": teeth,
@@ -772,16 +1108,16 @@ fn run_creator(
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "spring" => {
-            let turns = stage.num(0, &["turns"], 4.5);
-            let r0 = stage.num(1, &["r0", "inner", "inner_radius"], 0.10);
-            let r1 = stage.num(2, &["r1", "outer", "outer_radius"], 0.42);
-            let h = stage.num(3, &["h", "height"], 0.0);
-            let wire = stage.num(4, &["wire", "wire_radius"], 0.012);
+            let turns = stage.num(state, 0, &["turns"], 4.5);
+            let r0 = stage.num(state, 1, &["r0", "inner", "inner_radius"], 0.10);
+            let r1 = stage.num(state, 2, &["r1", "outer", "outer_radius"], 0.42);
+            let h = stage.num(state, 3, &["h", "height"], 0.0);
+            let wire = stage.num(state, 4, &["wire", "wire_radius"], 0.012);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
                 json!({
-                    "name": make_name("Spring"),
+                    "name": make_name(state, "Spring"),
                     "asset": {
                         "asset": "helical_spring",
                         "turns": turns,
@@ -795,16 +1131,16 @@ fn run_creator(
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "blade" | "hand" => {
-            let len = stage.num(0, &["len", "length"], 0.65);
-            let tail = stage.num(1, &["tail", "tail_length"], len * 0.22);
-            let bw = stage.num(2, &["bw", "base_width", "w"], 0.07);
-            let tw = stage.num(3, &["tw", "tip_width"], 0.006);
-            let ridge = stage.num(4, &["ridge", "ridge_height"], 0.02);
+            let len = stage.num(state, 0, &["len", "length"], 0.65);
+            let tail = stage.num(state, 1, &["tail", "tail_length"], len * 0.22);
+            let bw = stage.num(state, 2, &["bw", "base_width", "w"], 0.07);
+            let tw = stage.num(state, 3, &["tw", "tip_width"], 0.006);
+            let ridge = stage.num(state, 4, &["ridge", "ridge_height"], 0.02);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
                 json!({
-                    "name": make_name("Blade"),
+                    "name": make_name(state, "Blade"),
                     "asset": {
                         "asset": "faceted_blade",
                         "length": len,
@@ -818,58 +1154,59 @@ fn run_creator(
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "fluted_wall" | "backdrop" => {
-            let w = stage.num(0, &["w", "width"], 4.8);
-            let h = stage.num(1, &["h", "height"], 3.2);
-            let d = stage.num(2, &["d", "depth"], 0.24);
-            let flutes = stage.u32_arg(3, &["flutes"], 24);
+            let w = stage.num(state, 0, &["w", "width"], 4.8);
+            let h = stage.num(state, 1, &["h", "height"], 3.2);
+            let d = stage.num(state, 2, &["d", "depth"], 0.24);
+            let flutes = stage.u32_arg(state, 3, &["flutes"], 24);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
                 json!({
-                    "name": make_name("FlutedWall"),
+                    "name": make_name(state, "FlutedWall"),
                     "asset": { "asset": "fluted_backdrop", "width": w, "height": h, "depth": d, "flutes": flutes }
                 }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "vase" => {
-            let h = stage.num(0, &["h", "height"], 0.72);
-            let r = stage.num(1, &["r", "radius"], 0.22);
+            let h = stage.num(state, 0, &["h", "height"], 0.72);
+            let r = stage.num(state, 1, &["r", "radius"], 0.22);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
-                json!({ "name": make_name("Vase"), "asset": { "asset": "sculpted_vase", "height": h, "radius": r } }),
+                json!({ "name": make_name(state, "Vase"), "asset": { "asset": "sculpted_vase", "height": h, "radius": r } }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "bowl" => {
-            let r = stage.num(0, &["r", "radius"], 0.34);
-            let h = stage.num(1, &["h", "height"], 0.16);
+            let r = stage.num(state, 0, &["r", "radius"], 0.34);
+            let h = stage.num(state, 1, &["h", "height"], 0.16);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
-                json!({ "name": make_name("Bowl"), "asset": { "asset": "jade_bowl", "radius": r, "height": h } }),
+                json!({ "name": make_name(state, "Bowl"), "asset": { "asset": "jade_bowl", "radius": r, "height": h } }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "cyclorama" => {
-            let w = stage.num(0, &["w", "width"], 14.0);
-            let d = stage.num(1, &["d", "depth"], 10.0);
-            let h = stage.num(2, &["h", "height"], 7.0);
+            let w = stage.num(state, 0, &["w", "width"], 14.0);
+            let d = stage.num(state, 1, &["d", "depth"], 10.0);
+            let h = stage.num(state, 2, &["h", "height"], 7.0);
             let res = call_json(
                 shared,
                 "cinema_create_asset",
-                json!({ "name": make_name("Cyclorama"), "asset": { "asset": "studio_cyclorama", "width": w, "depth": d, "height": h } }),
+                json!({ "name": make_name(state, "Cyclorama"), "asset": { "asset": "studio_cyclorama", "width": w, "depth": d, "height": h } }),
             )?;
             Ok(res["entity_id"].as_u64().map(EntityId))
         }
         "import" => {
             let path = stage
-                .str_arg(0, &["path", "file"])
+                .str_arg(state, 0, &["path", "file"])
                 .ok_or_else(|| "import() requires a file path".to_string())?;
             let res = call_json(shared, "io_import", json!({ "path": path }))?;
-            let first = res["imported_entity_ids"]
+            let first = res["entity_ids"]
                 .as_array()
+                .or_else(|| res["imported_entity_ids"].as_array())
                 .and_then(|a| a.first())
                 .and_then(|v| v.as_u64())
                 .map(EntityId);
@@ -877,7 +1214,7 @@ fn run_creator(
         }
         "env" | "sky" | "studio" => {
             let preset = stage
-                .str_arg(0, &["preset", "sky", "sky_model"])
+                .str_arg(state, 0, &["preset", "sky", "sky_model"])
                 .unwrap_or_else(|| "luxury_studio".to_string());
             let mut env_args = Map::new();
             match preset.as_str() {
@@ -916,28 +1253,28 @@ fn run_creator(
                     env_args.insert("sky_model".into(), json!(other));
                 }
             }
-            if let Some(v) = stage.opt_num(99, &["elev", "elevation", "sun_elevation_deg"]) {
+            if let Some(v) = stage.opt_num(state, 99, &["elev", "elevation", "sun_elevation_deg"]) {
                 env_args.insert("sun_elevation_deg".into(), json!(v));
             }
-            if let Some(v) = stage.opt_num(99, &["azim", "azimuth", "sun_azimuth_deg"]) {
+            if let Some(v) = stage.opt_num(state, 99, &["azim", "azimuth", "sun_azimuth_deg"]) {
                 env_args.insert("sun_azimuth_deg".into(), json!(v));
             }
-            if let Some(v) = stage.opt_num(99, &["fog", "fog_density"]) {
+            if let Some(v) = stage.opt_num(state, 99, &["fog", "fog_density"]) {
                 env_args.insert("fog_density".into(), json!(v));
             }
-            if let Some(v) = stage.opt_num(99, &["exp", "exposure"]) {
+            if let Some(v) = stage.opt_num(state, 99, &["exp", "exposure"]) {
                 env_args.insert("exposure".into(), json!(v));
             }
-            if let Some(v) = stage.opt_num(99, &["bloom", "bloom_intensity"]) {
+            if let Some(v) = stage.opt_num(state, 99, &["bloom", "bloom_intensity"]) {
                 env_args.insert("bloom_intensity".into(), json!(v));
             }
-            if let Some(v) = stage.opt_num(99, &["ambient", "ambient_intensity"]) {
+            if let Some(v) = stage.opt_num(state, 99, &["ambient", "ambient_intensity"]) {
                 env_args.insert("ambient_intensity".into(), json!(v));
             }
-            if let Some(v) = stage.opt_num(99, &["vignette"]) {
+            if let Some(v) = stage.opt_num(state, 99, &["vignette"]) {
                 env_args.insert("vignette".into(), json!(v));
             }
-            if let Some(hdri) = stage.str_arg(99, &["hdri", "hdri_path"]) {
+            if let Some(hdri) = stage.str_arg(state, 99, &["hdri", "hdri_path"]) {
                 env_args.insert("hdri_path".into(), json!(hdri));
             }
             call_json(shared, "cinema_set_environment", Value::Object(env_args))?;
@@ -945,16 +1282,16 @@ fn run_creator(
         }
         "light" | "softbox" => {
             let name = stage
-                .str_arg(0, &["name"])
+                .str_arg(state, 0, &["name"])
                 .unwrap_or_else(|| state.auto_name("Light"));
-            let pos = stage.vec3_arg(1, &["pos", "position"], [-2.5, 3.2, 2.5]);
-            let target = stage.vec3_arg(2, &["target", "at"], [0.0, 0.5, 0.0]);
-            let size = stage.vec2_arg(3, &["size"], [2.4, 2.0]);
-            let color = stage.vec3_arg(99, &["color", "col"], [1.0, 0.98, 0.95]);
-            let intensity = stage.num(99, &["intensity", "power", "i"], 12.0);
-            let spread = stage.num(99, &["spread", "spread_deg"], 120.0);
-            let is_disk = stage.bool_arg(99, &["disk", "is_disk"], false);
-            let visible = stage.bool_arg(99, &["visible", "visible_to_camera"], false);
+            let pos = stage.vec3_arg(state, 1, &["pos", "position"], [-2.5, 3.2, 2.5]);
+            let target = stage.vec3_arg(state, 2, &["target", "at"], [0.0, 0.5, 0.0]);
+            let size = stage.vec2_arg(state, 3, &["size"], [2.4, 2.0]);
+            let color = stage.vec3_arg(state, 99, &["color", "col"], [1.0, 0.98, 0.95]);
+            let intensity = stage.num(state, 99, &["intensity", "power", "i"], 12.0);
+            let spread = stage.num(state, 99, &["spread", "spread_deg"], 120.0);
+            let is_disk = stage.bool_arg(state, 99, &["disk", "is_disk"], false);
+            let visible = stage.bool_arg(state, 99, &["visible", "visible_to_camera"], false);
             call_json(
                 shared,
                 "cinema_add_area_light",
@@ -972,10 +1309,36 @@ fn run_creator(
             )?;
             Ok(None)
         }
+        "frame" => {
+            let padding = stage.num(state, 0, &["padding", "pad"], 1.35);
+            let mut fargs = json!({ "padding": padding });
+            if stage.kw_val(&["dir", "view_direction"]).is_some() {
+                let d = stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85]);
+                fargs["view_direction"] = json!(d);
+            }
+            call_json(shared, "camera_frame_targets", fargs)?;
+            Ok(None)
+        }
         "cam" | "camera" => {
-            let pos = stage.vec3_arg(0, &["pos", "position"], [-2.6, 2.0, 3.4]);
-            let target = stage.vec3_arg(1, &["target", "at"], [0.0, 0.5, 0.0]);
-            let fov = stage.num(2, &["fov", "fov_y_deg"], 38.0);
+            if let Some(mode) = stage.str_arg(state, 0, &["mode"])
+                && mode.eq_ignore_ascii_case("auto")
+            {
+                let padding = stage.num(state, 1, &["padding", "pad"], 1.35);
+                let mut fargs = json!({ "padding": padding });
+                if stage.kw_val(&["dir", "view_direction"]).is_some() {
+                    let d =
+                        stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85]);
+                    fargs["view_direction"] = json!(d);
+                }
+                call_json(shared, "camera_frame_targets", fargs)?;
+                if let Some(fov) = stage.opt_num(state, 99, &["fov", "fov_y_deg"]) {
+                    call_json(shared, "camera_update", json!({ "fov_y_deg": fov }))?;
+                }
+                return Ok(None);
+            }
+            let pos = stage.vec3_arg(state, 0, &["pos", "position"], [-2.6, 2.0, 3.4]);
+            let target = stage.vec3_arg(state, 1, &["target", "at"], [0.0, 0.5, 0.0]);
+            let fov = stage.num(state, 2, &["fov", "fov_y_deg"], 38.0);
             call_json(
                 shared,
                 "camera_update",
@@ -984,7 +1347,7 @@ fn run_creator(
             Ok(None)
         }
         "audit" => {
-            let autofix = stage.bool_arg(0, &["autofix", "fix"], true);
+            let autofix = stage.bool_arg(state, 0, &["autofix", "fix"], true);
             let res = if autofix {
                 call_json(
                     shared,
@@ -1001,10 +1364,16 @@ fn run_creator(
             state.audit_report = Some(res);
             Ok(None)
         }
+        "eval" => {
+            let autofix = stage.bool_arg(state, 0, &["autofix", "fix"], false);
+            let res = crate::eval::eval_scene_json(shared, autofix)?;
+            state.eval_report = Some(res);
+            Ok(None)
+        }
         "orbit" => {
-            let frames = stage.u32_arg(0, &["frames", "n"], 60).max(2);
-            let fps = stage.num(1, &["fps"], 30.0).max(1.0);
-            let angle_deg = stage.num(2, &["angle", "deg"], 90.0);
+            let frames = stage.u32_arg(state, 0, &["frames", "n"], 60).max(2);
+            let fps = stage.num(state, 1, &["fps"], 30.0).max(1.0);
+            let angle_deg = stage.num(state, 2, &["angle", "deg"], 90.0);
             let dur = (frames - 1) as f32 / fps;
             call_json(
                 shared,
@@ -1043,8 +1412,11 @@ fn run_creator(
             Ok(None)
         }
         "export" => {
+            if state.opts.skip_exports {
+                return Ok(None);
+            }
             let path = stage
-                .str_arg(0, &["path", "file", "out"])
+                .str_arg(state, 0, &["path", "file", "out"])
                 .ok_or_else(|| "export() requires output file path".to_string())?;
             let lower = path.to_ascii_lowercase();
             let res = if lower.ends_with(".barys") {
@@ -1061,22 +1433,27 @@ fn run_creator(
                 call_json(shared, "io_export", json!({ "path": path }))?
             };
             let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            state.exports.push(json!({ "path": path, "bytes": bytes, "meta": res }));
+            state
+                .exports
+                .push(json!({ "path": path, "bytes": bytes, "meta": res }));
             Ok(None)
         }
         "render" => {
+            if state.opts.skip_renders {
+                return Ok(None);
+            }
             let path = stage
-                .str_arg(0, &["path", "file", "out"])
+                .str_arg(state, 0, &["path", "file", "out"])
                 .ok_or_else(|| "render() requires output PNG path".to_string())?;
-            let w = stage.u32_arg(1, &["w", "width"], 1280);
-            let h = stage.u32_arg(2, &["h", "height"], 720);
-            let spp = stage.u32_arg(3, &["spp", "samples"], 64);
-            let bounces = stage.u32_arg(4, &["bounces", "max_bounces"], 8);
-            let denoise = stage.bool_arg(99, &["denoise"], true);
-            let aperture = stage.num(99, &["aperture", "dof"], 0.0);
-            let focus = stage.num(99, &["focus", "focus_distance"], 4.0);
+            let w = stage.u32_arg(state, 1, &["w", "width"], 1280);
+            let h = stage.u32_arg(state, 2, &["h", "height"], 720);
+            let spp = stage.u32_arg(state, 3, &["spp", "samples"], 64);
+            let bounces = stage.u32_arg(state, 4, &["bounces", "max_bounces"], 8);
+            let denoise = stage.bool_arg(state, 99, &["denoise"], true);
+            let aperture = stage.num(state, 99, &["aperture", "dof"], 0.0);
+            let focus = stage.num(state, 99, &["focus", "focus_distance"], 4.0);
             let mode = stage
-                .str_arg(99, &["mode"])
+                .str_arg(state, 99, &["mode"])
                 .unwrap_or_else(|| "pathtrace".to_string());
             let res = if mode == "pbr" || mode == "quad" || mode == "cpu" {
                 call_json(
@@ -1108,18 +1485,23 @@ fn run_creator(
                     }),
                 )?
             };
-            state.renders.push(json!({ "path": path, "mode": mode, "result": res }));
+            state
+                .renders
+                .push(json!({ "path": path, "mode": mode, "result": res }));
             Ok(None)
         }
         "render_video" => {
+            if state.opts.skip_renders {
+                return Ok(None);
+            }
             let dir = stage
-                .str_arg(0, &["dir", "output_dir", "out"])
+                .str_arg(state, 0, &["dir", "output_dir", "out"])
                 .ok_or_else(|| "render_video() requires output directory".to_string())?;
-            let frames = stage.u32_arg(1, &["frames", "n"], 60);
-            let w = stage.u32_arg(2, &["w", "width"], 1280);
-            let h = stage.u32_arg(3, &["h", "height"], 720);
-            let spp = stage.u32_arg(4, &["spp", "samples"], 24);
-            let bounces = stage.u32_arg(5, &["bounces", "max_bounces"], 6);
+            let frames = stage.u32_arg(state, 1, &["frames", "n"], 60);
+            let w = stage.u32_arg(state, 2, &["w", "width"], 1280);
+            let h = stage.u32_arg(state, 3, &["h", "height"], 720);
+            let spp = stage.u32_arg(state, 4, &["spp", "samples"], 24);
+            let bounces = stage.u32_arg(state, 5, &["bounces", "max_bounces"], 6);
             let res = call_json(
                 shared,
                 "cinema_render_sequence",
@@ -1133,11 +1515,117 @@ fn run_creator(
                     "temporal_reuse": true
                 }),
             )?;
-            state.renders.push(json!({ "output_dir": dir, "mode": "video_sequence", "result": res }));
+            state.renders.push(
+                json!({ "output_dir": dir, "mode": "video_sequence", "result": res }),
+            );
             Ok(None)
         }
         other => Err(format!("unknown Bary-Pipe command '{other}'")),
     }
+}
+
+/// Hollow out a solid entity mesh by exact wall thickness `thickness`, optionally opening one face
+/// (`"top" | "bottom" | "front" | "back" | "left" | "right" | "none"`), via `f64` CSG difference.
+fn apply_shell_op(
+    shared: &SharedEngine,
+    current: EntityId,
+    thickness: f32,
+    open_face: &str,
+) -> Result<(), String> {
+    if !thickness.is_finite() || thickness <= 0.0 {
+        return Err("shell() requires thickness > 0".to_string());
+    }
+    let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+    eng.commit_external_mutation(
+        format!("Shell Entity #{current} (t={thickness})"),
+        CommandSource::Mcp,
+        |scene| {
+            let world_mat = scene.world_matrix(current);
+            let inv_world = world_mat.inverse();
+            let mid = scene
+                .entities
+                .get(&current)
+                .and_then(|e| e.mesh_id)
+                .ok_or(bary_command::CommandError::Scene(
+                    bary_scene::SceneError::EntityNotFound(current),
+                ))?;
+            let local_mesh = scene
+                .meshes
+                .get(&mid)
+                .ok_or(bary_command::CommandError::Scene(
+                    bary_scene::SceneError::EntityNotFound(current),
+                ))?
+                .mesh
+                .clone();
+
+            let outer_world = local_mesh.transformed(world_mat);
+            let b = outer_world.compute_aabb();
+            if !b.is_valid() {
+                return Err(bary_command::CommandError::Scene(
+                    bary_scene::SceneError::InvalidArgument(
+                        "shell() target mesh has invalid bounds".into(),
+                    ),
+                ));
+            }
+            let size = b.size();
+            let min_dim = size.x.min(size.y).min(size.z);
+            if thickness * 2.0 >= min_dim {
+                return Err(bary_command::CommandError::Scene(
+                    bary_scene::SceneError::InvalidArgument(format!(
+                        "shell() thickness {thickness} must be < half min dimension ({:.4})",
+                        min_dim * 0.5
+                    )),
+                ));
+            }
+
+            let mut cmin = b.min + Vec3::splat(thickness);
+            let mut cmax = b.max - Vec3::splat(thickness);
+            let protrude = thickness.max(0.02);
+            match open_face.to_ascii_lowercase().as_str() {
+                "top" | "+y" | "up" => cmax.y = b.max.y + protrude,
+                "bottom" | "-y" | "down" => cmin.y = b.min.y - protrude,
+                "front" | "+z" => cmax.z = b.max.z + protrude,
+                "back" | "-z" => cmin.z = b.min.z - protrude,
+                "right" | "+x" => cmax.x = b.max.x + protrude,
+                "left" | "-x" => cmin.x = b.min.x - protrude,
+                "none" | "" | "closed" => {}
+                other => {
+                    return Err(bary_command::CommandError::Scene(
+                        bary_scene::SceneError::InvalidArgument(format!(
+                            "unknown shell open face '{other}'"
+                        )),
+                    ));
+                }
+            }
+
+            let mut cavity = outer_world.clone();
+            let csize = cmax - cmin;
+            for v in &mut cavity.vertices {
+                let p = v.pos();
+                let u = Vec3::new(
+                    (p.x - b.min.x) / size.x.max(1e-6),
+                    (p.y - b.min.y) / size.y.max(1e-6),
+                    (p.z - b.min.z) / size.z.max(1e-6),
+                );
+                let np = cmin + u * csize;
+                v.position = np.to_array();
+            }
+            cavity.recompute_normals();
+
+            let diff_world =
+                bary_geo::csg_boolean(&outer_world, &cavity, bary_geo::BooleanOp::Difference);
+            let mut result_local = diff_world.transformed(inv_world);
+            result_local.clean_mesh(1e-4, 1e-10);
+
+            if let Some(asset) = scene.meshes.get_mut(&mid) {
+                asset.mesh = result_local;
+                asset.mesh.bump_generation();
+            }
+            scene.bump_version();
+            Ok(())
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn apply_pipe_modifier(
@@ -1149,7 +1637,7 @@ fn apply_pipe_modifier(
     match stage.name.as_str() {
         "name" => {
             let new_name = stage
-                .str_arg(0, &["name"])
+                .str_arg(state, 0, &["name"])
                 .ok_or_else(|| "name() requires a string".to_string())?;
             let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
             if let Some(ent) = eng.scene_mut().entities.get_mut(&current) {
@@ -1159,8 +1647,34 @@ fn apply_pipe_modifier(
             state.vars.insert(new_name, current);
             Ok(current)
         }
+        "parent" => {
+            let key = stage
+                .str_arg(state, 0, &["parent", "to"])
+                .ok_or_else(|| "parent() requires an entity/variable".to_string())?;
+            let pid = state.resolve_entity(shared, &key)?;
+            call_json(
+                shared,
+                "entity_set_parent",
+                json!({ "entity_id": current.0, "parent_id": pid.0 }),
+            )?;
+            Ok(current)
+        }
+        "tag" | "tags" => {
+            let mut tags = Vec::new();
+            for expr in &stage.pos {
+                if let Some(ScalarVal::Str(s)) = eval_scalar(state, expr).ok().flatten() {
+                    tags.push(s);
+                }
+            }
+            call_json(
+                shared,
+                "entity_set_tags",
+                json!({ "entity_id": current.0, "tags": tags }),
+            )?;
+            Ok(current)
+        }
         "pos" | "at" => {
-            let p = stage.vec3_arg(0, &["pos", "p"], [0.0, 0.0, 0.0]);
+            let p = stage.vec3_arg(state, 0, &["pos", "p"], [0.0, 0.0, 0.0]);
             call_json(
                 shared,
                 "entity_transform",
@@ -1169,7 +1683,7 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "move" | "translate" => {
-            let d = stage.vec3_arg(0, &["delta", "d"], [0.0, 0.0, 0.0]);
+            let d = stage.vec3_arg(state, 0, &["delta", "d"], [0.0, 0.0, 0.0]);
             let cur = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 eng.scene()
@@ -1189,7 +1703,7 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "rot" | "rotate" => {
-            let r = stage.vec3_arg(0, &["deg", "rot"], [0.0, 0.0, 0.0]);
+            let r = stage.vec3_arg(state, 0, &["deg", "rot"], [0.0, 0.0, 0.0]);
             call_json(
                 shared,
                 "entity_transform",
@@ -1199,11 +1713,11 @@ fn apply_pipe_modifier(
         }
         "scale" => {
             let s = if stage.pos.len() == 1
-                && let Some(ExprVal::Num(u)) = stage.pos.first()
+                && let Some(u) = stage.opt_num(state, 0, &[])
             {
-                [*u as f32; 3]
+                [u; 3]
             } else {
-                stage.vec3_arg(0, &["s", "scale"], [1.0, 1.0, 1.0])
+                stage.vec3_arg(state, 0, &["s", "scale"], [1.0, 1.0, 1.0])
             };
             call_json(
                 shared,
@@ -1228,7 +1742,7 @@ fn apply_pipe_modifier(
                     .map(|e| e.transform.translation.to_array())
                     .unwrap_or([0.0; 3])
             };
-            let gap = stage.num(0, &["gap", "y"], 0.0);
+            let gap = stage.num(state, 0, &["gap", "y"], 0.0);
             call_json(
                 shared,
                 "entity_transform",
@@ -1240,18 +1754,19 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "place" => {
-            let spec = stage
-                .str_arg(0, &["on", "target", "at"])
-                .ok_or_else(|| "place() requires on=\"$target.top\" (or .bottom/.center/.front/.back/.left/.right)".to_string())?;
+            let spec = stage.str_arg(state, 0, &["on", "target", "at"]).ok_or_else(|| {
+                "place() requires on=\"$target.top\" (or .bottom/.center/.front/.back/.left/.right)"
+                    .to_string()
+            })?;
             let (target_key, anchor) = match spec.rsplit_once('.') {
                 Some((t, a)) => (t, a.to_ascii_lowercase()),
                 None => (spec.as_str(), "top".to_string()),
             };
             let target_id = state.resolve_entity(shared, target_key)?;
-            let gap = stage.num(99, &["gap", "offset"], 0.0);
-            let dx = stage.num(99, &["dx"], 0.0);
-            let dy = stage.num(99, &["dy"], 0.0);
-            let dz = stage.num(99, &["dz"], 0.0);
+            let gap = stage.num(state, 99, &["gap", "offset"], 0.0);
+            let dx = stage.num(state, 99, &["dx"], 0.0);
+            let dy = stage.num(state, 99, &["dy"], 0.0);
+            let dz = stage.num(state, 99, &["dz"], 0.0);
 
             let (tb, sb, cur_pos) = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -1300,17 +1815,25 @@ fn apply_pipe_modifier(
                 "union" | "add" => "union",
                 _ => "intersection",
             };
-            let keep = stage.bool_arg(1, &["keep"], false);
-            let (cutter_id, delete_after) = if let Some(ExprVal::Call(inline_call)) =
-                stage.pos.first().or_else(|| stage.kw_val(&["cutter", "with"]))
+            let keep = stage.bool_arg(state, 1, &["keep"], false);
+            let operand_expr = stage
+                .pos
+                .first()
+                .or_else(|| stage.kw_val(&["cutter", "with", "target"]))
+                .cloned();
+            let (cutter_id, delete_after) = if let Some(ExprVal::Chain(inline_chain)) = operand_expr
             {
-                let cid = run_creator(shared, state, inline_call, None)?
-                    .ok_or_else(|| "inline CSG operand did not create an entity".to_string())?;
+                let cid = run_inline_chain(shared, state, &inline_chain)?;
                 (cid, true)
             } else {
                 let key = stage
-                    .str_arg(0, &["cutter", "with", "target"])
-                    .ok_or_else(|| format!("{}() requires an entity/variable or inline primitive", stage.name))?;
+                    .str_arg(state, 0, &["cutter", "with", "target"])
+                    .ok_or_else(|| {
+                        format!(
+                            "{}() requires an entity/variable or inline primitive/pipe",
+                            stage.name
+                        )
+                    })?;
                 (state.resolve_entity(shared, &key)?, !keep)
             };
             call_json(
@@ -1325,35 +1848,130 @@ fn apply_pipe_modifier(
             )?;
             Ok(current)
         }
-        "subdiv" | "smooth_subdiv" => {
-            let levels = stage.u32_arg(0, &["levels", "n"], 1);
+        "bevel" | "chamfer" => {
+            let width = stage.num(state, 0, &["r", "w", "width", "radius"], 0.08);
+            let segs = stage.u32_arg(state, 1, &["segs", "segments"], 1);
             call_json(
                 shared,
-                "mesh_subdivide",
-                json!({ "entity_id": current.0, "levels": levels }),
+                "mesh_bevel",
+                json!({ "entity_id": current.0, "width": width, "segments": segs }),
             )?;
             Ok(current)
         }
-        "weld" => {
-            let eps = stage.num(0, &["eps", "tolerance"], 1e-4);
+        "extrude" => {
+            let normal = face_selector_to_normal(state, stage, 0).unwrap_or([0.0, 1.0, 0.0]);
+            let dist = stage
+                .opt_num(state, 1, &["dist", "distance", "d", "h"])
+                .or_else(|| stage.opt_num(state, 0, &[]))
+                .unwrap_or(0.4);
+            let min_dot = stage.num(state, 99, &["min_dot"], 0.85);
+            call_json(
+                shared,
+                "mesh_extrude_faces",
+                json!({
+                    "entity_id": current.0,
+                    "normal_filter": normal,
+                    "min_dot": min_dot,
+                    "distance": dist
+                }),
+            )?;
+            Ok(current)
+        }
+        "inset" => {
+            let normal = face_selector_to_normal(state, stage, 0).unwrap_or([0.0, 1.0, 0.0]);
+            let thickness = stage
+                .opt_num(state, 1, &["t", "thickness", "amount"])
+                .or_else(|| stage.opt_num(state, 0, &[]))
+                .unwrap_or(0.15);
+            let depth = stage.num(state, 2, &["depth", "d"], 0.0);
+            let min_dot = stage.num(state, 99, &["min_dot"], 0.85);
+            call_json(
+                shared,
+                "mesh_inset_faces",
+                json!({
+                    "entity_id": current.0,
+                    "normal_filter": normal,
+                    "min_dot": min_dot,
+                    "thickness": thickness,
+                    "depth": depth
+                }),
+            )?;
+            Ok(current)
+        }
+        "shell" => {
+            let thickness = stage.num(state, 0, &["t", "thickness", "wall"], 0.08);
+            let open = stage
+                .str_arg(state, 1, &["open", "face"])
+                .unwrap_or_else(|| "top".to_string());
+            apply_shell_op(shared, current, thickness, &open)?;
+            Ok(current)
+        }
+        "subdiv" | "smooth_subdiv" => {
+            let iterations = stage.u32_arg(state, 0, &["iterations", "levels", "n"], 1);
+            call_json(
+                shared,
+                "mesh_subdivide",
+                json!({ "entity_id": current.0, "iterations": iterations }),
+            )?;
+            Ok(current)
+        }
+        "smooth" => {
+            let iterations = stage.u32_arg(state, 0, &["iterations", "n"], 3);
+            let factor = stage.num(state, 1, &["factor", "f"], 0.4);
+            call_json(
+                shared,
+                "mesh_smooth",
+                json!({ "entity_id": current.0, "iterations": iterations, "factor": factor }),
+            )?;
+            Ok(current)
+        }
+        "mirror" => {
+            let axis = if let Some(s) = stage.str_arg(state, 0, &["axis"]) {
+                match s.to_ascii_lowercase().as_str() {
+                    "x" => 0u64,
+                    "y" => 1u64,
+                    "z" => 2u64,
+                    other => {
+                        return Err(format!(
+                            "mirror() axis must be 'x', 'y', 'z' (or 0/1/2), got '{other}'"
+                        ));
+                    }
+                }
+            } else {
+                stage.u32_arg(state, 0, &["axis"], 0).min(2) as u64
+            };
+            let keep = stage.bool_arg(state, 1, &["keep", "keep_original"], true);
+            call_json(
+                shared,
+                "mesh_mirror",
+                json!({ "entity_id": current.0, "axis": axis, "keep_original": keep }),
+            )?;
+            Ok(current)
+        }
+        "weld" | "clean" => {
+            let eps = stage.num(state, 0, &["eps", "tolerance"], 1e-4);
             call_json(
                 shared,
                 "mesh_cleanup",
-                json!({ "entity_id": current.0, "weld_eps": eps, "recalc_normals": true }),
+                json!({ "entity_id": current.0, "weld_eps": eps }),
             )?;
             Ok(current)
         }
         "mat" | "material" => {
-            let preset = stage.str_arg(0, &["preset", "name"]);
-            let color = stage.kw_val(&["color", "col"]).and_then(expr_to_vec3);
-            let rough = stage.opt_num(99, &["rough", "roughness"]);
-            let metal = stage.opt_num(99, &["metal", "metallic"]);
-            let ior = stage.opt_num(99, &["ior"]);
-            let trans = stage.opt_num(99, &["trans", "transmission"]);
-            let disp = stage.opt_num(99, &["disp", "dispersion"]);
-            let clearcoat = stage.opt_num(99, &["clearcoat", "cc"]);
-            let emit_col = stage.kw_val(&["emit", "emissive"]).and_then(expr_to_vec3);
-            let emit_str = stage.opt_num(99, &["emit_strength", "emissive_strength"]);
+            let preset = stage.str_arg(state, 0, &["preset", "name"]);
+            let color = stage
+                .kw_val(&["color", "col"])
+                .and_then(|e| expr_to_vec3(state, e));
+            let rough = stage.opt_num(state, 99, &["rough", "roughness"]);
+            let metal = stage.opt_num(state, 99, &["metal", "metallic"]);
+            let ior = stage.opt_num(state, 99, &["ior"]);
+            let trans = stage.opt_num(state, 99, &["trans", "transmission"]);
+            let disp = stage.opt_num(state, 99, &["disp", "dispersion"]);
+            let clearcoat = stage.opt_num(state, 99, &["clearcoat", "cc"]);
+            let emit_col = stage
+                .kw_val(&["emit", "emissive"])
+                .and_then(|e| expr_to_vec3(state, e));
+            let emit_str = stage.opt_num(state, 99, &["emit_strength", "emissive_strength"]);
 
             let has_overrides = color.is_some()
                 || rough.is_some()
@@ -1377,7 +1995,6 @@ fn apply_pipe_modifier(
                 let mut margs = Map::new();
                 margs.insert("name".into(), json!(mname));
                 if let Some(ref p) = preset {
-                    // Friendly shorthand aliases on top of all built-in cinema presets
                     match p.as_str() {
                         "rose_gold" => {
                             margs.insert("base_color".into(), json!([0.96, 0.67, 0.48, 1.0]));
@@ -1469,8 +2086,8 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "array" => {
-            let count = stage.u32_arg(0, &["count", "n"], 4).clamp(1, 256);
-            let step = stage.vec3_arg(1, &["step", "delta"], [1.0, 0.0, 0.0]);
+            let count = stage.u32_arg(state, 0, &["count", "n"], 4).clamp(1, 256);
+            let step = stage.vec3_arg(state, 1, &["step", "delta"], [1.0, 0.0, 0.0]);
             let (base_t, base_r, base_s, mesh_id, mat_id, base_name) = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 let e = eng
@@ -1492,7 +2109,7 @@ fn apply_pipe_modifier(
                 let nid = eng.scene_mut().alloc_entity_id();
                 let mut tr = bary_math::Transform::IDENTITY;
                 tr.translation = base_t
-                    + bary_math::Vec3::new(
+                    + Vec3::new(
                         step[0] * k as f32,
                         step[1] * k as f32,
                         step[2] * k as f32,
@@ -1524,9 +2141,9 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "radial" => {
-            let count = stage.u32_arg(0, &["count", "n"], 12).clamp(1, 256);
-            let radius = stage.num(1, &["r", "radius"], 1.0);
-            let rot_align = stage.bool_arg(2, &["rotate", "align"], true);
+            let count = stage.u32_arg(state, 0, &["count", "n"], 12).clamp(1, 256);
+            let radius = stage.num(state, 1, &["r", "radius"], 1.0);
+            let rot_align = stage.bool_arg(state, 2, &["rotate", "align"], true);
             let (base_t, base_s, mesh_id, mat_id, base_name) = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 let e = eng
@@ -1543,16 +2160,14 @@ fn apply_pipe_modifier(
                 )
             };
             let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
-            // Move item 0 onto the ring
             if let Some(e0) = eng.scene_mut().entities.get_mut(&current) {
-                e0.transform.translation =
-                    bary_math::Vec3::new(base_t.x + radius, base_t.y, base_t.z);
+                e0.transform.translation = Vec3::new(base_t.x + radius, base_t.y, base_t.z);
             }
             for k in 1..count {
                 let theta = (k as f32 / count as f32) * std::f32::consts::TAU;
                 let nid = eng.scene_mut().alloc_entity_id();
                 let mut tr = bary_math::Transform::IDENTITY;
-                tr.translation = bary_math::Vec3::new(
+                tr.translation = Vec3::new(
                     base_t.x + radius * theta.cos(),
                     base_t.y,
                     base_t.z + radius * theta.sin(),
@@ -1585,7 +2200,7 @@ fn apply_pipe_modifier(
             eng.scene_mut().bump_version();
             Ok(current)
         }
-        "export" | "render" | "audit" | "orbit" | "render_video" => {
+        "export" | "render" | "audit" | "eval" | "orbit" | "render_video" | "frame" => {
             run_creator(shared, state, stage, None)?;
             Ok(current)
         }
@@ -1593,36 +2208,62 @@ fn apply_pipe_modifier(
     }
 }
 
-/// Execute a `Bary-Pipe` declarative script against `shared` and return a structured JSON summary.
+/// Execute a `Bary-Pipe` declarative script against `shared` with default options.
 pub fn execute_bary_pipe(shared: &SharedEngine, script: &str) -> Result<Value, String> {
+    execute_bary_pipe_with_options(shared, script, PipeOptions::default())
+}
+
+/// Execute a `Bary-Pipe` declarative script against `shared` with configurable `PipeOptions`.
+pub fn execute_bary_pipe_with_options(
+    shared: &SharedEngine,
+    script: &str,
+    opts: PipeOptions,
+) -> Result<Value, String> {
     let t0 = Instant::now();
     let toks = tokenize(script)?;
     let mut parser = Parser { toks, pos: 0 };
     let stmts = parser.parse_program()?;
-    let mut state = ExecState::new();
+    let mut state = ExecState::new(opts);
     let mut last_entity: Option<EntityId> = None;
 
     for stmt in &stmts {
-        let Some(first) = stmt.chain.first() else {
-            continue;
-        };
-        let mut cur = run_creator(shared, &mut state, first, stmt.bind.as_deref())?;
-        if cur.is_none() && stmt.chain.len() > 1 {
-            cur = last_entity;
-        }
-        for mod_stage in stmt.chain.iter().skip(1) {
-            let eid = cur.ok_or_else(|| {
-                format!(
-                    "modifier '| {}()' requires an active entity from the left side of '|'",
-                    mod_stage.name
-                )
-            })?;
-            cur = Some(apply_pipe_modifier(shared, &mut state, eid, mod_stage)?);
-        }
-        if let Some(eid) = cur {
-            last_entity = Some(eid);
-            if let Some(ref b) = stmt.bind {
-                state.vars.insert(b.clone(), eid);
+        match stmt {
+            Statement::BindExpr { name, expr } => {
+                if let ExprVal::Var(src_var) = expr
+                    && let Some(&eid) = state.vars.get(src_var)
+                {
+                    state.vars.insert(name.clone(), eid);
+                    continue;
+                }
+                if let Some(val) = eval_scalar(&state, expr)? {
+                    state.scalars.insert(name.clone(), val);
+                } else {
+                    return Err(format!("cannot evaluate assignment '${name}'"));
+                }
+            }
+            Statement::Pipe { bind, chain } => {
+                let Some(first) = chain.first() else {
+                    continue;
+                };
+                let mut cur = run_creator(shared, &mut state, first, bind.as_deref())?;
+                if cur.is_none() && chain.len() > 1 {
+                    cur = last_entity;
+                }
+                for mod_stage in chain.iter().skip(1) {
+                    let eid = cur.ok_or_else(|| {
+                        format!(
+                            "modifier '| {}()' requires an active entity from the left side of '|'",
+                            mod_stage.name
+                        )
+                    })?;
+                    cur = Some(apply_pipe_modifier(shared, &mut state, eid, mod_stage)?);
+                }
+                if let Some(eid) = cur {
+                    last_entity = Some(eid);
+                    if let Some(b) = bind {
+                        state.vars.insert(b.clone(), eid);
+                    }
+                }
             }
         }
     }
@@ -1639,8 +2280,13 @@ pub fn execute_bary_pipe(shared: &SharedEngine, script: &str) -> Result<Value, S
         .into_iter()
         .map(|(k, v)| (k, json!(v.0)))
         .collect();
+    let params: Map<String, Value> = state
+        .scalars
+        .into_iter()
+        .map(|(k, v)| (k, v.to_json()))
+        .collect();
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "statements_executed": stmts.len(),
         "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
@@ -1651,5 +2297,12 @@ pub fn execute_bary_pipe(shared: &SharedEngine, script: &str) -> Result<Value, S
         "audit": state.audit_report,
         "exports": state.exports,
         "renders": state.renders,
-    }))
+    });
+    if !params.is_empty() {
+        out["params"] = Value::Object(params);
+    }
+    if let Some(ev) = state.eval_report {
+        out["eval"] = ev;
+    }
+    Ok(out)
 }

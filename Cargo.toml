@@ -12,12 +12,12 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
-authors = ["Bary Studio Contributors"]
+authors = ["Bary Contributors"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/bary-lab/bary-studio"
-homepage = "https://github.com/bary-lab/bary-studio"
+repository = "https://github.com/bary-lab/bary"
+homepage = "https://github.com/bary-lab/bary"
 
 [workspace.dependencies]
 bary-math = { path = "crates/bary-math" }

@@ -8,7 +8,9 @@
 //! - Dual-mode transport: Headless `stdio` & Live Desktop Workbench Streamable HTTP
 
 pub mod audit;
+pub mod cli;
 pub mod dsl;
+pub mod eval;
 pub mod protocol;
 pub mod render_types;
 pub mod server;
@@ -16,13 +18,14 @@ pub mod state;
 pub mod tools;
 
 pub use audit::{AuditIssue, AutofixAction, AutofixOptions, run_scene_audit, run_scene_autofix};
-pub use dsl::execute_bary_pipe;
+pub use dsl::{PipeOptions, execute_bary_pipe, execute_bary_pipe_with_options};
+pub use eval::{BARY_PIPE_SPEC, eval_scene_json};
 pub use protocol::{JsonRpcRequest, JsonRpcResponse, ToolCallOutput, ToolContent, ToolDefinition};
 #[cfg(feature = "http")]
 pub use server::serve_http;
-pub use server::{McpDispatcher, serve_stdio};
+pub use server::{McpDispatcher, McpToolProfile, serve_stdio};
 #[cfg(feature = "gpu")]
-pub use state::GpuViewportBackend;
+pub use state::{GpuViewportBackend, LazyGpuViewportBackend};
 pub use state::{CpuViewportBackend, NullViewportBackend, SharedEngine, ViewportBackend};
 
 #[cfg(test)]
@@ -579,9 +582,13 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(list["result"]["resources"].as_array().unwrap().len(), 2);
+        assert_eq!(list["result"]["resources"].as_array().unwrap().len(), 3);
 
-        for uri in ["bary://scene/summary", "bary://scene/history"] {
+        for uri in [
+            "bary://scene/summary",
+            "bary://scene/history",
+            "bary://spec/pipe",
+        ] {
             let r: Value = serde_json::from_str(
                 &d.handle_raw_json(
                     &json!({"jsonrpc":"2.0","id":141,"method":"resources/read","params":{"uri":uri}})
@@ -790,9 +797,9 @@ mod tests {
     }
 
     #[test]
-    fn mcp_72_tools_schema_completeness_and_unique_names() {
+    fn mcp_78_tools_schema_completeness_and_unique_names() {
         let tools = tools::list_tools();
-        assert_eq!(tools.len(), 73, "expected 73 MCP tools (incl. bary_run)");
+        assert_eq!(tools.len(), 78, "expected 78 MCP tools (incl. bary_run, bary_eval, bary_spec)");
         let mut names = std::collections::HashSet::new();
         for t in &tools {
             assert!(!t.name.is_empty());

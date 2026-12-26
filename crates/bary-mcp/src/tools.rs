@@ -1017,15 +1017,142 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "mesh_cleanup",
+            description: "Weld duplicate vertices, remove degenerate zero-area triangles, compact vertices, and enforce outward normals on an entity's mesh.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": {
+                    "entity_id": { "type": "integer" },
+                    "weld_eps": { "type": "number", "default": 0.0001 },
+                    "area_eps": { "type": "number", "default": 1e-10 }
+                }
+            }),
+        },
+        ToolDefinition {
             name: "bary_run",
-            description: "Execute a Bary-Pipe declarative 3D/CAD/Cinema script in a single fast call! Supports chained primitives & industrial CAD (`box`, `bevel_box`, `lathe`, `gear`, `spring`, `blade`, `fluted_wall`, `vase`, `bowl`), inline CSG booleans (`| cut(cyl(0.4, 2))`), semantic surface snapping (`| place(on=\"$base.top\")`, `| ground()`), linear/radial arrays (`| array`, `| radial`), cinema PBR materials (`| mat(\"rose_gold\")`), lighting (`env`, `light`), camera & orbit (`cam`, `orbit`), AI auto-audit (`audit(autofix=true)`), multi-format export (`export(\"part.stl\"|\".3mf\"|\".svg\"|\".glb\"|\".html\")`), and path-traced rendering (`render(\"hero.png\", w=1280, h=720, spp=64)`).",
+            description: "Execute a Bary-Pipe declarative 3D/CAD/Cinema script in a single fast call! Supports parametric math variables, chained primitives & industrial CAD (`box`, `bevel_box`, `capsule`, `lathe`, `gear`, `spring`, `blade`, `loft`), inline piped CSG (`| cut(cyl(0.4, 2) | pos([0.5,0,0]))`), Half-Edge CAD (`| bevel`, `| shell`, `| extrude`, `| inset`, `| mirror`, `| subdiv`, `| smooth`, `| weld`), semantic placement (`| place(on=\"$base.top\")`, `| ground()`), arrays (`| array`, `| radial`), PBR materials, lighting, `cam(\"auto\")`, `audit(autofix=true)`, multi-format export (`STL`/`3MF`/`SVG`/`GLB`/`USD`/`HTML`), and GPU path tracing.",
             input_schema: json!({
                 "type": "object",
                 "required": ["script"],
                 "properties": {
-                    "script": { "type": "string", "description": "Bary-Pipe declarative script (single-line or multi-line)." }
+                    "script": { "type": "string", "description": "Bary-Pipe declarative script (single-line or multi-line)." },
+                    "skip_renders": { "type": "boolean", "default": false, "description": "Skip render()/render_video() for instant geometry evaluation." },
+                    "skip_exports": { "type": "boolean", "default": false, "description": "Skip export() file writes." }
                 }
             }),
+        },
+        ToolDefinition {
+            name: "bary_eval",
+            description: "Zero-GPU millisecond geometry, topology, volume, surface-area, watertightness, shell-count, bounds, and verify-3d audit (optionally running a Bary-Pipe script first and/or auto-fixing penetration & floating issues).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string", "description": "Optional Bary-Pipe script to execute (renders skipped) before evaluating." },
+                    "autofix": { "type": "boolean", "default": false, "description": "Deterministically repair floating, penetration, NaN, and framing issues." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "bary_render",
+            description: "Render the active scene via GPU Compute path tracing (`pathtrace`/`fast`), 2x2 orthographic+perspective (`quad`), or pure-CPU (`cpu`) and return an inline PNG image + timing telemetry.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["pathtrace", "fast", "quad", "cpu", "pbr"], "default": "fast" },
+                    "width": { "type": "integer", "default": 960 },
+                    "height": { "type": "integer", "default": 540 },
+                    "samples": { "type": "integer", "default": 32 },
+                    "bounces": { "type": "integer", "default": 6 },
+                    "save_path": { "type": "string" },
+                    "include_image": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "bary_scene",
+            description: "Compact scene control: summary, inspect entity, undo, redo, snapshot, restore, clear, or export (.stl/.3mf/.svg/.glb/.obj/.usda/.html/.bary.json).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["summary", "inspect", "undo", "redo", "snapshot", "restore", "clear", "export"] },
+                    "entity_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "path": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "bary_spec",
+            description: "Return the compact Bary-Pipe DSL grammar, CAD modifiers, material presets, and lighting/export cheat sheet (~850 tokens).",
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+    ]
+}
+
+/// Ultra-compact Slim MCP tool surface (5 tools, < 1,000 tokens total!) — default for `bary mcp`
+/// so AI coding agents (Claude Code, Cursor, Codex) pay minimal context overhead while retaining
+/// full CAD, CSG, audit/autofix, multi-format export, and GPU cinema path-tracing power.
+pub fn list_tools_slim() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "bary_run",
+            description: "Run Bary-Pipe 3D/CAD/Cinema script (primitives, parametric math, inline CSG cut/union, bevel/shell/extrude/inset/mirror, semantic place(on=\"$a.top\"), PBR mats, lighting, audit, export STL/3MF/SVG/GLB/USD/HTML, GPU pathtrace). Call bary_spec once if you need syntax.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["script"],
+                "properties": {
+                    "script": { "type": "string" },
+                    "skip_renders": { "type": "boolean" },
+                    "skip_exports": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "bary_eval",
+            description: "Fast zero-GPU topology, watertightness, volume, surface area, shell count, AABB, and verify-3d penetration/floating audit (optional script & deterministic autofix).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string" },
+                    "autofix": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "bary_render",
+            description: "Render scene to inline PNG via GPU path tracer (mode: fast|pathtrace|quad|cpu|pbr).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["fast", "pathtrace", "quad", "cpu", "pbr"] },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "samples": { "type": "integer" },
+                    "save_path": { "type": "string" },
+                    "include_image": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "bary_scene",
+            description: "Scene ops: summary, inspect, undo, redo, snapshot, restore, clear, export.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["summary", "inspect", "undo", "redo", "snapshot", "restore", "clear", "export"] },
+                    "entity_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "path": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "bary_spec",
+            description: "Return compact Bary-Pipe DSL syntax & material presets (~850 tokens).",
+            input_schema: json!({ "type": "object", "properties": {} }),
         },
     ]
 }
@@ -1067,8 +1194,158 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .get("script")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "bary_run requires string 'script'".to_string())?;
-            let result = crate::dsl::execute_bary_pipe(shared, script)?;
+            let opts = crate::dsl::PipeOptions {
+                skip_renders: args
+                    .get("skip_renders")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                skip_exports: args
+                    .get("skip_exports")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let result = crate::dsl::execute_bary_pipe_with_options(shared, script, opts)?;
             Ok(ToolCallOutput::text(result))
+        }
+        "bary_eval" => {
+            if let Some(script) = args.get("script").and_then(|v| v.as_str())
+                && !script.trim().is_empty()
+            {
+                let opts = crate::dsl::PipeOptions {
+                    skip_renders: true,
+                    skip_exports: true,
+                };
+                crate::dsl::execute_bary_pipe_with_options(shared, script, opts)?;
+            }
+            let autofix = args
+                .get("autofix")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let eval = crate::eval::eval_scene_json(shared, autofix)?;
+            Ok(ToolCallOutput::text(eval))
+        }
+        "bary_render" => {
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fast");
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(540) as u32;
+            let include_image = args
+                .get("include_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let save_path = args.get("save_path").and_then(|v| v.as_str());
+            match mode {
+                "quad" | "cpu" | "pbr" => {
+                    let mut fwd = json!({
+                        "width": width,
+                        "height": height,
+                        "shading": "pbr",
+                        "quad_view": mode == "quad",
+                        "include_image": include_image
+                    });
+                    if let Some(p) = save_path {
+                        fwd["save_path"] = json!(p);
+                    }
+                    dispatch_tool(shared, "viewport_render", fwd)
+                }
+                _ => {
+                    let default_spp = if mode == "fast" { 16 } else { 64 };
+                    let default_bounces = if mode == "fast" { 4 } else { 8 };
+                    let samples = args
+                        .get("samples")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(default_spp) as u32;
+                    let bounces = args
+                        .get("bounces")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(default_bounces) as u32;
+                    let mut fwd = json!({
+                        "width": width,
+                        "height": height,
+                        "samples": samples,
+                        "max_bounces": bounces,
+                        "denoise": true,
+                        "include_image": include_image
+                    });
+                    if let Some(p) = save_path {
+                        fwd["save_path"] = json!(p);
+                    }
+                    dispatch_tool(shared, "pathtrace_render", fwd)
+                }
+            }
+        }
+        "bary_scene" => {
+            let action = req_str(&args, "action")?;
+            match action {
+                "summary" => dispatch_tool(shared, "scene_summary", json!({})),
+                "inspect" => dispatch_tool(shared, "scene_inspect", args),
+                "undo" => dispatch_tool(shared, "scene_undo", json!({})),
+                "redo" => dispatch_tool(shared, "scene_redo", json!({})),
+                "snapshot" => dispatch_tool(shared, "scene_snapshot", args),
+                "restore" => dispatch_tool(shared, "scene_restore", args),
+                "clear" => dispatch_tool(shared, "scene_clear", json!({ "reset_studio": false })),
+                "export" => {
+                    let path = req_str(&args, "path")?;
+                    let lower = path.to_ascii_lowercase();
+                    if lower.ends_with(".barys") {
+                        dispatch_tool(shared, "scene_save", json!({ "path": path }))
+                    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+                        dispatch_tool(
+                            shared,
+                            "export_bary_web_html",
+                            json!({ "path": path, "include_html": false }),
+                        )
+                    } else if lower.ends_with(".bary.json") {
+                        dispatch_tool(shared, "export_bary_ir", json!({ "path": path }))
+                    } else {
+                        dispatch_tool(shared, "io_export", json!({ "path": path }))
+                    }
+                }
+                other => Err(format!("unknown bary_scene action '{other}'")),
+            }
+        }
+        "bary_spec" => Ok(ToolCallOutput {
+            content: vec![crate::protocol::ToolContent::Text {
+                text: crate::eval::BARY_PIPE_SPEC.to_string(),
+            }],
+            is_error: None,
+        }),
+        "mesh_cleanup" => {
+            let eid = EntityId(req_u64(&args, "entity_id")?);
+            let weld_eps = opt_f32(&args, "weld_eps").unwrap_or(1e-4);
+            let area_eps = opt_f32(&args, "area_eps").unwrap_or(1e-10);
+            let mut report = bary_geo::MeshCleanReport::default();
+            {
+                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                eng.commit_external_mutation(
+                    format!("Clean Mesh #{eid}"),
+                    CommandSource::Mcp,
+                    |scene| {
+                        let mid = scene
+                            .entities
+                            .get(&eid)
+                            .and_then(|e| e.mesh_id)
+                            .ok_or(bary_command::CommandError::Scene(
+                                bary_scene::SceneError::EntityNotFound(eid),
+                            ))?;
+                        let asset = scene.meshes.get_mut(&mid).ok_or(
+                            bary_command::CommandError::Scene(
+                                bary_scene::SceneError::EntityNotFound(eid),
+                            ),
+                        )?;
+                        report = asset.mesh.clean_mesh(weld_eps, area_eps);
+                        Ok(())
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            shared.notify_changed();
+            Ok(ToolCallOutput::text(json!({
+                "entity_id": eid,
+                "report": report,
+            })))
         }
         "scene_summary" => {
             let tag_filter = args.get("tag_filter").and_then(|v| v.as_str());
