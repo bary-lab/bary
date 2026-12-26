@@ -283,6 +283,7 @@ struct GpuSceneAccel {
     mat_count: u32,
     light_count: u32,
     emissive_light_count: u32,
+    has_area_lights: bool,
     total_light_power: f32,
 }
 
@@ -972,11 +973,20 @@ impl GpuPathTracer {
         for &raw_idx in &tlas_order {
             let r = &raw_instances[raw_idx as usize];
             let blas_root = blas_root_offsets[&r.blas_key];
+            // Pre-pack static instance opacity & alpha_mode bits into `meta[3]` so `trace_ray`
+            // never loads a 256-byte `GpuPtMaterial` from global VRAM on every BLAS entry!
+            let (alpha_mode, is_opaque) = gpu_mats.get(r.mat_idx as usize).map_or((0u32, true), |m| {
+                let am = m.alpha_meta[0] & 3;
+                let no_trans = m.params[2] < 0.10
+                    || (m.tex_ids[2] == INVALID_TEX_ID && m.params[2] * (1.0 - m.base_color[3]) < 0.10);
+                (am, no_trans && am != 2)
+            });
+            let flags = u32::from(r.neg_det) | (u32::from(is_opaque) << 1) | (alpha_mode << 2);
             gpu_instances.push(GpuInstance {
                 world_to_local: r.inv_world.to_cols_array_2d(),
                 local_to_world: r.world.to_cols_array_2d(),
                 prev_local_to_world: r.prev_world.to_cols_array_2d(),
-                meta: [blas_root, r.entity_id, r.mat_idx, u32::from(r.neg_det)],
+                meta: [blas_root, r.entity_id, r.mat_idx, flags],
             });
         }
 
@@ -999,6 +1009,11 @@ impl GpuPathTracer {
         // 5. Pack Analytic Lights + Emissive Mesh Triangle Light CDF (marks alpha_meta[1] = 1 for MIS)
         let (gpu_lights, light_count, emissive_light_count, total_light_power) =
             pack_pt_lights_and_emissive(scene, &mat_map, &mut gpu_mats);
+        let analytic_count = light_count.saturating_sub(emissive_light_count) as usize;
+        let has_area_lights = gpu_lights
+            .iter()
+            .take(analytic_count)
+            .any(|l| l.pos_kind[3] >= 2.5 && l.pos_kind[3] < 4.5);
 
         let bvh_buf = self
             .ctx
@@ -1100,6 +1115,7 @@ impl GpuPathTracer {
             mat_count: gpu_mats.len() as u32,
             light_count,
             emissive_light_count,
+            has_area_lights,
             total_light_power,
         });
         if !is_temporal_step {
@@ -1650,7 +1666,9 @@ impl GpuPathTracer {
                 accel.bvh_node_count,
                 accel.tri_count,
                 accel.mat_count,
-                spp_step | if use_restir_di { 0x10000 } else { 0 },
+                spp_step
+                    | if use_restir_di { 0x10000 } else { 0 }
+                    | if accel.has_area_lights { 0x20000 } else { 0 },
             ],
             extra: [accel.light_count, frame_index, accel.inst_count, accel.tlas_node_count],
         };
