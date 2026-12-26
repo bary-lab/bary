@@ -973,9 +973,12 @@
     "name": "viewport_render"
   },
   {
-    "description": "Import a 3D asset (.glb, .gltf, .obj, .usda OpenUSD) into the scene (undoable).",
+    "description": "Import a 3D asset (.glb, .gltf, .obj, .stl, .usda OpenUSD) into the scene (undoable). Optional anim_time (seconds) evaluates glTF skeletal & keyframe poses.",
     "inputSchema": {
       "properties": {
+        "anim_time": {
+          "type": "number"
+        },
         "path": {
           "type": "string"
         }

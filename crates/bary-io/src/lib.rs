@@ -74,17 +74,31 @@ pub(crate) fn write_file_ensuring_parent(path: &Path, data: &[u8]) -> Result<(),
 
 /// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`).
 pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<EntityId>, IoError> {
-    import_asset_path(scene, path.as_ref())
+    import_asset_path(scene, path.as_ref(), None)
 }
 
-fn import_asset_path(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
+/// Import a 3D asset (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`), optionally evaluating glTF
+/// skeletal/keyframe animation tracks at `anim_time` seconds (zero env-var mutation!).
+pub fn import_asset_at_time(
+    scene: &mut Scene,
+    path: impl AsRef<Path>,
+    anim_time: Option<f32>,
+) -> Result<Vec<EntityId>, IoError> {
+    import_asset_path(scene, path.as_ref(), anim_time)
+}
+
+fn import_asset_path(
+    scene: &mut Scene,
+    path: &Path,
+    anim_time: Option<f32>,
+) -> Result<Vec<EntityId>, IoError> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "glb" | "gltf" => gltf_io::import_gltf(scene, path),
+        "glb" | "gltf" => gltf_io::import_gltf_at_time(scene, path, anim_time),
         "obj" => obj::import_obj(scene, path),
         "stl" => stl::import_stl(scene, path),
         #[cfg(feature = "full-io")]

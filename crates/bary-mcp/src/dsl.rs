@@ -1319,6 +1319,7 @@ fn run_creator(
             let path = stage
                 .str_arg(state, 0, &["path", "file"])
                 .ok_or_else(|| "import() requires a file path".to_string())?;
+            let anim_time = stage.opt_num(state, 99, &["time", "anim_time"]);
             let mut imported = Vec::new();
             {
                 let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -1326,7 +1327,7 @@ fn run_creator(
                     format!("Import {path}"),
                     CommandSource::Script,
                     |scene| {
-                        imported = bary_io::import_asset(scene, Path::new(&path)).map_err(|e| {
+                        imported = bary_io::import_asset_at_time(scene, Path::new(&path), anim_time).map_err(|e| {
                             bary_command::CommandError::Scene(
                                 bary_scene::SceneError::InvalidArgument(e.to_string()),
                             )

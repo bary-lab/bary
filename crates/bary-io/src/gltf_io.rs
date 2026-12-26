@@ -41,6 +41,15 @@ const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 
 #[cfg(not(feature = "full-io"))]
 pub fn import_gltf(_scene: &mut Scene, _path: &Path) -> Result<Vec<EntityId>, IoError> {
+    import_gltf_at_time(_scene, _path, None)
+}
+
+#[cfg(not(feature = "full-io"))]
+pub fn import_gltf_at_time(
+    _scene: &mut Scene,
+    _path: &Path,
+    _anim_time: Option<f32>,
+) -> Result<Vec<EntityId>, IoError> {
     Err(IoError::UnsupportedFormat(
         "glTF/GLB import requires `bary` or `bary-pro` (`full-io` feature)".into(),
     ))
@@ -52,13 +61,25 @@ pub fn import_gltf_bytes(
     _bytes: &[u8],
     _base_dir: Option<&Path>,
 ) -> Result<Vec<EntityId>, IoError> {
+    import_gltf_bytes_at_time(_scene, _bytes, _base_dir, None)
+}
+
+#[cfg(not(feature = "full-io"))]
+pub fn import_gltf_bytes_at_time(
+    _scene: &mut Scene,
+    _bytes: &[u8],
+    _base_dir: Option<&Path>,
+    _anim_time: Option<f32>,
+) -> Result<Vec<EntityId>, IoError> {
     Err(IoError::UnsupportedFormat(
         "glTF/GLB import requires `bary` or `bary-pro` (`full-io` feature)".into(),
     ))
 }
 
 #[cfg(feature = "full-io")]
-pub use import_impl::{import_gltf, import_gltf_bytes};
+pub use import_impl::{
+    import_gltf, import_gltf_at_time, import_gltf_bytes, import_gltf_bytes_at_time,
+};
 
 #[cfg(feature = "full-io")]
 mod import_impl {
@@ -126,8 +147,16 @@ impl GltfUvTransform {
 
 /// Import a glTF 2.0 (`.glb` or `.gltf`) asset from disk into `scene`.
 pub fn import_gltf(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
+    import_gltf_at_time(scene, path, None)
+}
+
+pub fn import_gltf_at_time(
+    scene: &mut Scene,
+    path: &Path,
+    anim_time: Option<f32>,
+) -> Result<Vec<EntityId>, IoError> {
     let bytes = std::fs::read(path)?;
-    import_gltf_bytes(scene, &bytes, path.parent())
+    import_gltf_bytes_at_time(scene, &bytes, path.parent(), anim_time)
 }
 
 /// Import a glTF 2.0 (`.glb` or `.gltf`) asset directly from memory bytes with strict bounds validation.
@@ -136,6 +165,16 @@ pub fn import_gltf_bytes(
     scene: &mut Scene,
     bytes: &[u8],
     base_dir: Option<&Path>,
+) -> Result<Vec<EntityId>, IoError> {
+    import_gltf_bytes_at_time(scene, bytes, base_dir, None)
+}
+
+/// Import a glTF 2.0 asset evaluating its skeletal/node animation pose at an explicit `anim_time` (seconds).
+pub fn import_gltf_bytes_at_time(
+    scene: &mut Scene,
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    anim_time_override: Option<f32>,
 ) -> Result<Vec<EntityId>, IoError> {
     if bytes.is_empty() {
         return Err(IoError::Gltf("empty glTF/GLB input".into()));
@@ -526,12 +565,16 @@ pub fn import_gltf_bytes(
     let mut created = Vec::new();
     let mut visited_nodes: BTreeSet<usize> = BTreeSet::new();
 
-    // Evaluate glTF keyframe animation (default t=0.0 matching Blender Frame 1, or BARY_GLTF_ANIM_TIME)
+    // Evaluate glTF keyframe animation (explicit `anim_time`, `BARY_GLTF_ANIM_TIME`, or default t=0.0)
     // and compute per-node local/world matrices for exact skeletal skinning & animated hierarchies!
-    let anim_time = std::env::var("BARY_GLTF_ANIM_TIME")
-        .ok()
-        .and_then(|s| s.parse::<f32>().ok())
+    let anim_time = anim_time_override
         .filter(|t| t.is_finite() && *t >= 0.0)
+        .or_else(|| {
+            std::env::var("BARY_GLTF_ANIM_TIME")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|t| t.is_finite() && *t >= 0.0)
+        })
         .unwrap_or(0.0);
     let (node_local_mats, node_world_mats) = evaluate_gltf_pose(&gltf_doc, &buffers, anim_time);
 

@@ -1043,6 +1043,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         #[cfg(feature = "full-tools")]
         "io_import" => {
             let path = req_str(&args, "path")?;
+            let anim_time = args.get("anim_time").and_then(|v| v.as_f64()).map(|v| v as f32);
             let mut imported = Vec::new();
             {
                 let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -1050,7 +1051,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     format!("Import {path}"),
                     CommandSource::Mcp,
                     |scene| {
-                        imported = bary_io::import_asset(scene, path).map_err(|e| {
+                        imported = bary_io::import_asset_at_time(scene, path, anim_time).map_err(|e| {
                             bary_command::CommandError::Scene(
                                 bary_scene::SceneError::InvalidArgument(e.to_string()),
                             )
