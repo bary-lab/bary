@@ -721,13 +721,21 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
             break;
         }
 
-        // Spatial grid of boundary vertices only (T-junction vertices always sit on boundary edges!)
-        let mut boundary_verts: HashSet<u32> = HashSet::with_capacity(boundary_edges.len());
+        // Deterministic sorted list of boundary vertices (zero HashSet / sort_unstable codegen!)
+        let mut is_bvert = vec![false; n_verts];
         for &(a, b) in &boundary_edges {
-            boundary_verts.insert(a);
-            boundary_verts.insert(b);
+            if (a as usize) < n_verts {
+                is_bvert[a as usize] = true;
+            }
+            if (b as usize) < n_verts {
+                is_bvert[b as usize] = true;
+            }
         }
-        let b_list: Vec<u32> = boundary_verts.into_iter().collect();
+        let b_list: Vec<u32> = is_bvert
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| b.then_some(i as u32))
+            .collect();
 
         let mut new_indices = Vec::with_capacity(mesh.indices.len() + 64);
         let mut any_split = false;
@@ -828,6 +836,7 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
         let mut tri_alive = vec![true; tris.len()];
         let mut tri_norm: Vec<DVec3> = Vec::with_capacity(tris.len());
         let mut v_to_tris: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(tris.len() * 2);
 
         for (ti, &[a, b, c]) in tris.iter().enumerate() {
             let pa = DVec3::from_vec3(mesh.vertices[a as usize].pos());
@@ -838,6 +847,9 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
             v_to_tris[a as usize].push(ti);
             v_to_tris[b as usize].push(ti);
             v_to_tris[c as usize].push(ti);
+            for (u, w) in [(a, b), (b, c), (c, a)] {
+                *edge_counts.entry((u.min(w), u.max(w))).or_insert(0) += 1;
+            }
         }
 
         let mut removed_any = false;
@@ -882,8 +894,8 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
             if !valid_fan || next_map.len() != inc.len() {
                 continue;
             }
-            // Trace single closed loop of length == inc.len()
-            let start = *next_map.keys().next().unwrap();
+            // Trace single closed loop deterministically from the minimum vertex index.
+            let start = *next_map.keys().min().unwrap();
             let mut ring = Vec::with_capacity(inc.len());
             let mut curr = start;
             for _ in 0..inc.len() {
@@ -917,15 +929,25 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
                 })
                 .collect();
 
-            if let Some(new_fan) = ear_clip_2d(&pts2) {
+            if let Some(new_fan) = ear_clip_2d(&pts2, &edge_counts) {
                 for &ti in &inc {
                     tri_alive[ti] = false;
+                    let [a, b, c] = tris[ti];
+                    for (u, w) in [(a, b), (b, c), (c, a)] {
+                        if let Some(cnt) = edge_counts.get_mut(&(u.min(w), u.max(w))) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
                 }
                 for &idx in &ring {
                     dirty_vert[idx as usize] = true;
                 }
                 dirty_vert[v] = true;
                 for t in new_fan {
+                    let [a, b, c] = t;
+                    for (u, w) in [(a, b), (b, c), (c, a)] {
+                        *edge_counts.entry((u.min(w), u.max(w))).or_insert(0) += 1;
+                    }
                     tris.push(t);
                     tri_alive.push(true);
                     tri_norm.push(ref_n);
@@ -959,7 +981,10 @@ fn point_in_tri_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
     c1 >= -1e-10 && c2 >= -1e-10 && c3 >= -1e-10
 }
 
-fn ear_clip_2d(ring_in: &[(u32, [f64; 2])]) -> Option<Vec<[u32; 3]>> {
+fn ear_clip_2d(
+    ring_in: &[(u32, [f64; 2])],
+    existing_edges: &HashMap<(u32, u32), u32>,
+) -> Option<Vec<[u32; 3]>> {
     if ring_in.len() < 3 {
         return None;
     }
@@ -986,6 +1011,12 @@ fn ear_clip_2d(ring_in: &[(u32, [f64; 2])]) -> Option<Vec<[u32; 3]>> {
             let curr = rem[i];
             let next = rem[(i + 1) % m];
             if cross2(prev.1, curr.1, next.1) <= 2e-7 {
+                continue;
+            }
+            // Manifold guard: never introduce an interior chord that already exists elsewhere
+            // in the mesh (prevents non-manifold 4-incident bridge edges on bolted flanges!).
+            let chord = (prev.0.min(next.0), prev.0.max(next.0));
+            if existing_edges.get(&chord).copied().unwrap_or(0) > 0 {
                 continue;
             }
             let mut contains_other = false;
@@ -1226,4 +1257,38 @@ pub fn csg_boolean(mesh_a: &TriMesh, mesh_b: &TriMesh, op: BooleanOp) -> TriMesh
     }
 
     result
+}
+
+#[cfg(test)]
+mod determinism_tests {
+    use super::*;
+    use crate::primitives::build_cylinder;
+    use bary_math::{Mat4, Vec3};
+
+    #[test]
+    fn csg_6hole_flange_is_deterministic_watertight_manifold_genus_6() {
+        let build = || {
+            let mut flange = build_cylinder(1.0, 0.2, 24);
+            let hole = build_cylinder(0.1, 0.6, 16);
+            for i in 0..6 {
+                let ang = (i as f32) * std::f32::consts::TAU / 6.0;
+                let tr = Mat4::from_translation(Vec3::new(
+                    0.65 * ang.cos(),
+                    0.0,
+                    0.65 * ang.sin(),
+                ));
+                flange = csg_boolean(&flange, &hole.transformed(tr), BooleanOp::Difference);
+            }
+            flange
+        };
+
+        let a = build();
+        let b = build();
+        let diag = a.topology_diagnostics();
+        assert!(diag.is_watertight_manifold(), "6-hole flange must be watertight: {diag:?}");
+        assert_eq!(diag.non_manifold_edges, 0, "expected NM=0: {diag:?}");
+        assert_eq!(diag.boundary_edges, 0, "expected 0 boundary edges: {diag:?}");
+        assert_eq!(a.vertices.len(), b.vertices.len(), "vertex count must be deterministic");
+        assert_eq!(a.indices, b.indices, "CSG triangulation must be bit-for-bit deterministic");
+    }
 }
