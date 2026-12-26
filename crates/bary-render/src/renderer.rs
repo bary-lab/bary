@@ -512,36 +512,41 @@ impl BaryRenderer {
             &TextureData::solid_color(TextureId(0), "FlatNormal1x1", [128, 128, 255, 255], false),
         );
 
-        // Compile WGSL shaders
+        // Compile deflate-compressed WGSL shaders
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio PBR Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/pbr.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/pbr.wgsl.z"
+            )))),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio Shadow Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/shadow.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/shadow.wgsl.z"
+            )))),
         });
         let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio Sky Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/sky.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/sky.wgsl.z"
+            )))),
         });
         let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio Grid Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/grid.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/grid.wgsl.z"
+            )))),
         });
         let gizmo_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio Gizmo Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/gizmo.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/gizmo.wgsl.z"
+            )))),
         });
 
         let mesh_vertex_layout = wgpu::VertexBufferLayout {

@@ -92,6 +92,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src_path.display());
         let src = fs::read_to_string(&src_path).expect("read wgsl shader");
         let min = minify_wgsl(&src);
-        fs::write(dst_dir.join(name), min).expect("write minified wgsl");
+        let compressed = miniz_oxide::deflate::compress_to_vec(min.as_bytes(), 10);
+        fs::write(dst_dir.join(format!("{name}.z")), compressed).expect("write compressed wgsl");
     }
 }

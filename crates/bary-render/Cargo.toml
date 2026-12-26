@@ -17,8 +17,12 @@ bary-scene.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
 image.workspace = true
+miniz_oxide.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[build-dependencies]
+miniz_oxide.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }

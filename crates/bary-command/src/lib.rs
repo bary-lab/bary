@@ -1132,87 +1132,91 @@ impl CommandEngine {
     }
 }
 
+fn lbl_str(tag: &str, name: &str) -> String {
+    let mut s = String::with_capacity(tag.len() + name.len() + 1);
+    s.push_str(tag);
+    s.push(' ');
+    s.push_str(name);
+    s
+}
+
+fn lbl_id(tag: &str, id: u64) -> String {
+    format!("{tag} #{id}")
+}
+
+#[inline(never)]
 fn command_label(cmd: &Command) -> String {
     match cmd {
-        Command::CreatePrimitive { name, .. } => format!("Create {name}"),
-        Command::TransformEntity { entity_id, .. } => format!("Transform #{entity_id}"),
+        Command::CreatePrimitive { name, .. } => lbl_str("Create", name),
+        Command::TransformEntity { entity_id, .. } => lbl_id("Transform", entity_id.0),
         #[cfg(feature = "full")]
-        Command::DuplicateEntity { entity_id, .. } => format!("Duplicate #{entity_id}"),
+        Command::DuplicateEntity { entity_id, .. } => lbl_id("Duplicate", entity_id.0),
         #[cfg(feature = "full")]
-        Command::DeleteEntity { entity_id, .. } => format!("Delete #{entity_id}"),
-        Command::RenameEntity { entity_id, name } => format!("Rename #{entity_id} -> {name}"),
-        Command::SetParent { entity_id, .. } => format!("Reparent #{entity_id}"),
-        Command::SetTags { entity_id, .. } => format!("SetTags #{entity_id}"),
+        Command::DeleteEntity { entity_id, .. } => lbl_id("Delete", entity_id.0),
         #[cfg(feature = "full")]
-        Command::SetVisibility { entity_id, visible } => {
-            format!("Visibility #{entity_id} = {visible}")
-        }
+        Command::RenameEntity { entity_id, .. } => lbl_id("Rename", entity_id.0),
+        Command::SetParent { entity_id, .. } => lbl_id("Reparent", entity_id.0),
+        Command::SetTags { entity_id, .. } => lbl_id("SetTags", entity_id.0),
         #[cfg(feature = "full")]
-        Command::PlaceRelative { entity_id, .. } => format!("PlaceRelative #{entity_id}"),
+        Command::SetVisibility { entity_id, .. } => lbl_id("Visibility", entity_id.0),
         #[cfg(feature = "full")]
-        Command::CreateMaterial { name, .. } => format!("CreateMaterial {name}"),
-        Command::UpdateMaterial { material_id, .. } => format!("UpdateMaterial #{material_id}"),
-        Command::AssignMaterial {
-            entity_id,
-            material_id,
-        } => format!("AssignMaterial #{material_id} -> #{entity_id}"),
+        Command::PlaceRelative { entity_id, .. } => lbl_id("PlaceRelative", entity_id.0),
         #[cfg(feature = "full")]
-        Command::CreateLight { name, .. } => format!("CreateLight {name}"),
+        Command::CreateMaterial { name, .. } => lbl_str("CreateMaterial", name),
+        Command::UpdateMaterial { material_id, .. } => lbl_id("UpdateMaterial", material_id.0),
+        Command::AssignMaterial { entity_id, .. } => lbl_id("AssignMaterial", entity_id.0),
         #[cfg(feature = "full")]
-        Command::UpdateLight { light_id, .. } => format!("UpdateLight #{light_id}"),
-        Command::DeleteLight { light_id } => format!("DeleteLight #{light_id}"),
+        Command::CreateLight { name, .. } => lbl_str("CreateLight", name),
         #[cfg(feature = "full")]
-        Command::CreateCamera { name, .. } => format!("CreateCamera {name}"),
+        Command::UpdateLight { light_id, .. } => lbl_id("UpdateLight", light_id.0),
+        #[cfg(feature = "full")]
+        Command::DeleteLight { light_id } => lbl_id("DeleteLight", light_id.0),
+        #[cfg(feature = "full")]
+        Command::CreateCamera { name, .. } => lbl_str("CreateCamera", name),
         Command::UpdateCamera { .. } => "UpdateCamera".into(),
         Command::FrameTargets { .. } => "FrameTargets".into(),
         #[cfg(feature = "full")]
         Command::UpdateEnvironment { .. } => "UpdateEnvironment".into(),
         Command::ClearScene { reset_studio } => {
-            if *reset_studio {
-                "Reset Studio Scene".into()
-            } else {
-                "Clear Scene".into()
-            }
+            if *reset_studio { "Reset Studio Scene".into() } else { "Clear Scene".into() }
         }
-        Command::ReplaceMesh { entity_id, .. } => format!("EditMesh #{entity_id}"),
-        Command::MeshExtrude { entity_id, .. } => format!("Extrude #{entity_id}"),
-        Command::MeshInset { entity_id, .. } => format!("Inset #{entity_id}"),
-        Command::MeshBevel { entity_id, .. } => format!("Bevel #{entity_id}"),
-        Command::MeshSubdivide { entity_id, .. } => format!("Subdivide #{entity_id}"),
-        Command::MeshSmooth { entity_id, .. } => format!("Smooth #{entity_id}"),
-        Command::MeshMirror { entity_id, .. } => format!("Mirror #{entity_id}"),
-        Command::MeshBoolean { target_entity_id, boolean_op, .. } => {
-            format!("Boolean({boolean_op:?}) #{target_entity_id}")
-        }
+        Command::ReplaceMesh { entity_id, .. } => lbl_id("EditMesh", entity_id.0),
+        Command::MeshExtrude { entity_id, .. } => lbl_id("Extrude", entity_id.0),
+        Command::MeshInset { entity_id, .. } => lbl_id("Inset", entity_id.0),
+        Command::MeshBevel { entity_id, .. } => lbl_id("Bevel", entity_id.0),
+        Command::MeshSubdivide { entity_id, .. } => lbl_id("Subdivide", entity_id.0),
+        Command::MeshSmooth { entity_id, .. } => lbl_id("Smooth", entity_id.0),
+        Command::MeshMirror { entity_id, .. } => lbl_id("Mirror", entity_id.0),
+        Command::MeshBoolean { target_entity_id, .. } => lbl_id("Boolean", target_entity_id.0),
         #[cfg(feature = "full")]
-        Command::SculptMesh { entity_id, stroke } => {
-            format!("Sculpt({:?}) #{entity_id}", stroke.brush)
-        }
+        Command::SculptMesh { entity_id, .. } => lbl_id("Sculpt", entity_id.0),
         #[cfg(feature = "full")]
-        Command::SetGeoNodeGraph { entity_id, graph } => {
-            format!("GeoNodes '{}' -> #{entity_id}", graph.name)
-        }
+        Command::SetGeoNodeGraph { entity_id, .. } => lbl_id("GeoNodes", entity_id.0),
         #[cfg(feature = "full")]
-        Command::SetShaderNodeGraph { material_id, graph } => {
-            format!("ShaderNodes '{}' -> Mat #{material_id}", graph.name)
-        }
-        Command::AnimAddKeyframe { time, .. } => format!("AddKeyframe @{time:.2}s"),
-        Command::AnimSetTime { time } => format!("Scrub @{time:.2}s"),
+        Command::SetShaderNodeGraph { material_id, .. } => lbl_id("ShaderNodes", material_id.0),
+        #[cfg(feature = "full")]
+        Command::AnimAddKeyframe { .. } => "AddKeyframe".into(),
+        #[cfg(feature = "full")]
+        Command::AnimSetTime { .. } => "ScrubAnim".into(),
         Command::AnimConfigure { .. } => "ConfigureAnimation".into(),
-        Command::RigAttachChain { entity_id, .. } => format!("AttachRig #{entity_id}"),
-        Command::RigPoseBone { entity_id, bone_index, .. } => {
-            format!("PoseBone #{entity_id}[{bone_index}]")
-        }
-        Command::PhysicsSetRigidBody { entity_id, .. } => format!("RigidBody #{entity_id}"),
-        Command::PhysicsAttachCloth { entity_id, .. } => format!("AttachCloth #{entity_id}"),
-        Command::PhysicsStep { steps, .. } => format!("PhysicsStep x{steps}"),
-        Command::PhysicsBakeToKeyframes { frames, .. } => format!("BakePhysics {frames}f"),
-        Command::CreateCinemaAsset { name, .. } => format!("CinemaAsset {name}"),
-        Command::CreateCinemaMaterial { name, .. } => format!("CinemaMaterial {name}"),
-        Command::CreateAreaLight { name, .. } => format!("AreaLight {name}"),
+        #[cfg(feature = "full")]
+        Command::RigAttachChain { entity_id, .. } => lbl_id("AttachRig", entity_id.0),
+        #[cfg(feature = "full")]
+        Command::RigPoseBone { entity_id, .. } => lbl_id("PoseBone", entity_id.0),
+        #[cfg(feature = "full")]
+        Command::PhysicsSetRigidBody { entity_id, .. } => lbl_id("RigidBody", entity_id.0),
+        #[cfg(feature = "full")]
+        Command::PhysicsAttachCloth { entity_id, .. } => lbl_id("AttachCloth", entity_id.0),
+        #[cfg(feature = "full")]
+        Command::PhysicsStep { .. } => "PhysicsStep".into(),
+        #[cfg(feature = "full")]
+        Command::PhysicsBakeToKeyframes { .. } => "BakePhysics".into(),
+        Command::CreateCinemaAsset { name, .. } => lbl_str("CinemaAsset", name),
+        Command::CreateCinemaMaterial { name, .. } => lbl_str("CinemaMaterial", name),
+        Command::CreateAreaLight { name, .. } => lbl_str("AreaLight", name),
         Command::SetCinemaEnvironment { .. } => "SetCinemaEnvironment".into(),
         #[cfg(feature = "full")]
-        Command::ApplyLightingRig { preset, .. } => format!("LightingRig({preset})"),
+        Command::ApplyLightingRig { preset, .. } => lbl_str("LightingRig", preset),
         #[cfg(not(feature = "full"))]
         _ => "Command".into(),
     }
@@ -2533,7 +2537,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     let sun_id = scene.alloc_light_id();
                     let elev = 19.0f32.to_radians();
                     let azim = 32.0f32.to_radians();
-                    let to_sun = Vec3::new(elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize();
+                    let to_sun = Vec3::new(-elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize();
                     scene.lights.insert(
                         sun_id,
                         Light::directional(sun_id, "GoldenHourSun", -to_sun, [1.0, 0.84, 0.62], 8.5),

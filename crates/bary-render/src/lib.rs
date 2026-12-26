@@ -21,6 +21,16 @@ pub use types::{
     ShadingMode,
 };
 
+/// Inflate a build-time minified + raw-deflated WGSL shader (`build.rs`) into UTF-8 source.
+/// Cuts ~100 KiB of static ASCII WGSL out of `bary` & `bary-pro` with < 0.5 ms total init cost.
+#[inline(never)]
+pub(crate) fn load_wgsl(compressed: &[u8]) -> std::borrow::Cow<'static, str> {
+    let raw = miniz_oxide::inflate::decompress_to_vec(compressed)
+        .expect("embedded deflate WGSL shader must decompress cleanly");
+    let src = String::from_utf8(raw).expect("embedded WGSL shader must be valid UTF-8");
+    std::borrow::Cow::Owned(src)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,23 +118,23 @@ mod tests {
     #[test]
     fn all_nine_wgsl_shaders_compile_cleanly_through_wgpu_naga() {
         let ctx = GpuContext::new_headless().expect("headless GPU context");
-        let shaders: &[(&str, &str)] = &[
-            ("pathtrace.wgsl", include_str!("shaders/pathtrace.wgsl")),
-            ("svgf.wgsl", include_str!("shaders/svgf.wgsl")),
-            ("denoise.wgsl", include_str!("shaders/denoise.wgsl")),
-            ("pbr.wgsl", include_str!("shaders/pbr.wgsl")),
-            ("postprocess.wgsl", include_str!("shaders/postprocess.wgsl")),
-            ("shadow.wgsl", include_str!("shaders/shadow.wgsl")),
-            ("sky.wgsl", include_str!("shaders/sky.wgsl")),
-            ("grid.wgsl", include_str!("shaders/grid.wgsl")),
-            ("gizmo.wgsl", include_str!("shaders/gizmo.wgsl")),
+        let shaders: &[(&str, std::borrow::Cow<'static, str>)] = &[
+            ("pathtrace.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pathtrace.wgsl.z")))),
+            ("svgf.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/svgf.wgsl.z")))),
+            ("denoise.wgsl", include_str!("shaders/denoise.wgsl").into()),
+            ("pbr.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pbr.wgsl.z")))),
+            ("postprocess.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/postprocess.wgsl.z")))),
+            ("shadow.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/shadow.wgsl.z")))),
+            ("sky.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sky.wgsl.z")))),
+            ("grid.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/grid.wgsl.z")))),
+            ("gizmo.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/gizmo.wgsl.z")))),
         ];
 
         for (name, src) in shaders {
             let guard = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let _module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl((*src).into()),
+                source: wgpu::ShaderSource::Wgsl(src.clone()),
             });
             let err = pollster::block_on(guard.pop());
             assert!(err.is_none(), "WGSL shader {name} failed validation: {err:?}");

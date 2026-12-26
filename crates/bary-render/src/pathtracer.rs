@@ -372,21 +372,24 @@ impl GpuPathTracer {
 
         let pt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio v2 Cinema PathTrace Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/pathtrace.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/pathtrace.wgsl.z"
+            )))),
         });
         let svgf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio v2 SVGF Denoiser Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/svgf.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/svgf.wgsl.z"
+            )))),
         });
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio v2 Optical PostProcess & AgX Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/shaders/postprocess.wgsl")).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/shaders/postprocess.wgsl.z"
+            )))),
         });
 
         // PathTrace bind group 0 (Scene: Uniform + Flat SAH BVH + Instances + Tris + Mats + Lights + HDRI + 2D PBR Textures + Sky 2D CDF)
