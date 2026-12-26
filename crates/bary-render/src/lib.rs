@@ -394,6 +394,105 @@ mod tests {
     }
 
     #[test]
+    fn gpu_pathtrace_camera_near_plane_clips_obstructing_wall() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{Light, LightKind, MaterialId, PbrMaterial, SkyModel};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut pt = GpuPathTracer::new(ctx);
+        let mut scene = Scene::new_empty("gpu_near_clip");
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        let mut wall_mat = PbrMaterial::default_clay(MaterialId(0), "BlackWall");
+        wall_mat.base_color = [0.0, 0.0, 0.0, 1.0];
+        let wall_id = scene.add_material(wall_mat);
+        let mut target_mat = PbrMaterial::default_clay(MaterialId(0), "LitWall");
+        target_mat.base_color = [0.9, 0.75, 0.55, 1.0];
+        let target_id = scene.add_material(target_mat);
+        // Opaque rear wall at z = -0.5 between camera (z=0) and room interior (z=-3)
+        scene.create_primitive_entity(
+            "rear_wall",
+            PrimitiveSpec::Cube { size: [10.0, 10.0, 0.05] },
+            Transform::from_translation(Vec3::new(0.0, 0.0, -0.5)),
+            Some(wall_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "interior_wall",
+            PrimitiveSpec::Cube { size: [10.0, 10.0, 0.1] },
+            Transform::from_translation(Vec3::new(0.0, 0.0, -3.0)),
+            Some(target_id),
+            vec![],
+        );
+        // Area light inside the room (exercises both cs_pathtrace and ReSTIR DI cs_restir_init!)
+        let lid = bary_scene::LightId(1);
+        scene.lights.insert(
+            lid,
+            Light {
+                id: lid,
+                name: "RoomLight".into(),
+                kind: LightKind::RectArea,
+                position: Vec3::new(0.0, 1.5, -1.8),
+                direction: Vec3::new(0.0, -0.5, -0.86).normalize(),
+                color: [1.0, 0.95, 0.85],
+                intensity: 35.0,
+                range: 20.0,
+                inner_cone_deg: 25.0,
+                outer_cone_deg: 60.0,
+                cast_shadows: true,
+                enabled: true,
+                size: [2.0, 2.0],
+                up: Vec3::Y,
+                spread_deg: 180.0,
+                visible_to_camera: false,
+            },
+        );
+        let cam = scene.active_camera_mut();
+        cam.position = Vec3::ZERO;
+        cam.target = Vec3::new(0.0, 0.0, -3.0);
+
+        let blocked = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 64,
+                    height: 48,
+                    samples: 8,
+                    max_bounces: 3,
+                    denoise: false,
+                    ..Default::default()
+                },
+            )
+            .expect("blocked frame");
+        assert!(
+            blocked.mean_luminance() < 0.02,
+            "expected blocked frame dark, got {}",
+            blocked.mean_luminance()
+        );
+
+        scene.active_camera_mut().near = 1.0;
+        let clipped = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 64,
+                    height: 48,
+                    samples: 8,
+                    max_bounces: 3,
+                    denoise: false,
+                    ..Default::default()
+                },
+            )
+            .expect("clipped frame");
+        assert!(
+            clipped.mean_luminance() > 0.25,
+            "expected near-clipped frame brightly lit via ReSTIR+PT, got {}",
+            clipped.mean_luminance()
+        );
+    }
+
+    #[test]
     fn pbr_and_pathtrace_handle_zero_normals_and_extreme_roughness_without_nan() {
         use bary_geo::{TriMesh, Vertex};
         use bary_math::{Transform, Vec2, Vec3};

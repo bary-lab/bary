@@ -303,6 +303,14 @@ pub enum Command {
         #[serde(default)]
         fov_y_deg: Option<f32>,
         #[serde(default)]
+        near: Option<f32>,
+        #[serde(default)]
+        far: Option<f32>,
+        #[serde(default)]
+        shift_x: Option<f32>,
+        #[serde(default)]
+        shift_y: Option<f32>,
+        #[serde(default)]
         set_active: bool,
     },
     FrameTargets {
@@ -1726,8 +1734,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     target: Vec3::from_array(target),
                     up: Vec3::Y,
                     fov_y_deg: fov_y_deg.clamp(5.0, 140.0),
-                    near: 0.05,
+                    near: 0.005,
                     far: 500.0,
+                    shift_x: 0.0,
+                    shift_y: 0.0,
                 },
             );
             if set_active {
@@ -1744,6 +1754,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             position,
             target,
             fov_y_deg,
+            near,
+            far,
+            shift_x,
+            shift_y,
             set_active,
         } => {
             let cid = camera_id.unwrap_or(scene.active_camera);
@@ -1759,6 +1773,21 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             }
             if let Some(fov) = fov_y_deg {
                 cam.fov_y_deg = fov.clamp(5.0, 140.0);
+            }
+            if let Some(n) = near {
+                cam.near = n.clamp(1e-4, 1e4);
+                if cam.far <= cam.near + 0.1 {
+                    cam.far = cam.near + 100.0;
+                }
+            }
+            if let Some(f) = far {
+                cam.far = f.max(cam.near + 0.1);
+            }
+            if let Some(sx) = shift_x {
+                cam.shift_x = sx.clamp(-2.0, 2.0);
+            }
+            if let Some(sy) = shift_y {
+                cam.shift_y = sy.clamp(-2.0, 2.0);
             }
             if set_active {
                 scene.active_camera = cid;

@@ -824,6 +824,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 position: opt_vec3(&args, "position"),
                 target: opt_vec3(&args, "target"),
                 fov_y_deg: opt_f32(&args, "fov_y_deg"),
+                near: opt_f32(&args, "near"),
+                far: opt_f32(&args, "far"),
+                shift_x: opt_f32(&args, "shift_x"),
+                shift_y: opt_f32(&args, "shift_y"),
                 set_active: args
                     .get("set_active")
                     .and_then(|v| v.as_bool())
@@ -995,6 +999,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let camera_override = if opt_vec3(&args, "camera_position").is_some()
                 || opt_vec3(&args, "camera_target").is_some()
                 || opt_f32(&args, "fov_y_deg").is_some()
+                || opt_f32(&args, "camera_near").is_some()
             {
                 let mut cam: Camera = scene_snapshot.active_camera().clone();
                 if let Some(p) = opt_vec3(&args, "camera_position") {
@@ -1005,6 +1010,9 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 }
                 if let Some(f) = opt_f32(&args, "fov_y_deg") {
                     cam.fov_y_deg = f.clamp(5.0, 140.0);
+                }
+                if let Some(n) = opt_f32(&args, "camera_near") {
+                    cam.near = n.clamp(1e-4, 1e4);
                 }
                 Some(cam)
             } else {
@@ -1261,6 +1269,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             let camera_override = if opt_vec3(&args, "camera_position").is_some()
                 || opt_vec3(&args, "camera_target").is_some()
+                || opt_f32(&args, "fov_y_deg").is_some()
+                || opt_f32(&args, "camera_near").is_some()
             {
                 let mut cam = scene_snapshot.active_camera().clone();
                 if let Some(p) = opt_vec3(&args, "camera_position") {
@@ -1268,6 +1278,12 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 }
                 if let Some(t) = opt_vec3(&args, "camera_target") {
                     cam.target = Vec3::from_array(t);
+                }
+                if let Some(f) = opt_f32(&args, "fov_y_deg") {
+                    cam.fov_y_deg = f.clamp(5.0, 140.0);
+                }
+                if let Some(n) = opt_f32(&args, "camera_near") {
+                    cam.near = n.clamp(1e-4, 1e4);
                 }
                 Some(cam)
             } else {

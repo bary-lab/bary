@@ -13,6 +13,12 @@ pub struct Camera {
     pub fov_y_deg: f32,
     pub near: f32,
     pub far: f32,
+    /// Horizontal optical lens shift in fractions of the larger sensor dimension (Blender `shift_x`).
+    #[serde(default)]
+    pub shift_x: f32,
+    /// Vertical optical lens shift in fractions of the larger sensor dimension (Blender `shift_y`).
+    #[serde(default)]
+    pub shift_y: f32,
 }
 
 impl Camera {
@@ -24,8 +30,10 @@ impl Camera {
             target: Vec3::new(0.0, 0.8, 0.0),
             up: Vec3::Y,
             fov_y_deg: 45.0,
-            near: 0.05,
+            near: 0.005,
             far: 500.0,
+            shift_x: 0.0,
+            shift_y: 0.0,
         }
     }
 
@@ -42,12 +50,23 @@ impl Camera {
 
     #[inline]
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        perspective_rh(
+        let a = aspect.max(1e-3);
+        let mut p = perspective_rh(
             self.fov_y_deg.clamp(5.0, 140.0).to_radians(),
-            aspect.max(1e-3),
+            a,
             self.near.max(1e-4),
             self.far.max(self.near + 1.0),
-        )
+        );
+        if self.shift_x.abs() > 1e-6 || self.shift_y.abs() > 1e-6 {
+            let (sx, sy) = if a >= 1.0 {
+                (2.0 * self.shift_x, 2.0 * self.shift_y * a)
+            } else {
+                (2.0 * self.shift_x / a, 2.0 * self.shift_y)
+            };
+            p.z_axis.x += sx;
+            p.z_axis.y += sy;
+        }
+        p
     }
 
     #[inline]

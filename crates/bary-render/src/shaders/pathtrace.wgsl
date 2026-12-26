@@ -31,6 +31,7 @@ struct PtParams {
     sun_rgb: vec4<f32>,         // rgb = sun color, w = hdri_height (f32)
     fog_params: vec4<f32>,      // x = fog_density, y = height_falloff, z = anisotropy_g, w = total_light_power
     fog_albedo: vec4<f32>,      // rgb = fog scatter albedo, w = hdri_rotation_rad
+    cam_clip: vec4<f32>,        // x = near_clip, y = far_clip, z = shift_x, w = shift_y
     dims: vec4<u32>,            // x = width, y = height, z = sample_base, w = max_bounces
     counts: vec4<u32>,          // x = total_bvh_node_count, y = blas_tri_count, z = mat_count, w = spp_dispatch
     extra: vec4<u32>,           // x = light_count, y = frame_seed_offset, z = inst_count, w = tlas_node_count
@@ -2329,8 +2330,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ty = select(1.0 - sqrt(max(2.0 - 2.0 * aa_u.y, 0.0)), sqrt(max(2.0 * aa_u.y, 0.0)) - 1.0, aa_u.y < 0.5);
         let jx = 0.5 + 0.65 * tx;
         let jy = 0.5 + 0.65 * ty;
-        let ndc_x = ((f32(gid.x) + jx) / f32(w)) * 2.0 - 1.0;
-        let ndc_y = 1.0 - ((f32(gid.y) + jy) / f32(h)) * 2.0;
+        let aspect_f = f32(w) / max(f32(h), 1.0);
+        let shift_scale = select(vec2<f32>(2.0 / max(aspect_f, 1e-3), 2.0), vec2<f32>(2.0, 2.0 * aspect_f), aspect_f >= 1.0);
+        let ndc_x = ((f32(gid.x) + jx) / f32(w)) * 2.0 - 1.0 + pt.cam_clip.z * shift_scale.x;
+        let ndc_y = 1.0 - ((f32(gid.y) + jy) / f32(h)) * 2.0 + pt.cam_clip.w * shift_scale.y;
 
         let shutter_t = select(1.0 - rand_f32(&seed) * shutter, 1.0, s == 0u || shutter < 0.001);
         let c_pos = mix(pt.prev_cam_pos.xyz, pt.cam_pos.xyz, shutter_t);
@@ -2348,6 +2351,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             ro += normalize(c_right) * disk.x + normalize(c_up) * disk.y;
             rd = normalize(focus_pt - ro);
         }
+
+        // Physical camera near clipping plane (exact frustum plane z_cam = near;
+        // clips primary rays through rear walls while keeping secondary GI/reflections intact)
+        let near_t = select(0.0, pt.cam_clip.x / max(dot(rd, c_fwd), 1e-4), pt.cam_clip.x > 0.001);
+        ro += rd * near_t;
 
         var throughput = vec3<f32>(1.0);
         var radiance = vec3<f32>(0.0);
@@ -2367,7 +2375,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let max_glossy_bounces = min(max_bounces, 4u);
         var has_hit_surface = false;
         var gbuf_recorded = false;
-        var accum_ray_t = 0.0;
+        var accum_ray_t = near_t;
         var in_dielectric = false;
         var medium_sigma_a = vec3<f32>(0.0);
         let primary_cam_rd = rd;
@@ -2415,7 +2423,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         first_albedo = vec3<f32>(1.0);
                         first_rough = 0.0;
                         first_normal = -rd;
-                        first_depth = light_hit.t;
+                        first_depth = accum_ray_t + light_hit.t;
                         first_entity = 0.0;
                         first_flags = 1.0;
                     }
@@ -3354,8 +3362,10 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ty = select(1.0 - sqrt(max(2.0 - 2.0 * aa_u.y, 0.0)), sqrt(max(2.0 * aa_u.y, 0.0)) - 1.0, aa_u.y < 0.5);
     let jx = 0.5 + 0.65 * tx;
     let jy = 0.5 + 0.65 * ty;
-    let ndc_x = ((f32(gid.x) + jx) / f32(w)) * 2.0 - 1.0;
-    let ndc_y = 1.0 - ((f32(gid.y) + jy) / f32(h)) * 2.0;
+    let aspect_f = f32(w) / max(f32(h), 1.0);
+    let shift_scale = select(vec2<f32>(2.0 / max(aspect_f, 1e-3), 2.0), vec2<f32>(2.0, 2.0 * aspect_f), aspect_f >= 1.0);
+    let ndc_x = ((f32(gid.x) + jx) / f32(w)) * 2.0 - 1.0 + pt.cam_clip.z * shift_scale.x;
+    let ndc_y = 1.0 - ((f32(gid.y) + jy) / f32(h)) * 2.0 + pt.cam_clip.w * shift_scale.y;
 
     let blades = u32(pt.cam_up.w + 0.5);
     var ro = pt.cam_pos.xyz;
@@ -3368,10 +3378,13 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         rd = normalize(focus_pt - ro);
     }
 
+    let near_t = select(0.0, pt.cam_clip.x / max(dot(rd, pt.cam_forward.xyz), 1e-4), pt.cam_clip.x > 0.001);
+    ro += rd * near_t;
+
     // Trace primary hit (passing through AlphaMode::Blend transparently)
     var hit: HitInfo;
     var found = false;
-    var accum_t = 0.0;
+    var accum_t = near_t;
     for (var tp = 0u; tp < 6u; tp++) {
         hit = trace_ray(ro, rd, INF, false);
         let lh = intersect_area_lights(ro, rd, select(INF, hit.t, hit.hit), tp == 0u);

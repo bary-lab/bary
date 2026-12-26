@@ -104,6 +104,7 @@ struct PtParams {
     sun_rgb: [f32; 4],
     fog_params: [f32; 4],
     fog_albedo: [f32; 4],
+    cam_clip: [f32; 4], // [near, far, 0.0, 0.0]
     dims: [u32; 4],
     counts: [u32; 4],
     extra: [u32; 4],
@@ -1675,6 +1676,12 @@ impl GpuPathTracer {
                 srgb_to_linear(scene.environment.fog_albedo[1]),
                 srgb_to_linear(scene.environment.fog_albedo[2]),
                 0.0,
+            ],
+            cam_clip: [
+                camera.near.max(0.0),
+                camera.far.max(camera.near + 0.1),
+                camera.shift_x,
+                camera.shift_y,
             ],
             dims: [w, h, self.accumulated_samples, max_bounces],
             counts: [
@@ -3803,6 +3810,9 @@ fn hash_camera(c: &Camera) -> u64 {
         c.target.y,
         c.target.z,
         c.fov_y_deg,
+        c.near,
+        c.shift_x,
+        c.shift_y,
     ];
     let mut h: u64 = 14695981039346656037;
     for v in vals {

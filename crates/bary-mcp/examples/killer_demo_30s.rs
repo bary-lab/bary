@@ -357,6 +357,10 @@ fn build_industrial_pedestal_scene() -> anyhow::Result<CommandEngine> {
             position: Some([3.6, 2.35, 4.1]),
             target: Some([0.0, 0.95, 0.0]),
             fov_y_deg: Some(42.0),
+            near: None,
+            far: None,
+            shift_x: None,
+            shift_y: None,
             set_active: true,
         },
     )?;

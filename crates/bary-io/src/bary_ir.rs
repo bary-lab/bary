@@ -82,6 +82,10 @@ pub struct BaryCamera {
     pub fov_deg: f32,
     pub near: f32,
     pub far: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub shift_x: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub shift_y: f32,
     pub active: bool,
 }
 
@@ -525,6 +529,8 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
             fov_deg: clean_f32(c.fov_y_deg),
             near: clean_f32(c.near),
             far: clean_f32(c.far),
+            shift_x: clean_f32(c.shift_x),
+            shift_y: clean_f32(c.shift_y),
             active: c.id == scene.active_camera,
         })
         .collect();
@@ -987,6 +993,8 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 fov_y_deg: c.fov_deg.clamp(5.0, 140.0),
                 near: c.near.max(1e-4),
                 far: c.far.max(c.near + 1.0),
+                shift_x: c.shift_x.clamp(-2.0, 2.0),
+                shift_y: c.shift_y.clamp(-2.0, 2.0),
             },
         );
         if c.active || active_cam.is_none() {

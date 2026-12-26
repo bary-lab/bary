@@ -787,6 +787,12 @@ pub fn render_cpu_pathtrace(
     let right_s = right * tan_half * aspect;
     let up_s = cam_up * tan_half;
     let cam_pos = camera.position;
+    let cam_near = camera.near.max(0.0);
+    let (shift_x_ndc, shift_y_ndc) = if aspect >= 1.0 {
+        (2.0 * camera.shift_x, 2.0 * camera.shift_y * aspect)
+    } else {
+        (2.0 * camera.shift_x / aspect.max(1e-3), 2.0 * camera.shift_y)
+    };
     let exposure = scene.environment.exposure.max(0.05);
 
     let cpu_env = CpuEnv::from_scene(scene);
@@ -864,11 +870,12 @@ pub fn render_cpu_pathtrace(
                         let ty = if uy < 0.5 { (2.0 * uy).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * uy).max(0.0).sqrt() };
                         let jx = 0.5 + 0.65 * tx;
                         let jy = 0.5 + 0.65 * ty;
-                        let ndc_x = ((x as f32 + jx) / w as f32) * 2.0 - 1.0;
-                        let ndc_y = 1.0 - ((y as f32 + jy) / h as f32) * 2.0;
+                        let ndc_x = ((x as f32 + jx) / w as f32) * 2.0 - 1.0 + shift_x_ndc;
+                        let ndc_y = 1.0 - ((y as f32 + jy) / h as f32) * 2.0 + shift_y_ndc;
 
-                        let mut ro = cam_pos;
                         let mut rd = (fwd + right_s * ndc_x + up_s * ndc_y).normalize_or(fwd);
+                        let near_t = if cam_near > 0.001 { cam_near / rd.dot(fwd).max(1e-4) } else { 0.0 };
+                        let mut ro = cam_pos + rd * near_t;
                         let mut throughput = Vec3::ONE;
                         let mut rad = Vec3::ZERO;
                         let mut prev_spec = true;
@@ -1234,5 +1241,49 @@ mod tests {
         // Verify Nishita sun direction matches GPU/Blender (-X at azimuth 0)
         let env = CpuEnv::from_scene(&scene);
         assert!(env.sun.x < -0.5 && env.sun.y > 0.4, "sun={:?}", env.sun);
+    }
+
+    #[test]
+    fn cpu_camera_near_plane_clips_obstructing_wall() {
+        let mut scene = Scene::new_empty("near_clip_test");
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        let mut black_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Wall");
+        black_mat.base_color = [0.0, 0.0, 0.0, 1.0];
+        black_mat.roughness = 1.0;
+        let black_id = scene.add_material(black_mat);
+        let mut glow_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Glow");
+        glow_mat.base_color = [1.0, 0.8, 0.2, 1.0];
+        glow_mat.emissive = [1.0, 0.85, 0.4];
+        glow_mat.emissive_strength = 4.0;
+        let glow_id = scene.add_material(glow_mat);
+        // Opaque black blocker at z = -0.5 in front of camera at origin looking -Z
+        scene.create_primitive_entity(
+            "blocker",
+            PrimitiveSpec::Cube { size: [10.0, 10.0, 0.05] },
+            Transform::from_translation(Vec3::new(0.0, 0.0, -0.5)),
+            Some(black_id),
+            vec![],
+        );
+        // Bright glowing target behind the blocker at z = -3.0
+        scene.create_primitive_entity(
+            "target",
+            PrimitiveSpec::Cube { size: [10.0, 10.0, 0.1] },
+            Transform::from_translation(Vec3::new(0.0, 0.0, -3.0)),
+            Some(glow_id),
+            vec![],
+        );
+        let mut cam = Camera::default_perspective(CameraId(1));
+        cam.position = Vec3::ZERO;
+        cam.target = Vec3::new(0.0, 0.0, -3.0);
+        let img_blocked = render_cpu_pathtrace(&scene, &cam, 32, 24, 4, 2, false);
+        cam.near = 1.0;
+        let img_clipped = render_cpu_pathtrace(&scene, &cam, 32, 24, 4, 2, false);
+        let lum = |buf: &[u8]| {
+            buf.chunks_exact(4).map(|p| p[0] as f32 + p[1] as f32 + p[2] as f32).sum::<f32>()
+                / (buf.len() as f32 / 4.0 * 3.0 * 255.0)
+        };
+        assert!(lum(&img_blocked) < 0.08, "expected blocked frame to be dark, got {}", lum(&img_blocked));
+        assert!(lum(&img_clipped) > 0.65, "expected near-clipped frame to see bright wall, got {}", lum(&img_clipped));
     }
 }

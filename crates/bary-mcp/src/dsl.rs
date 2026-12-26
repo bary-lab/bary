@@ -1456,14 +1456,28 @@ fn run_creator(
                         padding,
                     },
                 )?;
-                if let Some(fov) = stage.opt_num(state, 99, &["fov", "fov_y_deg"]) {
+                let fov_opt = stage.opt_num(state, 99, &["fov", "fov_y_deg"]);
+                let near_opt = stage.opt_num(state, 99, &["near", "clip_start"]);
+                let far_opt = stage.opt_num(state, 99, &["far", "clip_end"]);
+                let sx_opt = stage.opt_num(state, 99, &["shift_x"]);
+                let sy_opt = stage.opt_num(state, 99, &["shift_y"]);
+                if fov_opt.is_some()
+                    || near_opt.is_some()
+                    || far_opt.is_some()
+                    || sx_opt.is_some()
+                    || sy_opt.is_some()
+                {
                     exec_cmd(
                         shared,
                         Command::UpdateCamera {
                             camera_id: None,
                             position: None,
                             target: None,
-                            fov_y_deg: Some(fov),
+                            fov_y_deg: fov_opt,
+                            near: near_opt,
+                            far: far_opt,
+                            shift_x: sx_opt,
+                            shift_y: sy_opt,
                             set_active: false,
                         },
                     )?;
@@ -1473,6 +1487,10 @@ fn run_creator(
             let pos = stage.vec3_arg(state, 0, &["pos", "position"], [-2.6, 2.0, 3.4]);
             let target = stage.vec3_arg(state, 1, &["target", "at"], [0.0, 0.5, 0.0]);
             let fov = stage.num(state, 2, &["fov", "fov_y_deg"], 38.0);
+            let near = stage.opt_num(state, 99, &["near", "clip_start"]);
+            let far = stage.opt_num(state, 99, &["far", "clip_end"]);
+            let shift_x = stage.opt_num(state, 99, &["shift_x"]);
+            let shift_y = stage.opt_num(state, 99, &["shift_y"]);
             exec_cmd(
                 shared,
                 Command::UpdateCamera {
@@ -1480,6 +1498,10 @@ fn run_creator(
                     position: Some(pos),
                     target: Some(target),
                     fov_y_deg: Some(fov),
+                    near,
+                    far,
+                    shift_x,
+                    shift_y,
                     set_active: false,
                 },
             )?;

@@ -472,6 +472,10 @@ fn run_case_a_perfume_studio(
         position: Some(cam_pos),
         target: Some(cam_tgt),
         fov_y_deg: Some(31.0),
+        near: None,
+        far: None,
+        shift_x: None,
+        shift_y: None,
         set_active: true,
     });
 
@@ -799,6 +803,10 @@ fn run_case_b_archviz_interior(
         position: Some(cam_pos),
         target: Some(cam_tgt),
         fov_y_deg: Some(40.0),
+        near: None,
+        far: None,
+        shift_x: None,
+        shift_y: None,
         set_active: true,
     });
 
@@ -1102,6 +1110,10 @@ fn run_case_c_cyberpunk_alley(
         position: Some(hero_cam_pos),
         target: Some(hero_cam_tgt),
         fov_y_deg: Some(42.0),
+        near: None,
+        far: None,
+        shift_x: None,
+        shift_y: None,
         set_active: true,
     });
 
