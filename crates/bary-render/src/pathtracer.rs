@@ -2625,7 +2625,7 @@ fn build_cached_blas(mesh: &TriMesh) -> CachedBlas {
 }
 
 /// Build a compact SAH Linear BVH2 TLAS over instance world-space AABBs
-/// (max depth 12 + BLAS depth 22 = 34 < GPU 36-entry stack -> zero stack overflow!).
+/// (max depth 15 + BLAS depth 20 = 35 < GPU 36-entry stack -> zero stack overflow!).
 /// Uses exact sorted object-sweep SAH for small nodes (`<= 24` instances) and 16-bin SAH
 /// for larger nodes so giant enclosing sky domes / ground planes are cleanly isolated at the top.
 fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
@@ -2670,7 +2670,7 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
             cbounds.expand_point(info.centroid);
         }
         let extent = cbounds.size();
-        if infos.len() <= 1 || depth >= 11 || extent.max_element() < 1e-6 {
+        if infos.len() <= 1 || depth >= 15 || extent.max_element() < 1e-6 {
             let node_idx = nodes.len() as u32;
             let first = order.len() as u32;
             for info in infos.iter() {
@@ -2686,10 +2686,10 @@ fn build_tlas_bvh(aabbs: &[Aabb]) -> (Vec<BvhNode>, Vec<u32>) {
         }
 
         let mut mid = 0usize;
-        let rem_depth = 11 - depth;
-        if rem_depth < 11 && (infos.len() >> rem_depth) > 1 {
-            // Depth-budget balanced bisection: guarantees <= 1 instance per TLAS leaf even on
-            // 1,000+ instance scenes (e.g. Classroom 1,222 instances, Splash 3.3 854 instances).
+        let rem_depth = 15 - depth;
+        if rem_depth < 15 && (infos.len() >> rem_depth) > 1 {
+            // Depth-budget balanced bisection: only triggers for extreme 16k+ instance scenes,
+            // keeping full 16-bin SAH + object-sweep SAH active all the way down on 1k-2k scenes!
             let axis = if extent.x >= extent.y && extent.x >= extent.z {
                 0
             } else if extent.y >= extent.z {

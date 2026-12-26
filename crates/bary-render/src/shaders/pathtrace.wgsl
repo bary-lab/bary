@@ -1001,10 +1001,10 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     }
 
     // Unified Single-Loop TLAS+BLAS Stack Traversal with Zero-Register-Cost Pop Culling:
-    // Max depth: TLAS 11 + BLAS 20 = 31 < 32 -> ZERO stack overflow AND ZERO extra stack_t register spill!
+    // Max depth: TLAS 15 + BLAS 20 = 35 < 36 -> ZERO stack overflow AND ZERO extra stack_t register spill!
     // On every popped node (`from_pop == true`), re-tests the already-loaded `node.aabb` against updated
     // `best_t` in registers before loading child nodes, triangles, or instance matrices!
-    var stack: array<u32, 32>;
+    var stack: array<u32, 36>;
     var sp = 0u;
     var blas_base = 0u;
     var in_blas = false;
@@ -1124,13 +1124,13 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                 from_pop = false;
                 if (dl.y < dr.y) {
                     curr = left;
-                    if (sp < 32u) {
+                    if (sp < 36u) {
                         stack[sp] = right;
                         sp += 1u;
                     }
                 } else {
                     curr = right;
-                    if (sp < 32u) {
+                    if (sp < 36u) {
                         stack[sp] = left;
                         sp += 1u;
                     }
@@ -1304,7 +1304,7 @@ fn trace_shadow_anyhit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> vec3<f32> {
         return vec3<f32>(1.0);
     }
 
-    var stack: array<u32, 32>;
+    var stack: array<u32, 36>;
     var sp = 0u;
     var blas_base = 0u;
     var in_blas = false;
@@ -1458,13 +1458,13 @@ fn trace_shadow_anyhit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> vec3<f32> {
             if (dl.x < INF && dr.x < INF) {
                 if (dl.y < dr.y) {
                     curr = left;
-                    if (sp < 32u) {
+                    if (sp < 36u) {
                         stack[sp] = right;
                         sp += 1u;
                     }
                 } else {
                     curr = right;
-                    if (sp < 32u) {
+                    if (sp < 36u) {
                         stack[sp] = left;
                         sp += 1u;
                     }
@@ -2297,11 +2297,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum_rad = vec3<f32>(0.0);
     var sum_alb = vec3<f32>(0.0);
     var sum_nrm = vec3<f32>(0.0);
+    var sum_gnrm = vec3<f32>(0.0);
     var sum_emit = vec3<f32>(0.0);
     var sum_lum = 0.0;
     var sum_lum2 = 0.0;
     var min_alb_l = 1e6;
     var max_alb_l = 0.0;
+    var chunk_inst = 0xFFFFFFFFu;
+    var same_inst = true;
     var first_albedo = vec3<f32>(1.0);
     var first_rough = 1.0;
     var first_normal = vec3<f32>(0.0, 1.0, 0.0);
@@ -2362,6 +2365,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var sample_emit = vec3<f32>(0.0);
         var sample_demod_alb = vec3<f32>(1.0);
         var sample_nrm = -rd;
+        var sample_gnrm = -rd;
+        var sample_inst = 0u;
         var prev_bsdf_pdf = 1.0;
         var prev_was_specular = true;
         var prev_sky_nee_active = false;
@@ -2565,6 +2570,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let spec_floor = max(0.05, clearcoat * 0.25);
                 sample_demod_alb = select(max(albedo, vec3<f32>(spec_floor)), vec3<f32>(1.0), is_mirror_or_glass);
                 sample_nrm = shade_n;
+                sample_gnrm = hit.geom_normal;
+                sample_inst = hit.inst_idx + 1u;
                 primary_nrm = shade_n;
                 entry_geom_nrm = hit.geom_normal;
                 if (s == 0u) {
@@ -3211,14 +3218,20 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum_rad += s_rad;
         sum_alb += safe_demod;
         sum_nrm += safe_normalize(sample_nrm, vec3<f32>(0.0, 1.0, 0.0));
+        sum_gnrm += safe_normalize(sample_gnrm, vec3<f32>(0.0, 1.0, 0.0));
         sum_emit += sample_emit;
+        if (s == 0u) {
+            chunk_inst = sample_inst;
+        } else if (sample_inst != chunk_inst) {
+            same_inst = false;
+        }
     }
 
     sum_rad = sanitize_radiance(sum_rad);
     sum_emit = sanitize_radiance(sum_emit);
     let n_f = f32(spp_dispatch);
     let avg_albedo = max(sanitize_radiance(sum_alb / n_f), vec3<f32>(0.04));
-    let nrm_coherence = length(sum_nrm) / n_f;
+    let geom_coherence = length(sum_gnrm) / n_f;
     let avg_normal = safe_normalize(sum_nrm, safe_normalize(first_normal, vec3<f32>(0.0, 1.0, 0.0)));
     first_depth = sanitize_f32(first_depth, 500.0);
     first_motion = vec2<f32>(sanitize_f32(first_motion.x, 0.0), sanitize_f32(first_motion.y, 0.0));
@@ -3251,8 +3264,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let aa_nrm = safe_normalize(mix(prev_n.xyz, avg_normal, blend_w), avg_normal);
         gbuf_normal[pixel_idx] = vec4<f32>(aa_nrm, prev_n.w);
 
-        // Mark converged flat/low-variance pixels after >= 32 SPP (preserving 100% full SPP on
-        // geometric edges, fine textures, silhouettes, shadows, glass & low-roughness reflections!)
+        // Mark converged pixels after >= 32 SPP using exact instance-ID + geometric-normal
+        // silhouette tracking: normal-mapped brick/wood/plaster walls & dark converged shadows
+        // now early-exit like Cycles adaptive sampling while mesh silhouettes, wheel spokes,
+        // sharp corners, glass & high-contrast texture edges still run 100% full SPP!
         if (new_spp >= 31.5 && spp_dispatch >= 8u) {
             let mean_l = sum_lum / n_f;
             let var_l = max(sum_lum2 / n_f - mean_l * mean_l, 0.0);
@@ -3263,9 +3278,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let rel_err = std_err / denom;
             let mean_ok = use_restir_di || (abs(mean_l - prev_l) / (prev_l + 0.08) < 0.025);
             let rough_ok = (stored_alb_r.w >= 0.14) || (new_spp >= 47.5);
-            let edge_free = (nrm_coherence > 0.994) && ((max_alb_l - min_alb_l) < 0.03);
+            let edge_free = same_inst && (geom_coherence > 0.992) && ((max_alb_l - min_alb_l) < 0.12);
+            let dark_converged = same_inst
+                && (geom_coherence > 0.96)
+                && (stored_alb_r.w >= 0.14)
+                && (max(prev_l, mean_l) < 0.008)
+                && (std_err < 0.0015);
             let err_thresh = select(0.011, 0.017, stored_alb_r.w >= 0.25 && new_spp >= 31.5);
-            if (rel_err < err_thresh && mean_ok && rough_ok && edge_free) {
+            if ((rel_err < err_thresh && mean_ok && rough_ok && edge_free) || dark_converged) {
                 let mot = gbuf_motion[pixel_idx];
                 let flags_u = u32(max(sanitize_f32(mot.w, 0.0), 0.0) + 0.5) | 2u;
                 gbuf_motion[pixel_idx] = vec4<f32>(mot.x, mot.y, mot.z, f32(flags_u));
