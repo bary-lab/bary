@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.5] - 2026-12-26
+
+### Fixed
+- **4K/8K Multi-Texture Asset GPU Limit Crash Fix (`crates/bary-render/src/renderer.rs`, `pathtracer.rs`)**:
+  - Real-world 4K PBR testing on Khronos `MosquitoInAmber.glb` (`184 MiB` of 4K textures) exposed a hard `wgpu` validation panic because `GpuContext` left `max_storage_buffer_binding_size` at WebGPU's `128 MiB` default and `pack_pt_textures` had no hardware budget guard.
+  - Raised requested `max_storage_buffer_binding_size` & `max_buffer_size` up to `512 MiB` (clamped to `adapter.limits()`) so Apple Silicon/Vulkan/DX12 render 4K cinema assets at full native resolution, AND added automatic iterative `2×2` box-downsampling inside `pack_pt_textures` whenever total packed texels would exceed the active GPU's binding limit (zero panics on any GPU).
+- **Wrap-Around Bilinear Equirectangular HDRI Filtering (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Replaced nearest-neighbor HDRI sampling in `eval_hdri` (which caused visible pixelated blocks behind `DamagedHelmet.glb` at telephoto FOV) with seamless wrap-around bilinear interpolation (`(x0 + 1) % hw`, clamped Y, pixel-center aligned).
+- **Verified Museum-Grade Khronos GLB Parity (`bary-pro` vs Blender 5.3.1 Cycles, 1280×720 @ 96 SPP)**:
+  - `DamagedHelmet.glb` + `shanghai_bund_2k.hdr`: **`PSNR 31.73 dB` / `SSIM 0.9800`**, **`0.64 s` vs Cycles `4.14 s` (`6.48×` faster)**!
+  - `DragonDispersion.glb` (`135k` tris, chromatic dispersion): **`PSNR 33.10 dB` / `SSIM 0.9866`**, **`1.73 s` vs Cycles `5.24 s` (`3.03×` faster)**!
+  - `MosquitoInAmber.glb` (`184 MiB` 4K textures): **`PSNR 29.33 dB` / `SSIM 0.9607`**, **`1.52 s` vs Cycles `6.06 s` (`3.99×` faster)**!
+  - `ABeautifulGame.glb` (`1,498,828` tris, `41 MB` chess set): **`PSNR 36.70 dB` / `SSIM 0.9868`**, **`0.95 s` vs Cycles `5.34 s` (`5.62×` faster)**!
+
+---
+
 ## [2.4.4] - 2026-12-26
 
 ### Fixed

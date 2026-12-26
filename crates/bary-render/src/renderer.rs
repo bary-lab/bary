@@ -67,11 +67,17 @@ impl GpuContext {
                 continue;
             };
             let info = adapter.get_info();
+            let adapter_limits = adapter.limits();
             let required_limits = wgpu::Limits {
-                max_storage_buffers_per_shader_stage: adapter
-                    .limits()
+                max_storage_buffers_per_shader_stage: adapter_limits
                     .max_storage_buffers_per_shader_stage
                     .min(16),
+                max_storage_buffer_binding_size: adapter_limits
+                    .max_storage_buffer_binding_size
+                    .min(512 * 1024 * 1024),
+                max_buffer_size: adapter_limits
+                    .max_buffer_size
+                    .min(512 * 1024 * 1024),
                 ..wgpu::Limits::default()
             };
             match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

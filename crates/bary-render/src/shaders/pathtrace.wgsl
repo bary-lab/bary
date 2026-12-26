@@ -646,12 +646,26 @@ fn eval_hdri(dir: vec3<f32>) -> vec3<f32> {
     if (hw < 2u || hh < 2u) {
         return vec3<f32>(0.0);
     }
+    // Smooth wrap-around bilinear equirectangular HDRI lookup (eliminates blocky nearest pixels!)
     let phi = atan2(dir.z, dir.x) + pt.fog_albedo.w;
     let u = fract(phi / TWO_PI + 0.5);
-    let v = clamp(acos(clamp(dir.y, -1.0, 1.0)) * INV_PI, 0.0, 0.9999);
-    let x = min(u32(u * f32(hw)), hw - 1u);
-    let y = min(u32(v * f32(hh)), hh - 1u);
-    return hdri_data[y * hw + x].rgb * max(pt.sky_zenith.w, 0.1);
+    let v = clamp(acos(clamp(dir.y, -1.0, 1.0)) * INV_PI, 0.0, 1.0);
+    let fx = u * f32(hw) - 0.5;
+    let fy = clamp(v * f32(hh) - 0.5, 0.0, f32(hh - 1u));
+    let x0_i = i32(floor(fx));
+    let hw_i = i32(hw);
+    let x0 = u32(((x0_i % hw_i) + hw_i) % hw_i);
+    let x1 = (x0 + 1u) % hw;
+    let y0 = min(u32(floor(fy)), hh - 1u);
+    let y1 = min(y0 + 1u, hh - 1u);
+    let tx = fx - floor(fx);
+    let ty = fy - floor(fy);
+    let c00 = hdri_data[y0 * hw + x0].rgb;
+    let c10 = hdri_data[y0 * hw + x1].rgb;
+    let c01 = hdri_data[y1 * hw + x0].rgb;
+    let c11 = hdri_data[y1 * hw + x1].rgb;
+    let col = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+    return col * max(pt.sky_zenith.w, 0.1);
 }
 
 fn eval_nishita_sky(dir: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {

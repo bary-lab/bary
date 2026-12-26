@@ -737,8 +737,10 @@ impl GpuPathTracer {
             return;
         }
 
-        // 0. Deduplicate & pack all referenced 2D PBR textures into GPU storage buffers
-        let (tex_map, gpu_textures, gpu_texels) = pack_pt_textures(scene);
+        // 0. Deduplicate & pack all referenced 2D PBR textures into GPU storage buffers,
+        //    bounded safely by the active GPU device's `max_storage_buffer_binding_size`.
+        let max_tex_bytes = self.ctx.device.limits().max_storage_buffer_binding_size as usize;
+        let (tex_map, gpu_textures, gpu_texels) = pack_pt_textures(scene, max_tex_bytes);
 
         // 1. Pack Principled BSDF v2 materials
         let mut mat_map = HashMap::new();
@@ -2788,72 +2790,136 @@ fn hash_scene_textures(scene: &Scene) -> u64 {
 /// Deduplicate & pack all material-referenced 2D PBR textures into two flat GPU storage buffers:
 /// - `pt_textures`: per-texture `(offset, width, height, flags)` metadata (`flags & 1` = sRGB decode)
 /// - `pt_texels`: packed RGBA8 pixels (`1 u32` per texel; guaranteed non-empty with 1 dummy element)
-fn pack_pt_textures(scene: &Scene) -> (HashMap<TextureId, u32>, Vec<GpuPtTexture>, Vec<u32>) {
+///
+/// Automatically downsamples the largest textures by 2x2 box filtering ONLY if total texel bytes
+/// would exceed `max_binding_bytes` (guaranteeing zero `wgpu` storage-buffer validation panics on
+/// 4K/8K multi-texture cinema assets even on constrained GPUs!).
+fn pack_pt_textures(
+    scene: &Scene,
+    max_binding_bytes: usize,
+) -> (HashMap<TextureId, u32>, Vec<GpuPtTexture>, Vec<u32>) {
+    let mut tex_ids: Vec<TextureId> = Vec::new();
+    let mut seen: HashMap<TextureId, ()> = HashMap::new();
+    let mut collect = |tid_opt: Option<TextureId>| {
+        if let Some(tid) = tid_opt
+            && !seen.contains_key(&tid)
+            && let Some(t) = scene.textures.get(&tid)
+            && t.width > 0
+            && t.height > 0
+        {
+            seen.insert(tid, ());
+            tex_ids.push(tid);
+        }
+    };
+    for m in scene.materials.values() {
+        collect(m.albedo_texture);
+        collect(m.normal_texture);
+        collect(m.metallic_roughness_texture);
+        collect(m.emissive_texture);
+    }
+
+    let max_texels = (max_binding_bytes / 4).saturating_sub(16_384).max(4096);
+    // Track per-texture mip shift (0 = native resolution, 1 = 2x2 downsampled, ...)
+    let mut shifts: Vec<u32> = vec![0; tex_ids.len()];
+    let scaled_dims = |idx: usize, sh: u32| -> (u32, u32) {
+        let t = &scene.textures[&tex_ids[idx]];
+        ((t.width >> sh).max(1), (t.height >> sh).max(1))
+    };
+    loop {
+        let total: usize = (0..tex_ids.len())
+            .map(|i| {
+                let (w, h) = scaled_dims(i, shifts[i]);
+                (w as usize).saturating_mul(h as usize)
+            })
+            .sum();
+        if total <= max_texels {
+            break;
+        }
+        // Halve the largest texture that can still shrink
+        let best = (0..tex_ids.len())
+            .filter(|&i| {
+                let (w, h) = scaled_dims(i, shifts[i]);
+                w > 64 || h > 64
+            })
+            .max_by_key(|&i| {
+                let (w, h) = scaled_dims(i, shifts[i]);
+                (w as usize) * (h as usize)
+            });
+        let Some(bi) = best else { break };
+        shifts[bi] += 1;
+    }
+
     let mut tex_map: HashMap<TextureId, u32> = HashMap::new();
     let mut gpu_textures: Vec<GpuPtTexture> = Vec::new();
     let mut gpu_texels: Vec<u32> = Vec::new();
 
-    let mut register = |tid_opt: Option<TextureId>| {
-        let Some(tid) = tid_opt else { return };
-        if tex_map.contains_key(&tid) {
-            return;
-        }
-        let Some(tex) = scene.textures.get(&tid) else {
-            return;
-        };
-        if tex.width == 0 || tex.height == 0 {
-            return;
-        }
-        let Some(texel_count) = (tex.width as usize).checked_mul(tex.height as usize) else {
-            return;
-        };
-        if texel_count == 0 {
-            return;
-        }
-        let Ok(offset) = u32::try_from(gpu_texels.len()) else {
-            return;
-        };
-        if gpu_texels
-            .len()
-            .checked_add(texel_count)
-            .is_none_or(|end| u32::try_from(end).is_err())
+    for (i, &tid) in tex_ids.iter().enumerate() {
+        let tex = &scene.textures[&tid];
+        let sh = shifts[i];
+        let (dw, dh) = scaled_dims(i, sh);
+        let texel_count = (dw as usize).saturating_mul(dh as usize);
+        if texel_count == 0
+            || gpu_texels.len().saturating_add(texel_count) > max_texels
+            || u32::try_from(gpu_texels.len() + texel_count).is_err()
         {
-            return;
+            continue;
         }
-
+        let offset = gpu_texels.len() as u32;
         gpu_texels.reserve(texel_count);
-        for i in 0..texel_count {
-            let base = i * 4;
-            let (r, g, b, a) = if base + 3 < tex.pixels.len() {
-                (
-                    tex.pixels[base],
-                    tex.pixels[base + 1],
-                    tex.pixels[base + 2],
-                    tex.pixels[base + 3],
-                )
-            } else {
-                (255u8, 255u8, 255u8, 255u8)
-            };
-            let packed =
-                (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24);
-            gpu_texels.push(packed);
+        let sw = tex.width as usize;
+        let sh_px = tex.height as usize;
+        if sh == 0 {
+            for p in 0..texel_count {
+                let base = p * 4;
+                let (r, g, b, a) = if base + 3 < tex.pixels.len() {
+                    (
+                        tex.pixels[base],
+                        tex.pixels[base + 1],
+                        tex.pixels[base + 2],
+                        tex.pixels[base + 3],
+                    )
+                } else {
+                    (255u8, 255u8, 255u8, 255u8)
+                };
+                gpu_texels.push(
+                    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24),
+                );
+            }
+        } else {
+            let step = 1usize << sh;
+            for y in 0..(dh as usize) {
+                let y0 = (y * step).min(sh_px - 1);
+                let y1 = (y0 + step).min(sh_px);
+                for x in 0..(dw as usize) {
+                    let x0 = (x * step).min(sw - 1);
+                    let x1 = (x0 + step).min(sw);
+                    let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                    for sy in y0..y1 {
+                        for sx in x0..x1 {
+                            let base = (sy * sw + sx) * 4;
+                            if base + 3 < tex.pixels.len() {
+                                sr += tex.pixels[base] as u32;
+                                sg += tex.pixels[base + 1] as u32;
+                                sb += tex.pixels[base + 2] as u32;
+                                sa += tex.pixels[base + 3] as u32;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let c = cnt.max(1);
+                    gpu_texels.push((sr / c) | ((sg / c) << 8) | ((sb / c) << 16) | ((sa / c) << 24));
+                }
+            }
         }
 
         let idx = gpu_textures.len() as u32;
         gpu_textures.push(GpuPtTexture {
             offset,
-            width: tex.width,
-            height: tex.height,
+            width: dw,
+            height: dh,
             flags: if tex.srgb { 1u32 } else { 0u32 },
         });
         tex_map.insert(tid, idx);
-    };
-
-    for m in scene.materials.values() {
-        register(m.albedo_texture);
-        register(m.normal_texture);
-        register(m.metallic_roughness_texture);
-        register(m.emissive_texture);
     }
 
     if gpu_textures.is_empty() {
