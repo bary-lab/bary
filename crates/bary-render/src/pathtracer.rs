@@ -1855,6 +1855,9 @@ impl GpuPathTracer {
         };
 
         let mut t_flags = 0u32;
+        if enable_denoise {
+            t_flags |= 2;
+        }
         if enable_denoise && use_temporal {
             t_flags |= 4;
             if acc.has_temporal_history {
@@ -2104,7 +2107,16 @@ impl GpuPathTracer {
     ) -> Result<(), RenderError> {
         let byte_size = (w as u64) * (h as u64) * 16;
         let count = (w as usize) * (h as usize);
-        let prefilter_aux = total_samples < 24;
+        // Match Blender Cycles' `Accurate` prefilter mode on GPU OIDN (~35 ms Metal overhead),
+        // while keeping CPU OIDN fast at high SPP with `cleanAux = false` (safe noisy-aux weights).
+        let prefilter_aux = match std::env::var("BARY_OIDN_PREFILTER").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => {
+                total_samples < 24
+                    || crate::oidn::OidnDenoiser::global().is_ok_and(|d| d.is_gpu())
+            }
+        };
 
         let denoise_res = {
             let acc = self.accum.as_mut().unwrap();

@@ -91,6 +91,7 @@ struct CachedOidnSession {
     buf_nrm: OidnBuffer,
     buf_out: OidnBuffer,
     beauty_filter: OidnFilter,
+    beauty_clean_aux: bool,
     alb_filter: Option<OidnFilter>,
     nrm_filter: Option<OidnFilter>,
     // Fallback host staging vectors (only populated if oidnGetBufferData returns NULL on discrete GPUs)
@@ -134,6 +135,10 @@ impl OidnDenoiser {
 
     pub fn device_label(&self) -> &'static str {
         self.device_label
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        self.device_label != "oidn_cpu"
     }
 
     pub fn lib_path(&self) -> &str {
@@ -333,6 +338,7 @@ impl OidnDenoiser {
         dev: OidnDevice,
         w: usize,
         h: usize,
+        clean_aux: bool,
     ) -> Result<CachedOidnSession, String> {
         let byte_size = w * h * 3 * std::mem::size_of::<f32>();
         let pixel_stride = 3 * std::mem::size_of::<f32>();
@@ -364,7 +370,10 @@ impl OidnDenoiser {
             (self.vt.set_filter_image)(beauty_filter, c"normal".as_ptr(), buf_nrm, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
             (self.vt.set_filter_image)(beauty_filter, c"output".as_ptr(), buf_out, OIDN_FORMAT_FLOAT3, w, h, 0, pixel_stride, row_stride);
             (self.vt.set_filter_bool)(beauty_filter, c"hdr".as_ptr(), true);
-            (self.vt.set_filter_bool)(beauty_filter, c"cleanAux".as_ptr(), true);
+            // Intel OIDN 2.x contract: `cleanAux` MUST only be true when `albedo`/`normal`
+            // are noise-free or prefiltered by OIDN's aux prefilter passes; setting `cleanAux=true`
+            // on un-prefiltered Monte Carlo aux injects glass/DoF/AA normal noise into beauty!
+            (self.vt.set_filter_bool)(beauty_filter, c"cleanAux".as_ptr(), clean_aux);
             (self.vt.set_filter_int)(beauty_filter, c"quality".as_ptr(), OIDN_QUALITY_HIGH);
             (self.vt.commit_filter)(beauty_filter);
 
@@ -376,6 +385,7 @@ impl OidnDenoiser {
                 buf_nrm,
                 buf_out,
                 beauty_filter,
+                beauty_clean_aux: clean_aux,
                 alb_filter: None,
                 nrm_filter: None,
                 col_rgb: Vec::new(),
@@ -461,9 +471,18 @@ impl OidnDenoiser {
                 if let Some(old) = guard.session.take() {
                     self.release_session(old);
                 }
-                guard.session = Some(self.create_session(dev, w, h)?);
+                guard.session = Some(self.create_session(dev, w, h, prefilter_aux)?);
             }
             let session = guard.session.as_mut().unwrap();
+            if session.beauty_clean_aux != prefilter_aux {
+                (self.vt.set_filter_bool)(
+                    session.beauty_filter,
+                    c"cleanAux".as_ptr(),
+                    prefilter_aux,
+                );
+                (self.vt.commit_filter)(session.beauty_filter);
+                session.beauty_clean_aux = prefilter_aux;
+            }
 
             // Direct unified-memory fast path (Apple Silicon Metal / CPU): zero intermediate copies!
             let direct_ptrs = self.vt.get_buffer_data.and_then(|get_data| {

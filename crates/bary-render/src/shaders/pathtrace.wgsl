@@ -2630,6 +2630,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (!is_tir_base && irid_factor > 0.005 && hit.front_face) {
                         throughput *= fr_rgb / max(fr_prob, 1e-4);
                     }
+                    // Lock virtual G-buffer on reflection so reflected exterior normals never
+                    // fight against refracted interior normals on glass windshields & doors!
+                    gbuf_recorded = true;
                     rd = safe_normalize(reflect(-wo, micro_n), shade_n);
                     ro = offset_ray(hit.pos, hit.geom_normal);
                 } else {
@@ -2655,6 +2658,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let eta = select(eff_ior, 1.0 / eff_ior, hit.front_face);
                     let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
                     if (sin2_t >= 1.0) {
+                        gbuf_recorded = true;
                         rd = safe_normalize(reflect(-wo, micro_n), shade_n);
                         ro = offset_ray(hit.pos, hit.geom_normal);
                     } else {
@@ -2860,13 +2864,17 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let prev_a = accum_buf[pixel_idx];
         let prev_spp = max(sanitize_f32(prev_a.w, 1.0), 1.0);
         let new_spp = prev_spp + n_f;
-        accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(prev_a.rgb) + sanitize_radiance(sum_rad / stored_alb), new_spp);
+        let blend_w = n_f / new_spp;
+        // Continuously refine anti-aliased multi-sample albedo & world normal across ALL SPP chunks
+        // with exact `(accum_buf * gbuf_albedo) == total_radiance` energy conservation!
+        let new_alb = max(sanitize_radiance(mix(stored_alb, avg_albedo, blend_w)), vec3<f32>(0.04));
+        let total_rad = sanitize_radiance(prev_a.rgb) * stored_alb + sum_rad;
+        accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(total_rad / new_alb), new_spp);
+        gbuf_albedo[pixel_idx] = vec4<f32>(new_alb, stored_alb_r.w);
         let prev_e = gbuf_emission[pixel_idx];
         let prev_espp = max(sanitize_f32(prev_e.w, 1.0), 1.0);
         gbuf_emission[pixel_idx] = vec4<f32>(sanitize_radiance(prev_e.rgb) + sum_emit, prev_espp + n_f);
-        // Continuously refine anti-aliased multi-sample world normal across all SPP chunks for crisp OIDN!
         let prev_n = gbuf_normal[pixel_idx];
-        let blend_w = n_f / new_spp;
         let aa_nrm = safe_normalize(mix(prev_n.xyz, avg_normal, blend_w), avg_normal);
         gbuf_normal[pixel_idx] = vec4<f32>(aa_nrm, prev_n.w);
 

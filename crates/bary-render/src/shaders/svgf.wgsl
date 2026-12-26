@@ -81,8 +81,10 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_entity = sanitize_f32(c_mot.z, 0.0);
     let is_sky_or_mirror = (u32(max(sanitize_f32(c_mot.w, 0.0), 0.0) + 0.5) & 1u) != 0u;
 
-    // Lightweight 3x3 same-entity + same-albedo outlier firefly clamp (eliminates glass speckles without silhouette halos!)
-    if (c_entity > 0.5) {
+    let enable_svgf_clamp = (sp.pass_flags & 6u) != 0u;
+    // Lightweight 3x3 same-entity + same-albedo outlier firefly clamp ONLY for SVGF mode
+    // (skip in raw unbiased & bary-pro OIDN modes to preserve 100% subpixel specular micro-contrast!)
+    if (enable_svgf_clamp && c_entity > 0.5) {
         let c_alb_tmp = sanitize_radiance(gbuf_albedo[idx].rgb);
         var n_sum = vec3<f32>(0.0);
         var n_cnt = 0.0;

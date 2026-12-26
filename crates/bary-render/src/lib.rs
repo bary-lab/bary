@@ -2351,6 +2351,40 @@ mod tests {
                 "expected active OIDN backend, got {}",
                 pt.last_denoiser_label()
             );
+            // Verify cleanAux/prefilter toggling on cached OIDN session (v2.4.28 contract).
+            let oidn = crate::oidn::OidnDenoiser::global().expect("OIDN loaded");
+            let n = 64 * 48;
+            let col = vec![[0.5f32, 0.4, 0.3, 1.0]; n];
+            let alb = vec![[0.6f32, 0.6, 0.6, 1.0]; n];
+            let nrm = vec![[0.0f32, 1.0, 0.0, 1.0]; n];
+            let mut out = Vec::new();
+            oidn.denoise_hdr_slices(64, 48, &col, &alb, &nrm, &mut out, false)
+                .expect("OIDN cleanAux=false pass");
+            assert!(out[0][0].is_finite() && out[0][0] > 0.1);
+            oidn.denoise_hdr_slices(64, 48, &col, &alb, &nrm, &mut out, true)
+                .expect("OIDN prefilter+cleanAux=true pass");
+            assert!(out[0][0].is_finite() && out[0][0] > 0.1);
         }
+
+        // Verify multi-chunk (32 SPP = 2 chunks) continuous albedo refinement preserves energy.
+        let frame_32 = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 128,
+                    height: 96,
+                    samples: 32,
+                    max_bounces: 4,
+                    denoise: true,
+                    neural_denoiser: true,
+                    ..Default::default()
+                },
+            )
+            .expect("multi-chunk 32 SPP render");
+        let lum32 = frame_32.mean_luminance();
+        assert!(
+            (lum32 - lum).abs() < 0.08,
+            "multi-chunk albedo refinement broke energy conservation: lum16={lum} lum32={lum32}"
+        );
     }
 }
