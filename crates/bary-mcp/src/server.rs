@@ -414,7 +414,7 @@ pub async fn serve_http(dispatcher: McpDispatcher, addr: SocketAddr) -> std::io:
         .with_state(dispatcher);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Bary MCP HTTP server listening on http://{addr}/mcp");
+    eprintln!("Bary MCP HTTP server listening on http://{addr}/mcp");
     axum::serve(listener, app).await
 }
 

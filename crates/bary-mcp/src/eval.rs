@@ -8,52 +8,28 @@ use std::time::Instant;
 
 /// Ultra-compact `Bary-Pipe` DSL specification (~850 tokens) designed to fit effortlessly
 /// inside any LLM context window (Claude Code, Cursor, Codex, Gemini).
-pub const BARY_PIPE_SPEC: &str = r##"# Bary-Pipe DSL Reference (Y-up, meters, right-handed)
-
-## Variables & Parametric Math
-$w = 2.0; $h = $w * 0.25 + 0.05; $off = [$w / 2, $h, 0]
-$part = <creator> | <modifier> | <modifier> ...
-
-## Primitives & Industrial CAD Creators
-- box(w, h, d) | cube(s) | bevel_box(w, h, d, r=0.03, segs=3)
-- sphere(r, segs=32, rings=16) | icosphere(r, subdiv=2) | capsule(r, h)
-- cyl(r, h, segs=36) | cone(r, h, segs=36) | torus(R, r) | plane(w, d)
-- lathe(profile=[[r0,y0],...], segs=64, flutes=0, amp=0, cap=true)  # alias: revolve()
-- gear(teeth=32, r=0.5, thick=0.08, spokes=5, bore=0.08, bevel=0.008)
-- spring(turns=4.5, r0=0.1, r1=0.4, h=0, wire=0.012)
-- blade(len=0.65, bw=0.07, ridge=0.02)
-- loft(stations=[[[x,y,z],...],...], subdiv_u=2, subdiv_v=2, closed=true, cap=true)
-- fluted_wall(w, h, d, flutes=24) | vase(h, r) | bowl(r, h) | cyclorama(w, d, h)
-- import("asset.glb" | ".stl" | ".obj" | ".usda")
-- clear(studio=false)
-
-## Chained Modifiers (`|`)
-- Transform: pos([x,y,z]) | move([dx,dy,dz]) | rot([rx,ry,rz]) | scale(s | [sx,sy,sz])
-- Placement: ground(gap=0) | place(on="$base.top"|.bottom|.front|.back|.left|.right|.center, gap=0, dx=0, dy=0, dz=0)
-- CSG (supports inline piped cutters!):
-  cut(cyl(0.3, 1) | pos([0.5,0,0])) | union($other, keep=false) | intersect($other)
-- Half-Edge & Solid CAD:
-  bevel(r=0.06, segs=1) | chamfer(r=0.06)
-  shell(t=0.08, open="top"|"bottom"|"front"|"back"|"left"|"right"|"none")
-  extrude(face="top"|[0,1,0], dist=0.4) | inset(face="top", t=0.15, depth=0)
-  subdiv(n=1) | smooth(n=3, factor=0.4) | mirror(axis="x"|"y"|"z", keep=true) | weld(eps=1e-4)
-- Arrays & Graph:
-  array(n=4, step=[1,0,0]) | radial(n=12, r=0.5, align=true) | parent($p) | tag("mechanical")
-- Materials:
-  mat("preset"|"#RRGGBB", rough=, metal=, ior=, trans=, disp=, clearcoat=, emit=[r,g,b], emit_strength=)
-  Presets: brushed_titanium, brushed_gold, rose_gold, blued_steel, chrome, sapphire, ruby,
-           crystal_glass, nero_marble, travertine, geneva_stripes, carbon_fiber, wood_grain,
-           wet_asphalt, water_ripples, matte_ceramic, terracotta
-
-## Lighting, Camera, QA, Export & Cinema Rendering
-- env("luxury_studio"|"golden_hour"|"daylight"|"neon_noir"|"black_studio", exp=, ambient=, fog=, bloom=, elev=, azim=)
-- light("Key", pos=[-2,3,2], target=[0,0.5,0], size=[2.4,2], color=[1,0.96,0.9], intensity=15, spread=95)
-- cam(pos=[-2,1.8,2.5], target=[0,0.4,0], fov=36) | cam("auto") | frame(padding=1.35)
-- orbit(frames=60, fps=30, angle=90)
-- audit(autofix=true) | eval()
-- export("out.stl" | ".3mf" | ".step" | ".svg" | ".glb" | ".obj" | ".usda" | ".html" | ".bary.json" | ".barys")
-- render("out.png", w=1280, h=720, spp=64, bounces=8, mode="pathtrace"|"quad"|"cpu"|"pbr")
-- render_video("frames_dir", frames=60, w=1280, h=720, spp=24)
+pub const BARY_PIPE_SPEC: &str = r##"# Bary-Pipe DSL (Y-up, meters, RH)
+## Vars & Math
+$w=2.0; $h=$w*0.25+0.05; $off=[$w/2,$h,0]; $p = <creator> | <mod> ...
+## Creators
+box(w,h,d)|cube(s)|bevel_box(w,h,d,r=0.03,segs=3)|sphere(r,segs=32,rings=16)|icosphere(r,subdiv=2)|capsule(r,h)|cyl(r,h,segs=36)|cone(r,h,segs=36)|torus(R,r)|plane(w,d)
+lathe(profile=[[r,y],...],segs=64,flutes=0,amp=0,cap=true) # alias revolve()
+gear(teeth=32,r=0.5,thick=0.08,spokes=5,bore=0.08,bevel=0.008)|spring(turns=4.5,r0=0.1,r1=0.4,h=0,wire=0.012)|blade(len=0.65,bw=0.07,ridge=0.02)
+loft(stations=[[[x,y,z],...],...],subdiv_u=2,subdiv_v=2,closed=true,cap=true)|fluted_wall(w,h,d,flutes=24)|vase(h,r)|bowl(r,h)|cyclorama(w,d,h)
+import("a.glb"|".stl"|".obj"|".usda")|clear(studio=false)
+## Modifiers (|)
+pos([x,y,z])|move([dx,dy,dz])|rot([rx,ry,rz])|scale(s|[sx,sy,sz])|ground(gap=0)|place(on="$a.top"|.bottom|.front|.back|.left|.right|.center,gap=0,dx=0,dy=0,dz=0)
+CSG: cut(cyl(0.3,1)|pos([0.5,0,0]))|union($b,keep=false)|intersect($b)
+CAD: bevel(r=0.06,segs=1)|chamfer(r=0.06)|shell(t=0.08,open="top"|"bottom"|"front"|"back"|"left"|"right"|"none")|extrude(face="top"|[0,1,0],dist=0.4)|inset(face="top",t=0.15,depth=0)|subdiv(n=1)|smooth(n=3,factor=0.4)|mirror(axis="x"|"y"|"z",keep=true)|weld(eps=1e-4)
+Graph: array(n=4,step=[1,0,0])|radial(n=12,r=0.5,align=true)|parent($p)|tag("mech")
+Mat: mat("preset"|"#RRGGBB",rough=,metal=,ior=,trans=,disp=,clearcoat=,emit=[r,g,b],emit_strength=)
+Presets: brushed_titanium,brushed_gold,rose_gold,blued_steel,chrome,sapphire,ruby,crystal_glass,nero_marble,travertine,geneva_stripes,carbon_fiber,wood_grain,wet_asphalt,water_ripples,matte_ceramic,terracotta
+## Scene, QA, Export & Render
+env("luxury_studio"|"golden_hour"|"daylight"|"neon_noir"|"black_studio",exp=,ambient=,fog=,bloom=,elev=,azim=)
+light("Key",pos=[-2,3,2],target=[0,0.5,0],size=[2.4,2],color=[1,0.96,0.9],intensity=15,spread=95)
+cam(pos=[-2,1.8,2.5],target=[0,0.4,0],fov=36)|cam("auto")|frame(padding=1.35)|orbit(frames=60,fps=30,angle=90)|audit(autofix=true)|eval()
+export("o.stl"|".3mf"|".step"|".svg"|".glb"|".obj"|".usda"|".html"|".bary.json"|".barys")
+render("o.png",w=1280,h=720,spp=64,bounces=8,mode="pathtrace"|"quad"|"cpu"|"pbr")|render_video("dir",frames=60,w=1280,h=720,spp=24)
 "##;
 
 #[inline]

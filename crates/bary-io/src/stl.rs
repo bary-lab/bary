@@ -70,20 +70,16 @@ pub fn export_stl_bytes(scene: &Scene) -> Vec<u8> {
 
 /// Export all visible scene geometry to a Binary `.stl` file on disk.
 pub fn export_stl(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     let bytes = export_stl_bytes(scene);
-    std::fs::write(path, bytes)?;
-    Ok(())
+    crate::write_file_ensuring_parent(path.as_ref(), &bytes)
 }
 
 /// Import a Binary or ASCII `.stl` file into the scene as a welded watertight mesh entity.
 pub fn import_stl(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<EntityId>, IoError> {
-    let path = path.as_ref();
+    import_stl_path(scene, path.as_ref())
+}
+
+fn import_stl_path(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
     let bytes = std::fs::read(path)?;
     let name = path
         .file_stem()

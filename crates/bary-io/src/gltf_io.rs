@@ -1911,11 +1911,5 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
 /// Export all visible entities, PBR materials, and embedded textures in `scene` to a self-contained binary glTF 2.0 (`.glb`).
 pub fn export_glb(scene: &Scene, path: &Path) -> Result<(), IoError> {
     let glb = export_glb_bytes(scene)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, glb)?;
-    Ok(())
+    crate::write_file_ensuring_parent(path, &glb)
 }

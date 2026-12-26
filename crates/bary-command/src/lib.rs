@@ -1051,8 +1051,12 @@ impl CommandEngine {
     /// Save scene to a compact, shared-mesh deduplicated gzip-compressed `.barys` project file.
     /// Fully compatible with legacy plain-JSON and gzip v2 `.barys` loaders.
     pub fn save_project(&self, path: impl AsRef<Path>) -> Result<(), CommandError> {
+        self.save_project_path(path.as_ref())
+    }
+
+    fn save_project_path(&self, path: &Path) -> Result<(), CommandError> {
         let compressed = serialize_compact_barys(&self.scene)?;
-        if let Some(parent) = path.as_ref().parent()
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
@@ -1068,13 +1072,17 @@ impl CommandEngine {
         path: impl AsRef<Path>,
         source: CommandSource,
     ) -> Result<(), CommandError> {
-        let raw = std::fs::read(path.as_ref())?;
+        self.load_project_path(path.as_ref(), source)
+    }
+
+    fn load_project_path(&mut self, path: &Path, source: CommandSource) -> Result<(), CommandError> {
+        let raw = std::fs::read(path)?;
         let loaded = deserialize_barys(&raw)?;
         let before = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
         self.scene = loaded;
         self.scene.bump_version();
         let after = CompactSceneSnapshot::capture(&self.scene, &mut self.pool);
-        let label = format!("Load project {}", path.as_ref().display());
+        let label = format!("Load project {}", path.display());
         self.push_history(label.clone(), before, after);
         self.push_log(source, label, 1);
         Ok(())

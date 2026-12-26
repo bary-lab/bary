@@ -323,13 +323,6 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
 
 /// Export a 4-view dimensioned CAD `.svg` blueprint to disk.
 pub fn export_svg_blueprint(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     let svg = export_svg_blueprint_string(scene);
-    std::fs::write(path, svg)?;
-    Ok(())
+    crate::write_file_ensuring_parent(path.as_ref(), svg.as_bytes())
 }

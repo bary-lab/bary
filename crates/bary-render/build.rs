@@ -8,7 +8,6 @@ use std::path::Path;
 const SHADERS: &[&str] = &[
     "pathtrace.wgsl",
     "svgf.wgsl",
-    "denoise.wgsl",
     "postprocess.wgsl",
     "pbr.wgsl",
     "shadow.wgsl",
@@ -18,7 +17,15 @@ const SHADERS: &[&str] = &[
 ];
 
 fn minify_wgsl(src: &str) -> String {
-    let mut out = String::with_capacity(src.len() * 2 / 3);
+    let mut out = String::with_capacity(src.len() / 2);
+    let mut prev_ch: Option<char> = None;
+    let is_tight_punct = |c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '=' | '+' | '-' | '*' | '/' | '%' | '^' | '&' | '|' | '!' | '<' | '>'
+        )
+    };
+
     for raw_line in src.lines() {
         let code = match raw_line.find("//") {
             Some(idx) => &raw_line[..idx],
@@ -28,20 +35,49 @@ fn minify_wgsl(src: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        // Collapse runs of internal spaces/tabs to single space
-        let mut prev_ws = false;
-        for ch in trimmed.chars() {
+        if let Some(p) = prev_ch {
+            // Join lines safely without space after terminators/braces
+            if !matches!(p, ';' | '{' | '}' | ',' | '(' | '[') {
+                out.push(' ');
+                prev_ch = Some(' ');
+            }
+        }
+        let chars: Vec<char> = trimmed.chars().collect();
+        let len = chars.len();
+        let mut i = 0;
+        while i < len {
+            let ch = chars[i];
             if ch == ' ' || ch == '\t' {
-                if !prev_ws {
+                while i + 1 < len && (chars[i + 1] == ' ' || chars[i + 1] == '\t') {
+                    i += 1;
+                }
+                let next = chars.get(i + 1).copied();
+                // Keep space if adjacent chars are both identifiers/keywords or could form a multi-char op (`- -`, `< <`, `> >`, `/ *`)
+                let risky_pair = matches!(
+                    (prev_ch, next),
+                    (Some('/'), Some('/' | '*' | '='))
+                        | (Some('-'), Some('-' | '>' | '='))
+                        | (Some('+'), Some('+' | '='))
+                        | (Some('&'), Some('&' | '='))
+                        | (Some('|'), Some('|' | '='))
+                        | (Some('<'), Some('<' | '='))
+                        | (Some('>'), Some('>' | '='))
+                        | (Some('=' | '!' | '*' | '%' | '^'), Some('='))
+                );
+                let drop_ws = !risky_pair
+                    && (prev_ch == Some(' ')
+                        || prev_ch.is_some_and(is_tight_punct)
+                        || next.is_some_and(is_tight_punct));
+                if !drop_ws {
                     out.push(' ');
-                    prev_ws = true;
+                    prev_ch = Some(' ');
                 }
             } else {
                 out.push(ch);
-                prev_ws = false;
+                prev_ch = Some(ch);
             }
+            i += 1;
         }
-        out.push('\n');
     }
     out
 }

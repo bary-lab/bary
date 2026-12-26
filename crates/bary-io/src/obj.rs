@@ -278,11 +278,5 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
         v_offset += world_mesh.vertices.len() as u32;
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, out)?;
-    Ok(())
+    crate::write_file_ensuring_parent(path, out.as_bytes())
 }

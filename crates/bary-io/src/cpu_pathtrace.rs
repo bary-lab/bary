@@ -437,6 +437,7 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
 }
 
 /// Pure-Rust Multi-Core SAH-BVH2 CPU Path Tracer with Bilateral Denoising & Blender 5.3.1 AgX.
+#[inline(never)]
 pub fn render_cpu_pathtrace(
     scene: &Scene,
     camera: &Camera,

@@ -11,7 +11,7 @@ default = ["gpu", "http", "full-tools"]
 full-tools = ["bary-geo/full", "bary-command/full", "bary-io/full-io"]
 gpu = ["dep:bary-render", "full-tools"]
 pro = ["gpu", "bary-render/oidn"]
-http = ["dep:tokio", "dep:axum", "dep:tracing", "full-tools"]
+http = ["dep:tokio", "dep:axum", "full-tools"]
 
 [[bin]]
 name = "bary"
@@ -40,7 +40,6 @@ tokio = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 base64.workspace = true
 thiserror.workspace = true
-tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true

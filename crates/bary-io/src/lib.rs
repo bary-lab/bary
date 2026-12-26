@@ -62,9 +62,22 @@ pub enum IoError {
     UnsupportedFormat(String),
 }
 
+pub(crate) fn write_file_ensuring_parent(path: &Path, data: &[u8]) -> Result<(), IoError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, data)?;
+    Ok(())
+}
+
 /// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`).
 pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<EntityId>, IoError> {
-    let path = path.as_ref();
+    import_asset_path(scene, path.as_ref())
+}
+
+fn import_asset_path(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -82,7 +95,10 @@ pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<Ent
 
 /// Auto-dispatch export based on file extension (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.stp`, `.svg`, `.usda`, `.bary.json`, `.html`).
 pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
-    let path = path.as_ref();
+    export_asset_path(scene, path.as_ref())
+}
+
+fn export_asset_path(scene: &Scene, path: &Path) -> Result<(), IoError> {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".bary.json") {
         #[cfg(feature = "full-io")]
@@ -114,13 +130,7 @@ pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError
         #[cfg(feature = "full-io")]
         "html" | "htm" => {
             let html = web_export::export_scene_to_bary_web_html(scene, &scene.name)?;
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, html)?;
-            Ok(())
+            write_file_ensuring_parent(path, html.as_bytes())
         }
         _ => Err(IoError::UnsupportedFormat(ext)),
     }

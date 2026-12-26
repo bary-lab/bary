@@ -181,13 +181,6 @@ pub fn export_step_string(scene: &Scene) -> String {
 
 /// Write an ISO-10303-21 STEP AP214 `.step` / `.stp` file to disk.
 pub fn export_step(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     let content = export_step_string(scene);
-    std::fs::write(path, content)?;
-    Ok(())
+    crate::write_file_ensuring_parent(path.as_ref(), content.as_bytes())
 }

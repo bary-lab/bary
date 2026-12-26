@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.7] - 2026-12-26
+
+### Improved
+- **Binary Size Diet Round 2 (`Cargo.toml`, `bary-render/Cargo.toml`, `bary-render/build.rs`, `bary-io`, `bary-command`, `bary-mcp`)**:
+  - Target-gated `wgpu` graphics backends per OS (`macos` → `metal`, `linux` → `vulkan`, `windows` → `dx12 + vulkan`), eliminating dead cross-platform shader/HAL backend code on every platform.
+  - Slimmed `axum` (`default-features = false, features = ["http1", "json", "tokio"]`) and `tokio` (`default-features = false, features = ["rt-multi-thread", "macros", "net"]`), and dropped the unused `tracing` crate from `bary-mcp`.
+  - Upgraded compile-time WGSL minifier (`crates/bary-render/build.rs`) to lexer-safe full operator/punctuation & line compaction (`-17,280 B` inside `__TEXT.__const`) and dropped unused `denoise.wgsl` from embedded build outputs.
+  - De-monomorphized `impl AsRef<Path>` writers across `bary-io` (`import_asset`, `export_asset`, `stl`, `step`, `svg_blueprint`, `threemf`, `obj`, `gltf_io`) and `bary-command` (`save_project`, `load_project`), plus tightened `BARY_PIPE_SPEC` (~720 LLM tokens).
+- **Verified Strict Size Shrinkage (macOS arm64 `release-lite`, zero features removed)**:
+  - **`bary`**: `4,019,216 B → 4,002,672 B` (**`3.817 MiB`**, `-16.5 KiB` — now smaller than `v2.1.0` & `v2.2.0` despite ReSTIR DI, Sky CDF, OIDN, Walker-Vose Alias Table, Unified TLAS+BLAS & Adaptive Sampling!).
+  - **`bary-pro` binary**: `4,035,872 B → 4,019,328 B` (**`-16.5 KiB`**).
+  - **`bary-lite`**: **`898.08 KiB`** (`919,632 B`, `__TEXT` down to `819,088 B`).
+
+---
+
 ## [2.3.6] - 2026-12-26
 
 ### Added & Improved
