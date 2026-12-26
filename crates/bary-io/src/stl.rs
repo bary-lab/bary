@@ -7,9 +7,11 @@ use bary_math::{Transform, Vec2, Vec3};
 use bary_scene::{Entity, EntityId, MaterialId, PbrMaterial, Scene};
 use std::path::Path;
 
+type StlTriangle = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
+
 /// Export all visible scene geometry as a compact IEEE-754 little-endian Binary STL byte buffer.
 pub fn export_stl_bytes(scene: &Scene) -> Vec<u8> {
-    let mut tris: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
+    let mut tris: Vec<StlTriangle> = Vec::new();
 
     let mut entity_ids: Vec<EntityId> = scene.entities.keys().copied().collect();
     entity_ids.sort_by_key(|id| id.0);

@@ -380,7 +380,7 @@ pub fn build_beveled_box(size: [f32; 3], bevel_in: f32, segs_in: u32) -> TriMesh
             let w = (a - (1.0 - edge_frac)) / edge_frac; // 0..1 across exact physical bevel
             // Smoothly accelerates from 0 to rad*sqrt(2) so adjacent faces meet at exact 45 deg
             let arc = (w * PI * 0.5).sin();
-            sign * (inner + rad * 1.4142135 * (0.25 * w + 0.75 * arc))
+            sign * (inner + rad * std::f32::consts::SQRT_2 * (0.25 * w + 0.75 * arc))
         }
     };
 
@@ -395,7 +395,7 @@ pub fn build_beveled_box(size: [f32; 3], bevel_in: f32, segs_in: u32) -> TriMesh
                 let u = i as f32 / n as f32;
                 let s_r = map_axis_exact(u, i_r, r);
                 let s_u = map_axis_exact(v, i_u, r);
-                let raw = normal * (i_n + r * 1.4142135) + right * s_r + up * s_u;
+                let raw = normal * (i_n + r * std::f32::consts::SQRT_2) + right * s_r + up * s_u;
                 let clamped = Vec3::new(
                     raw.x.clamp(-inner_ext.x, inner_ext.x),
                     raw.y.clamp(-inner_ext.y, inner_ext.y),

@@ -162,7 +162,8 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
     );
 
     // Helper closure to project and emit orthographic viewports
-    let views: [(&str, f32, f32, Vec3, Vec3, Vec3, f32, f32); 3] = [
+    type OrthoViewSpec<'a> = (&'a str, f32, f32, Vec3, Vec3, Vec3, f32, f32);
+    let views: [OrthoViewSpec<'_>; 3] = [
         (
             "FRONT ELEVATION (XY)",
             360.0,

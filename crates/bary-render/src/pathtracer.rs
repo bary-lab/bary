@@ -670,18 +670,16 @@ impl GpuPathTracer {
             curr_transforms.insert(eid, world);
 
             let key = compute_blas_key(mid, &asset.mesh);
-            if !self.blas_cache.contains_key(&key) {
-                let cached = build_cached_blas(&asset.mesh);
-                self.blas_cache.insert(key, cached);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.blas_cache.entry(key) {
+                e.insert(build_cached_blas(&asset.mesh));
                 self.blas_build_count += 1;
             }
             let cached = &self.blas_cache[&key];
             if cached.bvh.is_empty() || cached.local_tris.is_empty() {
                 continue;
             }
-            if !unique_blas_set.contains_key(&key) {
-                let idx = unique_blas_keys.len();
-                unique_blas_set.insert(key, idx);
+            if let std::collections::hash_map::Entry::Vacant(e) = unique_blas_set.entry(key) {
+                e.insert(unique_blas_keys.len());
                 unique_blas_keys.push(key);
             }
 

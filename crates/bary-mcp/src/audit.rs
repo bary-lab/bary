@@ -257,6 +257,8 @@ fn aabb_is_finite(b: &Aabb) -> bool {
     b.is_valid() && b.min.is_finite() && b.max.is_finite()
 }
 
+type EntityBoxEntry = (EntityId, String, Vec<String>, Aabb, Mat4, Mat4);
+
 /// Compute the highest supporting surface Y directly beneath `b` via exact downward BVH raycasts
 /// (falling back to floor y = 0.0 when open space lies underneath).
 ///
@@ -267,7 +269,7 @@ fn compute_support_y_bvh(
     scene: &Scene,
     eid: EntityId,
     b: &Aabb,
-    all_boxes: &[(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)],
+    all_boxes: &[EntityBoxEntry],
     bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
 ) -> f32 {
     let cx = 0.5 * (b.min.x + b.max.x);
@@ -369,7 +371,7 @@ fn has_overhead_or_parent_support(
     eid: EntityId,
     name: &str,
     b: &Aabb,
-    all_boxes: &[(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)],
+    all_boxes: &[EntityBoxEntry],
     bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
 ) -> bool {
     if is_ceiling_or_pendant_name(name) {
@@ -647,7 +649,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
     }
 
     // 3. Floating ungrounded entities via downward BVH raycast + overhead/pendant fixture recognition
-    let all_boxes: Vec<(EntityId, String, Vec<String>, Aabb, Mat4, Mat4)> = scene
+    let all_boxes: Vec<EntityBoxEntry> = scene
         .entities
         .values()
         .filter(|e| scene.is_effectively_visible(e.id) && e.mesh_id.is_some() && e.transform.is_finite())

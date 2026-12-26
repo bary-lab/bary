@@ -33,6 +33,7 @@ fn filmic_tonemap(x: f32) -> f32 {
     ((x * (a * x + b)) / (x * (c * x + d) + e)).clamp(0.0, 1.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_single_view(
     scene: &Scene,
     cam: &Camera,
