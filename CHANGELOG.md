@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.6] - 2026-12-26
+
+### Fixed
+- **Symmetric Entry+Exit Surface Transmission Tint with Active Volume Absorption (`pathtrace.wgsl`)**:
+  - Removed the `hit.front_face && no_vol_abs` restriction on glass transmission tinting so closed transmissive solids consistently apply `sqrt(albedo)` on both entry & exit (`albedo^1.0` exact Cycles/glTF `KHR_materials_transmission` parity) AND preserve printed `baseColorTexture` decals even when `KHR_materials_volume` is simultaneously active (plus textured glass tint in `trace_shadow_transmittance`).
+  - **`MosquitoInAmber.glb`** jumped **`+5.40 dB`** (`PSNR 29.33 → 34.73 dB`, `SSIM 0.9607 → 0.9689`, `3.90×` faster than Cycles); **`GlassHurricaneCandleHolder.glb`** restored its green printed `glTF` glass logo (`PSNR 26.67 → 27.18 dB`, `6.06×` faster).
+- **Modern `KHR_*` `extensionsRequired` Support (`crates/bary-io/src/gltf_io.rs`)**:
+  - Fixed `gltf::Gltf::from_slice` rejecting real-world Khronos/Sketchfab/Blender GLBs that list supported extensions (`KHR_texture_transform`, `KHR_materials_sheen`, `KHR_materials_volume`, etc.) inside `extensionsRequired`, while still cleanly rejecting unsupported geometry compression extensions (`KHR_draco_mesh_compression` / `EXT_meshopt_compression`) with zero binary-size growth.
+  - Unlocked 100% (`15/15`) of the Khronos museum GLB suite: **`GlamVelvetSofa` `33.93 dB` (`3.79×`)**, **`SheenChair` `36.91 dB` (`5.07×`)**, **`WaterBottle` `41.10 dB` (`4.99×`)**, **`MaterialsVariantsShoe` `41.03 dB` (`4.84×`)**, **`CesiumMilkTruck` `41.05 dB` (`4.38×`)**, **`Lantern` `33.07 dB` (`6.00×`)**.
+
+---
+
 ## [2.4.5] - 2026-12-26
 
 ### Fixed

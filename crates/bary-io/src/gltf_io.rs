@@ -145,8 +145,37 @@ pub fn import_gltf_bytes(
     let root_json = prevalidate_and_extract_json(bytes)?;
     prevalidate_json_limits(&root_json)?;
 
-    // 2. Parse glTF structure via `gltf::Gltf::from_slice`
-    let gltf_doc = gltf::Gltf::from_slice(bytes).map_err(|e| IoError::Gltf(e.to_string()))?;
+    // 2. Parse glTF structure via `gltf::Gltf::from_slice`, allowing modern KHR_* extensions
+    //    that Bary handles directly (e.g. KHR_texture_transform, KHR_materials_*) when listed
+    //    in `extensionsRequired` without inflating binary size with extra `gltf` crate features.
+    let gltf_doc = match gltf::Gltf::from_slice(bytes) {
+        Ok(doc) => doc,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("Unsupported extension") {
+                if let Some(reqs) = root_json.get("extensionsRequired").and_then(|v| v.as_array()) {
+                    for r in reqs {
+                        if let Some(name) = r.as_str()
+                            && matches!(
+                                name,
+                                "KHR_draco_mesh_compression"
+                                    | "EXT_meshopt_compression"
+                                    | "KHR_mesh_quantization"
+                            )
+                        {
+                            return Err(IoError::Gltf(format!(
+                                "unsupported required geometry extension: {name}"
+                            )));
+                        }
+                    }
+                }
+                gltf::Gltf::from_slice_without_validation(bytes)
+                    .map_err(|e2| IoError::Gltf(e2.to_string()))?
+            } else {
+                return Err(IoError::Gltf(msg));
+            }
+        }
+    };
 
     // 3. Load buffer payloads safely
     let buffers = load_buffers(&gltf_doc, base_dir)?;

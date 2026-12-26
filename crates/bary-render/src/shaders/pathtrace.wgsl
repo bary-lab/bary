@@ -1216,8 +1216,11 @@ fn trace_shadow_transmittance(ro_in: vec3<f32>, rd: vec3<f32>, max_t_in: f32) ->
             let cos_i = clamp(abs(dot(rd, sh.geom_normal)), 0.0, 1.0);
             let ior = max(mat.params.y, 1.01);
             let fr = fresnel_dielectric_exact(cos_i, 1.0 / ior);
-            let no_vol_abs = (mat.sheen_abs.w > 15.0) || (min(mat.sheen_abs.r, min(mat.sheen_abs.g, mat.sheen_abs.b)) > 0.985);
-            let surf_tint = select(vec3<f32>(1.0), sqrt(max(mat.base_color.rgb, vec3<f32>(0.02))), sh.front_face && no_vol_abs);
+            var glass_alb = mat.base_color.rgb;
+            if (mat.tex_ids.x != INVALID_TEX_ID) {
+                glass_alb *= sample_pt_texture(mat.tex_ids.x, sh.uv, true).rgb;
+            }
+            let surf_tint = sqrt(max(glass_alb, vec3<f32>(0.02)));
             vis *= trans * (1.0 - fr) * surf_tint;
 
             // Beer-Lambert volume absorption ONLY when exiting a dielectric medium we entered
@@ -2433,12 +2436,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let refr = -eta * wo + (eta * cos_i - cos_t) * micro_n;
                         rd = safe_normalize(refr, -hit.geom_normal);
                         ro = hit.pos - hit.geom_normal * 0.0012;
-                        // Apply surface tint ONCE on entry when Beer-Lambert volume absorption is inactive
-                        // (handles default white absorption_color + glTF KHR_materials_transmission tints!)
-                        let no_vol_abs = (mat.sheen_abs.w > 15.0) || (min(mat.sheen_abs.r, min(mat.sheen_abs.g, mat.sheen_abs.b)) > 0.985);
-                        if (hit.front_face && no_vol_abs) {
-                            throughput *= sqrt(max(albedo, vec3<f32>(0.02)));
-                        }
+                        // Symmetric sqrt(albedo) surface transmission tint on BOTH entry & exit faces
+                        // (exact Cycles Principled BSDF / glTF KHR_materials_transmission parity even when
+                        // KHR_materials_volume is simultaneously active, e.g. printed decals on colored glass!)
+                        throughput *= sqrt(max(albedo, vec3<f32>(0.02)));
                     }
                 }
                 prev_was_specular = roughness < 0.14;
