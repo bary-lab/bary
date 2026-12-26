@@ -16,6 +16,7 @@ pub struct CliBrand {
     pub bin_name: &'static str,
     pub tagline: &'static str,
     pub gpu_capable: bool,
+    pub neural_denoiser_default: bool,
 }
 
 fn print_help(brand: &CliBrand) {
@@ -26,8 +27,8 @@ fn print_help(brand: &CliBrand) {
          \x20 {bin} mcp [--full-tools] [--cpu] [--project <f>]   Start MCP stdio server (default: 5 slim tools, < 1,000 tokens)\n\
          \x20 {bin} run <file.bary | -f file.bary | 'script'>    Run a Bary-Pipe 3D/CAD/Cinema script\n\
          \x20 {bin} eval <file.bary | 'script'> [--autofix]      Zero-GPU fast topology, volume, watertight & verify-3d JSON check\n\
-         \x20 {bin} render <file.bary> -o <out.png> [options]    Render a script directly (--w --h --spp --bounces --fast --quad --cpu)\n\
-         \x20 {bin} export <file.bary> -o <out.ext>              Export directly to .stl/.3mf/.svg/.glb/.obj/.usda/.html/.bary.json\n\
+         \x20 {bin} render <file.bary> -o <out.png> [options]    Render a script directly (--w --h --spp --bounces --fast --quad --preview --cpu)\n\
+         \x20 {bin} export <file.bary> -o <out.ext>              Export directly to .stl/.3mf/.step/.svg/.glb/.obj/.usda/.html/.bary.json\n\
          \x20 {bin} spec                                         Print compact (~850 token) Bary-Pipe LLM spec\n\
          \x20 {bin} --version | --help\n\n\
          QUICK START:\n\
@@ -43,6 +44,7 @@ fn make_shared(
     project: Option<&str>,
     prefer_cpu: bool,
     gpu_capable: bool,
+    neural_denoiser_default: bool,
 ) -> Result<SharedEngine, String> {
     let mut engine = CommandEngine::studio_default();
     if let Some(p) = project {
@@ -55,10 +57,13 @@ fn make_shared(
     } else {
         #[cfg(feature = "gpu")]
         {
-            Arc::new(LazyGpuViewportBackend::new())
+            Arc::new(LazyGpuViewportBackend::new_with_neural_denoiser(
+                neural_denoiser_default,
+            ))
         }
         #[cfg(not(feature = "gpu"))]
         {
+            let _ = neural_denoiser_default;
             Arc::new(CpuViewportBackend)
         }
     };
@@ -97,6 +102,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut project: Option<String> = None;
     let mut prefer_cpu = !brand.gpu_capable;
+    let mut neural_denoiser = brand.neural_denoiser_default;
     let mut full_tools = false;
     let mut explicit_mcp = false;
     let mut i = 0;
@@ -117,6 +123,14 @@ pub fn run_cli(brand: CliBrand) -> ! {
             }
             "--cpu" => {
                 prefer_cpu = true;
+                i += 1;
+            }
+            "--oidn" => {
+                neural_denoiser = true;
+                i += 1;
+            }
+            "--svgf" => {
+                neural_denoiser = false;
                 i += 1;
             }
             "--full-tools" | "--full" => {
@@ -153,6 +167,14 @@ pub fn run_cli(brand: CliBrand) -> ! {
                             prefer_cpu = true;
                             j += 1;
                         }
+                        "--oidn" => {
+                            neural_denoiser = true;
+                            j += 1;
+                        }
+                        "--svgf" => {
+                            neural_denoiser = false;
+                            j += 1;
+                        }
                         "--project" | "-p" => {
                             if let Some(p) = args.get(j + 1) {
                                 project = Some(p.clone());
@@ -175,7 +197,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                         std::process::exit(1);
                     }
                 };
-                let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable) {
+                let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("error initializing engine: {e}");
@@ -232,7 +254,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     }
                 };
                 // Pure CPU: zero GPU initialization overhead!
-                let shared = match make_shared(project.as_deref(), true, false) {
+                let shared = match make_shared(project.as_deref(), true, false, false) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("error initializing engine: {e}");
@@ -274,6 +296,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 let mut bounces: u32 = 8;
                 let mut fast = false;
                 let mut quad = false;
+                let mut preview = false;
                 let mut rest = Vec::new();
                 let mut j = i + 1;
                 while j < args.len() {
@@ -314,8 +337,20 @@ pub fn run_cli(brand: CliBrand) -> ! {
                             quad = true;
                             j += 1;
                         }
+                        "--preview" | "--raster" => {
+                            preview = true;
+                            j += 1;
+                        }
                         "--cpu" => {
                             prefer_cpu = true;
+                            j += 1;
+                        }
+                        "--oidn" => {
+                            neural_denoiser = true;
+                            j += 1;
+                        }
+                        "--svgf" => {
+                            neural_denoiser = false;
                             j += 1;
                         }
                         _ => {
@@ -335,7 +370,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                         std::process::exit(1);
                     }
                 };
-                let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable) {
+                let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("error initializing engine: {e}");
@@ -357,7 +392,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 }
                 let mode = if quad {
                     "quad"
-                } else if prefer_cpu {
+                } else if preview {
                     "cpu"
                 } else if fast {
                     "fast"
@@ -403,7 +438,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     }
                 }
                 let Some(out_path) = out_path else {
-                    eprintln!("error: export requires -o <output.stl|.3mf|.svg|.glb|.obj|.usda|.html|.bary.json>");
+                    eprintln!("error: export requires -o <output.stl|.3mf|.step|.svg|.glb|.obj|.usda|.html|.bary.json>");
                     std::process::exit(2);
                 };
                 let script = match read_script_arg(&rest) {
@@ -414,7 +449,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     }
                 };
                 // Pure CPU: zero GPU initialization overhead!
-                let shared = match make_shared(project.as_deref(), true, false) {
+                let shared = match make_shared(project.as_deref(), true, false, false) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("error initializing engine: {e}");
@@ -464,7 +499,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
         std::process::exit(0);
     }
 
-    let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable) {
+    let shared = match make_shared(project.as_deref(), prefer_cpu, brand.gpu_capable, neural_denoiser) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error initializing {}: {e}", brand.bin_name);

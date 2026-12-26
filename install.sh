@@ -1,8 +1,9 @@
 #!/usr/bin/env sh
-# One-line zero-friction installer for Bary (bary, bary-lite)
+# One-line zero-friction installer for Bary 3-tier product line (bary-lite, bary, bary-pro)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
+#   curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier pro
 
 set -eu
 
@@ -21,10 +22,11 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install.sh [--tier bary|lite|all] [--dir /path/to/bin]"
-      echo "  bary   : Headless GPU Cinema Path Tracer + CAD + Slim MCP (~3.7 MiB, default)"
-      echo "  lite   : Zero-GPU pure-CPU CAD + Bary-Pipe + STL/3MF/GLB/SVG (~2.2 MiB)"
-      echo "  all    : Install bary and bary-lite"
+      echo "Usage: install.sh [--tier lite|standard|bary|pro|all] [--dir /path/to/bin]"
+      echo "  lite     : Sub-1MB (~898 KiB) Zero-GPU CAD + Multi-Core CPU Path Tracer + STEP/STL/3MF/GLB/SVG + Slim MCP"
+      echo "  standard : Headless GPU Compute Path Tracer + ReSTIR DI + 5x5 SVGF + CAD + MCP (~3.9 MiB, default)"
+      echo "  pro      : Cinema GPU Path Tracer + ReSTIR DI + Bundled Apache-2.0 Intel OIDN 2.x (~54 MiB, < 100 MB)"
+      echo "  all      : Install bary-lite, bary, and bary-pro"
       exit 0
       ;;
     *)
@@ -76,15 +78,39 @@ install_one() {
   fi
 }
 
+install_pro() {
+  ASSET="bary-pro-${TARGET}.tar.gz"
+  URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+  TMP_DIR="$(mktemp -d)"
+  echo "Downloading bary-pro bundle (${TARGET}, ~54 MiB with Apache-2.0 OIDN) from ${URL}..."
+  if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
+    tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
+    mv "${TMP_DIR}/bary-pro" "${INSTALL_DIR}/bary-pro"
+    chmod +x "${INSTALL_DIR}/bary-pro"
+    if [ -d "${TMP_DIR}/lib" ]; then
+      mkdir -p "${INSTALL_DIR}/lib"
+      cp -a "${TMP_DIR}/lib/"* "${INSTALL_DIR}/lib/"
+    fi
+    rm -rf "$TMP_DIR"
+    echo "Installed bary-pro -> ${INSTALL_DIR}/bary-pro (OIDN libs in ${INSTALL_DIR}/lib/)"
+  else
+    rm -rf "$TMP_DIR"
+    echo "Failed to download ${URL}. Check https://github.com/${REPO}/releases"
+    return 1
+  fi
+}
+
 case "$TIER" in
-  lite)      install_one "bary-lite" ;;
-  bary|mcp)  install_one "bary" ;;
+  lite)              install_one "bary-lite" ;;
+  bary|standard|mcp) install_one "bary" ;;
+  pro)               install_pro ;;
   all)
-    install_one "bary"
     install_one "bary-lite"
+    install_one "bary"
+    install_pro
     ;;
   *)
-    echo "Unknown tier: $TIER (expected bary, lite, or all)"
+    echo "Unknown tier: $TIER (expected lite, standard, bary, pro, or all)"
     exit 1
     ;;
 esac

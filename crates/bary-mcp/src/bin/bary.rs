@@ -7,5 +7,6 @@ fn main() {
         bin_name: "bary",
         tagline: "AI-Native GPU Cinema 3D/CAD Engine & Slim MCP Server",
         gpu_capable: true,
+        neural_denoiser_default: false,
     });
 }

@@ -8,9 +8,11 @@ use crate::IoError;
 use base64::Engine as _;
 use bary_geo::{BodyMotion, ColliderShape, PrimitiveSpec, RigidBodyState, TriMesh, Vertex};
 use bary_math::{Quat, Transform, Vec2, Vec3};
+#[cfg(feature = "full-io")]
+use bary_scene::TextureData;
 use bary_scene::{
     AlphaMode, Camera, CameraId, Entity, EntityId, EnvironmentSettings, Light, LightId, LightKind,
-    MaterialId, PbrMaterial, Scene, SkyModel, TextureData, TextureId,
+    MaterialId, PbrMaterial, Scene, SkyModel, TextureId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -566,10 +568,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         .textures
         .values()
         .filter_map(|t| {
-            let img_buf = image::RgbaImage::from_raw(t.width, t.height, t.pixels.clone())?;
-            let mut png_bytes = Vec::new();
-            let mut cursor = std::io::Cursor::new(&mut png_bytes);
-            img_buf.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+            let png_bytes = crate::png_enc::encode_rgba8_png(t.width, t.height, &t.pixels).ok()?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
             Some(BaryTexture {
                 id: fmt_texture_id(t.id),
@@ -1044,6 +1043,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
     }
 
     // 3b. Embedded Textures (optional for backward compatibility)
+    #[allow(unused_mut)]
     let mut tex_map: HashMap<String, TextureId> = HashMap::new();
     for t in &ir.textures {
         let tid = match parse_prefixed_id(&t.id, "tex_") {
@@ -1060,35 +1060,46 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             .ok_or_else(|| {
                 IoError::InvalidSceneIr(format!("texture '{}' has invalid dataUri", t.id))
             })?;
-        let raw_bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| {
-                IoError::InvalidSceneIr(format!("texture '{}' base64 decode failed: {e}", t.id))
+        #[cfg(feature = "full-io")]
+        {
+            let raw_bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| {
+                    IoError::InvalidSceneIr(format!("texture '{}' base64 decode failed: {e}", t.id))
+                })?;
+            let dyn_img = image::load_from_memory(&raw_bytes).map_err(|e| {
+                IoError::InvalidSceneIr(format!("texture '{}' image decode failed: {e}", t.id))
             })?;
-        let dyn_img = image::load_from_memory(&raw_bytes).map_err(|e| {
-            IoError::InvalidSceneIr(format!("texture '{}' image decode failed: {e}", t.id))
-        })?;
-        let rgba = dyn_img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        if w == 0 || h == 0 || w > 16384 || h > 16384 {
-            return Err(IoError::InvalidSceneIr(format!(
-                "texture '{}' has invalid dimensions {w}x{h}",
-                t.id
-            )));
+            let rgba = dyn_img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w == 0 || h == 0 || w > 16384 || h > 16384 {
+                return Err(IoError::InvalidSceneIr(format!(
+                    "texture '{}' has invalid dimensions {w}x{h}",
+                    t.id
+                )));
+            }
+            scene.textures.insert(
+                tid,
+                TextureData {
+                    id: tid,
+                    name: t.name.clone(),
+                    width: w,
+                    height: h,
+                    srgb: t.srgb,
+                    pixels: rgba.into_raw(),
+                    generation: 1,
+                },
+            );
+            tex_map.insert(t.id.clone(), tid);
         }
-        scene.textures.insert(
-            tid,
-            TextureData {
-                id: tid,
-                name: t.name.clone(),
-                width: w,
-                height: h,
-                srgb: t.srgb,
-                pixels: rgba.into_raw(),
-                generation: 1,
-            },
-        );
-        tex_map.insert(t.id.clone(), tid);
+        #[cfg(not(feature = "full-io"))]
+        {
+            let _ = (tid, b64);
+            return Err(IoError::InvalidSceneIr(
+                "decoding embedded PNG textures in BarySceneIR requires `bary` or `bary-pro` (`full-io` feature)"
+                    .into(),
+            ));
+        }
     }
 
     // 4. Materials

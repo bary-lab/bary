@@ -2,11 +2,15 @@
 //! 3D Transform Gizmos, and (Phase 3) WGSL Compute GPU Path Tracer.
 
 pub mod gizmo;
+#[cfg(feature = "oidn")]
+pub mod oidn;
 pub mod pathtracer;
 pub mod renderer;
 pub mod types;
 
 pub use gizmo::{build_aabb_wireframe, build_gizmo_lines, build_mesh_wireframe_lines, pick_gizmo_axis};
+#[cfg(feature = "oidn")]
+pub use oidn::OidnDenoiser;
 pub use pathtracer::{CinemaAovOutput, GpuPathTracer, PathTraceConfig};
 pub use renderer::{
     DEPTH_FORMAT, GpuContext, MSAA_SAMPLES, BaryRenderer, RenderError, VIEWPORT_FORMAT,
@@ -1347,8 +1351,8 @@ mod tests {
                 frame.rgba[r_idx + 2] as f32 / 255.0,
             );
             assert!(
-                lg > 0.55 && lg > lr + 0.25 && lg > lb + 0.25,
-                "left emissive half must glow bright green, got ({lr:.3},{lg:.3},{lb:.3})"
+                lg > 0.55 && lg > lr + 0.15 && lg > lb + 0.15,
+                "left emissive half must glow bright green (with AgX highlight rolloff), got ({lr:.3},{lg:.3},{lb:.3})"
             );
             assert!(
                 rr < 0.08 && rg < 0.08 && rb < 0.08,
@@ -2304,5 +2308,39 @@ mod tests {
             avg_glass_luma > 0.28,
             "transmissive glass must stay bright/clear in scenes with emissive mesh CDF lights, got center luma={avg_glass_luma:.3}"
         );
+    }
+
+    #[cfg(feature = "oidn")]
+    #[test]
+    fn pathtracer_pro_oidn_neural_denoiser_runs_cleanly_on_metal_hdr() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut pt = GpuPathTracer::new(ctx);
+        pt.set_default_neural_denoiser(true);
+        let scene = Scene::new_studio_default();
+
+        let frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 128,
+                    height: 96,
+                    samples: 16,
+                    max_bounces: 4,
+                    denoise: true,
+                    neural_denoiser: true,
+                    ..Default::default()
+                },
+            )
+            .expect("bary-pro OIDN path trace");
+        assert_eq!(frame.rgba.len(), 128 * 96 * 4);
+        let lum = frame.mean_luminance();
+        assert!(lum > 0.05 && lum < 0.95, "unexpected OIDN mean luminance: {lum}");
+        if crate::oidn::OidnDenoiser::is_available() {
+            assert!(
+                pt.last_denoiser_label().starts_with("oidn_"),
+                "expected active OIDN backend, got {}",
+                pt.last_denoiser_label()
+            );
+        }
     }
 }

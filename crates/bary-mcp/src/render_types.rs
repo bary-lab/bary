@@ -70,6 +70,8 @@ mod cpu_types {
         pub temporal_reuse: bool,
         #[serde(default)]
         pub frame_index: u32,
+        #[serde(default)]
+        pub neural_denoiser: bool,
     }
 
     impl Default for PathTraceConfig {
@@ -86,6 +88,7 @@ mod cpu_types {
                 camera_override: None,
                 temporal_reuse: false,
                 frame_index: 0,
+                neural_denoiser: false,
             }
         }
     }
@@ -115,20 +118,7 @@ mod cpu_types {
         }
 
         pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
-            use image::{ImageBuffer, ImageEncoder, Rgba};
-            let img: ImageBuffer<Rgba<u8>, &[u8]> =
-                ImageBuffer::from_raw(self.width, self.height, self.rgba.as_slice())
-                    .ok_or_else(|| "invalid RGBA buffer dimensions".to_string())?;
-            let mut buf = Vec::new();
-            let enc = image::codecs::png::PngEncoder::new(&mut buf);
-            enc.write_image(
-                img.as_raw(),
-                self.width,
-                self.height,
-                image::ExtendedColorType::Rgba8,
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(buf)
+            bary_io::encode_rgba8_png(self.width, self.height, &self.rgba)
         }
 
         pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), String> {

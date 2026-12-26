@@ -43,11 +43,14 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build bary-lite (Zero-GPU Pure-CPU ~2.2 MiB)
+      - name: Build bary-lite (Sub-1 MiB Zero-GPU Pure-CPU CAD + CPU Path Tracer + STEP)
         run: cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
 
-      - name: Build bary (Headless GPU Cinema Engine & Slim MCP ~3.7 MiB)
+      - name: Build bary (Headless GPU Cinema Engine & Slim MCP)
         run: cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
+
+      - name: Build bary-pro (GPU Cinema Engine + Intel OIDN 2.x Loader)
+        run: cargo build --profile release-lite -p bary-mcp --no-default-features --features pro --bin bary-pro
 
       - name: Package tarballs (Unix)
         if: runner.os != 'Windows'
@@ -55,10 +58,12 @@ jobs:
           mkdir -p dist
           cp target/release-lite/bary-lite dist/
           cp target/release-lite/bary dist/
+          cp target/release-lite/bary-pro dist/
           ls -lh dist/
           tar -czf "dist/bary-lite-${{ matrix.target_label }}.tar.gz" -C dist bary-lite
           tar -czf "dist/bary-${{ matrix.target_label }}.tar.gz" -C dist bary
-          rm -f dist/bary-lite dist/bary
+          tar -czf "dist/bary-pro-${{ matrix.target_label }}.tar.gz" -C dist bary-pro
+          rm -f dist/bary-lite dist/bary dist/bary-pro
 
       - name: Package archives (Windows)
         if: runner.os == 'Windows'
@@ -67,6 +72,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path target/release-lite/bary-lite.exe -DestinationPath "dist/bary-lite-${{ matrix.target_label }}.zip" -Force
           Compress-Archive -Path target/release-lite/bary.exe -DestinationPath "dist/bary-${{ matrix.target_label }}.zip" -Force
+          Compress-Archive -Path target/release-lite/bary-pro.exe -DestinationPath "dist/bary-pro-${{ matrix.target_label }}.zip" -Force
           Get-ChildItem dist/
 
       - name: Upload artifacts

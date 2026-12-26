@@ -6,12 +6,16 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["full"]
+full = ["bary-geo/full", "dep:flate2"]
+
 [dependencies]
 bary-math.workspace = true
-bary-geo.workspace = true
+bary-geo = { workspace = true, default-features = false }
 bary-scene.workspace = true
 bytemuck.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-flate2.workspace = true
+flate2 = { workspace = true, optional = true }

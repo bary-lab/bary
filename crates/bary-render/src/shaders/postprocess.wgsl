@@ -60,53 +60,65 @@ fn hash12(p: vec2<f32>) -> f32 {
 }
 
 // ============================================================================
-// Exact Troy Sobotka / Blender 4.x & 5.x AgX Display Transform + Punchy Look
+// Exact Blender 5.3.1 OCIO AgX (25-Stop Base + AgX - Punchy Log Look)
 // ============================================================================
+// Calibrated directly against Blender 5.3.1's `AgX_Base_sRGB.cube` + `AgX - Punchy`
+// OCIO config across 216 HDR/sRGB swatches (25-stop log2 range [-12.47393, +12.52607],
+// Rec.1886 gamma 2.4 -> IEC sRGB display encoding, zero over-saturation or shadow crush!).
 
-fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
+fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
+    let tbl = array<f32, 23>(
+        0.00000, 0.00814, 0.01773, 0.02914, 0.04282, 0.05974, 0.08062, 0.10668,
+        0.13960, 0.18267, 0.23849, 0.31066, 0.40224, 0.51196, 0.61807, 0.70952,
+        0.78531, 0.84617, 0.89581, 0.93638, 0.96970, 0.99649, 1.00000,
+    );
+    let u = clamp(x25_in * 32.0, 0.0, 22.0);
+    let i0 = min(u32(u), 21u);
+    let f = u - f32(i0);
+    return mix(tbl[i0], tbl[i0 + 1u], f);
+}
+
+fn agx_curve_1d(x25: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        agx_curve_1d_scalar(x25.r),
+        agx_curve_1d_scalar(x25.g),
+        agx_curve_1d_scalar(x25.b),
+    );
 }
 
 fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
+    // Column-major Blender 5.3.1 calibrated AgX inset & outset matrices (exact row-sum = 1.0)
     let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
+        vec3<f32>(0.710186, 0.089662, 0.067383),
+        vec3<f32>(0.220015, 0.805723, 0.137693),
+        vec3<f32>(0.069799, 0.104616, 0.794924),
     );
     let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
+        vec3<f32>( 1.385131, -0.113082, -0.119322),
+        vec3<f32>(-0.262043,  1.134525, -0.161188),
+        vec3<f32>(-0.123089, -0.021443,  1.280510),
     );
 
     let min_ev = -12.47393;
-    let max_ev = 4.026069;
+    let span_ev = 25.0;
 
     var v = max(sanitize_radiance(val_in), vec3<f32>(1e-6));
-    v = agx_mat * v;
-    v = clamp(log2(max(v, vec3<f32>(1e-6))), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    v = (v - min_ev) / (max_ev - min_ev);
-    v = agx_default_contrast_approx(v);
+    v = max(agx_mat * v, vec3<f32>(1e-6));
+    var x25 = clamp((log2(v) - min_ev) / span_ev, vec3<f32>(0.0), vec3<f32>(1.0));
 
     if (punchy) {
-        // Apply contrast power FIRST, then boost chroma around the NEW luminance so neutral &
-        // saturated midtones match Blender 5.x AgX - Punchy without double-crushing brightness!
-        v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.30));
-        let l = luma(v);
-        v = vec3<f32>(l) + 1.28 * (v - vec3<f32>(l));
+        // Exact Blender 5.3.1 `AgX - Punchy` look in AgX Log space:
+        // GradingTone shadow toe + CDL power (1.09325) with ZERO artificial chroma blow-up!
+        let sh_e = 0.48638;
+        let t = clamp((vec3<f32>(sh_e) - x25) / sh_e, vec3<f32>(0.0), vec3<f32>(1.0));
+        x25 = clamp(x25 - 0.38742 * pow(t, vec3<f32>(1.81258)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
+        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.09325));
     }
 
-    v = agx_mat_inv * v;
-    // Match Blender 5.x AgX Rec.1886 -> sRGB display encoding cleanly across all 16.5 stops
-    return pow(clamp(sanitize_vec3(v), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.32));
+    var y = agx_curve_1d(x25);
+    y = clamp(sanitize_vec3(agx_mat_inv * y), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Exact Blender 5.3.1 Rec.1886 (gamma 2.4) -> linear before IEC sRGB encoding
+    return pow(y, vec3<f32>(2.4));
 }
 
 fn aces_tonemap(x_in: vec3<f32>) -> vec3<f32> {

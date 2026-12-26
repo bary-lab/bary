@@ -34,6 +34,9 @@ pub struct PathTraceConfig {
     /// Optional explicit frame index for deterministic temporal seeds & film grain.
     #[serde(default)]
     pub frame_index: u32,
+    /// Enable Intel OpenImageDenoise 2.x neural denoising (requires `bary-render/oidn`, default in `bary-pro`).
+    #[serde(default)]
+    pub neural_denoiser: bool,
 }
 
 impl Default for PathTraceConfig {
@@ -50,6 +53,7 @@ impl Default for PathTraceConfig {
             camera_override: None,
             temporal_reuse: false,
             frame_index: 0,
+            neural_denoiser: false,
         }
     }
 }
@@ -193,6 +197,30 @@ struct PostParams {
     _pad1: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RestirParams {
+    width: u32,
+    height: u32,
+    pass_kind: u32,
+    radius: u32,
+    sample_idx: u32,
+    spp_weight: u32,
+    frame_idx: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuReservoir {
+    r0: [f32; 4],
+    r1: [f32; 4],
+    surf_pos: [f32; 4],
+    surf_nrm: [f32; 4],
+    surf_alb: [f32; 4],
+    surf_meta: [f32; 4],
+}
+
 // Compile-time 16-byte GPU uniform & storage layout assertions (matching pathtrace/svgf/postprocess WGSL 1:1)
 const _: () = assert!(std::mem::size_of::<PtParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuInstance>().is_multiple_of(16));
@@ -202,9 +230,14 @@ const _: () = assert!(std::mem::size_of::<GpuPtMaterial>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuPtLight>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<SvgpParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<PostParams>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<RestirParams>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuReservoir>().is_multiple_of(16));
 
 const INVALID_TEX_ID: u32 = u32::MAX;
 const MAX_EMISSIVE_CDF_TRIS: usize = 1024;
+const SKY_CDF_W: usize = 64;
+const SKY_CDF_H: usize = 32;
+const SKY_CDF_LEN: usize = SKY_CDF_H + SKY_CDF_H * SKY_CDF_W + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BlasKey {
@@ -232,6 +265,7 @@ struct GpuSceneAccel {
     light_buf: wgpu::Buffer,
     tex_buf: wgpu::Buffer,
     texel_buf: wgpu::Buffer,
+    sky_cdf_buf: wgpu::Buffer,
     tlas_node_count: u32,
     bvh_node_count: u32,
     inst_count: u32,
@@ -247,6 +281,7 @@ struct GpuHdri {
     path: Option<String>,
     width: u32,
     height: u32,
+    pixels: Vec<[f32; 4]>,
     buf: wgpu::Buffer,
 }
 
@@ -259,6 +294,9 @@ struct GpuAccumBuffers {
     prev_gbuf_normal: wgpu::Buffer,
     gbuf_motion: wgpu::Buffer,
     gbuf_emission: wgpu::Buffer,
+    res_ping: wgpu::Buffer,
+    res_pong: wgpu::Buffer,
+    res_prev: wgpu::Buffer,
     temporal_irrad_a: wgpu::Buffer,
     temporal_irrad_b: wgpu::Buffer,
     moments_a: wgpu::Buffer,
@@ -272,6 +310,7 @@ struct GpuAccumBuffers {
     output_view: wgpu::TextureView,
     history_slot: usize,
     has_temporal_history: bool,
+    has_restir_history: bool,
 }
 
 /// Interactive & Offline Cinema-Grade WGSL Compute Path Tracer running natively on Metal/Vulkan/DX12.
@@ -281,6 +320,12 @@ pub struct GpuPathTracer {
     pt_fb_bgl: wgpu::BindGroupLayout,
     pt_pipeline: wgpu::ComputePipeline,
     pt_params_buf: wgpu::Buffer,
+
+    restir_fb_bgl: wgpu::BindGroupLayout,
+    restir_bgl: wgpu::BindGroupLayout,
+    restir_init_pipeline: wgpu::ComputePipeline,
+    restir_spatial_pipeline: wgpu::ComputePipeline,
+    restir_params_bufs: [wgpu::Buffer; 6],
 
     svgf_bgl: wgpu::BindGroupLayout,
     svgf_temporal_pipeline: wgpu::ComputePipeline,
@@ -303,6 +348,8 @@ pub struct GpuPathTracer {
     accum: Option<GpuAccumBuffers>,
     accumulated_samples: u32,
     last_cam_hash: u64,
+    default_neural_denoiser: bool,
+    last_denoiser_label: &'static str,
 }
 
 impl GpuPathTracer {
@@ -311,18 +358,24 @@ impl GpuPathTracer {
 
         let pt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio v2 Cinema PathTrace Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/pathtrace.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!(concat!(env!("OUT_DIR"), "/shaders/pathtrace.wgsl")).into(),
+            ),
         });
         let svgf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio v2 SVGF Denoiser Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/svgf.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!(concat!(env!("OUT_DIR"), "/shaders/svgf.wgsl")).into(),
+            ),
         });
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Bary Studio v2 Optical PostProcess & AgX Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/postprocess.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!(concat!(env!("OUT_DIR"), "/shaders/postprocess.wgsl")).into(),
+            ),
         });
 
-        // PathTrace bind group 0 (Scene: Uniform + Flat SAH BVH + Instances + Tris + Mats + Lights + HDRI + 2D PBR Textures)
+        // PathTrace bind group 0 (Scene: Uniform + Flat SAH BVH + Instances + Tris + Mats + Lights + HDRI + 2D PBR Textures + Sky 2D CDF)
         let pt_scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PT Scene BGL"),
             entries: &[
@@ -335,6 +388,7 @@ impl GpuPathTracer {
                 bgl_storage(6, true),
                 bgl_storage(7, true),
                 bgl_storage(8, true),
+                bgl_storage(9, true),
             ],
         });
         let pt_fb_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -359,6 +413,52 @@ impl GpuPathTracer {
             entry_point: Some("cs_pathtrace"),
             compilation_options: Default::default(),
             cache: None,
+        });
+
+        // ReSTIR DI BGL & Pipelines (only binds accum_buf + gbuf_albedo on Group 1 -> 9+2+3 = 14 <= 16 storage buffers!)
+        let restir_fb_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ReSTIR FB BGL"),
+            entries: &[bgl_storage(0, false), bgl_storage(1, false)],
+        });
+        let restir_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ReSTIR DI BGL"),
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ],
+        });
+        let restir_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ReSTIR DI Layout"),
+            bind_group_layouts: &[Some(&pt_scene_bgl), Some(&restir_fb_bgl), Some(&restir_bgl)],
+            immediate_size: 0,
+        });
+        let restir_init_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ReSTIR DI Init Pipeline"),
+                layout: Some(&restir_layout),
+                module: &pt_shader,
+                entry_point: Some("cs_restir_init"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let restir_spatial_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ReSTIR DI Spatial Pipeline"),
+                layout: Some(&restir_layout),
+                module: &pt_shader,
+                entry_point: Some("cs_restir_spatial"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let restir_params_bufs = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RestirParams Slot"),
+                size: std::mem::size_of::<RestirParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
 
         // SVGF Denoiser BGL & Pipelines
@@ -495,6 +595,11 @@ impl GpuPathTracer {
             pt_fb_bgl,
             pt_pipeline,
             pt_params_buf,
+            restir_fb_bgl,
+            restir_bgl,
+            restir_init_pipeline,
+            restir_spatial_pipeline,
+            restir_params_bufs,
             svgf_bgl,
             svgf_temporal_pipeline,
             svgf_atrous_pipeline,
@@ -514,12 +619,24 @@ impl GpuPathTracer {
                 path: None,
                 width: 0,
                 height: 0,
+                pixels: Vec::new(),
                 buf: hdri_buf,
             },
             accum: None,
             accumulated_samples: 0,
             last_cam_hash: 0,
+            default_neural_denoiser: false,
+            last_denoiser_label: "svgf_5x5",
         }
+    }
+
+    /// Enable or disable neural OIDN denoising by default (used by `bary-pro`).
+    pub fn set_default_neural_denoiser(&mut self, enabled: bool) {
+        self.default_neural_denoiser = enabled;
+    }
+
+    pub fn last_denoiser_label(&self) -> &'static str {
+        self.last_denoiser_label
     }
 
     pub fn accumulated_samples(&self) -> u32 {
@@ -554,6 +671,7 @@ impl GpuPathTracer {
         self.prev_camera = None;
         if let Some(a) = self.accum.as_mut() {
             a.has_temporal_history = false;
+            a.has_restir_history = false;
         }
         self.accumulated_samples = 0;
     }
@@ -592,11 +710,13 @@ impl GpuPathTracer {
                     });
                 self.hdri.width = w;
                 self.hdri.height = h;
+                self.hdri.pixels = pixels;
                 self.hdri.buf = buf;
                 return;
             }
         self.hdri.width = 0;
         self.hdri.height = 0;
+        self.hdri.pixels.clear();
     }
 
     /// Sync True Two-Level TLAS + Cached Per-Mesh BLAS + Emissive Mesh Light CDF.
@@ -852,6 +972,15 @@ impl GpuPathTracer {
                 contents: bytemuck::cast_slice(&gpu_texels),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let sky_cdf_data = build_sky_cdf(scene, &self.hdri);
+        let sky_cdf_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("PT 64x32 Sky/HDRI Importance Sampling CDF"),
+                contents: bytemuck::cast_slice(&sky_cdf_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
 
         self.scene_accel = Some(GpuSceneAccel {
             scene_version: scene.version,
@@ -864,6 +993,7 @@ impl GpuPathTracer {
             light_buf,
             tex_buf,
             texel_buf,
+            sky_cdf_buf,
             tlas_node_count,
             bvh_node_count,
             inst_count,
@@ -919,6 +1049,18 @@ impl GpuPathTracer {
         });
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let res_byte_size = pixels * (std::mem::size_of::<GpuReservoir>() as u64);
+        let mk_res_buf = |label: &str| {
+            self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: res_byte_size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+
         self.accum = Some(GpuAccumBuffers {
             width: w,
             height: h,
@@ -928,6 +1070,9 @@ impl GpuPathTracer {
             prev_gbuf_normal: mk_buf("PT Prev GBuffer Normal"),
             gbuf_motion: mk_buf("PT GBuffer Motion"),
             gbuf_emission: mk_buf("PT GBuffer Emission"),
+            res_ping: mk_res_buf("ReSTIR Reservoir Ping"),
+            res_pong: mk_res_buf("ReSTIR Reservoir Pong"),
+            res_prev: mk_res_buf("ReSTIR Reservoir Prev"),
             temporal_irrad_a: mk_buf("SVGF Temporal A"),
             temporal_irrad_b: mk_buf("SVGF Temporal B"),
             moments_a: mk_buf("SVGF Moments A"),
@@ -941,6 +1086,7 @@ impl GpuPathTracer {
             output_view,
             history_slot: 0,
             has_temporal_history: false,
+            has_restir_history: false,
         });
         self.accumulated_samples = 0;
         true
@@ -976,6 +1122,8 @@ impl GpuPathTracer {
             max_bounces.clamp(1, 12),
             true,
             denoise,
+            false,
+            false,
             false,
             0,
             0.0,
@@ -1014,10 +1162,16 @@ impl GpuPathTracer {
         self.ensure_accum_buffers(w, h);
         self.accumulated_samples = 0;
 
-        // Dispatch in chunks of 16 SPP (halves Metal command-buffer submissions while staying watchdog-safe)
+        // Dispatch in chunks of 16 SPP (1 ReSTIR DI pass per 16 SPP -> 6 AA-jittered ReSTIR passes at 96 SPP,
+        // each backed by 16 * 6 * 6 = 576 light evaluations = 3,456 effective evaluations/pixel at ultra-low cost!)
         let total_spp = cfg.samples.max(1);
+        let use_restir = self
+            .scene_accel
+            .as_ref()
+            .is_some_and(|a| a.light_count > 2);
         let chunk = 16u32;
         let mut done = 0u32;
+        let use_neural = self.should_use_neural_denoiser(cfg);
         while done < total_spp {
             let batch = (total_spp - done).min(chunk);
             let is_last = done + batch >= total_spp;
@@ -1027,8 +1181,10 @@ impl GpuPathTracer {
                 batch,
                 cfg.max_bounces.clamp(1, 12),
                 is_last,
-                cfg.denoise,
-                is_last && cfg.temporal_reuse,
+                cfg.denoise && !use_neural,
+                cfg.temporal_reuse,
+                use_restir,
+                is_last && use_neural,
                 cfg.frame_index,
                 cfg.aperture,
                 cfg.focus_distance,
@@ -1037,9 +1193,15 @@ impl GpuPathTracer {
             done += batch;
         }
 
-        // Advance temporal state for next video frame (normal buffer already copied inside batched encoder!)
+        if use_neural {
+            self.run_oidn_and_postprocess(scene, w, h, cfg.frame_index)?;
+        } else {
+            self.last_denoiser_label = if cfg.denoise { "svgf_5x5" } else { "raw" };
+        }
+
+        // Advance temporal state for next video frame (normal & ReSTIR buffers already copied inside batched encoder!)
         if cfg.temporal_reuse {
-            self.commit_temporal_frame(scene, &cam);
+            self.commit_temporal_frame(scene, &cam, use_restir);
         }
 
         let rgba = self.readback_output_texture(w, h)?;
@@ -1199,7 +1361,7 @@ impl GpuPathTracer {
         })
     }
 
-    fn commit_temporal_frame(&mut self, scene: &Scene, cam: &Camera) {
+    fn commit_temporal_frame(&mut self, scene: &Scene, cam: &Camera, used_restir: bool) {
         self.prev_camera = Some(cam.clone());
         self.prev_transforms.clear();
         for &eid in scene.entities.keys() {
@@ -1210,6 +1372,9 @@ impl GpuPathTracer {
         if let Some(acc) = self.accum.as_mut() {
             acc.history_slot = 1 - acc.history_slot;
             acc.has_temporal_history = true;
+            if used_restir {
+                acc.has_restir_history = true;
+            }
         }
     }
 
@@ -1287,6 +1452,8 @@ impl GpuPathTracer {
         run_resolve: bool,
         enable_denoise: bool,
         use_temporal: bool,
+        use_restir_di: bool,
+        defer_post_for_oidn: bool,
         frame_index: u32,
         aperture: f32,
         focus_distance: f32,
@@ -1360,7 +1527,12 @@ impl GpuPathTracer {
                 0.0,
             ],
             dims: [w, h, self.accumulated_samples, max_bounces],
-            counts: [accel.bvh_node_count, accel.tri_count, accel.mat_count, spp_step],
+            counts: [
+                accel.bvh_node_count,
+                accel.tri_count,
+                accel.mat_count,
+                spp_step | if use_restir_di { 0x10000 } else { 0 },
+            ],
             extra: [accel.light_count, frame_index, accel.inst_count, accel.tlas_node_count],
         };
         self.ctx
@@ -1380,6 +1552,7 @@ impl GpuPathTracer {
                 wgpu::BindGroupEntry { binding: 6, resource: self.hdri.buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: accel.tex_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: accel.texel_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: accel.sky_cdf_buf.as_entire_binding() },
             ],
         });
         let pt_fb_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1397,11 +1570,56 @@ impl GpuPathTracer {
         let wg_x = w.div_ceil(8);
         let wg_y = h.div_ceil(8);
 
+        // Prepare ReSTIR DI uniform slots before encoding (1 high-coverage spatial-reused pass per chunk!)
+        let restir_subpasses: u32 = if use_restir_di { 1 } else { 0 };
+        if let Some(w0) = spp_step.checked_div(restir_subpasses) {
+            let w1 = spp_step - w0;
+            let weights = [w0, w1];
+            let has_prev_flag = if use_temporal && acc.has_restir_history { 1u32 } else { 0u32 };
+            for (sp_i, &spp_weight) in weights.iter().enumerate().take(restir_subpasses as usize) {
+                let s_idx = self.accumulated_samples + (sp_i as u32) * w0;
+                let base_slot = sp_i * 3;
+                let init_p = RestirParams {
+                    width: w,
+                    height: h,
+                    pass_kind: 0,
+                    radius: 0,
+                    sample_idx: s_idx,
+                    spp_weight,
+                    frame_idx: frame_index,
+                    flags: has_prev_flag,
+                };
+                let sp1_p = RestirParams {
+                    width: w,
+                    height: h,
+                    pass_kind: 1,
+                    radius: 20,
+                    sample_idx: s_idx,
+                    spp_weight,
+                    frame_idx: frame_index,
+                    flags: 0,
+                };
+                let sp2_p = RestirParams {
+                    width: w,
+                    height: h,
+                    pass_kind: 1,
+                    radius: 8,
+                    sample_idx: s_idx,
+                    spp_weight,
+                    frame_idx: frame_index,
+                    flags: 2, // final shade into accum_buf
+                };
+                self.ctx.queue.write_buffer(&self.restir_params_bufs[base_slot], 0, bytemuck::bytes_of(&init_p));
+                self.ctx.queue.write_buffer(&self.restir_params_bufs[base_slot + 1], 0, bytemuck::bytes_of(&sp1_p));
+                self.ctx.queue.write_buffer(&self.restir_params_bufs[base_slot + 2], 0, bytemuck::bytes_of(&sp2_p));
+            }
+        }
+
         let mut encoder = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("PT Trace Encoder"),
+                label: Some("PT Trace + ReSTIR DI Encoder"),
             });
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1412,6 +1630,91 @@ impl GpuPathTracer {
             cpass.set_bind_group(0, &pt_scene_bg, &[]);
             cpass.set_bind_group(1, &pt_fb_bg, &[]);
             cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        // Unbiased Spatiotemporal ReSTIR DI (Initial M=16 RIS + Visibility + Temporal + 2-Pass Pairwise MIS Spatial)
+        let restir_fb_bg = if restir_subpasses > 0 {
+            Some(self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ReSTIR FB BG"),
+                layout: &self.restir_fb_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: acc.accum_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: acc.gbuf_albedo.as_entire_binding() },
+                ],
+            }))
+        } else {
+            None
+        };
+        for sp_i in 0..restir_subpasses as usize {
+            let r_fb_bg = restir_fb_bg.as_ref().unwrap();
+            let base_slot = sp_i * 3;
+            let init_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ReSTIR Init BG"),
+                layout: &self.restir_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: acc.res_pong.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: acc.res_prev.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: acc.res_ping.as_entire_binding() },
+                ],
+            });
+            let sp1_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ReSTIR Spatial 1 BG"),
+                layout: &self.restir_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot + 1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: acc.res_ping.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: acc.res_prev.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: acc.res_pong.as_entire_binding() },
+                ],
+            });
+            let sp2_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ReSTIR Spatial 2 Shade BG"),
+                layout: &self.restir_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot + 2].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: acc.res_pong.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: acc.res_prev.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: acc.res_ping.as_entire_binding() },
+                ],
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ReSTIR DI Init"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.restir_init_pipeline);
+                cpass.set_bind_group(0, &pt_scene_bg, &[]);
+                cpass.set_bind_group(1, r_fb_bg, &[]);
+                cpass.set_bind_group(2, &init_bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ReSTIR DI Spatial 1"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.restir_spatial_pipeline);
+                cpass.set_bind_group(0, &pt_scene_bg, &[]);
+                cpass.set_bind_group(1, r_fb_bg, &[]);
+                cpass.set_bind_group(2, &sp1_bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ReSTIR DI Spatial 2 + Shade"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.restir_spatial_pipeline);
+                cpass.set_bind_group(0, &pt_scene_bg, &[]);
+                cpass.set_bind_group(1, r_fb_bg, &[]);
+                cpass.set_bind_group(2, &sp2_bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+        }
+        // Save final ReSTIR reservoirs for next video frame's temporal reuse
+        if run_resolve && use_temporal && restir_subpasses > 0 {
+            let res_bytes = (w as u64) * (h as u64) * (std::mem::size_of::<GpuReservoir>() as u64);
+            encoder.copy_buffer_to_buffer(&acc.res_ping, 0, &acc.res_prev, 0, res_bytes);
         }
         self.ctx.queue.submit(Some(encoder.finish()));
         self.accumulated_samples += spp_step;
@@ -1598,6 +1901,164 @@ impl GpuPathTracer {
         }
 
         // Pass 4: Physical HDR Bloom + Blender AgX Punchy / Optical Resolve
+        // (Deferred when `bary-pro` runs Intel OIDN 2.x on raw linear HDR AOVs before postprocess!)
+        if !defer_post_for_oidn {
+            if do_bloom {
+                self.encode_post_pass(
+                    &mut enc,
+                    &self.bloom_extract_pipeline,
+                    &self.post_params_bufs[0],
+                    &acc.hdr_buf,
+                    &acc.bloom_b,
+                    &acc.bloom_a,
+                    &acc.output_view,
+                    wg_x,
+                    wg_y,
+                );
+                self.encode_post_pass(
+                    &mut enc,
+                    &self.bloom_blur_pipeline,
+                    &self.post_params_bufs[1],
+                    &acc.hdr_buf,
+                    &acc.bloom_a,
+                    &acc.bloom_b,
+                    &acc.output_view,
+                    wg_x,
+                    wg_y,
+                );
+                self.encode_post_pass(
+                    &mut enc,
+                    &self.bloom_blur_pipeline,
+                    &self.post_params_bufs[2],
+                    &acc.hdr_buf,
+                    &acc.bloom_b,
+                    &acc.bloom_a,
+                    &acc.output_view,
+                    wg_x,
+                    wg_y,
+                );
+            }
+
+            self.encode_post_pass(
+                &mut enc,
+                &self.tonemap_pipeline,
+                &self.post_params_bufs[3],
+                &acc.hdr_buf,
+                &acc.bloom_a,
+                &acc.bloom_b,
+                &acc.output_view,
+                wg_x,
+                wg_y,
+            );
+        }
+
+        // Piggyback temporal normal-buffer history copy inside the exact same Metal encoder!
+        if use_temporal {
+            let byte_size = (w as u64) * (h as u64) * 16;
+            enc.copy_buffer_to_buffer(&acc.gbuf_normal, 0, &acc.prev_gbuf_normal, 0, byte_size);
+        }
+
+        self.ctx.queue.submit(Some(enc.finish()));
+    }
+
+    fn should_use_neural_denoiser(&self, cfg: &PathTraceConfig) -> bool {
+        if !cfg.denoise {
+            return false;
+        }
+        // Use neural OIDN when explicitly requested, or by default in `bary-pro` on static hero frames
+        // (keeping fast 5x5 temporal SVGF for 60fps video unless neural_denoiser is explicitly forced).
+        let want = cfg.neural_denoiser || (self.default_neural_denoiser && !cfg.temporal_reuse);
+        if !want {
+            return false;
+        }
+        #[cfg(feature = "oidn")]
+        {
+            crate::oidn::OidnDenoiser::is_available()
+        }
+        #[cfg(not(feature = "oidn"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "oidn")]
+    fn run_oidn_and_postprocess(
+        &mut self,
+        scene: &Scene,
+        w: u32,
+        h: u32,
+        frame_index: u32,
+    ) -> Result<(), RenderError> {
+        let acc = self.accum.as_ref().unwrap();
+        let mut hdr = readback_vec4_buffer(&self.ctx, &acc.hdr_buf, w, h)?;
+        let alb = readback_vec4_buffer(&self.ctx, &acc.gbuf_albedo, w, h)?;
+        let nrm = readback_vec4_buffer(&self.ctx, &acc.gbuf_normal, w, h)?;
+
+        match crate::oidn::OidnDenoiser::global()
+            .and_then(|d| d.denoise_hdr_rgba4(w, h, &mut hdr, &alb, &nrm))
+        {
+            Ok(label) => {
+                self.last_denoiser_label = label;
+                self.ctx
+                    .queue
+                    .write_buffer(&acc.hdr_buf, 0, bytemuck::cast_slice(&hdr));
+            }
+            Err(err) => {
+                eprintln!("[bary-pro] OIDN denoise warning ({err}); keeping raw HDR");
+                self.last_denoiser_label = "raw_oidn_fallback";
+            }
+        }
+
+        let tone_mode = match scene.environment.tone_mapper {
+            ToneMapper::AgxPunchy => 0,
+            ToneMapper::AgxBase => 1,
+            ToneMapper::AcesFilmic => 2,
+            ToneMapper::Neutral => 3,
+        };
+        let base_post = PostParams {
+            width: w,
+            height: h,
+            mode: 0,
+            frame_idx: frame_index,
+            exposure: scene.environment.exposure,
+            bloom_intensity: scene.environment.bloom_intensity,
+            bloom_threshold: scene.environment.bloom_threshold,
+            vignette: scene.environment.vignette,
+            chromatic_aberration: scene.environment.chromatic_aberration,
+            film_grain: scene.environment.film_grain,
+            _pad0: 0.0,
+            _pad1: 0.0,
+        };
+        let do_bloom = scene.environment.bloom_intensity > 0.0005;
+        if do_bloom {
+            self.ctx
+                .queue
+                .write_buffer(&self.post_params_bufs[0], 0, bytemuck::bytes_of(&base_post));
+            let blur_h = PostParams { mode: 0, ..base_post };
+            self.ctx
+                .queue
+                .write_buffer(&self.post_params_bufs[1], 0, bytemuck::bytes_of(&blur_h));
+            let blur_v = PostParams { mode: 1, ..base_post };
+            self.ctx
+                .queue
+                .write_buffer(&self.post_params_bufs[2], 0, bytemuck::bytes_of(&blur_v));
+        }
+        let tonemap_p = PostParams {
+            mode: tone_mode,
+            ..base_post
+        };
+        self.ctx
+            .queue
+            .write_buffer(&self.post_params_bufs[3], 0, bytemuck::bytes_of(&tonemap_p));
+
+        let wg_x = w.div_ceil(8);
+        let wg_y = h.div_ceil(8);
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Cinema Pro PostProcess (Bloom + AgX)"),
+            });
         if do_bloom {
             self.encode_post_pass(
                 &mut enc,
@@ -1633,7 +2094,6 @@ impl GpuPathTracer {
                 wg_y,
             );
         }
-
         self.encode_post_pass(
             &mut enc,
             &self.tonemap_pipeline,
@@ -1645,14 +2105,19 @@ impl GpuPathTracer {
             wg_x,
             wg_y,
         );
-
-        // Piggyback temporal normal-buffer history copy inside the exact same Metal encoder!
-        if use_temporal {
-            let byte_size = (w as u64) * (h as u64) * 16;
-            enc.copy_buffer_to_buffer(&acc.gbuf_normal, 0, &acc.prev_gbuf_normal, 0, byte_size);
-        }
-
         self.ctx.queue.submit(Some(enc.finish()));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "oidn"))]
+    fn run_oidn_and_postprocess(
+        &mut self,
+        _scene: &Scene,
+        _w: u32,
+        _h: u32,
+        _frame_index: u32,
+    ) -> Result<(), RenderError> {
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2622,6 +3087,122 @@ fn srgb_to_linear(c: f32) -> f32 {
     } else {
         ((x + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// Build a 64x32 Equirectangular 2D Importance Sampling CDF for the active HDRI or Procedural Sky.
+/// Layout: `[0..32]` marginal row CDF, `[32..32+32*64]` conditional column CDFs, `[2080]` active flag.
+fn build_sky_cdf(scene: &Scene, hdri: &GpuHdri) -> Vec<f32> {
+    let mut cdf = vec![0.0f32; SKY_CDF_LEN];
+    let has_hdri = hdri.width >= 2 && hdri.height >= 2 && !hdri.pixels.is_empty();
+    let active = has_hdri
+        || (scene.environment.sky_model != SkyModel::BlackStudio
+            && scene.environment.ambient_intensity > 0.01);
+    if !active {
+        return cdf;
+    }
+
+    let (sun_to_light, _, _) = resolve_sun(scene);
+    let zenith = [
+        srgb_to_linear(scene.environment.sky_zenith[0]),
+        srgb_to_linear(scene.environment.sky_zenith[1]),
+        srgb_to_linear(scene.environment.sky_zenith[2]),
+    ];
+    let horizon = [
+        srgb_to_linear(scene.environment.sky_horizon[0]),
+        srgb_to_linear(scene.environment.sky_horizon[1]),
+        srgb_to_linear(scene.environment.sky_horizon[2]),
+    ];
+    let ground = [
+        srgb_to_linear(scene.environment.ground_color[0]),
+        srgb_to_linear(scene.environment.ground_color[1]),
+        srgb_to_linear(scene.environment.ground_color[2]),
+    ];
+    let luma3 = |c: [f32; 3]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(0.0);
+    let zen_l = luma3(zenith).max(0.02);
+    let hor_l = luma3(horizon).max(0.02);
+    let gnd_l = luma3(ground).max(0.01);
+
+    let mut row_sums = [0.0f64; SKY_CDF_H];
+    let mut weights = vec![0.0f64; SKY_CDF_W * SKY_CDF_H];
+
+    for y in 0..SKY_CDF_H {
+        let v = (y as f32 + 0.5) / SKY_CDF_H as f32;
+        let theta = v * std::f32::consts::PI;
+        let sin_th = theta.sin().max(1e-4);
+        let dir_y = theta.cos();
+        let mut r_sum = 0.0f64;
+
+        for x in 0..SKY_CDF_W {
+            let u = (x as f32 + 0.5) / SKY_CDF_W as f32;
+            let phi = (u - 0.5) * std::f32::consts::TAU;
+            let dir = Vec3::new(sin_th * phi.cos(), dir_y, sin_th * phi.sin());
+
+            let lum = if has_hdri {
+                let hx = ((u * hdri.width as f32) as usize).min(hdri.width as usize - 1);
+                let hy = ((v * hdri.height as f32) as usize).min(hdri.height as usize - 1);
+                let p = hdri.pixels[hy * hdri.width as usize + hx];
+                luma3([p[0], p[1], p[2]])
+            } else {
+                match scene.environment.sky_model {
+                    SkyModel::NishitaPhysical => {
+                        if dir_y < -0.02 {
+                            0.18
+                        } else {
+                            let cos_g = dir.dot(sun_to_light).clamp(-1.0, 1.0);
+                            let hor_glow = (-dir_y.max(0.01) * 5.0).exp();
+                            let mie = 1.0 / (1.58 - 1.52 * cos_g).max(0.06).powf(1.5);
+                            0.45 + 1.4 * hor_glow + 0.35 * mie.min(12.0)
+                        }
+                    }
+                    SkyModel::StudioSoftboxDome => {
+                        let top = ((dir_y - 0.68) / 0.28).clamp(0.0, 1.0);
+                        let rim = (-(dir_y - 0.18).abs() * 14.0).exp();
+                        let base = gnd_l + (hor_l - gnd_l) * ((dir_y + 0.3) / 0.7).clamp(0.0, 1.0);
+                        base + top * zen_l * 1.25 + rim * hor_l * 0.35
+                    }
+                    SkyModel::NightCityGlow => {
+                        let haze = (-dir_y.abs() * 9.0).exp() * 0.16;
+                        let up = hor_l + (zen_l - hor_l) * dir_y.max(0.0).powf(0.42);
+                        (if dir_y >= 0.0 { up } else { gnd_l * 0.4 }) + haze
+                    }
+                    SkyModel::StudioGradient => {
+                        if dir_y >= 0.0 {
+                            hor_l + (zen_l - hor_l) * dir_y.powf(0.5)
+                        } else {
+                            gnd_l * 0.45
+                        }
+                    }
+                    SkyModel::BlackStudio => 0.0,
+                }
+            };
+
+            let w = ((lum.max(1e-4)) * sin_th) as f64;
+            weights[y * SKY_CDF_W + x] = w;
+            r_sum += w;
+        }
+        row_sums[y] = r_sum.max(1e-12);
+    }
+
+    let total: f64 = row_sums.iter().sum();
+    if total <= 1e-12 {
+        return cdf;
+    }
+
+    let mut acc_y = 0.0f64;
+    for y in 0..SKY_CDF_H {
+        acc_y += row_sums[y] / total;
+        cdf[y] = (acc_y as f32).min(1.0);
+        let row_off = SKY_CDF_H + y * SKY_CDF_W;
+        let mut acc_x = 0.0f64;
+        for x in 0..SKY_CDF_W {
+            acc_x += weights[y * SKY_CDF_W + x] / row_sums[y];
+            cdf[row_off + x] = (acc_x as f32).min(1.0);
+        }
+        cdf[row_off + SKY_CDF_W - 1] = 1.0;
+    }
+    cdf[SKY_CDF_H - 1] = 1.0;
+    cdf[SKY_CDF_H + SKY_CDF_H * SKY_CDF_W] = 1.0; // active flag
+    cdf
 }
 
 #[inline]

@@ -51,7 +51,7 @@ $part = <creator> | <modifier> | <modifier> ...
 - cam(pos=[-2,1.8,2.5], target=[0,0.4,0], fov=36) | cam("auto") | frame(padding=1.35)
 - orbit(frames=60, fps=30, angle=90)
 - audit(autofix=true) | eval()
-- export("out.stl" | ".3mf" | ".svg" | ".glb" | ".obj" | ".usda" | ".html" | ".bary.json" | ".barys")
+- export("out.stl" | ".3mf" | ".step" | ".svg" | ".glb" | ".obj" | ".usda" | ".html" | ".bary.json" | ".barys")
 - render("out.png", w=1280, h=720, spp=64, bounces=8, mode="pathtrace"|"quad"|"cpu"|"pbr")
 - render_video("frames_dir", frames=60, w=1280, h=720, spp=24)
 "##;

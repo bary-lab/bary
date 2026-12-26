@@ -1,6 +1,8 @@
 /target/
+/dist/
 /recordings/
 /benchmarks/out/
+__pycache__/
 *.tmp
 *.DS_Store
 .idea/

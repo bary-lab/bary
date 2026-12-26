@@ -50,8 +50,18 @@ pub struct GpuViewportBackend {
 #[cfg(feature = "gpu")]
 impl GpuViewportBackend {
     pub fn new_headless() -> Result<Self, String> {
+        Self::new_headless_with_neural_denoiser(false)
+    }
+
+    pub fn new_headless_with_neural_denoiser(neural_denoiser: bool) -> Result<Self, String> {
         let ctx = GpuContext::new_headless().map_err(|e| e.to_string())?;
-        Ok(Self::from_context(ctx))
+        let mut pathtracer = GpuPathTracer::new(ctx.clone());
+        pathtracer.set_default_neural_denoiser(neural_denoiser);
+        let renderer = BaryRenderer::new(ctx);
+        Ok(Self {
+            renderer: Mutex::new(renderer),
+            pathtracer: Mutex::new(pathtracer),
+        })
     }
 
     pub fn from_context(ctx: GpuContext) -> Self {
@@ -111,23 +121,35 @@ impl ViewportBackend for GpuViewportBackend {
 #[derive(Default)]
 pub struct LazyGpuViewportBackend {
     inner: OnceLock<Option<GpuViewportBackend>>,
+    neural_denoiser_default: bool,
 }
 
 #[cfg(feature = "gpu")]
 impl LazyGpuViewportBackend {
     pub fn new() -> Self {
+        Self::new_with_neural_denoiser(false)
+    }
+
+    pub fn new_with_neural_denoiser(neural_denoiser_default: bool) -> Self {
         Self {
             inner: OnceLock::new(),
+            neural_denoiser_default,
         }
     }
 
     fn get_or_init(&self) -> Option<&GpuViewportBackend> {
         self.inner
-            .get_or_init(|| match GpuViewportBackend::new_headless() {
-                Ok(gpu) => Some(gpu),
-                Err(err) => {
-                    eprintln!("[bary] GPU unavailable ({err}); falling back to CPU studio rasterizer");
-                    None
+            .get_or_init(|| {
+                match GpuViewportBackend::new_headless_with_neural_denoiser(
+                    self.neural_denoiser_default,
+                ) {
+                    Ok(gpu) => Some(gpu),
+                    Err(err) => {
+                        eprintln!(
+                            "[bary] GPU unavailable ({err}); falling back to CPU studio renderer"
+                        );
+                        None
+                    }
                 }
             })
             .as_ref()
@@ -180,13 +202,14 @@ impl ViewportBackend for LazyGpuViewportBackend {
 
     fn renderer_label(&self) -> &'static str {
         match self.inner.get() {
-            Some(None) => "cpu_studio_rasterizer",
+            Some(None) => "cpu_bvh_pathtracer",
             _ => "gpu_compute_pathtracer",
         }
     }
 }
 
-/// Pure-Rust Zero-GPU CPU Studio Rasterizer backend for `bary-lite` & headless GPU-less cloud containers.
+/// Pure-Rust Zero-GPU Multi-Core SAH-BVH2 CPU Path Tracer + Studio Rasterizer backend
+/// for `bary-lite` & headless GPU-less containers.
 pub struct CpuViewportBackend;
 
 impl ViewportBackend for CpuViewportBackend {
@@ -214,15 +237,24 @@ impl ViewportBackend for CpuViewportBackend {
         scene: &Scene,
         config: &PathTraceConfig,
     ) -> Result<RenderFrameOutput, String> {
-        self.render_offscreen(
-            scene,
-            &OffscreenRenderRequest {
-                width: config.width,
-                height: config.height,
-                camera_override: config.camera_override.clone(),
-                ..Default::default()
-            },
-        )
+        let t0 = Instant::now();
+        let w = config.width.max(16);
+        let h = config.height.max(16);
+        let cam = config
+            .camera_override
+            .as_ref()
+            .unwrap_or_else(|| scene.active_camera());
+        let samples = config.samples.clamp(1, 128);
+        let max_bounces = config.max_bounces.clamp(1, 8);
+        let rgba = bary_io::render_cpu_pathtrace(scene, cam, w, h, samples, max_bounces, config.denoise);
+        Ok(RenderFrameOutput {
+            width: w,
+            height: h,
+            rgba,
+            render_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            draw_calls: scene.entities.len() as u32,
+            triangles: scene.total_triangles(),
+        })
     }
 
     fn render_pathtrace_aovs(
@@ -258,7 +290,7 @@ impl ViewportBackend for CpuViewportBackend {
     }
 
     fn renderer_label(&self) -> &'static str {
-        "cpu_studio_rasterizer"
+        "cpu_bvh_pathtracer"
     }
 }
 
@@ -330,7 +362,7 @@ impl ViewportBackend for NullViewportBackend {
     }
 
     fn renderer_label(&self) -> &'static str {
-        "cpu_studio_rasterizer"
+        "cpu_bvh_pathtracer"
     }
 }
 

@@ -4,11 +4,8 @@
 
 use crate::IoError;
 use bary_scene::{EntityId, MaterialId, Scene};
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::Path;
 
 const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -190,9 +187,7 @@ fn build_deflated_zip(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, IoError> {
     for &(name, raw) in entries {
         let name_bytes = name.as_bytes();
         let crc = crc32_ieee(raw);
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(raw)?;
-        let compressed = enc.finish()?;
+        let compressed = miniz_oxide::deflate::compress_to_vec(raw, 6);
 
         let local_offset = out.len() as u32;
         // Local File Header (30 bytes + filename)

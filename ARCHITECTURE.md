@@ -1,6 +1,6 @@
 # Bary Architecture & Open-Core Governance
 
-Bary (`v2.1.0`) is an **AI-native, headless-first, pure-Rust 3D creation engine** designed for deterministic multi-agent collaboration, Cycles-class native GPU path tracing, and lossless 1:1 WebGPU handoff to [`bary-web`](https://github.com/bary-lab/bary-web).
+Bary (`v2.2.0`) is an **AI-native, headless-first, pure-Rust 3D creation engine** shipped as a 3-tier binary line (`bary-lite` `898 KiB` zero-GPU CAD + CPU Path Tracer, `bary` `3.88 MiB` standalone GPU Path Tracer + ReSTIR DI, and `bary-pro` `53 MiB` self-contained Cinema Pro with Apache-2.0 Intel OIDN 2.x), designed for deterministic multi-agent collaboration, Cycles-class native GPU path tracing, and lossless 1:1 WebGPU handoff to [`bary-web`](https://github.com/bary-lab/bary-web).
 
 ---
 
@@ -32,9 +32,9 @@ bary-command    bary-io        bary-render
 | `bary-geo` | Parametric primitives, SAH BVH2, Half-Edge mesh topology, CSG Booleans, Rayon sculpting, Geometry Nodes DAG, Rigid-Body & XPBD Cloth | No |
 | `bary-scene` | Stable-ID Scene Graph (`EntityId`, `MaterialId`, `LightId`, `CameraId`), Principled BSDF v2 + `AlphaMode`, cycle-safe hierarchy & world transforms, animation & LBS rigging | No |
 | `bary-command` | Single Command Bus, atomic `scene_batch` with `dry_run` & rollback, bounded Undo/Redo memory cap (`max_history_depth`), checkpoints, `.barys` persistence | No |
-| `bary-io` | Lossless bi-directional `BarySceneIR v1` (`bary.scene.v1`), self-contained `< 40 KB` Bary Web HTML showcase, glTF 2.0 (`.glb`/`.gltf`), OpenUSD (`.usda`), Wavefront (`.obj`) | No |
-| `bary-render` | `wgpu` (Metal / Vulkan / DX12) 4× MSAA PBR viewport, quad-view, gizmos, WGSL Compute Cinema Path Tracer, SVGF + À-Trous denoiser, 6-channel AOVs, AgX Punchy bloom | GPU |
-| `bary-mcp` | Native JSON-RPC 2.0 MCP server (`stdio` + Streamable HTTP), deterministic `verify-3d` audit (`ai_audit_scene`), deterministic `ai_autofix_scene`, `BarySceneIR v1` & Web HTML tools | Abstracted via `ViewportBackend` |
+| `bary-io` | ISO-10303-21 STEP AP214 (`.step`), STL, 3MF, 4-View SVG Blueprint, Multi-Core SAH-BVH2 CPU Path Tracer, Pure-Rust PNG encoder, glTF 2.0 (`.glb`/`.gltf`), OpenUSD (`.usda`), Wavefront (`.obj`), Float32 OpenEXR / `.npy`, lossless `BarySceneIR v1` (`bary.scene.v1`), and `< 40 KB` Bary Web HTML showcase | No |
+| `bary-render` | `wgpu` (Metal / Vulkan / DX12) 4× MSAA PBR viewport, WGSL Compute Cinema Path Tracer (TLAS/BLAS, Unbiased Spatiotemporal ReSTIR DI, Equi-Angular Fog, Sky 2D CDF, Transmission Virtual G-Buffer, 5×5 B3-Spline SVGF, 25-stop Blender 5.3.1 AgX), 6-channel AOVs, optional Apache-2.0 Intel OIDN 2.x C-ABI dynamic loader (`oidn` feature) | GPU |
+| `bary-mcp` | Native JSON-RPC 2.0 MCP server (`stdio` + Streamable HTTP, Slim 5-tool default / 78 full tools), `Bary-Pipe` DSL, deterministic `verify-3d` audit & autofix, and `bary-lite` / `bary` / `bary-pro` CLI binaries | Abstracted via `ViewportBackend` |
 
 ---
 

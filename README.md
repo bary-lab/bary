@@ -1,20 +1,21 @@
-# Bary `v2.1.0`
+# Bary `v2.2.0`
 
-**`2.2 MiB` Zero-GPU Pure-Rust CAD · `3.8 MiB` Headless GPU Cinema Path-Tracer & Slim MCP Server (`< 1k` tokens, `2×–6×` faster than Blender 5.3.1 Cycles). Headless-first: AI authors, humans review in [`bary-web`](https://github.com/bary-lab/bary-web).**
+**`898 KiB` Sub-1MB Zero-GPU CAD & CPU Path Tracer (`bary-lite`) · `3.88 MiB` Standalone GPU Path Tracer (`bary`) · `53 MiB` Cycles-Class Neural-Denoised Pro (`bary-pro`, `< 100 MB`). Headless-first: AI authors, humans review in [`bary-web`](https://github.com/bary-lab/bary-web).**
 
-*One pure-Rust codebase. Zero Python, zero C++, zero desktop GUI bloat, zero 1.3 GB runtime. Author CAD parts, CSG assemblies, 2D-textured PBR scenes, 60-frame path-traced cinema videos, 3D-printable `STL`/`3MF`, dimensioned 4-view `SVG` blueprints, and `< 40 KB` interactive Web HTML in a single `Bary-Pipe` command or via Slim MCP (5 tools, `< 2 KB` schema; `--full-tools` for all 78 tools).*
+*One pure-Rust codebase. Zero Python, zero desktop GUI bloat, zero 1.3 GB runtime. Choose the exact footprint for your workflow: beat `bob`/`sculta` in **both** binary size (`898 KiB`) and rendered output with `bary-lite` (built-in multi-core CPU Path Tracer + ISO STEP AP214), ship zero-dependency Metal/Vulkan/DX12 ReSTIR DI GPU rendering in `3.88 MiB` with `bary`, or match/beat Blender 5.3.1 Cycles directly on official Blender demo scenes (`BMW27`, `SSIM 0.960`, `1.18×` faster, `4.4×` faster asset import) in a self-contained `53 MiB` bundle with `bary-pro`.*
 
-[简体中文](./README.zh-CN.md) · [`v2.0.0` Release Notes](./docs/RELEASE_NOTES_v2.0.0.md) · [Architecture & Governance](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Licensing & Monetization](./LICENSE-COMMERCIAL.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
+[简体中文](./README.zh-CN.md) · [Benchmark Report](./benchmarks/BENCHMARK_REPORT.md) · [Architecture & Governance](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Licensing & Monetization](./LICENSE-COMMERCIAL.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
 
 ---
 
-## 2-Tier Ultra-Light Native Binaries (Verified on macOS arm64, `fat LTO + strip`)
+## 3-Tier Native Binary Architecture (Verified on macOS arm64, `fat LTO + strip`)
 
-| Binary Tier | Measured Binary Size | GPU Required? | What's Included | Ideal For |
+| Tier | Measured Footprint | GPU Required? | What's Included | Ideal For |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** | **`2.24 MiB`** | **No (Pure CPU)** | Full CAD + `f64` CSG + Half-Edge + Triangle-BVH `verify-3d` + `Bary-Pipe v2.1` DSL + Multi-Session Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 4-View SVG Blueprint / Binary `.barys` v3 / HTML / CPU Studio PNG** | Containers, CI/CD, SSH servers, 3D printing, ultra-light AI CAD agents |
-| **`bary`** *(default)* | **`3.83 MiB`** | **Metal / Vulkan / DX12** *(lazy init + CPU fallback)* | Everything in `bary-lite` **+ Native WGSL Compute Cinema Path Tracer** (True TLAS/BLAS, Emissive Mesh Light CDF + Veach MIS, 2D PBR textures, Principled BSDF v2, SVGF denoiser, AgX Punchy, Float32 **OpenEXR** & **NumPy `.npy`** 6-AOVs, 60fps video) | **Claude Code, Cursor, Codex, Antigravity**, AI world-model datasets, headless render farms |
-| *Blender 5.3.1 (reference)* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *Full DCC suite (~350× larger than `bary`)* | *Traditional desktop DCC* |
+| **`bary-lite`** *(Ultra-Light)* | **`898 KiB`** (`919 KB`) | **No (Pure CPU)** | **Sub-1MB** single binary (lighter than `bob` ~1.1 MB & `sculta` ~1.2–1.7 MB) · Full Parametric CAD + `f64` CSG + Half-Edge + Triangle-BVH `verify-3d` + `Bary-Pipe` DSL + **Multi-Core SAH-BVH2 CPU Path Tracer** (GGX, glass refraction, 3-pass À-Trous denoiser, Blender 5.3.1 AgX) + **ISO STEP AP214** / STL / 3MF / GLB / OBJ / 4-View SVG + Slim 5-Tool MCP | Containers, CI/CD, SSH servers, 3D printing, CAD/CAM (`STEP`), ultra-light AI agents |
+| **`bary`** *(Standard, default)* | **`3.88 MiB`** | **Metal / Vulkan / DX12** *(lazy init + CPU fallback)* | Zero external runtime dependencies · Full 78-tool MCP + Slim 5-tool default + **WGSL Compute GPU Path Tracer** (TLAS/BLAS, **Unbiased Spatiotemporal ReSTIR DI**, Equi-Angular Volumetric Fog, 64×32 Sky 2D CDF MIS, Transmission Virtual G-Buffer, **5×5 B3-Spline SVGF**, 25-stop **Blender 5.3.1 OCIO AgX**, Float32 OpenEXR / `.npy` 6-AOVs, OpenUSD, `.barys` v3, `< 40 KB` Web HTML) | **Claude Code, Cursor, Codex, Antigravity**, AI world-model datasets, headless render farms |
+| **`bary-pro`** *(Cinema Pro)* | **`53.05 MiB`** *(self-contained `< 100 MB`)* | **Metal / Vulkan / DX12** | Everything in `bary` **+ Bundled Apache-2.0 Intel OpenImageDenoise 2.5.1** neural denoiser on Linear HDR Beauty + Demodulated Albedo + World Normal AOVs (`--oidn` default, `--svgf` switchable) | Direct **Blender Cycles parity & speed wins** on official demo scenes & production stills without a 1.3 GB DCC install |
+| *Blender 5.3.1 (reference)* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *Full desktop DCC (~24× larger than `bary-pro`, ~335× larger than `bary`, ~1,480× larger than `bary-lite`)* | *Traditional desktop DCC* |
 
 ---
 
@@ -23,35 +24,38 @@
 ### Install Prebuilt Binaries (macOS Apple Silicon & Linux x86_64)
 
 ```bash
-# Default: install bary (~3.8 MiB GPU Cinema Path Tracer + Slim MCP)
+# Default: install bary (~3.88 MiB zero-dependency GPU Cinema Path Tracer + Slim MCP)
 curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
-# Or install the zero-GPU ~2.2 MiB CAD engine / both tiers:
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier all   # bary + bary-lite
+# Or pick the exact tier for your workflow:
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite   # 898 KiB pure-CPU CAD + CPU Path Tracer + STEP
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier pro    # 53 MiB self-contained Cinema Pro + Apache-2.0 OIDN 2.5
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier all    # Install all 3 tiers
 ```
 
 ### Connect to Claude Code / Cursor / Antigravity in 1 Line
 
 ```bash
 claude mcp add bary -- ~/.local/bin/bary mcp
+# Or ultra-light 898 KiB pure-CPU tier:
+claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp
 ```
 
-*(Default Slim MCP advertises 5 compact tools (`< 2 KB` / `< 1k` tokens); pass `--full-tools` to advertise all 78 tools. See [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json) for JSON config including `bary-lite`; for human review use the Web HTML exporter / [`bary-web`](https://github.com/bary-lab/bary-web).)*
+*(Default Slim MCP advertises 5 compact tools (`< 2 KB` / `< 1k` tokens); pass `--full-tools` to `bary`/`bary-pro` to advertise all 78 tools. See [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json).)*
 
 ---
 
 ## `Bary-Pipe`: Declarative 1-Command 3D, CAD & Cinema DSL
 
-Run the **exact same `.bary` pipe script** via `bary run` (Metal/Vulkan/DX12 GPU Cinema Path Tracer), `bary-lite run` (zero-GPU pure CPU in `0.12 s`), or the **`bary_run`** MCP tool:
+Run the **exact same `.bary` pipe script** across all three tiers (`bary-lite`, `bary`, `bary-pro`) or via the **`bary_run`** MCP tool:
 
 ```bash
-# 25-line Swiss Chronometer Pedestal -> CSG + Involute Gears + Hairspring + Lathe Bezel
-# Exports STL + 3MF + 4-View SVG Blueprint + GLB + HTML + 1280x720 @ 96 SPP Metal GPU Hero PNG (~2.7s!)
-bary run -f examples/showcase_chronometer.bary
+# 898 KiB bary-lite: Zero-GPU Multi-Core CPU Path Tracer + ISO STEP AP214 / STL / 3MF / SVG Blueprint!
+bary-lite render examples/showcase_chronometer.bary -o chronometer_cpu.png --w 960 --h 540 --spp 32
+bary-lite export examples/cad_bracket.bary -o servo_flange.step
 
-# 12-line CNC Servo Mounting Flange -> Pure CPU in 0.12s (zero GPU!) -> STL + 3MF + SVG Blueprint + Quad PNG
-bary-lite run -f examples/cad_bracket.bary
+# 3.88 MiB bary / 53 MiB bary-pro: Metal/Vulkan/DX12 GPU Cinema Path Tracer + ReSTIR DI + OIDN
+bary-pro run -f examples/showcase_chronometer.bary
 ```
 
 ```text
@@ -62,84 +66,71 @@ $bezel  = lathe(profile=[[0.45,0],[0.54,0],[0.58,0.04],[0.58,0.18],[0.54,0.22],[
 $gear   = gear(teeth=40, r=0.40, thick=0.05, spokes=5) | place(on="$cradle.top", dy=0.02) | mat("brushed_gold")
 $spring = spring(turns=5.0, r0=0.065, r1=0.23, wire=0.01) | place(on="$gear.top", gap=0.012) | mat("blued_steel")
 env("luxury_studio", exp=0.40); cam(pos=[-1.45, 1.72, 1.98], target=[0, 0.40, 0.04], fov=34)
-export("chronometer.stl"); export("chronometer.3mf"); export("chronometer_blueprint.svg")
+export("chronometer.step"); export("chronometer.stl"); export("chronometer.3mf"); export("chronometer_blueprint.svg")
 render("chronometer_hero.png", w=1280, h=720, spp=96)
 ```
 
-| `bary-mcp` (`3.74 MiB`) · 96 SPP Metal GPU Render (`2.7s`) | `bary-lite` (`2.18 MiB`) · Zero-GPU CPU Quad-View (`51.5 ms`) |
-| :---: | :---: |
-| ![Bary-Pipe Chronometer GPU Render](./docs/assets/v2_bary_pipe_chronometer.png) | ![Bary-Lite Servo Flange CPU Quad-View](./docs/assets/v2_bary_lite_cad_quad.png) |
+### `bary-lite` (`898 KiB` Sub-1MB Binary) — Built-in Multi-Core CPU Path Tracer Showcase
+
+![bary-lite 898 KiB Multi-Core CPU Path Tracer: Chronometer (Left) & CNC Servo Bracket (Right)](./docs/assets/v3_bary_lite_cpu_pt.png)
+
+*Left: `showcase_chronometer.bary` (`38.6k` tris, `960×540 @ 32 SPP`, `7.95 s` pure CPU — real soft shadows, rose-gold reflections, marble veining, sapphire refraction, Blender 5.3.1 AgX). Right: `cad_bracket.bary` (`7.8k` tris, `1.92 s` pure CPU, plus `1.2 MB` ISO-10303-21 `.step` export).*
 
 ---
 
 ## Same-Machine A/B Benchmarks vs Blender 5.3.1 Cycles (Apple M5 Metal GPU)
 
-All benchmarks run on the **exact same Apple M5 (10-Core Metal GPU, macOS arm64)** at `1280×720`, identical geometry, camera pose/FOV, AgX Punchy color management, and native denoising (Bary SVGF + 5-level À-Trous vs Blender Cycles Metal + OIDN). Benchmarks #5 and #6 are **100% natively modeled inside Bary MCP in `< 52 ms`** and compared at **1.0× physically matched area-light Watts** (`W = I × π × Area`) and **1:1 Nishita solar calibration**.
+All benchmarks run on the **exact same Apple M5 (10-Core Metal GPU, macOS arm64)** at `1280×720`, identical geometry, camera pose/FOV, and Blender 5.3.1 calibrated **AgX Punchy** color management. See [`benchmarks/BENCHMARK_REPORT.md`](./benchmarks/BENCHMARK_REPORT.md) for full methodology and metrics.
 
-### Still Cinema Frames (`1280×720`)
+### Official Blender Demo & Cinema Benchmarks (`1280×720 @ 96 SPP`)
 
-| Industry Benchmark Scene | SPP & Key Optics | **Blender 5.3.1 Cycles (M5 Metal)** | **Bary Studio v2.0 (M5 Metal)** | **Speedup & Denoiser Noise (`hf_med`)** |
-| :--- | :--- | ---: | ---: | :--- |
-| **1. Swiss Flying Tourbillon** | 96 SPP · 66k tris · Dispersive Sapphire | `8.98 s` (`hf 0.00196`) | **`3.15 s`** (`hf 0.00133`) | **2.85× faster** · **1.47× cleaner** than OIDN |
-| **2. Rainy Neon Hypercar Tunnel** | 96 SPP · Volumetric Fog + Wet Asphalt | `16.98 s` (`hf 0.00154`) | **`3.84 s`** (`hf 0.00084`) | **4.42× faster** · **1.83× cleaner** than OIDN |
-| **3. Classic Classroom GI** | 96 SPP · 8-Bounce Indirect Sunlight | `16.59 s` (`hf 0.00168`) | **`4.49 s`** (`hf 0.00142`) | **3.69× faster** · **1.18× cleaner** than OIDN |
-| **4. Chrono-Astrolabe Observatory** | 64 SPP · 3-Stage CSG + Jade SSS | *Overexposed 1.6%* (`hf 0.00189`) | **`0.0%` clip** (`hf 0.00147`) | **1.29× cleaner** · CSG `-49.6%` verts · `.barys` `23.4×` smaller |
-| **5. Pure-MCP Chronometer & Decanter** | 96 SPP · **1.0× Watts** · 48 CAD parts (`36 ms`) | `12.22 s` (`lum 0.360`) | **`6.32 s`** (`lum 0.371`) | **1.93× faster** · **1.6% physical exposure match** |
-| **6. Golden-Hour Glass Villa Poolside** | 96 SPP · **1:1 Nishita** · 109 entities (`52 ms`) | `22.36 s` (`hf 0.00195`) | **`6.95 s`** (`hf 0.00133`) | **3.22× faster** · **1.47× cleaner** than OIDN |
+| Benchmark Scene | Triangles & Key Optics | **Blender 5.3.1 Cycles (`~1.3 GB`)** | **`bary` (`3.88 MiB`, 5×5 SVGF)** | **`bary-pro` (`53 MiB`, OIDN 2.5)** | **Verified Result** |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **Official Blender `BMW27`** *(Mike Pan)* | **699,578 tris** · Clearcoat paint, glass headlamps, glossy studio | `7.65 s` (`hf 0.00154`, import `670 ms`) | **`6.28 s`** (`hf 0.00042`, `SSIM 0.919`) | **`6.49 s`** (`hf 0.00055`, **`SSIM 0.960`**, import `152 ms`) | **1.18×–1.22× faster** · **2.80× cleaner** · **4.4× faster import** · sharper 4× headlight crop |
+| **Golden-Hour Glass Poolside Villa** | 109 entities · 1:1 Nishita + multi-pane glass + water | `22.36 s` (`hf 0.00195`) | **`12.00 s`** (`hf 0.00182`) | **`12.25 s`** (`hf 0.00119`) | **1.83×–1.86× faster** · **1.64× cleaner** · zero glass speckles, clear pool steps |
+| **Rainy Neon Hypercar Tunnel** | Volumetric Equi-Angular fog + 32 neon area lights + wet asphalt | `16.98 s` (`hf 0.00154`) | **`7.35 s`** (`hf 0.00084`) | **`7.60 s`** (`hf 0.00077`) | **2.23×–2.31× faster** · **2.00× cleaner** · smooth volumetric halos |
+| **Swiss Flying Tourbillon** *(v2 baseline)* | 66k tris · Dispersive sapphire + 5-level SVGF | `8.98 s` (`hf 0.00196`) | **`3.15 s`** (`hf 0.00133`) | — | **2.85× faster** · **1.47× cleaner** |
+| **60-Frame 30fps Videos** *(SVGF Temporal)* | Tourbillon / Rainy Hypercar (`1280×720`) | `129.5 s` / `194.9 s` | **`26.9 s` / `32.4 s`** | — | **4.81×–6.02× faster** · lower temporal flicker |
 
-### 60-Frame 30fps Cinema Videos (`1280×720`, SVGF Temporal Reuse vs Blender OIDN)
+### Side-by-Side Visual Verification (`bary-pro` Left vs Blender 5.3.1 Cycles Right)
 
-| Cinema Video Sequence | **Blender 5.3.1 Cycles** | **Bary Studio v2.0 (SVGF)** | **Measured Speedup & Stability** |
-| :--- | ---: | ---: | :--- |
-| **Tourbillon 60-Frame Gear Mesh** | `129.48 s` (`2,158 ms/f` · flicker `0.1296`) | **`26.94 s`** (`449 ms/f` · flicker **`0.0893`**) | **4.81× faster** · **1.45× lower temporal flicker** |
-| **Rainy Hypercar 60-Frame Volumetric Track** | `194.90 s` (`3,248 ms/f` · flicker `0.0644`) | **`32.38 s`** (`540 ms/f` · flicker **`0.0577`**) | **6.02× faster** · **Lower temporal flicker than Blender** |
+![Official Blender BMW27 (699,578 tris): Bary Pro 53 MiB (Left, 6.49s) vs Blender 5.3.1 Cycles (Right, 7.65s) with 4x Headlight & Rim Crops](./docs/assets/v3_bmw27_pro_vs_blender.png)
 
-### Visual Evolution & Side-by-Side Comparison Plates
+![Golden-Hour Glass Villa Poolside: Bary Pro (Left, 12.25s) vs Blender 5.3.1 Cycles (Right, 22.36s)](./docs/assets/v3_villa_pro_vs_blender.png)
+
+![Rainy Neon Hypercar Tunnel: Bary Pro (Left, 7.60s) vs Blender 5.3.1 Cycles (Right, 16.98s)](./docs/assets/v3_hypercar_pro_vs_blender.png)
 
 ![Tourbillon 3-Way Evolution: v1.0.0 -> v2.0.0 -> Blender 5.3.1](./docs/assets/v2_triptych_tourbillon.png)
 
-![Rainy Hypercar Tunnel 3-Way Evolution: v1.0.0 -> v2.0.0 -> Blender 5.3.1](./docs/assets/v2_triptych_hypercar.png)
-
-![Classroom GI 3-Way Evolution: v1.0.0 -> v2.0.0 -> Blender 5.3.1](./docs/assets/v2_triptych_classroom.png)
-
-![Pure-MCP Chronometer & Amber Decanter vs Blender 5.3.1 (1.0x Physical Watts)](./docs/assets/v2_pure_mcp_chronometer_ab.png)
-
-![Pure-MCP Golden-Hour Glass Poolside Villa vs Blender 5.3.1 (1:1 Nishita)](./docs/assets/v2_villa_poolside_ab.png)
-
-![Hypercar 60-Frame Volumetric Video Filmstrip: Bary v2.0 (Top) vs Blender 5.3.1 (Bottom)](./docs/assets/v2_hypercar_60f_strip.png)
+![Hypercar 60-Frame Volumetric Video Filmstrip: Bary (Top) vs Blender 5.3.1 (Bottom)](./docs/assets/v2_hypercar_60f_strip.png)
 
 ---
 
-## Core Capabilities in `v2.1.0`
+## Core Technical Highlights
 
 1. **Cinema GPU Compute Path Tracer (`wgpu` WGSL Compute)**:
-   - **True Two-Level TLAS/BLAS + Emissive Mesh Light CDF**: Per-mesh `BlasKey`-cached SAH BLAS with zero CPU mesh flattening or BLAS rebuilds across animated transforms, plus Emissive Mesh Triangle Light CDF with exact Veach MIS alongside analytic area/point/spot/directional lights.
-   - **Full 2D PBR Image Texture Pipeline**: GPU storage texture atlas for Albedo (sRGB→linear), tangent-space Normal maps, Metallic-Roughness, and Emissive maps + `AlphaMode::Mask` cutout & `AlphaMode::Blend`, alongside 3D procedural surfaces (`CarbonFiber`, `WaterRipples`, `GenevaStripes`, `Travertine`, `NeroMarble`, `WoodGrain`, `WetAsphalt`, etc.).
-   - **Physically Calibrated Optics & Float32 AOV Pipeline**: Principled BSDF v2 with Kulla-Conty/Turquin multi-scatter GGX, deterministic primary glass Fresnel split (reflection + refraction), dispersion on refraction only, dedicated `+4` transparent bounce budget, medium-aware Beer-Lambert shadow transmittance, flux-conserving area light `spread`, 1:1 Nishita physical sky, R2 QMC sampling, 5-level SVGF + À-Trous temporal denoising, Blender-calibrated **AgX Punchy**, and zero-dependency **IEEE-754 Float32 OpenEXR (`.exr`) + NumPy (`.npy`) 6-AOV export** (verified in Blender 5.3.1 C++ OpenEXR & Compositor).
-2. **Industrial CAD, CSG & 3D Printing I/O**:
-   - **Read-Only BSP `f64` CSG Engine** with AABB spatial isolation, T-junction stitching, and ear-clipped coplanar simplification (`-49.6%` vertex count, `36%` faster).
-   - **Native Horology & Mechanical CAD Primitives**: `Lathe` (with knurling/flutes), `SplineLoft` (Catmull-Rom G2), `InvoluteGear`, `HelicalSpring`, `FacetedBlade`, and anisotropic distortion-free `BeveledBox`.
-   - **Universal Formats**: Watertight **Binary & ASCII STL**, **3MF** Core Spec 1.2.3 (OPC/ZIP with sRGB `<basematerials>`), **4-View Dimensioned SVG Engineering Blueprints**, **glTF 2.0** (`.glb`/`.gltf` with 4-slot PBR textures, mesh instancing & `u16` indices), **Pixar OpenUSD** (`.usda`), **Wavefront OBJ**, **Binary `.barys` v3** (`BARYS3\0\0`, `53×` faster multi-texture saves at `102.5 ms`), lossless **`bary.scene.v1` JSON IR**, and **`< 40 KB` single-file Bary Web HTML**.
-3. **AI-Native Engine Architecture (Slim 5-Tool Default / 78 Full MCP Tools + `Bary-Pipe v2.1`)**:
-   - **`Bary-Pipe` DSL (`bary_run` MCP tool + CLI `run`)**: Chain modeling, inline CSG, semantic anchor placement (`| place(on="$base.top")`), radial/linear arrays, lighting, audit, multi-format export, and rendering in one concise script.
-   - **Multi-Session Concurrent HTTP Pool + CoW Snapshot Pool + `$alias` Batching**: Isolated concurrent rollouts via `Mcp-Session-Id` (`GET /mcp/sessions`, `DELETE /mcp/sessions/{id}`), atomic `scene_batch` with `$alias` cross-referencing, `dry_run`, rollback, hierarchy cycle guard, finite-transform guard, and Copy-on-Write bounded Undo/Redo.
-   - **Triangle-BVH `verify-3d` Autonomous QA**: Dual-tree BVH narrow-phase penetration filtering (zero hollow-arch false positives), downward BVH grounding over XZ footprints & hollow rims, ceiling/pendant fixture preservation, opt-in normal recomputation, and transactional `ai_autofix_scene`.
-   - **Cross-Platform & Container Ready**: Native macOS arm64, Linux x86_64, Windows x86_64 builds + multi-stage Linux Vulkan/Mesa Lavapipe/NVIDIA [`Dockerfile`](./Dockerfile).
+   - **Unbiased Spatiotemporal ReSTIR DI**: Reservoir resampling (`cs_restir_init` + 2-pass GRIS pairwise MIS spatial reuse + temporal history + visibility reuse) for fast convergence across dozens of analytic & emissive lights.
+   - **Blender 5.3.1 Calibrated 25-Stop AgX & Transmission Virtual G-Buffer**: Empirically fitted 25-stop AgX inset/outset/CDL/Rec.1886 curve (RMSE `0.019` Base / `0.027` Punchy vs Blender 5.3.1 OCIO), clean single-attenuation Beer-Lambert glass with virtual G-buffer behind smooth refraction, Kulla-Fajardo Equi-Angular volumetric fog sampling, and 64×32 Sky/HDRI 2D CDF importance sampling with Veach MIS.
+   - **Dual Denoiser Architecture**: Zero-dependency **5×5 B3-Spline SVGF + Temporal Reprojection** in `bary` (`3.88 MiB`), and **Apache-2.0 Intel OpenImageDenoise 2.5.1** on Linear HDR Beauty + Demodulated Albedo + World Normal AOVs in `bary-pro` (`53.05 MiB` portable bundle).
+   - **True Two-Level TLAS/BLAS + 2D PBR Texture Atlas + Float32 AOVs**: Per-mesh cached SAH BLAS with zero rebuilds across animation frames, spec-compliant linear/sRGB glTF 2.0 4-slot PBR textures (`AlphaMode::Mask`/`Blend`), and zero-dep IEEE-754 Float32 **OpenEXR (`.exr`) + NumPy (`.npy`)** 6-AOV export.
+2. **Sub-1MB Zero-GPU Pure-Rust CAD + CPU Path Tracer (`bary-lite`, `898 KiB`)**:
+   - **Multi-Core SAH-BVH2 CPU Path Tracer (`std::thread::scope`)**: GGX Principled BSDF, glass refraction + Beer-Lambert, soft area lights, procedural marble/sky, 3-pass 5×5 À-Trous denoiser, and exact Blender 5.3.1 AgX Punchy — all inside an `898 KiB` zero-GPU executable.
+   - **Industrial CAD & Manufacturing I/O**: Read-only BSP `f64` CSG engine, Half-Edge bevel/shell/extrude/inset/mirror, 5 mechanical generators (`Lathe`, `SplineLoft`, `InvoluteGear`, `HelicalSpring`, `FacetedBlade`), **ISO-10303-21 STEP AP214 (`.step`/`.stp`)**, watertight Binary/ASCII **STL**, **3MF** Core Spec 1.2.3, **4-View Dimensioned SVG Blueprints**, **GLB**, and **OBJ**.
+3. **AI-Native Engine Architecture (Slim 5-Tool Default / 78 Full MCP Tools + `Bary-Pipe`)**:
+   - Multi-session HTTP `SessionPool` (`Mcp-Session-Id`), atomic `scene_batch` with `$alias` bindings & rollback, Copy-on-Write bounded Undo/Redo, binary `.barys` v3 (`53×` faster saves), and triangle-BVH `verify-3d` audit + `ai_autofix_scene`.
 
 ---
 
 ## 7-Crate Acyclic Rust Workspace (0 Warnings)
 
-See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the complete dependency graph and licensing boundaries.
-
 ```text
 bary-math     -> SIMD vectors/matrices/quaternions, finite/TRS guards, AABB, Ray, wgpu [0,1] projections
 bary-geo      -> Primitives, 5 industrial CAD generators, 12-Bin SAH BVH2, HalfEdgeMesh, f64 CSG, sculpt, GeoNodes, physics
 bary-scene    -> Stable-ID cycle-safe Scene graph, Principled BSDF v2 + 2D PBR textures + procedural materials, Animation & Rig
-bary-command  -> Single Command Bus, CoW snapshot pool, $alias atomic batching, bounded Undo/Redo, .barys I/O
-bary-io       -> STL, 3MF, 4-View SVG Blueprint, CPU Studio Rasterizer, glTF 2.0 (4-slot PBR), OpenUSD, OBJ, BarySceneIR v1, Web HTML
-bary-render   -> wgpu 4x MSAA PBR viewport, WGSL Compute Cinema Path Tracer (2D textures + SVGF + AgX), 9 Naga-verified shaders
-bary-mcp      -> JSON-RPC 2.0 MCP Server (Slim 5-tool default / 78 full tools), Bary-Pipe v2.1 DSL, bary-lite & bary binaries
+bary-command  -> Single Command Bus, CoW snapshot pool, $alias atomic batching, bounded Undo/Redo, .barys v3 I/O
+bary-io       -> STEP AP214, STL, 3MF, 4-View SVG, Multi-Core CPU Path Tracer, Pure-Rust PNG, glTF 2.0, OpenUSD, OBJ, OpenEXR/NPY, BarySceneIR v1, Web HTML
+bary-render   -> wgpu 4x MSAA PBR viewport, WGSL Compute Cinema Path Tracer (ReSTIR DI + 5x5 SVGF + AgX), optional Apache-2.0 OIDN 2.x loader
+bary-mcp      -> JSON-RPC 2.0 MCP Server (Slim 5-tool default / 78 full tools), Bary-Pipe DSL, bary-lite / bary / bary-pro binaries
 ```
 
 ---
@@ -147,23 +138,22 @@ bary-mcp      -> JSON-RPC 2.0 MCP Server (Slim 5-tool default / 78 full tools), 
 ## Building From Source & Verification
 
 ```bash
-# Build both optimized release tiers
-cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
-cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
+# Build all 3 optimized release tiers (0 warnings)
+RUSTFLAGS="-D warnings" cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
+RUSTFLAGS="-D warnings" cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
+RUSTFLAGS="-D warnings" cargo build --profile release-lite -p bary-mcp --no-default-features --features pro --bin bary-pro
 
-# Run zero-GPU CPU tests + full workspace GPU/Naga tests (0 warnings)
+# Package self-contained < 100 MB bary-pro bundle (bundles Apache-2.0 OIDN dylibs with @loader_path)
+./scripts/package_pro.sh
+
+# Run full test suites across all 3 tiers (0 warnings)
 RUSTFLAGS="-D warnings" cargo test -p bary-mcp --no-default-features
 RUSTFLAGS="-D warnings" cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Run reproducible 30-second end-to-end killer demo
-cargo run --release --example killer_demo_30s
+RUSTFLAGS="-D warnings" cargo test -p bary-render --features oidn
 ```
 
 ---
 
 ## License
 
-Everything in this repository is dual-licensed under **[MIT](./LICENSE) OR [Apache-2.0](./LICENSE-APACHE)** — all crates, including the `bary-render` GPU path tracer. No copyleft, no CLA, no feature gating in the open crates.
-
-Bary Lab sustains the project through optional paid **services** built *on top of* the open engine (hosted Cloud GPU Render API, Web 3D hosting & review, enterprise private clusters, support/SLA). See [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md).
+Everything in this repository is dual-licensed under **[MIT](./LICENSE) OR [Apache-2.0](./LICENSE-APACHE)** — all crates, including the `bary-render` GPU path tracer and `bary-pro` Intel OpenImageDenoise (Apache-2.0) integration. No copyleft, no CLA, no feature gating in the open crates. See [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md) for optional hosted services built on top of the open engine.

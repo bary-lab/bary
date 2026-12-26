@@ -7,9 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["gpu", "http"]
-gpu = ["dep:bary-render"]
-http = ["dep:tokio", "dep:axum", "dep:tracing"]
+default = ["gpu", "http", "full-tools"]
+full-tools = ["bary-geo/full", "bary-command/full", "bary-io/full-io"]
+gpu = ["dep:bary-render", "full-tools"]
+pro = ["gpu", "bary-render/oidn"]
+http = ["dep:tokio", "dep:axum", "dep:tracing", "full-tools"]
 
 [[bin]]
 name = "bary"
@@ -17,19 +19,23 @@ path = "src/bin/bary.rs"
 required-features = ["gpu"]
 
 [[bin]]
+name = "bary-pro"
+path = "src/bin/bary_pro.rs"
+required-features = ["pro"]
+
+[[bin]]
 name = "bary-lite"
 path = "src/bin/bary_lite.rs"
 
 [dependencies]
 bary-math.workspace = true
-bary-geo.workspace = true
+bary-geo = { workspace = true, default-features = false }
 bary-scene.workspace = true
-bary-command.workspace = true
-bary-io.workspace = true
+bary-command = { workspace = true, default-features = false }
+bary-io = { workspace = true, default-features = false }
 bary-render = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-image.workspace = true
 tokio = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 base64.workspace = true

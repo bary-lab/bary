@@ -4,24 +4,102 @@
 //! Both the interactive desktop UI and the native MCP AI server mutate scene state
 //! exclusively through `CommandEngine`.
 
+#[cfg(feature = "full")]
 mod batch_alias;
+#[cfg(feature = "full")]
 mod snapshot_pool;
 
+#[cfg(feature = "full")]
 pub use batch_alias::BatchJsonOutcome;
+#[cfg(feature = "full")]
 pub use snapshot_pool::HistoryPoolStats;
 
+#[cfg(not(feature = "full"))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoryPoolStats {
+    pub undo_entries: usize,
+    pub redo_entries: usize,
+    pub named_snapshots: usize,
+    pub unique_pooled_meshes: usize,
+    pub total_mesh_references: usize,
+    pub unique_pooled_textures: usize,
+    pub total_texture_references: usize,
+    pub estimated_raw_bytes: usize,
+    pub estimated_deduplicated_bytes: usize,
+}
+
+#[cfg(not(feature = "full"))]
+#[derive(Default)]
+struct AssetPool {
+    _private: (),
+}
+
+#[cfg(not(feature = "full"))]
+impl AssetPool {
+    fn sweep_dead(&mut self) {}
+}
+
+#[cfg(not(feature = "full"))]
+#[derive(Clone)]
+struct CompactSceneSnapshot(Scene);
+
+#[cfg(not(feature = "full"))]
+impl CompactSceneSnapshot {
+    fn capture(scene: &Scene, _pool: &mut AssetPool) -> Self {
+        Self(scene.clone())
+    }
+    fn restore(&self) -> Scene {
+        self.0.clone()
+    }
+}
+
+#[cfg(not(feature = "full"))]
+fn compute_pool_stats<'a>(
+    undo_entries: usize,
+    redo_entries: usize,
+    named_snapshots: usize,
+    _snaps: impl Iterator<Item = &'a CompactSceneSnapshot>,
+) -> HistoryPoolStats {
+    HistoryPoolStats {
+        undo_entries,
+        redo_entries,
+        named_snapshots,
+        ..Default::default()
+    }
+}
+
+#[cfg(not(feature = "full"))]
+fn serialize_compact_barys(_scene: &Scene) -> Result<Vec<u8>, CommandError> {
+    Err(CommandError::Io(std::io::Error::other(
+        "saving .barys project files requires `bary` or `bary-pro` (`full` feature)",
+    )))
+}
+
+#[cfg(not(feature = "full"))]
+fn deserialize_barys(_raw: &[u8]) -> Result<Scene, CommandError> {
+    Err(CommandError::Io(std::io::Error::other(
+        "loading .barys project files requires `bary` or `bary-pro` (`full` feature)",
+    )))
+}
+
+#[cfg(feature = "full")]
+use bary_geo::{ClothState, apply_sculpt_stroke};
 use bary_geo::{
-    BooleanOp, CinemaAssetSpec, ClothState, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec,
-    RigidBodyState, SculptStroke, TriMesh, apply_sculpt_stroke, csg_boolean,
+    BooleanOp, CinemaAssetSpec, GeoNodeGraph, HalfEdgeMesh, PrimitiveSpec, RigidBodyState,
+    SculptStroke, TriMesh, csg_boolean,
 };
 use bary_math::{Aabb, Transform, Vec3};
+#[cfg(feature = "full")]
+use bary_scene::{Camera, SkeletonRig};
 use bary_scene::{
-    Camera, CameraId, Entity, EntityId, InterpolationMode, Keyframe, Light, LightId, LightKind,
+    CameraId, Entity, EntityId, InterpolationMode, Keyframe, Light, LightId, LightKind,
     MaterialId, MeshId, PbrMaterial, ProceduralSurface, Scene, SceneError, ShaderNodeGraph,
-    SkeletonRig, SkyModel, SpatialRelation, ToneMapper, TrackTarget,
+    SkyModel, SpatialRelation, ToneMapper, TrackTarget,
 };
+#[cfg(feature = "full")]
 use batch_alias::{AliasBinding, parse_and_resolve_batch_item};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "full")]
 use snapshot_pool::{
     AssetPool, CompactSceneSnapshot, compute_pool_stats, deserialize_barys,
     serialize_compact_barys,
@@ -822,6 +900,7 @@ impl CommandEngine {
     ///   `"$alias_name.light_id"` / `"$alias_name.camera_id"` inside any JSON field.
     /// - Supports full atomic rollback on error (including unresolved `$alias` names with exact
     ///   step index) and non-mutating `dry_run` validation.
+    #[cfg(feature = "full")]
     pub fn execute_batch_json(
         &mut self,
         items: &[serde_json::Value],
@@ -832,6 +911,7 @@ impl CommandEngine {
     }
 
     /// Execute a labeled JSON command batch with native intra-batch `"as"` / `"$alias"` bindings.
+    #[cfg(feature = "full")]
     pub fn execute_batch_json_with_label(
         &mut self,
         items: &[serde_json::Value],
@@ -1048,27 +1128,36 @@ fn command_label(cmd: &Command) -> String {
     match cmd {
         Command::CreatePrimitive { name, .. } => format!("Create {name}"),
         Command::TransformEntity { entity_id, .. } => format!("Transform #{entity_id}"),
+        #[cfg(feature = "full")]
         Command::DuplicateEntity { entity_id, .. } => format!("Duplicate #{entity_id}"),
+        #[cfg(feature = "full")]
         Command::DeleteEntity { entity_id, .. } => format!("Delete #{entity_id}"),
         Command::RenameEntity { entity_id, name } => format!("Rename #{entity_id} -> {name}"),
         Command::SetParent { entity_id, .. } => format!("Reparent #{entity_id}"),
         Command::SetTags { entity_id, .. } => format!("SetTags #{entity_id}"),
+        #[cfg(feature = "full")]
         Command::SetVisibility { entity_id, visible } => {
             format!("Visibility #{entity_id} = {visible}")
         }
+        #[cfg(feature = "full")]
         Command::PlaceRelative { entity_id, .. } => format!("PlaceRelative #{entity_id}"),
+        #[cfg(feature = "full")]
         Command::CreateMaterial { name, .. } => format!("CreateMaterial {name}"),
         Command::UpdateMaterial { material_id, .. } => format!("UpdateMaterial #{material_id}"),
         Command::AssignMaterial {
             entity_id,
             material_id,
         } => format!("AssignMaterial #{material_id} -> #{entity_id}"),
+        #[cfg(feature = "full")]
         Command::CreateLight { name, .. } => format!("CreateLight {name}"),
+        #[cfg(feature = "full")]
         Command::UpdateLight { light_id, .. } => format!("UpdateLight #{light_id}"),
         Command::DeleteLight { light_id } => format!("DeleteLight #{light_id}"),
+        #[cfg(feature = "full")]
         Command::CreateCamera { name, .. } => format!("CreateCamera {name}"),
         Command::UpdateCamera { .. } => "UpdateCamera".into(),
         Command::FrameTargets { .. } => "FrameTargets".into(),
+        #[cfg(feature = "full")]
         Command::UpdateEnvironment { .. } => "UpdateEnvironment".into(),
         Command::ClearScene { reset_studio } => {
             if *reset_studio {
@@ -1087,12 +1176,15 @@ fn command_label(cmd: &Command) -> String {
         Command::MeshBoolean { target_entity_id, boolean_op, .. } => {
             format!("Boolean({boolean_op:?}) #{target_entity_id}")
         }
+        #[cfg(feature = "full")]
         Command::SculptMesh { entity_id, stroke } => {
             format!("Sculpt({:?}) #{entity_id}", stroke.brush)
         }
+        #[cfg(feature = "full")]
         Command::SetGeoNodeGraph { entity_id, graph } => {
             format!("GeoNodes '{}' -> #{entity_id}", graph.name)
         }
+        #[cfg(feature = "full")]
         Command::SetShaderNodeGraph { material_id, graph } => {
             format!("ShaderNodes '{}' -> Mat #{material_id}", graph.name)
         }
@@ -1111,7 +1203,10 @@ fn command_label(cmd: &Command) -> String {
         Command::CreateCinemaMaterial { name, .. } => format!("CinemaMaterial {name}"),
         Command::CreateAreaLight { name, .. } => format!("AreaLight {name}"),
         Command::SetCinemaEnvironment { .. } => "SetCinemaEnvironment".into(),
+        #[cfg(feature = "full")]
         Command::ApplyLightingRig { preset, .. } => format!("LightingRig({preset})"),
+        #[cfg(not(feature = "full"))]
+        _ => "Command".into(),
     }
 }
 
@@ -1224,6 +1319,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::DuplicateEntity {
             entity_id,
             new_name,
@@ -1277,6 +1373,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::DeleteEntity {
             entity_id,
             recursive,
@@ -1316,6 +1413,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::RenameEntity { entity_id, name } => {
             let ent = scene
                 .entities
@@ -1348,6 +1446,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::SetVisibility { entity_id, visible } => {
             let ent = scene
                 .entities
@@ -1360,6 +1459,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::PlaceRelative {
             entity_id,
             target_id,
@@ -1392,6 +1492,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::CreateMaterial {
             name,
             base_color,
@@ -1498,6 +1599,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::CreateLight {
             name,
             kind,
@@ -1536,6 +1638,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::UpdateLight {
             light_id,
             position,
@@ -1577,6 +1680,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::DeleteLight { light_id } => {
             scene
                 .lights
@@ -1588,6 +1692,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::CreateCamera {
             name,
             position,
@@ -1679,6 +1784,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::UpdateEnvironment {
             sky_zenith,
             sky_horizon,
@@ -1902,6 +2008,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::SculptMesh { entity_id, stroke } => {
             let mut mesh = get_entity_mesh_clone(scene, entity_id)?;
             let res = apply_sculpt_stroke(&mut mesh, &stroke);
@@ -1916,6 +2023,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::SetGeoNodeGraph { entity_id, graph } => {
             if !scene.entities.contains_key(&entity_id) {
                 return Err(SceneError::EntityNotFound(entity_id));
@@ -1937,6 +2045,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::SetShaderNodeGraph { material_id, graph } => {
             let gname = graph.name.clone();
             let res = graph.resolution;
@@ -1966,6 +2075,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::AnimSetTime { time } => {
             // Ensure rigged entities do not mutate a shared MeshId during skinning evaluation.
             let rigged_ids: Vec<EntityId> = scene
@@ -2005,6 +2115,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::RigAttachChain { entity_id, bones } => {
             let mesh = get_entity_mesh_clone(scene, entity_id)?;
             let bone_pts: Vec<(String, Vec3)> = bones
@@ -2020,6 +2131,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::RigPoseBone {
             entity_id,
             bone_index,
@@ -2061,6 +2173,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::PhysicsSetRigidBody { entity_id, body } => {
             let ent = scene
                 .entities
@@ -2073,6 +2186,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::PhysicsAttachCloth {
             entity_id,
             pinned_vertices,
@@ -2094,6 +2208,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::PhysicsStep { steps, dt } => {
             let cloth_ids: Vec<EntityId> = scene
                 .entities
@@ -2113,6 +2228,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::PhysicsBakeToKeyframes { frames, fps } => {
             let cloth_ids: Vec<EntityId> = scene
                 .entities
@@ -2359,6 +2475,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(feature = "full")]
         Command::ApplyLightingRig {
             preset,
             target,
@@ -2455,6 +2572,10 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                 ..Default::default()
             })
         }
+        #[cfg(not(feature = "full"))]
+        _ => Err(SceneError::InvalidArgument(
+            "this command requires `bary` or `bary-pro` (`full` feature)".into(),
+        )),
     }
 }
 
@@ -2469,6 +2590,7 @@ fn mesh_ref_count(scene: &Scene, mesh_id: MeshId) -> usize {
 /// Ensure `entity_id` exclusively owns its `MeshId` before in-place mesh mutation.
 /// If the mesh is currently shared with sibling entities, performs Copy-on-Write by cloning
 /// into a fresh `MeshId` and rebinding `entity_id`.
+#[cfg(feature = "full")]
 fn ensure_unique_entity_mesh(scene: &mut Scene, entity_id: EntityId) -> Result<MeshId, SceneError> {
     let (ent_name, mid) = {
         let ent = scene
@@ -2575,7 +2697,8 @@ mod tests {
                     metadata: serde_json::Value::Null,
                 },
                 // Step 1 fails: nonexistent entity ID
-                Command::DeleteEntity {
+                #[cfg(feature = "full")]
+        Command::DeleteEntity {
                     entity_id: EntityId(999_999),
                     recursive: true,
                 },
@@ -2905,7 +3028,8 @@ mod tests {
         for i in 0..3u32 {
             engine
                 .execute(
-                    Command::CreateMaterial {
+                    #[cfg(feature = "full")]
+        Command::CreateMaterial {
                         name: format!("SeedMat_{i}"),
                         base_color: [0.2 + 0.25 * i as f32, 0.5, 0.8, 1.0],
                         metallic: 0.2 * i as f32,
@@ -3059,7 +3183,8 @@ mod tests {
             } else {
                 delete_count += 1;
                 let eid = entity_ids[(next_u64() as usize) % entity_ids.len()];
-                Command::DeleteEntity {
+                #[cfg(feature = "full")]
+        Command::DeleteEntity {
                     entity_id: eid,
                     recursive: (next_u64() & 1) == 0,
                 }
@@ -3410,7 +3535,8 @@ mod tests {
         for i in 0..100u32 {
             let dup = engine
                 .execute(
-                    Command::DuplicateEntity {
+                    #[cfg(feature = "full")]
+        Command::DuplicateEntity {
                         entity_id: chair_id,
                         new_name: Some(format!("Chair_{i}")),
                         offset: [(i as f32 + 1.0) * 1.5, 0.0, 0.0],

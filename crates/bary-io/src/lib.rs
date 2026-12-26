@@ -3,32 +3,45 @@
 //! Zero-GPU CPU Studio Preview rasterizer, canonical `BarySceneIR v1` (.bary.json), and
 //! self-contained Bary Web HTML showcase export.
 
+#[cfg(feature = "full-io")]
 pub mod aov_io;
+#[cfg(feature = "full-io")]
 pub mod bary_ir;
+pub mod cpu_pathtrace;
 pub mod cpu_preview;
 pub mod gltf_io;
 pub mod obj;
+pub mod png_enc;
+pub mod step;
 pub mod stl;
 pub mod svg_blueprint;
 pub mod threemf;
 pub(crate) mod triangulate;
+#[cfg(feature = "full-io")]
 pub mod usd;
+#[cfg(feature = "full-io")]
 pub mod web_export;
 
+#[cfg(feature = "full-io")]
 pub use aov_io::{
     ExrChannel, encode_exr_f32, encode_npy_f32, encode_npy_u32, write_exr_f32, write_npy_f32,
     write_npy_u32,
 };
+#[cfg(feature = "full-io")]
 pub use bary_ir::{
     BARY_SCENE_IR_SCHEMA, BARY_SCENE_IR_VERSION, BaryAlphaMode, BaryCamera, BaryEnvironment,
     BaryGeometry, BaryGeometryKind, BaryLight, BaryLightKind, BaryMaterial, BaryNode, BaryPhysics,
     BarySceneIR, BarySceneMeta, BaryTexture, export_bary_ir_file, export_bary_ir_json,
     export_scene_to_bary_ir, import_bary_ir_file, import_bary_ir_json, import_bary_ir_to_scene,
 };
+pub use cpu_pathtrace::render_cpu_pathtrace;
 pub use cpu_preview::render_cpu_studio_preview;
+pub use png_enc::encode_rgba8_png;
+pub use step::{export_step, export_step_string};
 pub use stl::{export_stl, export_stl_bytes, import_stl};
 pub use svg_blueprint::{export_svg_blueprint, export_svg_blueprint_string};
 pub use threemf::{export_3mf, export_3mf_bytes};
+#[cfg(feature = "full-io")]
 pub use web_export::export_scene_to_bary_web_html;
 
 use bary_scene::{EntityId, Scene};
@@ -61,18 +74,28 @@ pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<Ent
         "glb" | "gltf" => gltf_io::import_gltf(scene, path),
         "obj" => obj::import_obj(scene, path),
         "stl" => stl::import_stl(scene, path),
+        #[cfg(feature = "full-io")]
         "usda" | "usd" => usd::import_usda(scene, path),
         _ => Err(IoError::UnsupportedFormat(ext)),
     }
 }
 
-/// Auto-dispatch export based on file extension (`.glb`, `.obj`, `.stl`, `.3mf`, `.svg`, `.usda`, `.bary.json`, `.html`).
+/// Auto-dispatch export based on file extension (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.stp`, `.svg`, `.usda`, `.bary.json`, `.html`).
 pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
     let path = path.as_ref();
     let lower = path.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".bary.json") {
-        bary_ir::export_bary_ir_file(scene, path)?;
-        return Ok(());
+        #[cfg(feature = "full-io")]
+        {
+            bary_ir::export_bary_ir_file(scene, path)?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "full-io"))]
+        {
+            return Err(IoError::UnsupportedFormat(
+                "bary.json export requires bary or bary-pro".into(),
+            ));
+        }
     }
     let ext = path
         .extension()
@@ -84,8 +107,11 @@ pub fn export_asset(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError
         "obj" => obj::export_obj(scene, path),
         "stl" => stl::export_stl(scene, path),
         "3mf" => threemf::export_3mf(scene, path),
+        "step" | "stp" => step::export_step(scene, path),
         "svg" => svg_blueprint::export_svg_blueprint(scene, path),
+        #[cfg(feature = "full-io")]
         "usda" => usd::export_usda(scene, path),
+        #[cfg(feature = "full-io")]
         "html" | "htm" => {
             let html = web_export::export_scene_to_bary_web_html(scene, &scene.name)?;
             if let Some(parent) = path.parent()
@@ -1406,8 +1432,9 @@ f -3 -2 -1
             assert!((mat.metallic - 0.78).abs() < 1e-4);
             assert!((mat.roughness - 0.31).abs() < 1e-4);
             assert!((mat.emissive[0] - 1.0).abs() < 1e-4);
-            assert!((mat.emissive[1] - 0.5).abs() < 1e-4);
-            assert!((mat.emissive[2] - 0.2).abs() < 1e-4);
+            // glTF 2.0 emissiveFactor [1.0, 0.5, 0.2] is linear -> decoded to sRGB [1.0, 0.73536, 0.48453]
+            assert!((mat.emissive[1] - 0.73536).abs() < 1e-3);
+            assert!((mat.emissive[2] - 0.48453).abs() < 1e-3);
             assert!((mat.emissive_strength - 4.75).abs() < 1e-3);
             assert!((mat.clearcoat - 0.72).abs() < 1e-4);
             assert!((mat.clearcoat_roughness - 0.18).abs() < 1e-4);
@@ -1850,5 +1877,46 @@ f -3 -2 -1
             u32::from_le_bytes(npy_u[10 + hdr_u..14 + hdr_u].try_into().unwrap()),
             ids[0]
         );
+    }
+
+    #[test]
+    fn pure_rust_png_encoder_step_ap214_and_cpu_pathtracer_work_zero_gpu() {
+        let studio = Scene::new_studio_default();
+
+        // 1. ISO-10303-21 STEP AP214 export
+        let step_txt = export_step_string(&studio);
+        assert!(step_txt.starts_with("ISO-10303-21;"));
+        assert!(step_txt.contains("AUTOMOTIVE_DESIGN"));
+        assert!(step_txt.contains("CLOSED_SHELL"));
+        assert!(step_txt.contains("MANIFOLD_SOLID_BREP") || step_txt.contains("FACETED_BREP"));
+        assert!(step_txt.trim_end().ends_with("END-ISO-10303-21;"));
+
+        // 2. Multi-core SAH-BVH2 CPU Path Tracer (non-black, valid RGBA8)
+        let rgba = render_cpu_pathtrace(&studio, studio.active_camera(), 64, 48, 4, 3, true);
+        assert_eq!(rgba.len(), 64 * 48 * 4);
+        let mean_lum: f64 = rgba
+            .chunks_exact(4)
+            .map(|px| (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0)
+            .sum::<f64>()
+            / (64 * 48) as f64;
+        assert!(
+            mean_lum > 0.01 && mean_lum < 0.99,
+            "expected well-exposed CPU path trace, got mean_lum={mean_lum}"
+        );
+
+        // 3. Pure-Rust RGBA8 PNG encoder (valid signature, decodable back with identical pixels!)
+        let png = encode_rgba8_png(64, 48, &rgba).expect("encode rgba8 png");
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png.windows(4).any(|w| w == b"IHDR"));
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert!(png.windows(4).any(|w| w == b"IEND"));
+        #[cfg(feature = "full-io")]
+        {
+            let decoded = image::load_from_memory(&png)
+                .expect("image crate must decode our pure-Rust PNG cleanly")
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), (64, 48));
+            assert_eq!(decoded.as_raw().as_slice(), rgba.as_slice());
+        }
     }
 }

@@ -5,7 +5,8 @@
 fn main() {
     bary_mcp::cli::run_cli(bary_mcp::cli::CliBrand {
         bin_name: "bary-lite",
-        tagline: "Zero-GPU Pure-Rust 3D/CAD Engine & Slim MCP Server",
+        tagline: "Sub-1MB Zero-GPU Pure-Rust 3D/CAD Engine & CPU Path Tracer",
         gpu_capable: false,
+        neural_denoiser_default: false,
     });
 }

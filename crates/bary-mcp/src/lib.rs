@@ -41,6 +41,7 @@ mod tests {
         McpDispatcher::new(shared)
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_lifecycle_batch_spatial_and_render_image_block() {
         let d = test_dispatcher();
@@ -322,6 +323,7 @@ mod tests {
         assert!(undo_out["undone"].as_str().unwrap().contains("AI Autofix"));
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_bary_ir_export_import_undo_and_web_html_tools() {
         let d = test_dispatcher();
@@ -445,6 +447,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_csg_boolean_coplanar_cubes_via_tool_is_undoable() {
         let d = test_dispatcher();
@@ -527,6 +530,7 @@ mod tests {
         let _ = call_mcp_tool(&d, 111, "mesh_subdivide", json!({ "entity_id": eid.0, "iterations": 1 }));
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_sculpt_invalid_radius_and_empty_points_safe() {
         let d = test_dispatcher();
@@ -629,6 +633,7 @@ mod tests {
         assert!(ping["result"].is_object());
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_adversarial_40_plus_chaos_suite_zero_panics_and_spec_error_codes() {
         let d = test_dispatcher();
@@ -796,6 +801,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_78_tools_schema_completeness_and_unique_names() {
         let tools = tools::list_tools();
@@ -819,6 +825,7 @@ mod tests {
         assert!(!tools::is_known_tool("definitely_not_a_real_tool"));
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_audit_and_autofix_on_industrial_pedestal_scene() {
         let d = test_dispatcher();
@@ -900,6 +907,7 @@ mod tests {
         assert!(web["bytes"].as_u64().unwrap() < 40_960);
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_concurrent_dispatcher_stress_no_deadlock_or_panic() {
         let d = test_dispatcher();
@@ -928,6 +936,7 @@ mod tests {
         assert!(summary["entities"].as_array().unwrap().len() >= 20);
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_scene_batch_dry_run_and_atomic_rollback_via_jsonrpc() {
         let d = test_dispatcher();
@@ -1007,10 +1016,10 @@ mod tests {
             export("{}")
             render("{}", w=160, h=120, mode="cpu")
             "#,
-            stl_p.display(),
-            tmf_p.display(),
-            svg_p.display(),
-            png_p.display()
+            stl_p.display().to_string().replace('\\', "/"),
+            tmf_p.display().to_string().replace('\\', "/"),
+            svg_p.display().to_string().replace('\\', "/"),
+            png_p.display().to_string().replace('\\', "/")
         );
 
         let out = call_mcp_tool(&d, 401, "bary_run", json!({ "script": script }));
@@ -1175,6 +1184,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn multi_session_pool_isolates_concurrent_rollouts() {
         let d = test_dispatcher();
@@ -1235,6 +1245,7 @@ mod tests {
         assert!(!d.sessions().remove("default"));
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn cinema_render_aov_exports_png_float32_exr_and_npy_channels() {
         let d = test_dispatcher();

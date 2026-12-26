@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 authors = ["Bary Contributors"]
 license = "MIT OR Apache-2.0"
@@ -35,13 +35,14 @@ rayon = "1.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 gltf = { version = "1.4", features = ["import", "utils", "names", "extras"] }
 base64 = "0.22"
-wgpu = "30"
+wgpu = { version = "30", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"] }
 pollster = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 axum = "0.8"
 tracing = "0.1"
 noise = "0.9"
 flate2 = "1.1"
+miniz_oxide = "0.9"
 
 [profile.dev.package."*"]
 opt-level = 2

@@ -54,11 +54,12 @@ jobs:
             -p bary-io \
             -p bary-mcp
 
-      - name: Build 2-tier release binaries (bary-lite, bary)
+      - name: Build 3-tier release binaries (bary-lite, bary, bary-pro)
         run: |
           cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
           cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
-          ls -lh target/release-lite/bary-lite target/release-lite/bary
+          cargo build --profile release-lite -p bary-mcp --no-default-features --features pro --bin bary-pro
+          ls -lh target/release-lite/bary-lite target/release-lite/bary target/release-lite/bary-pro
 
   macos:
     name: macOS (Check, Clippy, Full GPU Workspace Tests & Release Build)
@@ -87,12 +88,13 @@ jobs:
       - name: Run full workspace tests (including Metal GPU & WGSL Naga validation)
         run: cargo test --workspace
 
-      - name: Build 2-tier release binaries & 30s killer demo example
+      - name: Build 3-tier release binaries & 30s killer demo example
         run: |
           cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
           cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
+          cargo build --profile release-lite -p bary-mcp --no-default-features --features pro --bin bary-pro
           cargo build --release --example killer_demo_30s
-          ls -lh target/release-lite/bary-lite target/release-lite/bary
+          ls -lh target/release-lite/bary-lite target/release-lite/bary target/release-lite/bary-pro
 
       - name: Run reproducible 30-second killer demo smoke test
         run: cargo run --release --example killer_demo_30s -- --out "${{ runner.temp }}/bary_killer_demo_30s"
@@ -123,8 +125,9 @@ jobs:
           cargo test -p bary-mcp --no-default-features
           cargo test -p bary-math -p bary-geo -p bary-scene -p bary-command -p bary-io -p bary-mcp
 
-      - name: Build 2-tier Windows release binaries (bary-lite.exe, bary.exe)
+      - name: Build 3-tier Windows release binaries (bary-lite.exe, bary.exe, bary-pro.exe)
         run: |
           cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
           cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
+          cargo build --profile release-lite -p bary-mcp --no-default-features --features pro --bin bary-pro
           Get-ChildItem target/release-lite/bary*.exe

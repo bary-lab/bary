@@ -1,57 +1,61 @@
-# Bary `v2.1.0`
+# Bary `v2.2.0`
 
-**`2.2 MiB` 零 GPU 纯 Rust CAD 引擎 · `3.8 MiB` 无头 GPU 电影级光追与极简 MCP 服务（`< 1k` Token，Apple M5 实测比 Blender 5.3.1 Cycles 快 `2×–6×`）。无头优先：AI 负责创作，人在 [`bary-web`](https://github.com/bary-lab/bary-web) 浏览器里审片。**
+**`898 KiB` 亚兆级零 GPU CAD 与 CPU 光追引擎（`bary-lite`）· `3.88 MiB` 零依赖无头 GPU 光追引擎（`bary`）· `53 MiB` 电影级神经降噪专业版（`bary-pro`，`< 100 MB`）。无头优先：AI 负责创作，人在 [`bary-web`](https://github.com/bary-lab/bary-web) 浏览器里审片。**
 
-*一套纯 Rust 代码库。零 Python、零 C++、零桌面 GUI 包袱、告别 1.3 GB 庞然大物。用一条 `Bary-Pipe v2.1` 声明式管道或极简 Slim MCP（默认仅暴露 5 个工具，`< 2 KB` Schema；`--full-tools` 开启全量 78 工具），即可完成参数化 CAD 建模、精密 CSG 布尔装配、2D PBR 纹理光追、60 帧电影级运镜视频、3D 打印 `STL`/`3MF`、带标注四视图 `SVG` 工程蓝图以及 `< 40 KB` 单文件交互式 Web HTML 交付。*
+*一套纯 Rust 代码库。零 Python、零桌面 GUI 包袱、告别 1.3 GB 庞然大物。三档精准定位按需选用：极速轻量版 **`bary-lite`（`898 KiB`）** 体积比 `bob`（~1.1 MB）与 `sculta`（~1.2–1.7 MB）更轻，却自带**多核 SAH-BVH2 CPU 路径追踪器 + ISO STEP AP214 工业 CAD 导出**；正式版 **`bary`（`3.88 MiB`）** 零外部依赖集成无偏时空 **ReSTIR DI + 5×5 SVGF**；专业版 **`bary-pro`（`53.05 MiB` 自包含）** 内置 Apache-2.0 **Intel OpenImageDenoise 2.5.1**，在 **Blender 官方演示场景 `BMW27`**（699,578 面）上实现 `SSIM 0.960`、**`1.18×` 更快渲染**、**`4.4×` 更快资产导入**与 **`2.80×` 更低高频噪点**。*
 
-[English README](./README.md) · [`v2.0.0` 发布说明](./docs/RELEASE_NOTES_v2.0.0.md) · [架构与治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md) · [许可与商业化](./LICENSE-COMMERCIAL.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
+[English README](./README.md) · [权威基准报告](./benchmarks/BENCHMARK_REPORT.md) · [架构与治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md) · [许可与商业化](./LICENSE-COMMERCIAL.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
 
 ---
 
-## 两档极致轻量化原生二进制（macOS arm64 `fat LTO + strip` 实测）
+## 三档原生二进制体系（macOS arm64 `fat LTO + strip` 实测）
 
-| 发布档位 | 实测二进制体积 | 需要 GPU？ | 内置核心能力 | 最佳适用场景 |
+| 发布档位 | 实测完整体积 | 需要 GPU？ | 内置核心能力 | 最佳适用场景 |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** | **`2.24 MiB`** | **不需要（纯 CPU）** | 完整 CAD + `f64` CSG + Half-Edge + 三角 BVH `verify-3d` + `Bary-Pipe v2.1` DSL + 多会话 Slim/Full MCP + **STL / 3MF / GLB / OBJ / OpenUSD / 四视图 SVG 蓝图 / 二进制 `.barys` v3 / HTML / CPU 棚拍 PNG** | Docker 容器、CI/CD、无显卡云端服务器、3D 打印、极致轻量 AI CAD Agent |
-| **`bary`** *（默认推荐）* | **`3.83 MiB`** | **Metal / Vulkan / DX12** *（懒初始化 + 自动回退 CPU）* | 包含 `bary-lite` 全部能力 **+ 原生 WGSL Compute 电影级路径追踪器**（真双层 TLAS/BLAS、自发光网格光源 CDF + Veach MIS、2D PBR 纹理、Principled BSDF v2、SVGF 降噪、AgX Punchy、Float32 **OpenEXR** & **NumPy `.npy`** 6-AOV、60fps 视频） | **Claude Code、Cursor、Codex、Antigravity**、AI 世界模型数据集、无头渲染农场 |
-| *Blender 5.3.1（参照）* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *传统桌面 DCC 套件（体积约为 `bary` 的 350 倍）* | *传统桌面 DCC 制作* |
+| **`bary-lite`** *（轻量/极速版）* | **`898 KiB`**（`919 KB`） | **不需要（纯 CPU）** | **亚 1MB** 单文件（轻于 `bob` ~1.1 MB 与 `sculta` ~1.2–1.7 MB）· 完整参数化 CAD + `f64` CSG + Half-Edge + 三角 BVH `verify-3d` + `Bary-Pipe` DSL + **多核 SAH-BVH2 CPU 路径追踪器**（GGX、玻璃折射、3 阶 À-Trous 降噪、Blender 5.3.1 AgX）+ **ISO STEP AP214** / STL / 3MF / GLB / OBJ / 四视图 SVG + Slim 5 工具 MCP | Docker 容器、CI/CD、无显卡云端、3D 打印、工业 CAD（`STEP`）、极致轻量 AI Agent |
+| **`bary`** *（正式版，默认）* | **`3.88 MiB`** | **Metal / Vulkan / DX12** *（懒初始化 + CPU 回退）* | 零外部运行时依赖 · 全量 78 工具 + 默认 Slim 5 工具 MCP + **WGSL Compute GPU 路径追踪器**（双层 TLAS/BLAS、**无偏时空 ReSTIR DI**、Equi-Angular 体积雾、64×32 天空 2D CDF MIS、透射虚拟 G-Buffer、**5×5 B3-Spline SVGF**、25 档 **Blender 5.3.1 OCIO AgX**、Float32 OpenEXR / `.npy` 6-AOV、OpenUSD、`.barys` v3、`< 40 KB` Web HTML） | **Claude Code、Cursor、Codex、Antigravity**、AI 世界模型数据集、无头渲染农场 |
+| **`bary-pro`** *（专业版）* | **`53.05 MiB`** *（自包含 `< 100 MB`）* | **Metal / Vulkan / DX12** | 包含 `bary` 全部能力 **+ 内置打包 Apache-2.0 Intel OpenImageDenoise 2.5.1** 神经降噪器（在线性 HDR Beauty + 解调 Albedo + 世界法线 AOV 上运行，默认 `--oidn`，支持 `--svgf` 切换） | 直接在**官方 Blender 场景**与商业静帧上比肩并超越 Blender Cycles，无需 1.3 GB 桌面套件 |
+| *Blender 5.3.1（参照）* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *传统桌面 DCC 套件（约为 `bary-pro` 的 24 倍、`bary` 的 335 倍、`bary-lite` 的 1,480 倍）* | *传统桌面 DCC 制作* |
 
 ---
 
 ## 10 秒零摩擦极速上手
 
-### 一键安装预编译二进制（macOS Apple Silicon & Linux x86_64）
+### 一键安装三档预编译二进制（macOS Apple Silicon & Linux x86_64）
 
 ```bash
-# 默认安装 bary（~3.8 MiB GPU 电影光追 + Slim MCP）
+# 默认安装 bary（3.88 MiB 零依赖 GPU 光追 + Slim MCP）
 curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
-# 或按需安装 ~2.2 MiB 纯 CPU CAD 引擎 / 全套两档：
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
-curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier all   # 同时安装 bary + bary-lite
+# 或按需选择极速轻量版 / 电影专业版 / 全套三档：
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite   # 898 KiB 纯 CPU CAD + CPU 光追 + STEP
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier pro    # 53 MiB 自包含专业版 + Apache-2.0 OIDN 2.5
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier all    # 安装全部三档
 ```
 
 ### 一行接入 Claude Code / Cursor / Antigravity
 
 ```bash
 claude mcp add bary -- ~/.local/bin/bary mcp
+# 或接入 898 KiB 纯 CPU 极速版：
+claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp
 ```
 
-*（默认 Slim MCP 仅暴露 5 个高频工具，`< 1,000` Tokens；传入 `--full-tools` 可展开全部 78 个底层工具。完整 JSON 配置见 [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json)；人工审片请用 Web HTML 导出 / [`bary-web`](https://github.com/bary-lab/bary-web)。）*
+*（默认 Slim MCP 仅暴露 5 个高频工具，`< 1,000` Tokens；`bary` / `bary-pro` 传入 `--full-tools` 可展开全部 78 个底层工具。完整配置见 [`examples/mcp_configs/antigravity_claude_cursor.json`](./examples/mcp_configs/antigravity_claude_cursor.json)。）*
 
 ---
 
 ## `Bary-Pipe`：一行声明式 3D / CAD / 电影渲染管道 DSL
 
-**同一份 `.bary` 脚本**既可交给 `bary run`（Metal/Vulkan/DX12 GPU 电影级光追），也可交给 `bary-lite run`（零 GPU 纯 CPU `0.12 秒` 极速出图出蓝图），还可通过 MCP 工具 **`bary_run`** 直接供 AI Agent 单步调用：
+**同一份 `.bary` 脚本**横跨三档原生二进制无缝运行：
 
 ```bash
-# 25 行瑞士精密计时表底座 -> CSG 镂空 + 40 齿渐开线齿轮 + 游丝 + 钱币纹车削表圈
-# 一键输出 STL + 3MF + 四视图 SVG 工程蓝图 + GLB + HTML + 1280x720 96 SPP Metal GPU 渲染图（~2.7s！）
-bary run -f examples/showcase_chronometer.bary
+# 898 KiB bary-lite：零 GPU 多核 CPU 路径追踪出图 + ISO STEP AP214 / STL / 3MF / SVG 工程蓝图！
+bary-lite render examples/showcase_chronometer.bary -o chronometer_cpu.png --w 960 --h 540 --spp 32
+bary-lite export examples/cad_bracket.bary -o servo_flange.step
 
-# 12 行 CNC 伺服电机安装法兰 -> 零 GPU 纯 CPU 仅需 0.12 秒 -> STL + 3MF + SVG 蓝图 + 四视图 PNG
-bary-lite run -f examples/cad_bracket.bary
+# 3.88 MiB bary / 53 MiB bary-pro：Metal/Vulkan/DX12 GPU 电影级光追 + ReSTIR DI + OIDN
+bary-pro run -f examples/showcase_chronometer.bary
 ```
 
 ```text
@@ -62,84 +66,71 @@ $bezel  = lathe(profile=[[0.45,0],[0.54,0],[0.58,0.04],[0.58,0.18],[0.54,0.22],[
 $gear   = gear(teeth=40, r=0.40, thick=0.05, spokes=5) | place(on="$cradle.top", dy=0.02) | mat("brushed_gold")
 $spring = spring(turns=5.0, r0=0.065, r1=0.23, wire=0.01) | place(on="$gear.top", gap=0.012) | mat("blued_steel")
 env("luxury_studio", exp=0.40); cam(pos=[-1.45, 1.72, 1.98], target=[0, 0.40, 0.04], fov=34)
-export("chronometer.stl"); export("chronometer.3mf"); export("chronometer_blueprint.svg")
+export("chronometer.step"); export("chronometer.stl"); export("chronometer.3mf"); export("chronometer_blueprint.svg")
 render("chronometer_hero.png", w=1280, h=720, spp=96)
 ```
 
-| `bary-mcp`（`3.74 MiB`）· 96 SPP Metal GPU 光追渲染（`2.7s`） | `bary-lite`（`2.18 MiB`）· 零 GPU 纯 CPU 四视图（`51.5 ms`） |
-| :---: | :---: |
-| ![Bary-Pipe 计时表 GPU 渲染](./docs/assets/v2_bary_pipe_chronometer.png) | ![Bary-Lite CNC 法兰纯 CPU 四视图](./docs/assets/v2_bary_lite_cad_quad.png) |
+### `bary-lite`（`898 KiB` 亚兆级单文件）内置多核 CPU 路径追踪实测效果
+
+![bary-lite 898 KiB 多核 CPU 路径追踪：瑞士计时表（左）与 CNC 伺服法兰（右）](./docs/assets/v3_bary_lite_cpu_pt.png)
+
+*左图：`showcase_chronometer.bary`（`38.6k` 面，`960×540 @ 32 SPP`，纯 CPU `7.95 s` — 真实软阴影、玫瑰金反射、黑金大理石纹理、蓝宝石折射与 Blender 5.3.1 AgX）。右图：`cad_bracket.bary`（`7.8k` 面，纯 CPU `1.92 s`，同步支持 `1.2 MB` ISO-10303-21 `.step` 导出）。*
 
 ---
 
-## 同机 A/B 权威对标：Bary Studio v2.0 vs Blender 5.3.1 Cycles（Apple M5 Metal GPU）
+## 同机权威 A/B 对标：Bary 三档 vs Blender 5.3.1 Cycles（Apple M5 Metal GPU）
 
-全部测试在同一台 **Apple M5（10 核 Metal GPU，macOS arm64）** 上以 `1280×720` 分辨率、完全相同几何体/相机/视场角、均采用 **AgX Punchy** 与各自原生降噪器（Bary SVGF + 5 级 À-Trous vs Blender Cycles Metal + OIDN）执行。其中场景 #5 与 #6 **100% 由 Bary MCP 在 `< 52 ms` 内纯原生生成**，并严格按 **1.0× 物理面光源瓦特**（`W = I × π × Area`）与 **1:1 Nishita 大气日光标定**对标。
+全部测试在同一台 **Apple M5（10 核 Metal GPU，macOS arm64）** 上以 `1280×720` 分辨率、完全相同几何体/相机/视场角以及 Blender 5.3.1 标定 **AgX Punchy** 执行。完整报告见 [`benchmarks/BENCHMARK_REPORT.md`](./benchmarks/BENCHMARK_REPORT.md)。
 
-### 电影级静态主帧对标（`1280×720`）
+### 官方 Blender 演示场景与电影基准（`1280×720 @ 96 SPP`）
 
-| 行业级基准场景 | 采样与核心光学特性 | **Blender 5.3.1 Cycles（M5 Metal）** | **Bary Studio v2.0（M5 Metal）** | **实测加速比与高频噪点（`hf_med`）** |
-| :--- | :--- | ---: | ---: | :--- |
-| **1. 瑞士飞行陀飞轮腕表** | 96 SPP · 66k 面 · 蓝宝石光谱色散 | `8.98 s` (`hf 0.00196`) | **`3.15 s`** (`hf 0.00133`) | **2.85× 更快** · 噪点低于 OIDN **1.47×** |
-| **2. 雨夜霓虹超跑隧道** | 96 SPP · 体积雾丁达尔光 + 湿沥青 | `16.98 s` (`hf 0.00154`) | **`3.84 s`** (`hf 0.00084`) | **4.42× 更快** · 噪点低于 OIDN **1.83×** |
-| **3. 经典 Classroom GI** | 96 SPP · 8 弹跳室内间接日光 | `16.59 s` (`hf 0.00168`) | **`4.49 s`** (`hf 0.00142`) | **3.69× 更快** · 噪点低于 OIDN **1.18×** |
-| **4. 浑天仪圣殿观测台** | 64 SPP · 3 阶连锁 CSG + 玉石 SSS | *过曝 1.6%* (`hf 0.00189`) | **`0.0%` 过曝** (`hf 0.00147`) | **1.29× 更干净** · 顶点 `-49.6%` · `.barys` 压缩 `23.4×` |
-| **5. 纯 MCP 怀表与琥珀醒酒器** | 96 SPP · **1.0× 真实物理瓦特** · 48 零件（`36 ms`） | `12.22 s` (`lum 0.360`) | **`6.32 s`** (`lum 0.371`) | **1.93× 更快** · **1.6% 物理曝光精准对齐** |
-| **6. 黄金时刻现代玻璃泳池别墅** | 96 SPP · **1:1 Nishita** · 109 实体（`52 ms`） | `22.36 s` (`hf 0.00195`) | **`6.95 s`** (`hf 0.00133`) | **3.22× 更快** · 噪点低于 OIDN **1.47×** |
+| 对标场景 | 三角面与核心光学 | **Blender 5.3.1 Cycles（`~1.3 GB`）** | **`bary`（`3.88 MiB`，5×5 SVGF）** | **`bary-pro`（`53 MiB`，OIDN 2.5）** | **同机实测结论** |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **Blender 官方 `BMW27`** *（Mike Pan）* | **699,578 面** · 金属清漆车体、双层玻璃车灯、棚拍地面 | `7.65 s`（`hf 0.00154`，导入 `670 ms`） | **`6.28 s`**（`hf 0.00042`，`SSIM 0.919`） | **`6.49 s`**（`hf 0.00055`，**`SSIM 0.960`**，导入 `152 ms`） | **快 1.18×–1.22×** · **噪点低 2.80×** · **导入快 4.4×** · 4× 车灯放大更锐利 |
+| **黄金时刻现代玻璃泳池别墅** | 109 实体 · 1:1 Nishita + 大面积落地玻璃 + 泳池水体 | `22.36 s`（`hf 0.00195`） | **`12.00 s`**（`hf 0.00182`） | **`12.25 s`**（`hf 0.00119`） | **快 1.83×–1.86×** · **噪点低 1.64×** · 玻璃零噪点、水下阶梯通透 |
+| **雨夜霓虹超跑隧道** | Equi-Angular 体积雾 + 32 霓虹灯管 + 湿沥青反光 | `16.98 s`（`hf 0.00154`） | **`7.35 s`**（`hf 0.00084`） | **`7.60 s`**（`hf 0.00077`） | **快 2.23×–2.31×** · **噪点低 2.00×** · 柔和霓虹光晕、无墙体网格 |
+| **瑞士飞行陀飞轮腕表** *（v2 基线）* | 66k 面 · 蓝宝石光谱色散 + 5 级 SVGF | `8.98 s`（`hf 0.00196`） | **`3.15 s`**（`hf 0.00133`） | — | **快 2.85×** · **噪点低 1.47×** |
+| **60 帧 30fps 视频** *（SVGF 时序复用）* | 陀飞轮 / 雨夜超跑（`1280×720`） | `129.5 s` / `194.9 s` | **`26.9 s` / `32.4 s`** | — | **快 4.81×–6.02×** · 帧间闪烁低于 Blender |
 
-### 60 帧 30fps 电影级动态视频对标（`1280×720`，SVGF 时序复用 vs Blender OIDN）
+### 并排实测视觉验收图册（左：`bary-pro` 53 MiB ｜ 右：Blender 5.3.1 Cycles 1.3 GB）
 
-| 电影动态运镜场景 | **Blender 5.3.1 Cycles** | **Bary Studio v2.0（SVGF）** | **实测吞吐加速比与时序稳定性** |
-| :--- | ---: | ---: | :--- |
-| **陀飞轮 60 帧同步齿轮啮合** | `129.48 s` (`2,158 ms/帧` · 闪烁 `0.1296`) | **`26.94 s`** (`449 ms/帧` · 闪烁 **`0.0893`**) | **4.81× 更快** · 帧间闪烁低于 Blender **1.45×** |
-| **雨夜超跑 60 帧体积雾追踪** | `194.90 s` (`3,248 ms/帧` · 闪烁 `0.0644`) | **`32.38 s`** (`540 ms/帧` · 闪烁 **`0.0577`**) | **6.02× 更快** · 时序稳定性全面反超 Blender |
+![Blender 官方 BMW27（699,578 面）：左 Bary Pro 53 MiB（6.49s）vs 右 Blender 5.3.1 Cycles（7.65s），含 4× 车灯与轮毂放大对比](./docs/assets/v3_bmw27_pro_vs_blender.png)
 
-### 视觉演进与并排实测验收图册
+![黄金时刻玻璃泳池别墅：左 Bary Pro（12.25s）vs 右 Blender 5.3.1 Cycles（22.36s）](./docs/assets/v3_villa_pro_vs_blender.png)
+
+![雨夜霓虹超跑隧道：左 Bary Pro（7.60s）vs 右 Blender 5.3.1 Cycles（16.98s）](./docs/assets/v3_hypercar_pro_vs_blender.png)
 
 ![陀飞轮三方演进：v1.0.0 -> v2.0.0 -> Blender 5.3.1](./docs/assets/v2_triptych_tourbillon.png)
 
-![雨夜超跑隧道三方演进：v1.0.0 -> v2.0.0 -> Blender 5.3.1](./docs/assets/v2_triptych_hypercar.png)
-
-![Classroom GI 三方演进：v1.0.0 -> v2.0.0 -> Blender 5.3.1](./docs/assets/v2_triptych_classroom.png)
-
-![纯 MCP 原生怀表与琥珀醒酒器 vs Blender 5.3.1（1.0× 物理瓦特）](./docs/assets/v2_pure_mcp_chronometer_ab.png)
-
-![纯 MCP 黄金时刻玻璃泳池别墅 vs Blender 5.3.1（1:1 Nishita）](./docs/assets/v2_villa_poolside_ab.png)
-
-![雨夜超跑 60 帧体积雾视频胶片带：上排 Bary v2.0 vs 下排 Blender 5.3.1](./docs/assets/v2_hypercar_60f_strip.png)
+![雨夜超跑 60 帧体积雾视频胶片带：上排 Bary vs 下排 Blender 5.3.1](./docs/assets/v2_hypercar_60f_strip.png)
 
 ---
 
-## `v2.1.0` 核心技术能力
+## 核心技术突破
 
 1. **电影级 GPU Compute 路径追踪器（`wgpu` WGSL Compute）**：
-   - **真双层 TLAS/BLAS + 自发光网格光源 CDF**：按 `BlasKey` 缓存每网格 SAH BLAS，动画变换期间 **0 次 BLAS 重建 / 0 CPU 拍平**，并支持自发光网格三角形统一功率 CDF 与严格 Veach MIS（零解析光源场景同样收敛）。
-   - **完整 2D PBR 图像纹理管线**：WGSL 路径追踪器全面支持 Albedo（sRGB→线性解码）、切线空间法线贴图、Metallic-Roughness 与自发光 4 槽纹理采样 + `AlphaMode::Mask` 镂空与 `AlphaMode::Blend` 半透明，无缝融合 3D 程序化材质（`CarbonFiber`、`WaterRipples`、`GenevaStripes`、`Travertine`、`NeroMarble`、`WetAsphalt` 等）。
-   - **物理光学标定与 Float32 AOV 管线**：Principled BSDF v2 + Kulla-Conty/Turquin 多散射 GGX、首跳主玻璃确定性 Fresnel 反射/折射分裂、仅折射路径 RGB 光谱色散、`+4` 玻璃独立透射弹跳预算、介质感知 Beer-Lambert 透明阴影、光通量守恒面光源 `spread`、1:1 Nishita 物理大气、R2 QMC 采样、5 级 SVGF + À-Trous 时空降噪、Blender 标定 **AgX Punchy**，以及零依赖 **IEEE-754 Float32 OpenEXR（`.exr`）与 NumPy（`.npy`）6 通道 AOV**（已通过 Blender 5.3.1 原生 C++ OpenEXR 与合成器节点验证）。
-2. **工业级 CAD、CSG 与 3D 打印多格式 I/O**：
-   - **只读 BSP `f64` 精确 CSG 布尔引擎**：AABB 空间隔离 + T-junction 边界缝合 + 2D 耳切共面顶点简化（顶点数暴降 **49.6%**，3 阶布尔提速 **36%**）。
-   - **5 大精密钟表与机械 CAD 原生原语**：`Lathe`（带钱币纹滚花）、`SplineLoft`（Catmull-Rom G2 多截面放样）、`InvoluteGear`（渐开线镂空齿轮）、`HelicalSpring`（平面游丝/螺旋弹簧）、`FacetedBlade`（钻石切面表针）以及无鼓包精确物理 `BeveledBox`。
-   - **全栈工业格式**：水密 **Binary/ASCII STL**、**3MF** Core Spec 1.2.3（OPC/ZIP 含 `<basematerials>`）、**四视图带标注 SVG 工程蓝图**、**glTF 2.0**（`.glb`/`.gltf` 含 4 槽 PBR 纹理、网格实例化与 `u16` 索引）、**Pixar OpenUSD**（`.usda`）、**Wavefront OBJ**、**二进制 `.barys` v3**（`BARYS3\0\0`，15 纹理场景保存提速 **53×** 至 `102.5 ms`）、无损 **`bary.scene.v1` JSON IR** 与 **`< 40 KB` 单文件 Bary Web HTML**。
-3. **AI 原生架构（默认 Slim 5 工具 / 全量 78 MCP 工具 + `Bary-Pipe v2.1`）**：
-   - **`Bary-Pipe` 声明式管道（`bary_run` MCP 工具 + CLI `run`）**：一条脚本串联建模、内联 CSG、语义对齐（`| place(on="$base.top")`）、环形/线性阵列、布光、审计、多格式导出与渲染。
-   - **多会话并发 HTTP 池 + CoW 快照池 + `$alias` 批处理**：通过 `Mcp-Session-Id`（`GET /mcp/sessions`、`DELETE /mcp/sessions/{id}`）隔离多 Agent 并发任务，支持 `$alias` 跨指令引用的原子 `scene_batch`、`dry_run`、异常回滚、防环防 NaN 校验以及 Copy-on-Write 内存高效撤销栈。
-   - **三角 BVH `verify-3d` 自主质检**：双树 BVH 精确三角穿透窄相过滤（彻底消除镂空拱门误报）、基于 XZ 交集足迹与空心杯沿的向下 BVH 贴地检测、吊灯/顶装构件自动豁免、可选法线重算与单事务 `ai_autofix_scene`。
-   - **跨平台与容器化**：支持 macOS arm64、Linux x86_64、Windows x86_64 原生构建与多阶段 Linux Vulkan/Mesa Lavapipe/NVIDIA [`Dockerfile`](./Dockerfile)。
+   - **无偏时空 ReSTIR DI**：蓄水池重采样（`cs_restir_init` + 两轮 GRIS 成对 MIS 空间复用 + 时序复用 + 可见性复用），在多光源与自发光网格场景中大幅加速收敛。
+   - **Blender 5.3.1 25 档标定 AgX 与透射虚拟 G-Buffer**：基于 Blender 5.3.1 OCIO 实测标定的 25 档 AgX 曲线（Base RMSE `0.019` / Punchy RMSE `0.027`）；单次衰减 Beer-Lambert 玻璃配合透射虚拟 G-Buffer 彻底根除玻璃后方噪点；Kulla-Fajardo Equi-Angular 体积雾采样；64×32 天空/HDRI 2D CDF 重要性采样 + Veach MIS。
+   - **双轨降噪引擎**：`bary`（`3.88 MiB`）内置零依赖 **5×5 B3-Spline SVGF + 时序重投影**；`bary-pro`（`53.05 MiB` 自包含包）内置 **Apache-2.0 Intel OpenImageDenoise 2.5.1** 神经降噪（输入线性 HDR Beauty + 解调 Albedo + 世界法线 AOV）。
+   - **真双层 TLAS/BLAS + 2D PBR 纹理 + Float32 AOV**：按网格缓存 SAH BLAS 动画零重建，严格遵守 Khronos glTF 2.0 线性/sRGB 规范，零依赖直出 Float32 **OpenEXR（`.exr`）与 NumPy（`.npy`）** 6 通道 AOV。
+2. **亚 1MB 零 GPU 纯 Rust CAD + CPU 光追引擎（`bary-lite`，`898 KiB`）**：
+   - **多核 SAH-BVH2 CPU 路径追踪器（`std::thread::scope`）**：在 `898 KiB` 零 GPU 单文件内集齐 GGX Principled BSDF、玻璃折射与 Beer-Lambert 吸收、软面积光、程序化大理石/天空、3 阶 5×5 À-Trous 降噪与 Blender 5.3.1 AgX Punchy。
+   - **工业级 CAD 与制造格式**：只读 BSP `f64` 精确 CSG、Half-Edge 倒角/抽壳/挤出/内插/镜像、5 大机械原生原语（`Lathe`/`SplineLoft`/`InvoluteGear`/`HelicalSpring`/`FacetedBlade`），原生导出 **ISO-10303-21 STEP AP214（`.step`/`.stp`）**、水密 **STL**、**3MF**、**四视图 SVG 蓝图**、**GLB** 与 **OBJ**。
+3. **AI 原生架构（默认 Slim 5 工具 / 全量 78 MCP 工具 + `Bary-Pipe`）**：
+   - 多会话 HTTP `SessionPool`（`Mcp-Session-Id`）、`$alias` 原子 `scene_batch`、CoW 有界撤销栈、二进制 `.barys` v3（保存提速 `53×`）、三角 BVH `verify-3d` 自主质检与自动修复。
 
 ---
 
 ## 7 Crate 无环 Rust 工作区（零警告）
 
-完整依赖拓扑与许可边界详见 [`ARCHITECTURE.md`](./ARCHITECTURE.md)。
-
 ```text
 bary-math     -> SIMD 向量/矩阵/四元数、有限值/TRS 守卫、AABB、Ray、wgpu [0,1] 投影
 bary-geo      -> 基础图元、5 大工业 CAD 原语、12-Bin SAH BVH2、HalfEdgeMesh、f64 CSG、雕刻、几何节点、物理
 bary-scene    -> 稳定 ID 防环场景图、Principled BSDF v2 + 2D PBR 纹理 + 程序材质、动画与骨骼
-bary-command  -> 单一命令总线、CoW 快照池、$alias 原子批处理、有界 Undo/Redo、.barys 持久化
-bary-io       -> STL、3MF、四视图 SVG 蓝图、CPU 棚拍渲染器、glTF 2.0（4 槽 PBR）、OpenUSD、OBJ、BarySceneIR v1、Web HTML
-bary-render   -> wgpu 4x MSAA PBR 视口、WGSL Compute 电影级路径追踪器（2D 纹理 + SVGF + AgX）、9 着色器 Naga 校验
-bary-mcp      -> JSON-RPC 2.0 MCP 服务（默认 Slim 5 工具 / 全量 78 工具）、Bary-Pipe v2.1 DSL、bary-lite & bary 二进制
+bary-command  -> 单一命令总线、CoW 快照池、$alias 原子批处理、有界 Undo/Redo、.barys v3 持久化
+bary-io       -> STEP AP214、STL、3MF、四视图 SVG、多核 CPU 光追、纯 Rust PNG、glTF 2.0、OpenUSD、OBJ、OpenEXR/NPY、BarySceneIR v1、Web HTML
+bary-render   -> wgpu 4x MSAA PBR 视口、WGSL Compute 电影光追（ReSTIR DI + 5x5 SVGF + AgX）、可选 Apache-2.0 OIDN 2.x 加载器
+bary-mcp      -> JSON-RPC 2.0 MCP 服务（默认 Slim 5 工具 / 全量 78 工具）、Bary-Pipe DSL、bary-lite / bary / bary-pro 三档二进制
 ```
 
 ---
@@ -147,24 +138,22 @@ bary-mcp      -> JSON-RPC 2.0 MCP 服务（默认 Slim 5 工具 / 全量 78 工�
 ## 从源码构建与验证
 
 ```bash
-# 构建两档极致优化 Release 二进制
-cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
-cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
+# 构建全部三档极致优化 Release 二进制（0 警告）
+RUSTFLAGS="-D warnings" cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
+RUSTFLAGS="-D warnings" cargo build --profile release-lite -p bary-mcp --no-default-features --features gpu --bin bary
+RUSTFLAGS="-D warnings" cargo build --profile release-lite -p bary-mcp --no-default-features --features pro --bin bary-pro
 
-# 运行零 GPU 纯 CPU 测试 + 全工作区 GPU/Naga 测试（0 警告）
+# 打包 < 100 MB 自包含 bary-pro（自动打包 Apache-2.0 OIDN 动态库并修正 @loader_path）
+./scripts/package_pro.sh
+
+# 运行三档全量测试（0 警告）
 RUSTFLAGS="-D warnings" cargo test -p bary-mcp --no-default-features
 RUSTFLAGS="-D warnings" cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-
-# 复现 30 秒端到端杀手级演示
-cargo run --release --example killer_demo_30s
+RUSTFLAGS="-D warnings" cargo test -p bary-render --features oidn
 ```
 
 ---
 
 ## 开源许可
 
-本仓库所有 crate（包括 `bary-render` GPU 路径追踪器）统一采用 **[MIT](./LICENSE) OR [Apache-2.0](./LICENSE-APACHE)** 双许可：无 copyleft、无 CLA、开源 crate 不做功能阉割。
-
-Bary Lab 通过构建在开源引擎之上的可选付费**服务**来维持项目（云端 GPU 渲染 API、Web 3D 托管与审片、企业私有集群、支持与 SLA），详见 [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md)。
+本仓库所有 crate（包括 `bary-render` GPU 路径追踪器与 `bary-pro` Apache-2.0 Intel OpenImageDenoise 集成）统一采用 **[MIT](./LICENSE) OR [Apache-2.0](./LICENSE-APACHE)** 双许可：无 copyleft、无 CLA、开源 crate 不做功能阉割。详见 [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md)。

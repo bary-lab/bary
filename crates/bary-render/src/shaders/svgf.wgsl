@@ -239,7 +239,9 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Preserve pure mirrors, crisp refractive glass, and crisp lights; smooth noisy volumetric sky & matte/glossy surfaces cleanly!
     let is_foggy_sky = (c_entity <= 0.5) && (c_nd.w > 400.0);
     if (enable_denoise && (c_entity > 0.5 || is_foggy_sky)) {
-        let kernel = array<f32, 3>(0.25, 0.5, 0.25);
+        // Standard SVGF 5x5 B3-Spline Wavelet Kernel (eliminates 3x3 À-Trous frequency holes & wall grids!)
+        let kernel5 = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
+        let kernel3 = array<f32, 3>(0.25, 0.5, 0.25);
         let step = i32(sp.step_size);
         let c_lum = luma(c_col);
 
@@ -255,7 +257,7 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (abs(sanitize_f32(gbuf_motion[g_idx].z, -1.0) - c_entity) < 0.5) {
                     let g_dat = src_a[g_idx];
                     let gv = max(sanitize_f32(select(g_dat.w, src_b[g_idx].z, sp.step_size == 1u), 0.0), 0.0);
-                    let gw = kernel[vx + 1] * kernel[vy + 1];
+                    let gw = kernel3[vx + 1] * kernel3[vy + 1];
                     smooth_var += gv * gw;
                     sv_w += gw;
                 }
@@ -263,9 +265,9 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let eff_var = select(c_var, smooth_var / max(sv_w, 1e-5), sv_w > 1e-5);
 
-        let glass_s = select(select(0.16, 0.36, sp.step_size == 2u), 0.68, sp.step_size == 1u);
-        let rough_scale = select(mix(0.72, 1.18, smoothstep(0.02, 0.30, c_alb_r.w)), glass_s, is_sky_or_mirror && !is_foggy_sky);
-        let phi_l = max((sqrt(max(eff_var, 1e-4)) * 3.8 + 0.16) * rough_scale, 0.025);
+        let glass_s = select(select(0.22, 0.45, sp.step_size == 2u), 0.78, sp.step_size == 1u);
+        let rough_scale = select(mix(0.88, 1.25, smoothstep(0.02, 0.35, c_alb_r.w)), glass_s, is_sky_or_mirror && !is_foggy_sky);
+        let phi_l = max((sqrt(max(eff_var, 1e-4)) * 4.2 + 0.18) * rough_scale, 0.03);
 
         // Edge-preserving min-abs screen-space depth gradient (Schied 2017 SVGF plane-aware depth stopping):
         // lets foreground grazing ground/road planes filter smoothly without banding across large à-trous
@@ -313,15 +315,18 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
             dz_dy = clamp(sanitize_f32(dz_dy, 0.0), -max_dz, max_dz);
         }
 
-        let n_pow = select(select(48.0, 64.0, c_alb_r.w < 0.2), 112.0, is_sky_or_mirror);
-        let r_stop_gain = select(6.5, 4.2, c_alb_r.w < 0.25 && !is_sky_or_mirror);
+        // Roughness-aware normal stopping & relaxed demodulated-irradiance albedo stopping:
+        // prevents bumpy wet asphalt & veined marble from collapsing filter weights to zero!
+        let n_pow = select(select(26.0, 38.0, c_alb_r.w < 0.22), 96.0, is_sky_or_mirror);
+        let r_stop_gain = select(4.2, 2.4, c_alb_r.w < 0.28 && !is_sky_or_mirror);
+        let alb_stop_gain = select(6.0, 28.0, is_foggy_sky);
 
         var sum = vec3<f32>(0.0);
         var var_sum = 0.0;
         var w_sum = 0.0;
 
-        for (var dy = -1; dy <= 1; dy++) {
-            for (var dx = -1; dx <= 1; dx++) {
+        for (var dy = -2; dy <= 2; dy++) {
+            for (var dx = -2; dx <= 2; dx++) {
                 let sx = clamp(i32(gid.x) + dx * step, 0, i32(w) - 1);
                 let sy = clamp(i32(gid.y) + dy * step, 0, i32(h) - 1);
                 let s_idx = u32(sy) * w + u32(sx);
@@ -340,23 +345,23 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let s_alb_rgb = sanitize_radiance(s_alb_raw.rgb);
                 let s_alb_w = clamp(sanitize_f32(s_alb_raw.w, 0.5), 0.01, 1.0);
 
-                let k_w = kernel[dx + 1] * kernel[dy + 1];
+                let k_w = kernel5[dx + 2] * kernel5[dy + 2];
 
                 let w_norm = select(pow(max(dot(c_nd.xyz, s_nd.xyz), 0.0), n_pow), 1.0, is_foggy_sky);
 
                 let off_x = f32(sx - i32(gid.x));
                 let off_y = f32(sy - i32(gid.y));
                 let expected_z = c_nd.w + dz_dx * off_x + dz_dy * off_y;
-                let d_dep = abs(expected_z - s_nd.w) / max(c_nd.w * 0.05, 0.02);
+                let d_dep = abs(expected_z - s_nd.w) / max(c_nd.w * 0.06, 0.025);
                 let w_dep = select(exp(-min(d_dep * d_dep, 40.0)), 1.0, is_foggy_sky);
 
                 let d_r = abs(c_alb_r.w - s_alb_w) * r_stop_gain;
                 let w_rough = select(exp(-min(d_r * d_r, 40.0)), 1.0, is_foggy_sky);
 
-                // Albedo edge-stopping ALWAYS applies (including foggy-sky AA boundaries!)
-                // preventing 1px dark outlines where dark walls meet foggy sky exits!
+                // Gentle albedo guard on demodulated irradiance (strict on foggy-sky borders,
+                // smooth across veined marble, oak wood, and wet asphalt puddles!)
                 let d_alb_v = c_alb_r.rgb - s_alb_rgb;
-                let w_alb = exp(-min(dot(d_alb_v, d_alb_v) * 64.0, 40.0));
+                let w_alb = exp(-min(dot(d_alb_v, d_alb_v) * alb_stop_gain, 40.0));
 
                 let d_l = abs(c_lum - luma(s_col)) / phi_l;
                 let w_lum = exp(-min(d_l, 40.0));

@@ -8,12 +8,58 @@
 
 use crate::state::SharedEngine;
 use crate::tools;
-use bary_command::CommandSource;
+use bary_command::{Command, CommandResult, CommandSource};
+use bary_geo::{CinemaAssetSpec, PrimitiveSpec};
 use bary_math::Vec3;
-use bary_scene::EntityId;
+use bary_scene::{CameraId, EntityId, InterpolationMode, TrackTarget};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::time::Instant;
+
+fn exec_cmd(shared: &SharedEngine, cmd: Command) -> Result<CommandResult, String> {
+    let res = {
+        let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+        eng.execute(cmd, CommandSource::Script)
+            .map_err(|e| e.to_string())?
+    };
+    shared.notify_changed();
+    Ok(res)
+}
+
+fn create_prim(shared: &SharedEngine, name: String, primitive: PrimitiveSpec) -> Result<Option<EntityId>, String> {
+    let res = exec_cmd(
+        shared,
+        Command::CreatePrimitive {
+            name,
+            primitive,
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            material_id: None,
+            parent: None,
+            tags: Vec::new(),
+            metadata: Value::Null,
+        },
+    )?;
+    Ok(res.entity_id)
+}
+
+fn create_asset(shared: &SharedEngine, name: String, asset: CinemaAssetSpec) -> Result<Option<EntityId>, String> {
+    let res = exec_cmd(
+        shared,
+        Command::CreateCinemaAsset {
+            name,
+            asset,
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            material_id: None,
+            parent: None,
+            tags: Vec::new(),
+        },
+    )?;
+    Ok(res.entity_id)
+}
 
 /// Execution options controlling whether renders and disk exports are performed.
 #[derive(Debug, Clone, Copy, Default)]
@@ -902,15 +948,7 @@ fn run_creator(
                     stage.num(state, 2, &["d", "depth"], 1.0),
                 )
             };
-            let res = call_json(
-                shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "Box"),
-                    "primitive": { "kind": "cube", "size": [w, h, d] }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+            create_prim(shared, make_name(state, "Box"), PrimitiveSpec::Cube { size: [w, h, d] })
         }
         "bevel_box" | "rbox" => {
             let w = stage.num(state, 0, &["w", "width"], 1.0);
@@ -918,111 +956,113 @@ fn run_creator(
             let d = stage.num(state, 2, &["d", "depth"], 1.0);
             let r = stage.num(state, 3, &["r", "bevel", "radius"], 0.03);
             let segs = stage.u32_arg(state, 4, &["segs", "segments"], 3);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({
-                    "name": make_name(state, "BevelBox"),
-                    "asset": { "asset": "beveled_box", "size": [w, h, d], "bevel": r, "segments": segs }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "BevelBox"),
+                CinemaAssetSpec::BeveledBox {
+                    size: [w, h, d],
+                    bevel: r,
+                    segments: segs,
+                },
+            )
         }
         "sphere" => {
             let r = stage.num(state, 0, &["r", "radius"], 0.5);
             let segs = stage.u32_arg(state, 1, &["segs", "segments"], 32);
             let rings = stage.u32_arg(state, 2, &["rings"], 16);
-            let res = call_json(
+            create_prim(
                 shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "Sphere"),
-                    "primitive": { "kind": "uv_sphere", "radius": r, "segments": segs, "rings": rings }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Sphere"),
+                PrimitiveSpec::UvSphere {
+                    radius: r,
+                    segments: segs,
+                    rings,
+                },
+            )
         }
         "icosphere" | "ico" => {
             let r = stage.num(state, 0, &["r", "radius"], 0.5);
             let subdiv = stage.u32_arg(state, 1, &["subdiv", "subdivisions"], 2);
-            let res = call_json(
+            create_prim(
                 shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "IcoSphere"),
-                    "primitive": { "kind": "ico_sphere", "radius": r, "subdivisions": subdiv }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "IcoSphere"),
+                PrimitiveSpec::IcoSphere {
+                    radius: r,
+                    subdivisions: subdiv,
+                },
+            )
         }
         "capsule" => {
             let r = stage.num(state, 0, &["r", "radius"], 0.35);
             let h = stage.num(state, 1, &["h", "height"], 1.2);
             let segs = stage.u32_arg(state, 2, &["segs", "segments"], 28);
             let rings = stage.u32_arg(state, 3, &["rings"], 8);
-            let res = call_json(
+            create_prim(
                 shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "Capsule"),
-                    "primitive": { "kind": "capsule", "radius": r, "height": h, "segments": segs, "rings": rings }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Capsule"),
+                PrimitiveSpec::Capsule {
+                    radius: r,
+                    height: h,
+                    segments: segs,
+                    rings,
+                },
+            )
         }
         "cylinder" | "cyl" => {
             let r = stage.num(state, 0, &["r", "radius"], 0.5);
             let h = stage.num(state, 1, &["h", "height"], 1.0);
             let segs = stage.u32_arg(state, 2, &["segs", "segments"], 36);
-            let res = call_json(
+            create_prim(
                 shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "Cylinder"),
-                    "primitive": { "kind": "cylinder", "radius": r, "height": h, "segments": segs }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Cylinder"),
+                PrimitiveSpec::Cylinder {
+                    radius: r,
+                    height: h,
+                    segments: segs,
+                },
+            )
         }
         "cone" => {
             let r = stage.num(state, 0, &["r", "radius"], 0.5);
             let h = stage.num(state, 1, &["h", "height"], 1.0);
             let segs = stage.u32_arg(state, 2, &["segs", "segments"], 36);
-            let res = call_json(
+            create_prim(
                 shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "Cone"),
-                    "primitive": { "kind": "cone", "radius": r, "height": h, "segments": segs }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Cone"),
+                PrimitiveSpec::Cone {
+                    radius: r,
+                    height: h,
+                    segments: segs,
+                },
+            )
         }
         "torus" => {
             let major = stage.num(state, 0, &["R", "major", "major_radius"], 0.6);
             let minor = stage.num(state, 1, &["r", "minor", "minor_radius"], 0.18);
-            let res = call_json(
+            create_prim(
                 shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "Torus"),
-                    "primitive": { "kind": "torus", "major_radius": major, "minor_radius": minor, "major_segments": 48, "minor_segments": 24 }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Torus"),
+                PrimitiveSpec::Torus {
+                    major_radius: major,
+                    minor_radius: minor,
+                    major_segments: 48,
+                    minor_segments: 24,
+                },
+            )
         }
         "plane" => {
             let w = stage.num(state, 0, &["w", "width"], 8.0);
             let d = stage.num(state, 1, &["d", "depth"], 8.0);
-            let res = call_json(
+            create_prim(
                 shared,
-                "entity_create_primitive",
-                json!({
-                    "name": make_name(state, "Plane"),
-                    "primitive": { "kind": "plane", "width": w, "depth": d, "subdivisions_x": 1, "subdivisions_z": 1 }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Plane"),
+                PrimitiveSpec::Plane {
+                    width: w,
+                    depth: d,
+                    subdivisions_x: 1,
+                    subdivisions_z: 1,
+                },
+            )
         }
         "lathe" | "revolve" => {
             let profile = stage
@@ -1036,24 +1076,19 @@ fn run_creator(
             let y_min = stage.num(state, 4, &["y_min", "flute_y_min"], -1e6);
             let y_max = stage.num(state, 5, &["y_max", "flute_y_max"], 1e6);
             let cap = stage.bool_arg(state, 6, &["cap", "cap_ends"], true);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({
-                    "name": make_name(state, "Lathe"),
-                    "asset": {
-                        "asset": "lathe",
-                        "profile": profile,
-                        "segments": segs,
-                        "flute_count": flutes,
-                        "flute_amp": amp,
-                        "flute_y_min": y_min,
-                        "flute_y_max": y_max,
-                        "cap_ends": cap
-                    }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Lathe"),
+                CinemaAssetSpec::Lathe {
+                    profile,
+                    segments: segs,
+                    flute_count: flutes,
+                    flute_amp: amp,
+                    flute_y_min: y_min,
+                    flute_y_max: y_max,
+                    cap_ends: cap,
+                },
+            )
         }
         "loft" => {
             let stations = stage
@@ -1065,22 +1100,17 @@ fn run_creator(
             let subdiv_v = stage.u32_arg(state, 2, &["subdiv_v", "sv"], 2);
             let closed = stage.bool_arg(state, 3, &["closed", "closed_loop"], true);
             let cap = stage.bool_arg(state, 4, &["cap", "cap_ends"], true);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({
-                    "name": make_name(state, "Loft"),
-                    "asset": {
-                        "asset": "spline_loft",
-                        "stations": stations,
-                        "subdiv_u": subdiv_u,
-                        "subdiv_v": subdiv_v,
-                        "closed_loop": closed,
-                        "cap_ends": cap
-                    }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Loft"),
+                CinemaAssetSpec::SplineLoft {
+                    stations,
+                    subdiv_u,
+                    subdiv_v,
+                    closed_loop: closed,
+                    cap_ends: cap,
+                },
+            )
         }
         "gear" => {
             let teeth = stage.u32_arg(state, 0, &["teeth", "t"], 32);
@@ -1089,23 +1119,20 @@ fn run_creator(
             let spokes = stage.u32_arg(state, 3, &["spokes", "s"], 5);
             let bore = stage.num(state, 4, &["bore", "bore_radius"], r * 0.16);
             let bevel = stage.num(state, 5, &["bevel"], 0.008);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({
-                    "name": make_name(state, "Gear"),
-                    "asset": {
-                        "asset": "involute_gear",
-                        "teeth": teeth,
-                        "pitch_radius": r,
-                        "thickness": thick,
-                        "bore_radius": bore,
-                        "spokes": spokes,
-                        "bevel": bevel
-                    }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Gear"),
+                CinemaAssetSpec::InvoluteGear {
+                    teeth,
+                    pitch_radius: r,
+                    thickness: thick,
+                    bore_radius: bore,
+                    spokes,
+                    rim_width: 0.08,
+                    spoke_width: 0.05,
+                    bevel,
+                },
+            )
         }
         "spring" => {
             let turns = stage.num(state, 0, &["turns"], 4.5);
@@ -1113,22 +1140,19 @@ fn run_creator(
             let r1 = stage.num(state, 2, &["r1", "outer", "outer_radius"], 0.42);
             let h = stage.num(state, 3, &["h", "height"], 0.0);
             let wire = stage.num(state, 4, &["wire", "wire_radius"], 0.012);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({
-                    "name": make_name(state, "Spring"),
-                    "asset": {
-                        "asset": "helical_spring",
-                        "turns": turns,
-                        "inner_radius": r0,
-                        "outer_radius": r1,
-                        "height": h,
-                        "wire_radius": wire
-                    }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Spring"),
+                CinemaAssetSpec::HelicalSpring {
+                    turns,
+                    inner_radius: r0,
+                    outer_radius: r1,
+                    height: h,
+                    wire_radius: wire,
+                    steps_per_turn: 32,
+                    wire_sides: 8,
+                },
+            )
         }
         "blade" | "hand" => {
             let len = stage.num(state, 0, &["len", "length"], 0.65);
@@ -1136,68 +1160,74 @@ fn run_creator(
             let bw = stage.num(state, 2, &["bw", "base_width", "w"], 0.07);
             let tw = stage.num(state, 3, &["tw", "tip_width"], 0.006);
             let ridge = stage.num(state, 4, &["ridge", "ridge_height"], 0.02);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({
-                    "name": make_name(state, "Blade"),
-                    "asset": {
-                        "asset": "faceted_blade",
-                        "length": len,
-                        "tail_length": tail,
-                        "base_width": bw,
-                        "tip_width": tw,
-                        "ridge_height": ridge
-                    }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Blade"),
+                CinemaAssetSpec::FacetedBlade {
+                    length: len,
+                    tail_length: tail,
+                    base_width: bw,
+                    tip_width: tw,
+                    ridge_height: ridge,
+                },
+            )
         }
         "fluted_wall" | "backdrop" => {
             let w = stage.num(state, 0, &["w", "width"], 4.8);
             let h = stage.num(state, 1, &["h", "height"], 3.2);
             let d = stage.num(state, 2, &["d", "depth"], 0.24);
             let flutes = stage.u32_arg(state, 3, &["flutes"], 24);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({
-                    "name": make_name(state, "FlutedWall"),
-                    "asset": { "asset": "fluted_backdrop", "width": w, "height": h, "depth": d, "flutes": flutes }
-                }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "FlutedWall"),
+                CinemaAssetSpec::FlutedBackdrop {
+                    width: w,
+                    height: h,
+                    depth: d,
+                    flutes,
+                },
+            )
         }
         "vase" => {
             let h = stage.num(state, 0, &["h", "height"], 0.72);
             let r = stage.num(state, 1, &["r", "radius"], 0.22);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({ "name": make_name(state, "Vase"), "asset": { "asset": "sculpted_vase", "height": h, "radius": r } }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Vase"),
+                CinemaAssetSpec::SculptedVase {
+                    height: h,
+                    radius: r,
+                    segments: 56,
+                },
+            )
         }
         "bowl" => {
             let r = stage.num(state, 0, &["r", "radius"], 0.34);
             let h = stage.num(state, 1, &["h", "height"], 0.16);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({ "name": make_name(state, "Bowl"), "asset": { "asset": "jade_bowl", "radius": r, "height": h } }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Bowl"),
+                CinemaAssetSpec::JadeBowl {
+                    radius: r,
+                    height: h,
+                    segments: 56,
+                },
+            )
         }
         "cyclorama" => {
             let w = stage.num(state, 0, &["w", "width"], 14.0);
             let d = stage.num(state, 1, &["d", "depth"], 10.0);
             let h = stage.num(state, 2, &["h", "height"], 7.0);
-            let res = call_json(
+            create_asset(
                 shared,
-                "cinema_create_asset",
-                json!({ "name": make_name(state, "Cyclorama"), "asset": { "asset": "studio_cyclorama", "width": w, "depth": d, "height": h } }),
-            )?;
-            Ok(res["entity_id"].as_u64().map(EntityId))
+                make_name(state, "Cyclorama"),
+                CinemaAssetSpec::StudioCyclorama {
+                    width: w,
+                    depth: d,
+                    height: h,
+                    curve_radius: 2.2,
+                },
+            )
         }
         "import" => {
             let path = stage
@@ -1398,15 +1428,16 @@ fn run_creator(
                     target.z + rad_xz * th.sin(),
                     0.0,
                 ];
-                call_json(
+                exec_cmd(
                     shared,
-                    "anim_add_keyframe",
-                    json!({
-                        "target": { "kind": "camera_position", "camera_id": cam_id },
-                        "time": dur * frac,
-                        "value": p,
-                        "interpolation": "linear"
-                    }),
+                    Command::AnimAddKeyframe {
+                        target: TrackTarget::CameraPosition {
+                            camera_id: CameraId(cam_id),
+                        },
+                        time: dur * frac,
+                        value: p,
+                        interpolation: InterpolationMode::Linear,
+                    },
                 )?;
             }
             Ok(None)

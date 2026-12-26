@@ -7,6 +7,7 @@
 
 use crate::mesh::TriMesh;
 use bary_math::Vec3;
+#[cfg(feature = "full")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -154,7 +155,8 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
             let center = center_raw * sign;
             let grab_delta = grab_delta_raw * sign;
 
-            // Compute average normal inside brush sphere in parallel
+            // Compute average normal inside brush sphere (parallel when `full` feature is enabled)
+            #[cfg(feature = "full")]
             let (norm_sum, count): (Vec3, usize) = mesh
                 .vertices
                 .par_iter()
@@ -172,6 +174,24 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                     }
                 })
                 .reduce(|| (Vec3::ZERO, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            #[cfg(not(feature = "full"))]
+            let (norm_sum, count): (Vec3, usize) = mesh
+                .vertices
+                .iter()
+                .filter_map(|v| {
+                    let p = v.pos();
+                    if !p.is_finite() {
+                        return None;
+                    }
+                    let d2 = p.distance_squared(center);
+                    if d2 <= r2 {
+                        let vn = v.norm();
+                        Some((if vn.is_finite() { vn } else { Vec3::Y }, 1usize))
+                    } else {
+                        None
+                    }
+                })
+                .fold((Vec3::ZERO, 0), |a, b| (a.0 + b.0, a.1 + b.1));
 
             if count == 0 {
                 continue;
@@ -179,9 +199,20 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
             let avg_normal = norm_sum.normalize_or(Vec3::Y);
 
             if stroke.brush == SculptBrushKind::Smooth {
+                #[cfg(feature = "full")]
                 let affected: Vec<usize> = mesh
                     .vertices
                     .par_iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        let p = v.pos();
+                        (p.is_finite() && p.distance_squared(center) <= r2).then_some(i)
+                    })
+                    .collect();
+                #[cfg(not(feature = "full"))]
+                let affected: Vec<usize> = mesh
+                    .vertices
+                    .iter()
                     .enumerate()
                     .filter_map(|(i, v)| {
                         let p = v.pos();
@@ -244,50 +275,58 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
             let falloff = stroke.falloff;
             let brush = stroke.brush;
 
+            let apply_vertex = |(v, dirty): (&mut crate::mesh::Vertex, &mut bool)| {
+                let p = v.pos();
+                if !p.is_finite() {
+                    return;
+                }
+                let d2 = p.distance_squared(center);
+                if !d2.is_finite() || d2 > r2 {
+                    return;
+                }
+                let dist = d2.sqrt();
+                let w = falloff.eval(dist / radius);
+                if w <= 1e-5 {
+                    return;
+                }
+                let vnorm = v.norm();
+                let safe_vnorm = if vnorm.is_finite() { vnorm } else { avg_normal };
+                let delta = match brush {
+                    SculptBrushKind::Draw => avg_normal * (strength * w),
+                    SculptBrushKind::Clay => {
+                        let target_plane = center + avg_normal * (strength * 0.6);
+                        let signed_h = (p - target_plane).dot(avg_normal);
+                        let push = (-signed_h).max(0.0) * w;
+                        avg_normal * push.copysign(strength) * strength.abs().min(1.0)
+                            + avg_normal * (strength * 0.25 * w)
+                    }
+                    SculptBrushKind::Inflate => safe_vnorm * (strength * w),
+                    SculptBrushKind::Grab => grab_delta * (w * strength.abs().clamp(0.1, 2.0)),
+                    SculptBrushKind::Pinch => (center - p) * (strength * 0.5 * w),
+                    SculptBrushKind::Crease => {
+                        let pinch = (center - p) * (0.35 * w * strength.abs());
+                        let carve = -avg_normal * (strength * w);
+                        pinch + carve
+                    }
+                    SculptBrushKind::Smooth => Vec3::ZERO,
+                };
+                let next = p + delta;
+                if next.is_finite() {
+                    v.position = next.to_array();
+                    *dirty = true;
+                }
+            };
+
+            #[cfg(feature = "full")]
             mesh.vertices
                 .par_iter_mut()
                 .zip(dirty_flags.par_iter_mut())
-                .for_each(|(v, dirty)| {
-                    let p = v.pos();
-                    if !p.is_finite() {
-                        return;
-                    }
-                    let d2 = p.distance_squared(center);
-                    if !d2.is_finite() || d2 > r2 {
-                        return;
-                    }
-                    let dist = d2.sqrt();
-                    let w = falloff.eval(dist / radius);
-                    if w <= 1e-5 {
-                        return;
-                    }
-                    let vnorm = v.norm();
-                    let safe_vnorm = if vnorm.is_finite() { vnorm } else { avg_normal };
-                    let delta = match brush {
-                        SculptBrushKind::Draw => avg_normal * (strength * w),
-                        SculptBrushKind::Clay => {
-                            let target_plane = center + avg_normal * (strength * 0.6);
-                            let signed_h = (p - target_plane).dot(avg_normal);
-                            let push = (-signed_h).max(0.0) * w;
-                            avg_normal * push.copysign(strength) * strength.abs().min(1.0)
-                                + avg_normal * (strength * 0.25 * w)
-                        }
-                        SculptBrushKind::Inflate => safe_vnorm * (strength * w),
-                        SculptBrushKind::Grab => grab_delta * (w * strength.abs().clamp(0.1, 2.0)),
-                        SculptBrushKind::Pinch => (center - p) * (strength * 0.5 * w),
-                        SculptBrushKind::Crease => {
-                            let pinch = (center - p) * (0.35 * w * strength.abs());
-                            let carve = -avg_normal * (strength * w);
-                            pinch + carve
-                        }
-                        SculptBrushKind::Smooth => Vec3::ZERO,
-                    };
-                    let next = p + delta;
-                    if next.is_finite() {
-                        v.position = next.to_array();
-                        *dirty = true;
-                    }
-                });
+                .for_each(apply_vertex);
+            #[cfg(not(feature = "full"))]
+            mesh.vertices
+                .iter_mut()
+                .zip(dirty_flags.iter_mut())
+                .for_each(apply_vertex);
         }
     }
 

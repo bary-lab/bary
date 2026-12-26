@@ -6,6 +6,7 @@ use crate::boolean::{BooleanOp, csg_boolean};
 use crate::half_edge::HalfEdgeMesh;
 use crate::mesh::TriMesh;
 use crate::primitives::PrimitiveSpec;
+#[cfg(feature = "full")]
 use noise::{NoiseFn, Perlin};
 use bary_math::{Mat4, Quat, Transform, Vec3};
 use serde::{Deserialize, Serialize};
@@ -578,6 +579,7 @@ impl GeoNodeGraph {
                         port: "geometry",
                     })?;
                 let mut m = expect_mesh(self.eval_node(src, cache, visiting)?)?;
+                #[cfg(feature = "full")]
                 let perlin = Perlin::new(*seed);
                 let octs = (*octaves).clamp(1, 8);
                 for v in &mut m.vertices {
@@ -587,7 +589,11 @@ impl GeoNodeGraph {
                     let mut total = 0.0f64;
                     let mut norm_sum = 0.0f64;
                     for _ in 0..octs {
-                        total += perlin.get([p.x as f64 * freq, p.y as f64 * freq, p.z as f64 * freq]) * amp;
+                        #[cfg(feature = "full")]
+                        let sample = perlin.get([p.x as f64 * freq, p.y as f64 * freq, p.z as f64 * freq]);
+                        #[cfg(not(feature = "full"))]
+                        let sample = lite_value_noise3(p.x as f64 * freq, p.y as f64 * freq, p.z as f64 * freq, *seed);
+                        total += sample * amp;
                         norm_sum += amp;
                         freq *= 2.05;
                         amp *= 0.5;
@@ -828,4 +834,50 @@ fn scatter_on_mesh(mesh: &TriMesh, count: usize, seed: u32) -> Vec<ScatterPoint>
         pts.push(ScatterPoint { pos, normal });
     }
     pts
+}
+
+/// Pure-Rust zero-dependency 3D smooth value noise used when `bary-geo` is built without
+/// the `full` feature (e.g. Sub-1MB `bary-lite`), returning values in `[-1, 1]`.
+#[cfg(not(feature = "full"))]
+fn lite_value_noise3(x: f64, y: f64, z: f64, seed: u32) -> f64 {
+    #[inline]
+    fn hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> f64 {
+        let mut h = (ix as u32)
+            .wrapping_mul(374_761_393)
+            .wrapping_add((iy as u32).wrapping_mul(668_265_263))
+            .wrapping_add((iz as u32).wrapping_mul(2_147_483_647))
+            .wrapping_add(seed.wrapping_mul(1_274_126_177));
+        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        h ^= h >> 16;
+        (h as f64) * (2.0 / 4_294_967_295.0) - 1.0
+    }
+    #[inline]
+    fn fade(t: f64) -> f64 {
+        t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    }
+    #[inline]
+    fn lerp(a: f64, b: f64, t: f64) -> f64 {
+        a + (b - a) * t
+    }
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let iz = z.floor() as i32;
+    let u = fade(x - ix as f64);
+    let v = fade(y - iy as f64);
+    let w = fade(z - iz as f64);
+
+    let c000 = hash3(ix, iy, iz, seed);
+    let c100 = hash3(ix + 1, iy, iz, seed);
+    let c010 = hash3(ix, iy + 1, iz, seed);
+    let c110 = hash3(ix + 1, iy + 1, iz, seed);
+    let c001 = hash3(ix, iy, iz + 1, seed);
+    let c101 = hash3(ix + 1, iy, iz + 1, seed);
+    let c011 = hash3(ix, iy + 1, iz + 1, seed);
+    let c111 = hash3(ix + 1, iy + 1, iz + 1, seed);
+
+    let x00 = lerp(c000, c100, u);
+    let x10 = lerp(c010, c110, u);
+    let x01 = lerp(c001, c101, u);
+    let x11 = lerp(c011, c111, u);
+    lerp(lerp(x00, x10, v), lerp(x01, x11, v), w)
 }

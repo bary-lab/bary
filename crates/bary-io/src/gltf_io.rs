@@ -18,21 +18,51 @@
 //! - Zero-panic defensive GLB/glTF framing, offset/overflow, and allocation-cap validation.
 
 use crate::IoError;
+#[cfg(feature = "full-io")]
 use base64::Engine as _;
 use bary_geo::{TriMesh, Vertex};
-use bary_math::{Mat4, Transform, Vec2, Vec3};
-use bary_scene::{
-    AlphaMode, Entity, EntityId, MaterialId, MeshId, PbrMaterial, Scene, TextureData, TextureId,
-};
+#[cfg(feature = "full-io")]
+use bary_math::Vec2;
+use bary_math::{Mat4, Transform, Vec3};
+#[cfg(feature = "full-io")]
+use bary_scene::{Entity, PbrMaterial, TextureData};
+use bary_scene::{AlphaMode, EntityId, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+#[cfg(feature = "full-io")]
 const MAX_ACCESSOR_ELEMENTS: usize = 10_000_000;
+#[cfg(feature = "full-io")]
 const MAX_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
+
+#[cfg(not(feature = "full-io"))]
+pub fn import_gltf(_scene: &mut Scene, _path: &Path) -> Result<Vec<EntityId>, IoError> {
+    Err(IoError::UnsupportedFormat(
+        "glTF/GLB import requires `bary` or `bary-pro` (`full-io` feature)".into(),
+    ))
+}
+
+#[cfg(not(feature = "full-io"))]
+pub fn import_gltf_bytes(
+    _scene: &mut Scene,
+    _bytes: &[u8],
+    _base_dir: Option<&Path>,
+) -> Result<Vec<EntityId>, IoError> {
+    Err(IoError::UnsupportedFormat(
+        "glTF/GLB import requires `bary` or `bary-pro` (`full-io` feature)".into(),
+    ))
+}
+
+#[cfg(feature = "full-io")]
+pub use import_impl::{import_gltf, import_gltf_bytes};
+
+#[cfg(feature = "full-io")]
+mod import_impl {
+    use super::*;
 
 struct DecodedImage {
     name: String,
@@ -274,6 +304,16 @@ pub fn import_gltf_bytes(
 
         let base_c = pbr.base_color_factor();
         let sanitize_c = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
+        // Khronos glTF 2.0 spec §3.9.2/§3.9.4: `baseColorFactor` RGB & `emissiveFactor` RGB are LINEAR,
+        // whereas Bary's `PbrMaterial` stores sRGB (decoded by `srgb_to_linear` in `bary-render`).
+        let lin_to_srgb = |c: f32| -> f32 {
+            let x = c.clamp(0.0, 1.0);
+            if x <= 0.0031308 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            }
+        };
 
         let pbr_mat = PbrMaterial {
             id: MaterialId(0),
@@ -282,17 +322,17 @@ pub fn import_gltf_bytes(
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("GltfMaterial_{}", mat.index().unwrap_or(0))),
             base_color: [
-                sanitize_c(base_c[0], 1.0),
-                sanitize_c(base_c[1], 1.0),
-                sanitize_c(base_c[2], 1.0),
+                lin_to_srgb(sanitize_c(base_c[0], 1.0)),
+                lin_to_srgb(sanitize_c(base_c[1], 1.0)),
+                lin_to_srgb(sanitize_c(base_c[2], 1.0)),
                 sanitize_c(base_c[3], 1.0),
             ],
             metallic: sanitize_c(pbr.metallic_factor(), 0.0),
             roughness: sanitize_c(pbr.roughness_factor(), 0.5),
             emissive: [
-                sanitize_c(emissive[0], 0.0),
-                sanitize_c(emissive[1], 0.0),
-                sanitize_c(emissive[2], 0.0),
+                lin_to_srgb(sanitize_c(emissive[0], 0.0)),
+                lin_to_srgb(sanitize_c(emissive[1], 0.0)),
+                lin_to_srgb(sanitize_c(emissive[2], 0.0)),
             ],
             emissive_strength,
             ior,
@@ -1257,6 +1297,7 @@ fn import_node(
     visited_nodes.remove(&node.index());
     Ok(())
 }
+} // mod import_impl
 
 /// Export all visible entities (preserving parent-child hierarchies & negative-scale safety),
 /// PBR materials (including all 4 core textures, `alphaMode`, `alphaCutoff`, `doubleSided`,
@@ -1295,43 +1336,49 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             tex_idx_map.insert(tid, existing_t_idx);
             continue;
         }
-        let mut png_bytes = Vec::new();
-        if let Some(img_buf) =
-            image::RgbaImage::from_raw(tex.width, tex.height, tex.pixels.clone())
-        {
-            let mut cursor = std::io::Cursor::new(&mut png_bytes);
-            if img_buf
-                .write_to(&mut cursor, image::ImageFormat::Png)
-                .is_ok()
-            {
-                align4(&mut bin);
-                let byte_offset = bin.len();
-                bin.extend_from_slice(&png_bytes);
-                let bv_idx = buffer_views.len();
-                buffer_views.push(json!({
-                    "buffer": 0,
-                    "byteOffset": byte_offset,
-                    "byteLength": png_bytes.len(),
-                }));
-                let img_idx = gltf_images.len();
-                gltf_images.push(json!({
-                    "name": tex.name,
-                    "mimeType": "image/png",
-                    "bufferView": bv_idx,
-                }));
-                let t_idx = gltf_textures.len();
-                gltf_textures.push(json!({ "source": img_idx }));
-                tex_idx_map.insert(tid, t_idx);
-                packed_tex_dedup.push((tex.name.clone(), tex.width, tex.height, tid, t_idx));
-            }
+        if let Ok(png_bytes) = crate::png_enc::encode_rgba8_png(tex.width, tex.height, &tex.pixels) {
+            align4(&mut bin);
+            let byte_offset = bin.len();
+            bin.extend_from_slice(&png_bytes);
+            let bv_idx = buffer_views.len();
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": byte_offset,
+                "byteLength": png_bytes.len(),
+            }));
+            let img_idx = gltf_images.len();
+            gltf_images.push(json!({
+                "name": tex.name,
+                "mimeType": "image/png",
+                "bufferView": bv_idx,
+            }));
+            let t_idx = gltf_textures.len();
+            gltf_textures.push(json!({ "source": img_idx }));
+            tex_idx_map.insert(tid, t_idx);
+            packed_tex_dedup.push((tex.name.clone(), tex.width, tex.height, tid, t_idx));
         }
     }
+
+    let srgb_to_lin = |c: f32| -> f32 {
+        let x = c.clamp(0.0, 1.0);
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
 
     // 2. Pack PBR materials + all 4 core texture slots + KHR_* extensions
     let mut mat_idx_map: HashMap<MaterialId, usize> = HashMap::new();
     for (&mid, mat) in &scene.materials {
+        let base_color_linear = [
+            srgb_to_lin(mat.base_color[0]),
+            srgb_to_lin(mat.base_color[1]),
+            srgb_to_lin(mat.base_color[2]),
+            mat.base_color[3].clamp(0.0, 1.0),
+        ];
         let mut pbr = json!({
-            "baseColorFactor": mat.base_color,
+            "baseColorFactor": base_color_linear,
             "metallicFactor": mat.metallic.clamp(0.0, 1.0),
             "roughnessFactor": mat.roughness.clamp(0.0, 1.0),
         });
@@ -1352,9 +1399,9 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             && (has_emissive_color || mat.emissive_texture.is_some());
         let emissive_factor = if has_emissive_color && mat.emissive_strength > 0.0 {
             [
-                mat.emissive[0].clamp(0.0, 1.0),
-                mat.emissive[1].clamp(0.0, 1.0),
-                mat.emissive[2].clamp(0.0, 1.0),
+                srgb_to_lin(mat.emissive[0]),
+                srgb_to_lin(mat.emissive[1]),
+                srgb_to_lin(mat.emissive[2]),
             ]
         } else if mat.emissive_texture.is_some() && mat.emissive_strength > 0.0 {
             [1.0, 1.0, 1.0]

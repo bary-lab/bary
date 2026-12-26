@@ -250,28 +250,45 @@ impl CinemaAssetSpec {
                 build_sculpted_vase(*height, *radius, *segments)
             }
             Self::JadeBowl { radius, height, segments } => build_jade_bowl(*radius, *height, *segments),
+            #[cfg(feature = "full")]
             Self::DrapedCurtain { width, height, folds } => build_draped_curtain(*width, *height, *folds),
+            #[cfg(feature = "full")]
             Self::PerfumeFlaconGlass { scale } => {
                 build_perfume_flacon_glass().transformed(Mat4::from_scale(Vec3::splat(*scale)))
             }
+            #[cfg(feature = "full")]
             Self::PerfumeFlaconLiquid { scale } => {
                 build_perfume_flacon_liquid().transformed(Mat4::from_scale(Vec3::splat(*scale)))
             }
+            #[cfg(feature = "full")]
             Self::PerfumeFlaconCollar { scale } => {
                 build_perfume_flacon_collar().transformed(Mat4::from_scale(Vec3::splat(*scale)))
             }
+            #[cfg(feature = "full")]
             Self::PerfumeFlaconCap { scale } => {
                 build_perfume_flacon_cap().transformed(Mat4::from_scale(Vec3::splat(*scale)))
             }
+            #[cfg(feature = "full")]
             Self::ArchWindowWall { width, height, thickness } => {
                 build_arch_window_wall(*width, *height, *thickness).0
             }
+            #[cfg(feature = "full")]
             Self::ArchWindowMullions { width, height, thickness } => {
                 build_arch_window_wall(*width, *height, *thickness).1
             }
+            #[cfg(feature = "full")]
             Self::CyberFacade { width, height, depth, variant } => {
                 build_cyber_facade(*width, *height, *depth, *variant)
             }
+            #[cfg(not(feature = "full"))]
+            Self::DrapedCurtain { .. }
+            | Self::PerfumeFlaconGlass { .. }
+            | Self::PerfumeFlaconLiquid { .. }
+            | Self::PerfumeFlaconCollar { .. }
+            | Self::PerfumeFlaconCap { .. }
+            | Self::ArchWindowWall { .. }
+            | Self::ArchWindowMullions { .. }
+            | Self::CyberFacade { .. } => TriMesh::new(),
             Self::Lathe {
                 profile,
                 segments,

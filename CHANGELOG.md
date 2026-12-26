@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.0] - 2026-12-26
+
+### Added
+- **3-Tier Native Binary Line (`bary-lite` `898 KiB` · `bary` `3.83 MiB` · `bary-pro` `53.05 MiB`)**:
+  - **`bary-lite` (`898 KiB` / `919,632 B`, Sub-1MB, zero GPU)**: Slimmed below `bob` (~1.1 MB) and `sculta` (~1.2–1.7 MB) via zero-dep `miniz_oxide` PNG/3MF encoding (`crates/bary-io/src/png_enc.rs`), feature-gated `bary-geo`/`bary-command`/`bary-io`/`bary-mcp`, and direct Rust command construction in `Bary-Pipe` (`dsl.rs`). Includes a brand-new **Multi-Core SAH-BVH2 CPU Path Tracer** (`crates/bary-io/src/cpu_pathtrace.rs`: GGX Principled BSDF, glass refraction + Beer-Lambert, soft area lights, 3-pass 5×5 À-Trous denoiser, Blender 5.3.1 AgX Punchy) and **ISO-10303-21 STEP AP214** exporter (`crates/bary-io/src/step.rs`).
+  - **`bary-pro` (`53.05 MiB` portable bundle, strictly `< 100 MB`)**: Added zero-Cargo-dep pure-Rust C-ABI loader (`crates/bary-render/src/oidn.rs`, `oidn` / `pro` features, `crates/bary-mcp/src/bin/bary_pro.rs`, `--oidn` / `--svgf` CLI flags) running Apache-2.0 **Intel OpenImageDenoise 2.5.1** on Linear HDR Beauty + Demodulated Albedo + World Normal AOVs before GPU Bloom & AgX resolve, plus self-contained `@loader_path` bundler [`scripts/package_pro.sh`](./scripts/package_pro.sh).
+  - Updated [`install.sh`](./install.sh) to support `--tier lite|standard|pro|all`.
+- **Unbiased Spatiotemporal ReSTIR DI, Equi-Angular Volumetric Fog & Sky 2D CDF MIS (`crates/bary-render/src/shaders/pathtrace.wgsl`, `pathtracer.rs`)**:
+  - Added GPU ReSTIR DI (`cs_restir_init` + 2-pass GRIS pairwise MIS spatial reuse + temporal & visibility reuse) within the 16-storage-buffer WebGPU/Metal budget.
+  - Added Kulla-Fajardo Equi-Angular Volumetric Fog sampling and 64×32 Equirectangular Sky/HDRI 2D CDF Importance Sampling with Veach MIS.
+  - Added **Transmission Virtual G-Buffer** behind smooth glass refraction and removed glass double attenuation while upgrading deterministic primary glass reflection to a true 2nd bounce.
+- **Official Blender `BMW27` Benchmark Parity (`1280×720 @ 96 SPP`, 699,578 tris, Apple M5 Metal)**:
+  - `bary-pro` (`53.05 MiB`): **`6.49 s`** vs Blender 5.3.1 Cycles `7.65 s` (**`1.18×` faster**), **`SSIM 0.960`**, `PSNR 28.62 dB`, **`2.80×` lower HF noise**, and **`4.4×` faster asset import** (`152 ms` vs `670 ms`).
+  - Re-verified `villa_poolside` (`12.25 s` vs `22.36 s`, `1.83×` faster, `1.64×` cleaner, zero glass speckles) and `cinema_hypercar` (`7.60 s` vs `16.98 s`, `2.23×` faster, `2.00×` cleaner).
+
+### Changed & Fixed
+- **25-Stop Blender 5.3.1 Calibrated AgX (`crates/bary-render/src/shaders/postprocess.wgsl`)**: Empirically fitted 25-stop OCIO AgX 1D LUT + `M_in`/`M_out` + AgX Log Punchy shadow toe + CDL + Rec.1886 → IEC sRGB (reducing RMSE vs Blender 5.3.1 from `0.0497` → `0.019` Base / `0.027` Punchy).
+- **5×5 B3-Spline SVGF (`crates/bary-render/src/shaders/svgf.wgsl`)**: Upgraded À-Trous filter kernel from `3×3` to `5×5` B3-Spline with relaxed albedo & roughness-adaptive normal edge-stopping.
+- **Khronos glTF 2.0 Color Space Conformance (`crates/bary-io/src/gltf_io.rs`)**: Fixed linear-vs-sRGB conversion for `baseColorFactor` and `emissiveFactor` on both glTF import and GLB export (+10 dB PSNR improvement on real-world glTF assets).
+- **Binary Size Guard & Cross-Platform CI (`crates/bary-render/build.rs`, `Cargo.toml`, `.github/workflows/{ci,release}.yml`, `crates/bary-mcp/src/lib.rs`)**: Added compile-time WGSL comment/whitespace minifier and trimmed unused `wgpu` features (`gles`/`webgpu`), shrinking `bary` back to `3.83 MiB` (`4,019,184 B`, smaller than `v2.1.0` despite ReSTIR/Sky CDF/AgX/OIDN); fixed Windows backslash path escaping in `Bary-Pipe` test and updated CI/Release to build all 3 tiers (`bary-lite`, `bary`, `bary-pro`).
+
+---
+
 ## [2.1.0] - 2026-12-26
 
 ### Added
