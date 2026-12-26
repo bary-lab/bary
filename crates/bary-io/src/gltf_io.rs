@@ -22,7 +22,7 @@ use crate::IoError;
 use base64::Engine as _;
 use bary_geo::{TriMesh, Vertex};
 #[cfg(feature = "full-io")]
-use bary_math::Vec2;
+use bary_math::{Mat3, Quat, Vec2, Vec4};
 use bary_math::{Mat4, Transform, Vec3};
 #[cfg(feature = "full-io")]
 use bary_scene::{Entity, PbrMaterial, TextureData};
@@ -422,9 +422,18 @@ pub fn import_gltf_bytes(
     let default_mat = scene.materials.keys().next().copied();
     let mut created = Vec::new();
     let mut visited_nodes: BTreeSet<usize> = BTreeSet::new();
-    // Mesh cache keyed by `(gltf_mesh_idx, prim_idx, uv_transform_bits, neg_bake)` so identical
-    // instanced primitives share a MeshId while distinct UV transforms or reflections stay isolated!
-    let mut imported_mesh_cache: HashMap<(usize, usize, [u32; 6], bool), MeshId> = HashMap::new();
+
+    // Evaluate glTF keyframe animation (default t=0.0 matching Blender Frame 1, or BARY_GLTF_ANIM_TIME)
+    // and compute per-node local/world matrices for exact skeletal skinning & animated hierarchies!
+    let anim_time = std::env::var("BARY_GLTF_ANIM_TIME")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .unwrap_or(0.0);
+    let (node_local_mats, node_world_mats) = evaluate_gltf_pose(&gltf_doc, &buffers, anim_time);
+
+    // Mesh cache keyed by `(gltf_mesh_idx, prim_idx, uv_transform_bits, neg_bake, skin_node_key)`
+    let mut imported_mesh_cache: HashMap<MeshCacheKey, MeshId> = HashMap::new();
 
     for gltf_scene in gltf_doc.scenes() {
         for node in gltf_scene.nodes() {
@@ -434,6 +443,8 @@ pub fn import_gltf_bytes(
                 None,
                 Mat4::IDENTITY,
                 &buffers,
+                &node_local_mats,
+                &node_world_mats,
                 &mat_map,
                 &mat_uv_transforms,
                 default_mat,
@@ -1087,6 +1098,318 @@ fn filter_valid_triangles(positions: &[[f32; 3]], tri_indices: &[u32]) -> Vec<u3
     safe
 }
 
+fn read_accessor_scalars_f32(
+    accessor: &gltf::Accessor,
+    buffers: &[Vec<u8>],
+) -> Result<Vec<f32>, IoError> {
+    let vals = read_accessor_vecn::<1>(accessor, buffers, gltf::accessor::Dimensions::Scalar)?;
+    Ok(vals.into_iter().map(|v| v[0]).collect())
+}
+
+fn read_accessor_vec4_u32(
+    accessor: &gltf::Accessor,
+    buffers: &[Vec<u8>],
+) -> Result<Vec<[u32; 4]>, IoError> {
+    if accessor.dimensions() != gltf::accessor::Dimensions::Vec4 {
+        return Err(IoError::Gltf("JOINTS accessor must be VEC4".into()));
+    }
+    let count = accessor.count();
+    if count > MAX_ACCESSOR_ELEMENTS {
+        return Err(IoError::Gltf("JOINTS accessor exceeds safety limit".into()));
+    }
+    let dt = accessor.data_type();
+    let comp_sz = component_size(dt);
+    let elem_sz = comp_sz * 4;
+    let mut out = vec![[0u32; 4]; count];
+    if let Some(view) = accessor.view() {
+        let stride = view.stride().unwrap_or(elem_sz);
+        let bytes = checked_view_slice(buffers, &view, accessor.offset(), count, elem_sz, stride)?;
+        for (i, dst) in out.iter_mut().enumerate() {
+            let base = i * stride;
+            for (c, slot) in dst.iter_mut().enumerate() {
+                *slot = read_scalar_u32(&bytes[base + c * comp_sz..], dt)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_accessor_mat4(
+    accessor: &gltf::Accessor,
+    buffers: &[Vec<u8>],
+) -> Result<Vec<Mat4>, IoError> {
+    if accessor.dimensions() != gltf::accessor::Dimensions::Mat4 {
+        return Err(IoError::Gltf("inverseBindMatrices accessor must be MAT4".into()));
+    }
+    let count = accessor.count();
+    if count > MAX_ACCESSOR_ELEMENTS {
+        return Err(IoError::Gltf("MAT4 accessor exceeds safety limit".into()));
+    }
+    let dt = accessor.data_type();
+    let comp_sz = component_size(dt);
+    let elem_sz = comp_sz * 16;
+    let mut out = vec![Mat4::IDENTITY; count];
+    if let Some(view) = accessor.view() {
+        let stride = view.stride().unwrap_or(elem_sz);
+        let bytes = checked_view_slice(buffers, &view, accessor.offset(), count, elem_sz, stride)?;
+        for (i, dst) in out.iter_mut().enumerate() {
+            let base = i * stride;
+            let mut cols = [0.0f32; 16];
+            for (c, slot) in cols.iter_mut().enumerate() {
+                *slot = read_scalar_f32(&bytes[base + c * comp_sz..], dt, false)?;
+            }
+            let m = Mat4::from_cols_array(&cols);
+            *dst = if m.is_finite() { m } else { Mat4::IDENTITY };
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluate glTF `animations[0]` at `anim_time` (seconds) and compute world matrices for all nodes.
+fn evaluate_gltf_pose(
+    gltf_doc: &gltf::Gltf,
+    buffers: &[Vec<u8>],
+    anim_time: f32,
+) -> (Vec<Mat4>, Vec<Mat4>) {
+    let node_count = gltf_doc.nodes().len();
+    let mut local_mats = vec![Mat4::IDENTITY; node_count];
+    let mut trs_t = vec![Vec3::ZERO; node_count];
+    let mut trs_r = vec![Quat::IDENTITY; node_count];
+    let mut trs_s = vec![Vec3::ONE; node_count];
+    let mut animated = vec![false; node_count];
+
+    for node in gltf_doc.nodes() {
+        let idx = node.index();
+        let m = Mat4::from_cols_array_2d(&node.transform().matrix());
+        local_mats[idx] = if m.is_finite() { m } else { Mat4::IDENTITY };
+        let (t, r, s) = node.transform().decomposed();
+        trs_t[idx] = Vec3::from_array(t);
+        let q = Quat::from_xyzw(r[0], r[1], r[2], r[3]);
+        trs_r[idx] = if q.is_finite() && q.length_squared() > 1e-12 {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        trs_s[idx] = Vec3::from_array(s);
+    }
+
+    if let Some(anim) = gltf_doc.animations().next() {
+        for ch in anim.channels() {
+            let nidx = ch.target().node().index();
+            if nidx >= node_count {
+                continue;
+            }
+            let sampler = ch.sampler();
+            let Ok(times) = read_accessor_scalars_f32(&sampler.input(), buffers) else {
+                continue;
+            };
+            if times.is_empty() {
+                continue;
+            }
+            let t_min = times[0];
+            let t_max = times[times.len() - 1];
+            let t_eval = if times.len() == 1 || t_max <= t_min || anim_time <= t_min {
+                t_min
+            } else if anim_time <= t_max {
+                anim_time
+            } else {
+                t_min + (anim_time - t_min) % (t_max - t_min)
+            };
+
+            // Locate bracket [k0, k1] such that times[k0] <= t_eval <= times[k1]
+            let (k0, k1, alpha, dt) = if times.len() == 1 || t_eval <= times[0] {
+                (0usize, 0usize, 0.0f32, 0.0f32)
+            } else if t_eval >= times[times.len() - 1] {
+                let last = times.len() - 1;
+                (last, last, 0.0f32, 0.0f32)
+            } else {
+                let pos = times.partition_point(|&tk| tk <= t_eval);
+                let i1 = pos.min(times.len() - 1);
+                let i0 = i1.saturating_sub(1);
+                let span = (times[i1] - times[i0]).max(1e-8);
+                (i0, i1, ((t_eval - times[i0]) / span).clamp(0.0, 1.0), span)
+            };
+
+            let interp = sampler.interpolation();
+            let is_cubic = matches!(interp, gltf::animation::Interpolation::CubicSpline);
+            let is_step = matches!(interp, gltf::animation::Interpolation::Step);
+            let out_acc = sampler.output();
+
+            match ch.target().property() {
+                gltf::animation::Property::Translation | gltf::animation::Property::Scale => {
+                    let Ok(vals) = read_accessor_vecn::<3>(
+                        &out_acc,
+                        buffers,
+                        gltf::accessor::Dimensions::Vec3,
+                    ) else {
+                        continue;
+                    };
+                    let v = if is_cubic {
+                        if k1 * 3 + 2 >= vals.len() {
+                            continue;
+                        }
+                        let v0 = Vec3::from_array(vals[k0 * 3 + 1]);
+                        if k0 == k1 {
+                            v0
+                        } else {
+                            let b0 = Vec3::from_array(vals[k0 * 3 + 2]) * dt;
+                            let v1 = Vec3::from_array(vals[k1 * 3 + 1]);
+                            let a1 = Vec3::from_array(vals[k1 * 3]) * dt;
+                            let s = alpha;
+                            let s2 = s * s;
+                            let s3 = s2 * s;
+                            v0 * (2.0 * s3 - 3.0 * s2 + 1.0)
+                                + b0 * (s3 - 2.0 * s2 + s)
+                                + v1 * (-2.0 * s3 + 3.0 * s2)
+                                + a1 * (s3 - s2)
+                        }
+                    } else {
+                        if k1 >= vals.len() {
+                            continue;
+                        }
+                        let v0 = Vec3::from_array(vals[k0]);
+                        if is_step || k0 == k1 {
+                            v0
+                        } else {
+                            v0.lerp(Vec3::from_array(vals[k1]), alpha)
+                        }
+                    };
+                    if v.is_finite() {
+                        if matches!(ch.target().property(), gltf::animation::Property::Translation) {
+                            trs_t[nidx] = v;
+                        } else {
+                            trs_s[nidx] = v;
+                        }
+                        animated[nidx] = true;
+                    }
+                }
+                gltf::animation::Property::Rotation => {
+                    let Ok(vals) = read_accessor_vecn::<4>(
+                        &out_acc,
+                        buffers,
+                        gltf::accessor::Dimensions::Vec4,
+                    ) else {
+                        continue;
+                    };
+                    let q = if is_cubic {
+                        if k1 * 3 + 2 >= vals.len() {
+                            continue;
+                        }
+                        let v0 = Vec4::from_array(vals[k0 * 3 + 1]);
+                        let res = if k0 == k1 {
+                            v0
+                        } else {
+                            let b0 = Vec4::from_array(vals[k0 * 3 + 2]) * dt;
+                            let v1 = Vec4::from_array(vals[k1 * 3 + 1]);
+                            let a1 = Vec4::from_array(vals[k1 * 3]) * dt;
+                            let s = alpha;
+                            let s2 = s * s;
+                            let s3 = s2 * s;
+                            v0 * (2.0 * s3 - 3.0 * s2 + 1.0)
+                                + b0 * (s3 - 2.0 * s2 + s)
+                                + v1 * (-2.0 * s3 + 3.0 * s2)
+                                + a1 * (s3 - s2)
+                        };
+                        Quat::from_xyzw(res.x, res.y, res.z, res.w)
+                    } else {
+                        if k1 >= vals.len() {
+                            continue;
+                        }
+                        let q0 = Quat::from_xyzw(vals[k0][0], vals[k0][1], vals[k0][2], vals[k0][3])
+                            .normalize();
+                        if is_step || k0 == k1 {
+                            q0
+                        } else {
+                            let mut q1 =
+                                Quat::from_xyzw(vals[k1][0], vals[k1][1], vals[k1][2], vals[k1][3])
+                                    .normalize();
+                            if q0.dot(q1) < 0.0 {
+                                q1 = -q1;
+                            }
+                            q0.slerp(q1, alpha)
+                        }
+                    };
+                    if q.is_finite() && q.length_squared() > 1e-12 {
+                        trs_r[nidx] = q.normalize();
+                        animated[nidx] = true;
+                    }
+                }
+                gltf::animation::Property::MorphTargetWeights => {}
+            }
+        }
+    }
+
+    for i in 0..node_count {
+        if animated[i] {
+            let m = Mat4::from_scale_rotation_translation(trs_s[i], trs_r[i], trs_t[i]);
+            if m.is_finite() {
+                local_mats[i] = m;
+            }
+        }
+    }
+
+    // Compute world matrices top-down from scene root nodes (cycle-guarded)
+    let mut world_mats = local_mats.clone();
+    fn dfs_world(
+        node: &gltf::Node,
+        parent_w: Mat4,
+        local_mats: &[Mat4],
+        world_mats: &mut [Mat4],
+        vis: &mut BTreeSet<usize>,
+    ) {
+        let idx = node.index();
+        if idx >= local_mats.len() || !vis.insert(idx) {
+            return;
+        }
+        let w = parent_w * local_mats[idx];
+        world_mats[idx] = if w.is_finite() { w } else { parent_w };
+        for ch in node.children() {
+            dfs_world(&ch, world_mats[idx], local_mats, world_mats, vis);
+        }
+        vis.remove(&idx);
+    }
+    let mut vis = BTreeSet::new();
+    for sc in gltf_doc.scenes() {
+        for root in sc.nodes() {
+            dfs_world(&root, Mat4::IDENTITY, &local_mats, &mut world_mats, &mut vis);
+        }
+    }
+
+    (local_mats, world_mats)
+}
+
+/// Compute exact glTF 2.0 §3.7.3.2 joint skinning matrices in mesh-node local space:
+/// `jointMat[j] = inverse(meshNodeWorld) * jointNodeWorld[j] * inverseBindMatrix[j]`.
+fn compute_skin_joint_matrices(
+    skin: &gltf::Skin,
+    mesh_node_world: Mat4,
+    node_world_mats: &[Mat4],
+    buffers: &[Vec<u8>],
+) -> Vec<Mat4> {
+    let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+    let ibms = skin
+        .inverse_bind_matrices()
+        .and_then(|acc| read_accessor_mat4(&acc, buffers).ok())
+        .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
+    let mesh_inv = if mesh_node_world.determinant().abs() > 1e-12 {
+        mesh_node_world.inverse()
+    } else {
+        Mat4::IDENTITY
+    };
+    joints
+        .iter()
+        .enumerate()
+        .map(|(j, &j_node)| {
+            let jw = node_world_mats.get(j_node).copied().unwrap_or(Mat4::IDENTITY);
+            let ibm = ibms.get(j).copied().unwrap_or(Mat4::IDENTITY);
+            let m = mesh_inv * jw * ibm;
+            if m.is_finite() { m } else { Mat4::IDENTITY }
+        })
+        .collect()
+}
+
+type MeshCacheKey = (usize, usize, [u32; 6], bool, Option<usize>);
+
 #[allow(clippy::too_many_arguments)]
 fn import_node(
     scene: &mut Scene,
@@ -1094,10 +1417,12 @@ fn import_node(
     parent: Option<EntityId>,
     parent_reflection: Mat4,
     buffers: &[Vec<u8>],
+    node_local_mats: &[Mat4],
+    node_world_mats: &[Mat4],
     mat_map: &HashMap<usize, MaterialId>,
     mat_uv_transforms: &HashMap<usize, GltfUvTransform>,
     default_mat: Option<MaterialId>,
-    imported_mesh_cache: &mut HashMap<(usize, usize, [u32; 6], bool), MeshId>,
+    imported_mesh_cache: &mut HashMap<MeshCacheKey, MeshId>,
     visited_nodes: &mut BTreeSet<usize>,
     created: &mut Vec<EntityId>,
 ) -> Result<(), IoError> {
@@ -1109,7 +1434,10 @@ fn import_node(
         )));
     }
 
-    let raw_local = Mat4::from_cols_array_2d(&node.transform().matrix());
+    let raw_local = node_local_mats
+        .get(node.index())
+        .copied()
+        .unwrap_or_else(|| Mat4::from_cols_array_2d(&node.transform().matrix()));
     let effective_local = parent_reflection * raw_local;
 
     // Exact negative-scale determinant factoring:
@@ -1144,6 +1472,14 @@ fn import_node(
 
     if let Some(mesh) = node.mesh() {
         let gltf_mesh_idx = mesh.index();
+        let skin_joints: Option<Vec<Mat4>> = node.skin().map(|skin| {
+            let mesh_w = node_world_mats
+                .get(node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            compute_skin_joint_matrices(&skin, mesh_w, node_world_mats, buffers)
+        });
+        let skin_cache_key = skin_joints.as_ref().map(|_| node.index());
         let primitives: Vec<_> = mesh.primitives().collect();
         for (pidx, prim) in primitives.iter().enumerate() {
             let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
@@ -1154,7 +1490,7 @@ fn import_node(
                 .and_then(|idx| mat_uv_transforms.get(&idx).copied())
                 .unwrap_or_default();
             let neg_bake = mesh_bake_mat.is_some();
-            let cache_key = (gltf_mesh_idx, pidx, uv_tf.bits_key(), neg_bake);
+            let cache_key = (gltf_mesh_idx, pidx, uv_tf.bits_key(), neg_bake, skin_cache_key);
 
             let name = if primitives.len() == 1 {
                 node_name.clone()
@@ -1165,7 +1501,7 @@ fn import_node(
             let mesh_id = if let Some(&cached_mid) = imported_mesh_cache.get(&cache_key) {
                 cached_mid
             } else {
-                let positions = read_accessor_vecn::<3>(
+                let mut positions = read_accessor_vecn::<3>(
                     &pos_acc,
                     buffers,
                     gltf::accessor::Dimensions::Vec3,
@@ -1183,12 +1519,8 @@ fn import_node(
                 else {
                     continue;
                 };
-                let safe_indices = filter_valid_triangles(&positions, &expanded_tris);
-                if safe_indices.is_empty() {
-                    continue;
-                }
 
-                let (normals, had_valid_normals) =
+                let (mut normals, had_valid_normals) =
                     if let Some(n_acc) = prim.get(&gltf::Semantic::Normals) {
                         let n = read_accessor_vecn::<3>(
                             &n_acc,
@@ -1203,6 +1535,70 @@ fn import_node(
                     } else {
                         (vec![[0.0, 1.0, 0.0]; positions.len()], false)
                     };
+
+                // Apply exact glTF 2.0 Linear Blend Skinning (JOINTS_0 / WEIGHTS_0) if skinned
+                if let Some(ref jmats) = skin_joints
+                    && !jmats.is_empty()
+                    && let (Some(j_acc), Some(w_acc)) = (
+                        prim.get(&gltf::Semantic::Joints(0)),
+                        prim.get(&gltf::Semantic::Weights(0)),
+                    )
+                    && let (Ok(joints), Ok(weights)) = (
+                        read_accessor_vec4_u32(&j_acc, buffers),
+                        read_accessor_vecn::<4>(&w_acc, buffers, gltf::accessor::Dimensions::Vec4),
+                    )
+                {
+                    let n_verts = positions.len().min(joints.len()).min(weights.len());
+                    for i in 0..n_verts {
+                        let j = joints[i];
+                        let w = weights[i];
+                        let w_sum = w[0] + w[1] + w[2] + w[3];
+                        if w_sum <= 1e-6 || !w_sum.is_finite() {
+                            continue;
+                        }
+                        let inv_w = 1.0 / w_sum;
+                        let mut cols = [0.0f32; 16];
+                        for k in 0..4 {
+                            let wk = w[k] * inv_w;
+                            if wk.abs() <= 1e-7 {
+                                continue;
+                            }
+                            let jm = jmats
+                                .get(j[k] as usize)
+                                .copied()
+                                .unwrap_or(Mat4::IDENTITY)
+                                .to_cols_array();
+                            for c in 0..16 {
+                                cols[c] += wk * jm[c];
+                            }
+                        }
+                        let sm = Mat4::from_cols_array(&cols);
+                        if sm.is_finite() {
+                            let p = sm.transform_point3(Vec3::from_array(positions[i]));
+                            if p.is_finite() {
+                                positions[i] = p.to_array();
+                            }
+                            if i < normals.len() {
+                                let upper = Mat3::from_mat4(sm);
+                                let n_mat = if upper.determinant().abs() > 1e-10 {
+                                    upper.inverse().transpose()
+                                } else {
+                                    upper
+                                };
+                                let n = (n_mat * Vec3::from_array(normals[i]))
+                                    .normalize_or(Vec3::Y);
+                                if n.is_finite() {
+                                    normals[i] = n.to_array();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let safe_indices = filter_valid_triangles(&positions, &expanded_tris);
+                if safe_indices.is_empty() {
+                    continue;
+                }
 
                 // Respect KHR_texture_transform `texCoord` (falling back to TEXCOORD_0)
                 let uv_acc_opt = prim
@@ -1346,6 +1742,8 @@ fn import_node(
             child_parent,
             child_reflection,
             buffers,
+            node_local_mats,
+            node_world_mats,
             mat_map,
             mat_uv_transforms,
             default_mat,

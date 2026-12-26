@@ -1938,4 +1938,98 @@ f -3 -2 -1
             assert_eq!(decoded.as_raw().as_slice(), rgba.as_slice());
         }
     }
+
+    #[cfg(feature = "full-io")]
+    #[test]
+    fn gltf_skeletal_skinning_and_animation_pose() {
+        use bary_math::Vec3;
+
+        // Triangle skinned to joint 0, whose animation moves it to (3.0, 2.0, -1.0) at t=0.0
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+        let joints: [[u16; 4]; 3] = [[0, 0, 0, 0]; 3];
+        let weights: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0]; 3];
+        let indices: [u16; 3] = [0, 1, 2];
+        let ibm: [f32; 16] = bary_math::Mat4::IDENTITY.to_cols_array();
+        let times: [f32; 2] = [0.0, 1.0];
+        let trans: [[f32; 3]; 2] = [[3.0, 2.0, -1.0], [10.0, 0.0, 0.0]];
+
+        let mut bin = Vec::new();
+        let pos_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&positions));
+        let nrm_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&normals));
+        let jnt_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&joints));
+        let wgt_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&weights));
+        let idx_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&indices));
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let ibm_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&ibm));
+        let tim_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&times));
+        let trn_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&trans));
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "SkinnedMesh", "mesh": 0, "skin": 0 },
+                { "name": "Joint0", "translation": [0.0, 0.0, 0.0] }
+            ],
+            "skins": [{ "inverseBindMatrices": 5, "joints": [1] }],
+            "animations": [{
+                "samplers": [{ "input": 6, "interpolation": "LINEAR", "output": 7 }],
+                "channels": [{ "sampler": 0, "target": { "node": 1, "path": "translation" } }]
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 },
+                    "indices": 4
+                }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5123, "count": 3, "type": "VEC4" },
+                { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" },
+                { "bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 5, "componentType": 5126, "count": 1, "type": "MAT4" },
+                { "bufferView": 6, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [1.0] },
+                { "bufferView": 7, "componentType": 5126, "count": 2, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": nrm_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": jnt_off, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": wgt_off, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": ibm_off, "byteLength": 64 },
+                { "buffer": 0, "byteOffset": tim_off, "byteLength": 8 },
+                { "buffer": 0, "byteOffset": trn_off, "byteLength": 24 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = build_glb(&doc, &bin);
+        let mut sc = Scene::new_empty("SkinTest");
+        gltf_io::import_gltf_bytes(&mut sc, &glb, None).expect("import skinned glb");
+        let eid = sc.find_entity_by_name("SkinnedMesh").expect("SkinnedMesh");
+        let aabb = sc.world_aabb(eid).expect("aabb");
+        assert!(
+            (aabb.min - Vec3::new(3.0, 2.0, -1.0)).length() < 1e-4,
+            "skinned min should follow animated joint0: {:?}",
+            aabb.min
+        );
+        assert!(
+            (aabb.max - Vec3::new(4.0, 3.0, -1.0)).length() < 1e-4,
+            "skinned max should follow animated joint0: {:?}",
+            aabb.max
+        );
+    }
 }
