@@ -1,5 +1,5 @@
 # Bary-Pipe Zero-GPU CAD Part: CNC Machined Servo Mounting Flange
-# Runs in < 0.25s on pure CPU with bary-lite (2.18 MiB) -> STL + 3MF + 4-View SVG Blueprint + Quad PNG
+# Runs in < 0.25s on pure CPU with bary-lite (865 KiB) -> STEP + STL + 3MF + 4-View SVG Blueprint + Quad PNG
 
 clear()
 

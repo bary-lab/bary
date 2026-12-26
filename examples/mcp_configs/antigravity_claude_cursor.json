@@ -12,7 +12,7 @@
       "args": [
         "mcp"
       ],
-      "description": "2.2 MiB Zero-GPU Pure-CPU CAD & Bary-Pipe MCP Server (STL/3MF/GLB/SVG/HTML — ideal for containers & CI)."
+      "description": "865 KiB Sub-1MB Zero-GPU Pure-CPU CAD, Multi-Core CPU Path Tracer & Slim MCP Server (STEP/STL/3MF/GLB/SVG — ideal for containers & CI)."
     }
   }
 }

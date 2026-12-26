@@ -1,6 +1,6 @@
 # Bary-Pipe Showcase: Swiss Precision Gear & Sapphire Chronometer Pedestal
 # Run with GPU Cinema Path Tracer (3.7 MiB):  bary run examples/showcase_chronometer.bary
-# Run with Zero-GPU Pure-CPU CAD (2.2 MiB):   bary-lite run examples/showcase_chronometer.bary
+# Run with Zero-GPU Pure-CPU CAD + CPU PT (865 KiB): bary-lite run examples/showcase_chronometer.bary
 # Fast zero-GPU topology/audit check (~15ms): bary eval examples/showcase_chronometer.bary
 
 clear()

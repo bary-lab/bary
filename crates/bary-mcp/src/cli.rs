@@ -1,5 +1,5 @@
-//! Unified zero-bloat CLI runner shared by `bary` (3.82 MiB GPU Cinema + CAD + Slim MCP),
-//! `bary-pro` (53 MiB self-contained Cinema Pro + Apache-2.0 OIDN 2.5), and `bary-lite` (898 KiB Zero-GPU Pure-CPU CAD + CPU PT).
+//! Unified zero-bloat CLI runner shared by `bary` (3.71 MiB GPU Cinema + CAD + Slim MCP),
+//! `bary-pro` (53 MiB self-contained Cinema Pro + Apache-2.0 OIDN 2.5), and `bary-lite` (865 KiB Zero-GPU Pure-CPU CAD + CPU PT).
 
 use crate::dsl::{PipeOptions, execute_bary_pipe_with_options};
 use crate::eval::{BARY_PIPE_SPEC, eval_scene_json};
@@ -71,9 +71,13 @@ fn make_shared(
 }
 
 /// Resolve a script from `-f <path>`, a file path ending in `.bary`/`.pipe` (or existing file),
-/// an inline script string, or stdin when empty.
-fn read_script_arg(args: &[String]) -> Result<String, String> {
+/// an inline script string, or stdin when empty (returning empty immediately when a `--project`
+/// was loaded and no inline/stdin script is supplied so `-p scene.barys` never hangs on stdin!).
+fn read_script_arg(args: &[String], has_project: bool) -> Result<String, String> {
     if args.is_empty() {
+        if has_project {
+            return Ok(String::new());
+        }
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
@@ -163,6 +167,10 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 let mut j = i + 1;
                 while j < args.len() {
                     match args[j].as_str() {
+                        "-h" | "--help" => {
+                            print_help(&brand);
+                            std::process::exit(0);
+                        }
                         "--cpu" => {
                             prefer_cpu = true;
                             j += 1;
@@ -190,7 +198,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                         }
                     }
                 }
-                let script = match read_script_arg(&rest) {
+                let script = match read_script_arg(&rest, project.is_some()) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("{e}");
@@ -224,6 +232,10 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 let mut j = i + 1;
                 while j < args.len() {
                     match args[j].as_str() {
+                        "-h" | "--help" => {
+                            print_help(&brand);
+                            std::process::exit(0);
+                        }
                         "--autofix" | "--fix" => {
                             autofix = true;
                             j += 1;
@@ -246,7 +258,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                         }
                     }
                 }
-                let script = match read_script_arg(&rest) {
+                let script = match read_script_arg(&rest, project.is_some()) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("{e}");
@@ -301,6 +313,19 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 let mut j = i + 1;
                 while j < args.len() {
                     match args[j].as_str() {
+                        "-h" | "--help" => {
+                            print_help(&brand);
+                            std::process::exit(0);
+                        }
+                        "--project" | "-p" => {
+                            if let Some(p) = args.get(j + 1) {
+                                project = Some(p.clone());
+                                j += 2;
+                            } else {
+                                eprintln!("error: --project requires a path");
+                                std::process::exit(2);
+                            }
+                        }
                         "-o" | "--out" | "--output" => {
                             if let Some(p) = args.get(j + 1) {
                                 out_path = p.clone();
@@ -363,7 +388,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     spp = spp.min(16);
                     bounces = bounces.min(4);
                 }
-                let script = match read_script_arg(&rest) {
+                let script = match read_script_arg(&rest, project.is_some()) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("{e}");
@@ -427,6 +452,19 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 let mut j = i + 1;
                 while j < args.len() {
                     match args[j].as_str() {
+                        "-h" | "--help" => {
+                            print_help(&brand);
+                            std::process::exit(0);
+                        }
+                        "--project" | "-p" => {
+                            if let Some(p) = args.get(j + 1) {
+                                project = Some(p.clone());
+                                j += 2;
+                            } else {
+                                eprintln!("error: --project requires a path");
+                                std::process::exit(2);
+                            }
+                        }
                         "-o" | "--out" | "--output" => {
                             out_path = args.get(j + 1).cloned();
                             j += 2;
@@ -441,7 +479,7 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     eprintln!("error: export requires -o <output.stl|.3mf|.step|.svg|.glb|.obj|.usda|.html|.bary.json>");
                     std::process::exit(2);
                 };
-                let script = match read_script_arg(&rest) {
+                let script = match read_script_arg(&rest, project.is_some()) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("{e}");

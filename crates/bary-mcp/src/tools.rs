@@ -284,7 +284,11 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                             json!({ "path": path, "include_html": false }),
                         )
                     } else if lower.ends_with(".bary.json") {
-                        dispatch_tool(shared, "export_bary_ir", json!({ "path": path }))
+                        dispatch_tool(
+                            shared,
+                            "export_bary_ir",
+                            json!({ "path": path, "include_ir": false }),
+                        )
                     } else {
                         dispatch_tool(shared, "io_export", json!({ "path": path }))
                     }
@@ -1613,6 +1617,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         "export_bary_ir" => {
             let pretty = args.get("pretty").and_then(|v| v.as_bool()).unwrap_or(true);
             let save_path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            let include_ir = args
+                .get("include_ir")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let ir = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 bary_io::export_scene_to_bary_ir(eng.scene())
@@ -1630,7 +1638,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 }
                 std::fs::write(path, &ir_json).map_err(|e| e.to_string())?;
             }
-            Ok(ToolCallOutput::text(json!({
+            let mut out = json!({
                 "schema": ir.schema,
                 "version": ir.version,
                 "node_count": ir.nodes.len(),
@@ -1639,9 +1647,12 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 "camera_count": ir.cameras.len(),
                 "bytes": ir_json.len(),
                 "saved_path": save_path.map(|p| p.display().to_string()),
-                "ir_json": ir_json,
-                "ir": ir,
-            })))
+            });
+            if include_ir {
+                out["ir_json"] = json!(ir_json);
+                out["ir"] = json!(ir);
+            }
+            Ok(ToolCallOutput::text(out))
         }
         #[cfg(feature = "full-tools")]
         "import_bary_ir" => {
