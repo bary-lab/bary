@@ -347,7 +347,7 @@ impl PbrMaterial {
                 m.absorption_distance = 0.18;
                 m.dispersion = 0.015;
             }
-            "brushed_gold" | "champagne_gold" => {
+            "brushed_gold" | "champagne_gold" | "gold" | "brass" => {
                 m.base_color = [0.95, 0.78, 0.46, 1.0];
                 m.metallic = 1.0;
                 m.roughness = 0.20;
@@ -359,7 +359,7 @@ impl PbrMaterial {
                     roughness_variation: 0.08,
                 };
             }
-            "brushed_titanium" | "dark_chrome" => {
+            "brushed_titanium" | "dark_chrome" | "titanium" | "steel" | "aluminum" => {
                 m.base_color = [0.58, 0.60, 0.64, 1.0];
                 m.metallic = 1.0;
                 m.roughness = 0.22;
@@ -371,7 +371,7 @@ impl PbrMaterial {
                     roughness_variation: 0.09,
                 };
             }
-            "obsidian" | "black_lacquer" => {
+            "obsidian" | "black_lacquer" | "anodized_black" | "charcoal" => {
                 m.base_color = [0.05, 0.055, 0.065, 1.0];
                 m.metallic = 0.05;
                 m.roughness = 0.10;
@@ -424,7 +424,7 @@ impl PbrMaterial {
                     roughness_variation: 0.22,
                 };
             }
-            "oak_wood" | "walnut_wood" => {
+            "oak_wood" | "walnut_wood" | "wood" => {
                 let dark = preset == "walnut_wood";
                 m.base_color = if dark {
                     [0.34, 0.22, 0.13, 1.0]
@@ -555,7 +555,14 @@ impl PbrMaterial {
                     roughness_variation: 0.28,
                 };
             }
-            "dark_bronze" => {
+            "red_paint" | "car_paint" => {
+                m.base_color = [0.76, 0.08, 0.06, 1.0];
+                m.metallic = 0.65;
+                m.roughness = 0.22;
+                m.clearcoat = 1.0;
+                m.clearcoat_roughness = 0.04;
+            }
+            "dark_bronze" | "bronze" | "copper" => {
                 m.base_color = [0.24, 0.19, 0.15, 1.0];
                 m.metallic = 0.95;
                 m.roughness = 0.30;

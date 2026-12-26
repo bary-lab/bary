@@ -694,6 +694,20 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
         }
     }
     compute_crease_normals(&mut mesh, 38.0);
+    // Assign crease-consistent triplanar UVs so welded CSG seams never scramble UV tangents
+    // on anisotropic brushed metals (eliminates triangular reflection streaks on flat CAD caps!).
+    for v in &mut mesh.vertices {
+        let p = v.position;
+        let an = [v.normal[0].abs(), v.normal[1].abs(), v.normal[2].abs()];
+        v.uv = if an[1] >= an[0] && an[1] >= an[2] {
+            [p[0], p[2]]
+        } else if an[0] >= an[2] {
+            [p[2], p[1]]
+        } else {
+            [p[0], p[1]]
+        };
+    }
+    mesh.recompute_tangents();
     mesh
 }
 

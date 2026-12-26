@@ -1594,23 +1594,40 @@ pub fn build_swept_tube(
             let a1 = r_a + s_next as u32;
             let b0 = r_b + s as u32;
             let b1 = r_b + s_next as u32;
-            mesh.indices.extend_from_slice(&[a0, a1, b1, a0, b1, b0]);
+            // Outward CCW winding: (b0 - a0) x (b1 - a0) = (+tangent) x (+binormal) = +normal
+            mesh.indices.extend_from_slice(&[a0, b0, b1, a0, b1, a1]);
         }
     }
 
     if !closed && cap_ends {
+        // Dedicated flat-normal rim vertices for crisp 90-degree solid end caps (no dark hollow-cap pillowing!)
+        let n0 = -tangents[0];
         let c0 = mesh.vertices.len() as u32;
-        mesh.vertices.push(Vertex::new(pts[0], -tangents[0], Vec2::splat(0.5)));
+        mesh.vertices.push(Vertex::new(pts[0], n0, Vec2::splat(0.5)));
+        let cap0_base = mesh.vertices.len() as u32;
         for s in 0..segs {
-            let s_next = (s + 1) % segs;
-            mesh.indices.extend_from_slice(&[c0, s_next as u32, s as u32]);
+            let p = mesh.vertices[s].pos();
+            mesh.vertices.push(Vertex::new(p, n0, Vec2::splat(0.5)));
         }
+        for s in 0..segs as u32 {
+            let s_next = (s + 1) % segs as u32;
+            mesh.indices
+                .extend_from_slice(&[c0, cap0_base + s_next, cap0_base + s]);
+        }
+
+        let n1 = tangents[n - 1];
         let c1 = mesh.vertices.len() as u32;
-        let last_ring = ((n - 1) * segs) as u32;
-        mesh.vertices.push(Vertex::new(pts[n - 1], tangents[n - 1], Vec2::splat(0.5)));
+        let last_ring = (n - 1) * segs;
+        mesh.vertices.push(Vertex::new(pts[n - 1], n1, Vec2::splat(0.5)));
+        let cap1_base = mesh.vertices.len() as u32;
         for s in 0..segs {
-            let s_next = (s + 1) % segs;
-            mesh.indices.extend_from_slice(&[c1, last_ring + s as u32, last_ring + s_next as u32]);
+            let p = mesh.vertices[last_ring + s].pos();
+            mesh.vertices.push(Vertex::new(p, n1, Vec2::splat(0.5)));
+        }
+        for s in 0..segs as u32 {
+            let s_next = (s + 1) % segs as u32;
+            mesh.indices
+                .extend_from_slice(&[c1, cap1_base + s, cap1_base + s_next]);
         }
     }
 
@@ -1618,7 +1635,9 @@ pub fn build_swept_tube(
         for tri in mesh.indices.chunks_exact_mut(3) {
             tri.swap(1, 2);
         }
-        mesh.recompute_normals();
+        for v in &mut mesh.vertices {
+            v.normal = [-v.normal[0], -v.normal[1], -v.normal[2]];
+        }
     }
     mesh.recompute_tangents();
     mesh.bump_generation();
