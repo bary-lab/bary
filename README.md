@@ -1,7 +1,8 @@
-# Bary `v2.4.48`
+# Bary `v2.5.0`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
+[![Showcase Site](https://img.shields.io/badge/site-bary--lab.github.io%2Fbary-2ee59d.svg)](https://bary-lab.github.io/bary/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE)
 
 **Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine Built for AI Agents, CI/CD, and Web Pipelines.**
@@ -9,11 +10,32 @@
 > **Zero Python. Zero GUI bloat. Zero 1.3 GiB runtime.** Pick the exact native binary for your environment:
 > - **`bary-lite` (`849 KiB`)** — Pure-CPU multi-core path tracer + parametric CAD / `f64` CSG + DFM 3D-print audit + ISO STEP AP214 / STL / 3MF / auto-PCD SVG blueprints + Slim MCP.
 > - **`bary` (`3.67 MiB`)** — Zero-dependency `wgpu` Metal/Vulkan/DX12 compute path tracer (ReSTIR DI, 5×5 SVGF, glTF 2.0 skinning & KHR optics, AgX, 6-AOV EXR/NPY) + Slim 5-tool / Full 78-tool MCP.
-> - **`bary-pro` (`53 MiB`)** — Self-contained bundle adding Apache-2.0 **Intel OpenImageDenoise 2.5.1**; beats Blender 5.3.1 Cycles in render speed on **51/53 open-source scenes** (median `4.38×`, up to `14.91×`, including 8.73M-tri scenes) and **10/10 animations**.
+> - **`bary-pro` (`53 MiB`)** — Self-contained bundle adding Apache-2.0 **Intel OpenImageDenoise 2.5.1**; beats Blender 5.3.1 Cycles in render speed on **51/53 open-source scenes** (median `4.38×`, up to `14.91×`, including 8.73M-tri scenes), **10/10 animations**, and **3/3 Enterprise 4K 20-Second 6-Shot Cinema Tracks (`1.30×–2.17×` faster)**.
 >
-> **Author & render headlessly in `bary` → verify & ship to the browser in [`bary-web`](https://github.com/bary-lab/bary-web) ([▶ Live WebGPU Demo](https://bary-lab.github.io/bary-web/)).**
+> **Explore the interactive [▶ 4K Showcase & Clay↔PBR Sliders](https://bary-lab.github.io/bary/) · Author headlessly in `bary` → ship to the browser in [`bary-web`](https://github.com/bary-lab/bary-web) ([▶ Live WebGPU Demo](https://bary-lab.github.io/bary-web/)).**
 
-[简体中文](./README.zh-CN.md) · [**53-Plate & 10-Video Open-Source Gallery**](./docs/SHOWCASE_50_GALLERY.md) · [Benchmark Report](./benchmarks/BENCHMARK_REPORT.md) · [Evolution v0.1 → v2.4.47](./docs/EVOLUTION_v0.1_to_v2.4.md) · [Architecture](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Licensing](./LICENSE-COMMERCIAL.md)
+[简体中文](./README.zh-CN.md) · [**4K Enterprise 20s Cinema Trilogy**](./docs/SHOWCASE_4K_ENTERPRISE.md) · [**53-Plate & 10-Video Open-Source Gallery**](./docs/SHOWCASE_50_GALLERY.md) · [Benchmark Report](./benchmarks/BENCHMARK_REPORT.md) · [Evolution v0.1 → v2.4.47](./docs/EVOLUTION_v0.1_to_v2.4.md) · [Architecture](./ARCHITECTURE.md) · [Changelog](./CHANGELOG.md)
+
+---
+
+## Enterprise 4K UHD & 20-Second 6-Shot Cinema Trilogy *(3 / 3 Faster Than Blender 5.3.1 Cycles)*
+
+> **100% Real Open-Source Assets** rendered at **Native 4K UHD (`3840×2160 @ 96 SPP`)** and **20.0s 6-Shot 4K-Wide Cinema Films (`3840×1080 @ 24 fps`, `480 frames`)** on Apple M5 Metal GPU (**Left = `bary-pro` `53 MiB` · Right = Blender 5.3.1 Cycles `1.30 GiB`**). Full 4K boards, Clay-vs-PBR splits & 4-tier matrices in [`docs/SHOWCASE_4K_ENTERPRISE.md`](./docs/SHOWCASE_4K_ENTERPRISE.md) and [**bary-lab.github.io/bary**](https://bary-lab.github.io/bary/).
+
+| **Track A · World Landmark: Paris Eiffel Tower** (`549,159` tris · CC-BY-4.0) — **`1.30×` Faster** (`15.3×` Import · `32.04 dB` @ 4K) |
+| :---: |
+| ![Track A 20s 6-Shot Eiffel Tower Cinema Film: bary-pro Left vs Blender 5.3.1 Cycles Right](./docs/assets/enterprise_4k/track_a_eiffel_20s_6shot.webp) |
+| *6 cinema camera moves (water-skim dolly, under-arch vault, macro slider, vertical crane, summit orbit, aerial reveal) · `bary-pro 2.79 s/f` vs Cycles `3.63 s/f` (peak `2.44×`)* |
+
+| **Track B · Enterprise Urban Planning: Lower Manhattan & Brooklyn Bridge** (`974,433` tris · Live OSM `ODbL`) — **`1.38×` Faster** (`22.7×` Import) |
+| :---: |
+| ![Track B 20s 6-Shot Lower Manhattan Drone Film: bary-pro Left vs Blender 5.3.1 Cycles Right](./docs/assets/enterprise_4k/track_b_manhattan_20s_6shot.webp) |
+| *3,605 real OSM 3D buildings/parts, 1,880 roads, 40 piers, One WTC & Brooklyn Bridge · `bary-pro 3.67 s/f` vs Cycles `5.08 s/f` (5/6 shots won, peak `2.30×`)* |
+
+| **Track C · Commercial Product & 13-Layer Exploded CAD: Khronos Chronograph Watch** (`106,414` tris · CC-BY-4.0) — **`2.17×` Faster** |
+| :---: |
+| ![Track C 20s 6-Shot Luxury Watch Commercial & Exploded Film: bary-pro Left vs Blender 5.3.1 Cycles Right](./docs/assets/enterprise_4k/track_c_watch_20s_6shot.webp) |
+| *Sapphire crystal, 18K gold armor, 38.7k-tri knurled crown, Shot-5 13-layer exploded assembly · **6/6 film shots won** (`2.88 s/f` vs `6.26 s/f`) & **9/10 native 4K stills faster (up to `3.38×`)*** |
 
 ---
 
@@ -55,8 +77,10 @@ curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh 
 ```powershell
 # Windows (x86_64 PowerShell)
 irm https://raw.githubusercontent.com/bary-lab/bary/main/install.ps1 | iex
-# Or install the 849 KiB pure-CPU lite tier:
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/bary-lab/bary/main/install.ps1))) -Tier lite
+# Or install via Scoop / Homebrew:
+scoop bucket add yingshuaichen https://github.com/yingshuaichen/scoop-bucket && scoop install bary bary-lite
+# macOS / Linux Homebrew:
+brew tap yingshuaichen/tap && brew install bary bary-lite
 ```
 
 ### Connect to Claude Code / Cursor / Antigravity in 1 Line

@@ -604,6 +604,36 @@ fn eval_proc_height(kind: u32, p: vec3<f32>, scale: f32, detail: f32, extra: f32
         let arch = sin(band * PI);
         let micro = sin(p.z * scale * 9.0 + arch * 1.8) * 0.12;
         return clamp(0.28 + 0.62 * arch + micro, 0.0, 1.0);
+    } else if (kind == 11u) {
+        // Weathered industrial surface micro-grime height (panel seams evaluated triplanarly in eval_procedural_surface)
+        let n1 = fbm3d(p * scale * 2.2, min(oct, 3u));
+        let n2 = noise3d(p * scale * 9.5);
+        return clamp(n1 * 0.72 + n2 * 0.28, 0.0, 1.0);
+    } else if (kind == 12u) {
+        // Multi-scale infinite non-repeating lunar basalt regolith (crater bowls + raised rims + fine grit)
+        let q = p * scale;
+        let fine = fbm3d(q * 3.8, min(oct, 3u));
+        let grit = noise3d(q * 15.0) * 0.18;
+        // 2 octaves of jittered Voronoi crater rings in XZ
+        var c_h = 0.0;
+        for (var layer = 0u; layer < 2u; layer++) {
+            let l_sc = select(1.0, 2.7, layer == 1u);
+            let l_amp = select(0.45, 0.24, layer == 1u);
+            let gp = vec2<f32>(q.x, q.z) * l_sc;
+            let cell = floor(gp);
+            let fl = fract(gp);
+            let jx = hash31(vec3<f32>(cell.x, cell.y, f32(layer) * 7.3 + 1.0));
+            let jy = hash31(vec3<f32>(cell.x + 19.7, cell.y + 31.3, f32(layer) * 5.1 + 2.0));
+            let present = hash31(vec3<f32>(cell.x * 1.7, cell.y * 2.3, f32(layer) + 9.0));
+            let rad = 0.22 + 0.24 * hash31(vec3<f32>(cell.x + 3.1, cell.y - 4.7, f32(layer) + 4.0));
+            let d = length(fl - vec2<f32>(0.22 + jx * 0.56, 0.22 + jy * 0.56)) / max(rad, 0.08);
+            if (present < clamp(detail * 0.78, 0.15, 0.95) && d < 1.35) {
+                let bowl = (1.0 - smoothstep(0.0, 0.92, d)) * -0.85;
+                let rim = exp(-pow((d - 0.98) / 0.16, 2.0)) * 0.32;
+                c_h += (bowl + rim) * l_amp;
+            }
+        }
+        return clamp(0.48 + (fine - 0.5) * 0.55 + grit + c_h, 0.0, 1.0);
     }
     return 0.5;
 }
@@ -625,7 +655,7 @@ fn eval_procedural_surface(
     if (kind == 0u) {
         return res;
     }
-    let scale = max(mat.proc_meta.y, 0.05);
+    let scale = max(mat.proc_meta.y, 0.02);
     let detail = mat.proc_meta.z;
     let bump = mat.proc_meta.w;
     let sec_col = mat.proc_extra.rgb;
@@ -633,7 +663,7 @@ fn eval_procedural_surface(
     let extra2 = mat.proc_extra2.y;
     let oct = select(2u, 4u, is_primary);
 
-    let p = select(local_pos, world_pos, kind == 4u || kind == 2u || kind == 5u || kind == 9u);
+    let p = select(local_pos, world_pos, kind == 4u || kind == 2u || kind == 5u || kind == 9u || kind == 11u || kind == 12u);
     let h0 = eval_proc_height(kind, p, scale, detail, extra2, oct);
 
     if (kind == 1u) {
@@ -699,6 +729,61 @@ fn eval_procedural_surface(
         // Cotes de Geneve metallic wave striping
         res.albedo = mat.base_color.rgb * (0.86 + h0 * 0.24);
         res.roughness = clamp(mat.params.x + (0.5 - h0) * r_var, 0.04, 0.55);
+    } else if (kind == 11u) {
+        // World-space triplanar chamfered industrial armor / concrete panel seams + weathered grime + cavity darkening
+        let an = abs(base_n);
+        let w_tri = an / max(an.x + an.y + an.z, 1e-4);
+        let q = p * scale;
+        let dx = 0.5 - abs(fract(q.x) - 0.5);
+        let dy = 0.5 - abs(fract(q.y) - 0.5);
+        let dz = 0.5 - abs(fract(q.z) - 0.5);
+        let sw = max(detail, 0.008);
+        let s_yz = smoothstep(0.0, sw, min(dy, dz));
+        let s_xz = smoothstep(0.0, sw, min(dx, dz));
+        let s_xy = smoothstep(0.0, sw, min(dx, dy));
+        let seam = s_yz * w_tri.x + s_xz * w_tri.y + s_xy * w_tri.z;
+        let cell_id = hash31(floor(q) + vec3<f32>(3.1, 7.7, 13.3));
+        let grime_str = clamp(sec_col.x, 0.0, 1.0);
+        let grime_mod = 1.0 - grime_str * (0.42 * (1.0 - h0) + 0.16 * (1.0 - cell_id));
+        let cavity = mix(0.46, 1.0, seam);
+        res.albedo = mat.base_color.rgb * clamp(grime_mod * cavity, 0.25, 1.15);
+        res.roughness = clamp(mat.params.x + (0.52 - h0) * r_var + (1.0 - seam) * 0.28 + (cell_id - 0.5) * 0.08, 0.04, 0.96);
+        if (is_primary && bump > 0.002) {
+            // Crisp analytical bevel-seam + surface grime normal perturbation
+            let eps = 0.015;
+            let qx = (p + vec3<f32>(eps, 0.0, 0.0)) * scale;
+            let qy = (p + vec3<f32>(0.0, eps, 0.0)) * scale;
+            let qz = (p + vec3<f32>(0.0, 0.0, eps)) * scale;
+            let sx = smoothstep(0.0, sw, min(0.5 - abs(fract(qx.x) - 0.5), 0.5 - abs(fract(qx.z) - 0.5))) * w_tri.y
+                   + smoothstep(0.0, sw, min(0.5 - abs(fract(qx.x) - 0.5), 0.5 - abs(fract(qx.y) - 0.5))) * w_tri.z
+                   + s_yz * w_tri.x;
+            let sy = smoothstep(0.0, sw, min(0.5 - abs(fract(qy.y) - 0.5), 0.5 - abs(fract(qy.z) - 0.5))) * w_tri.x
+                   + smoothstep(0.0, sw, min(0.5 - abs(fract(qy.x) - 0.5), 0.5 - abs(fract(qy.y) - 0.5))) * w_tri.z
+                   + s_xz * w_tri.y;
+            let sz = smoothstep(0.0, sw, min(0.5 - abs(fract(qz.y) - 0.5), 0.5 - abs(fract(qz.z) - 0.5))) * w_tri.x
+                   + smoothstep(0.0, sw, min(0.5 - abs(fract(qz.x) - 0.5), 0.5 - abs(fract(qz.z) - 0.5))) * w_tri.y
+                   + s_xy * w_tri.z;
+            let gx = (sx - seam) + 0.28 * (eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 2u) - h0);
+            let gy = (sy - seam) + 0.28 * (eval_proc_height(kind, p + vec3<f32>(0.0, eps, 0.0), scale, detail, extra2, 2u) - h0);
+            let gz = (sz - seam) + 0.28 * (eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 2u) - h0);
+            let grad = vec3<f32>(gx, gy, gz) / eps;
+            let surf_grad = grad - base_n * dot(grad, base_n);
+            res.normal = safe_normalize(base_n - surf_grad * bump * 0.045, base_n);
+        }
+        return res;
+    } else if (kind == 12u) {
+        // Infinite non-repeating world-space LunarRegolith
+        res.albedo = mat.base_color.rgb * clamp(0.68 + h0 * 0.66, 0.35, 1.25);
+        res.roughness = clamp(mat.params.x + (0.5 - h0) * r_var, 0.55, 0.99);
+        if (is_primary && bump > 0.002) {
+            let eps = 0.035;
+            let gx = eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 2u) - h0;
+            let gz = eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 2u) - h0;
+            let grad = vec3<f32>(gx, 0.0, gz) / eps;
+            let surf_grad = grad - base_n * dot(grad, base_n);
+            res.normal = safe_normalize(base_n - surf_grad * bump * 0.14, base_n);
+        }
+        return res;
     }
 
     // Only compute 3D bump-normal finite differences on primary camera hits (massive 4x GI speedup!)
@@ -2143,7 +2228,7 @@ fn eval_volumetric_fog(
     if (base_density <= 0.00005) {
         return vr;
     }
-    let max_d = min(hit_t, 36.0);
+    let max_d = min(hit_t, 240.0);
     let falloff = max(pt.fog_params.y, 0.0);
     let g = clamp(pt.fog_params.z, -0.85, 0.88);
     let fog_alb = pt.fog_albedo.rgb;
@@ -2168,9 +2253,9 @@ fn eval_volumetric_fog(
         }
     }
 
-    // 2. Kulla-Fajardo Equi-Angular Volumetric Light RIS (M=8 for dense god-ray fog, M=4 for thin haze)
+    // 2. Kulla-Fajardo Equi-Angular Volumetric Light RIS (M=8 for rich outdoor stadium god rays!)
     if (n_lights > 0u) {
-        let is_dense_fog = (base_density * max_d) >= 0.16;
+        let is_dense_fog = (base_density * max_d) >= 0.06;
         let vol_m = min(n_lights, select(4u, 8u, steps > 1u && is_dense_fog));
         var w_sum = 0.0;
         var best_p = ro;
@@ -2235,7 +2320,7 @@ fn eval_volumetric_fog(
             let avg_cam_y = max(0.5 * (ro.y + p.y), 0.0);
             let tr_cam = exp(-base_density * exp(-avg_cam_y * falloff) * t_s);
             let avg_lt_y = max(0.5 * (p.y + select(p.y + ls.wi.y * 8.0, lp_ref.y, kind >= 1u)), 0.0);
-            let tr_light = exp(-base_density * exp(-avg_lt_y * falloff) * min(ls.dist, 36.0));
+            let tr_light = exp(-base_density * exp(-avg_lt_y * falloff) * min(ls.dist, 160.0));
             let unoccl = (tr_cam * sigma_t * fog_alb * ph * ls.radiance_div_pdf * tr_light) / max(pdf_t, 1e-5);
             let p_hat = luma(unoccl);
             let w_m = select(0.0, p_hat / p_pick, is_finite_f32(p_hat) && p_hat > 1e-7);

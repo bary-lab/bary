@@ -168,19 +168,25 @@ fn cs_bloom_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = i32(pp.height);
     let idx = gid.y * pp.width + gid.x;
 
-    let weights = array<f32, 9>(0.155, 0.145, 0.125, 0.098, 0.072, 0.048, 0.029, 0.016, 0.008);
-    let step_px = select(vec2<i32>(2, 0), vec2<i32>(0, 2), pp.mode == 1u);
+    // Smooth gap-free 13-tap Cinema Fog-Glow separable Gaussian kernel (zero discrete echo bands!)
+    let offsets = array<i32, 12>(1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 22);
+    let weights = array<f32, 13>(
+        0.135,
+        0.128, 0.114, 0.096, 0.078, 0.062, 0.048,
+        0.036, 0.026, 0.018, 0.012, 0.0075, 0.0045,
+    );
+    let axis = select(vec2<i32>(1, 0), vec2<i32>(0, 1), pp.mode == 1u);
 
     var acc = sanitize_radiance(src_bloom[idx].rgb) * weights[0];
     var wsum = weights[0];
-    for (var i = 1; i < 9; i++) {
-        let off = step_px * i;
+    for (var i = 0; i < 12; i++) {
+        let off = axis * offsets[i];
         let p1 = vec2<i32>(clamp(i32(gid.x) + off.x, 0, w - 1), clamp(i32(gid.y) + off.y, 0, h - 1));
         let p2 = vec2<i32>(clamp(i32(gid.x) - off.x, 0, w - 1), clamp(i32(gid.y) - off.y, 0, h - 1));
         let s1 = sanitize_radiance(src_bloom[u32(p1.y) * pp.width + u32(p1.x)].rgb);
         let s2 = sanitize_radiance(src_bloom[u32(p2.y) * pp.width + u32(p2.x)].rgb);
-        acc += (s1 + s2) * weights[i];
-        wsum += 2.0 * weights[i];
+        acc += (s1 + s2) * weights[i + 1];
+        wsum += 2.0 * weights[i + 1];
     }
     dst_buf[idx] = vec4<f32>(sanitize_radiance(acc / max(wsum, 1e-5)), 1.0);
 }

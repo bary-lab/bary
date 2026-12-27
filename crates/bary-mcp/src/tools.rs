@@ -699,6 +699,12 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let abs_col = opt_vec3(&args, "absorption_color");
             let abs_dist = opt_f32(&args, "absorption_distance");
             let disp = opt_f32(&args, "dispersion");
+            let norm_scale = opt_f32(&args, "normal_scale");
+            let proc_surf: Option<ProceduralSurface> = args
+                .get("procedural_surface")
+                .map(from_json_val)
+                .transpose()
+                .map_err(|e| format!("invalid procedural_surface: {e}"))?;
             if (ccr.is_some()
                 || sss.is_some()
                 || sss_col.is_some()
@@ -708,7 +714,9 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 || aniso.is_some()
                 || abs_col.is_some()
                 || abs_dist.is_some()
-                || disp.is_some())
+                || disp.is_some()
+                || norm_scale.is_some()
+                || proc_surf.is_some())
                 && let Ok(mut eng) = shared.engine.lock()
             {
                 if let Some(m) = eng.scene_mut().materials.get_mut(&mid) {
@@ -722,6 +730,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     if let Some(v) = abs_col { m.absorption_color = v; }
                     if let Some(v) = abs_dist { m.absorption_distance = v.max(0.0005); }
                     if let Some(v) = disp { m.dispersion = v.clamp(0.0, 0.25); }
+                    if let Some(v) = norm_scale { m.normal_scale = v.clamp(0.0, 10.0); }
+                    if let Some(ps) = proc_surf { m.procedural_surface = ps; }
                 }
                 eng.scene_mut().bump_version();
             }
@@ -755,12 +765,49 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true),
             };
-            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+            let res = exec_one(shared, cmd)?;
+            let size = args.get("size").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() >= 2 {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32])
+                } else {
+                    None
+                }
+            });
+            let inner_cone = opt_f32(&args, "inner_cone_deg");
+            let outer_cone = opt_f32(&args, "outer_cone_deg");
+            let spread = opt_f32(&args, "spread_deg");
+            let vis = args.get("visible_to_camera").and_then(|v| v.as_bool());
+            let target_pt = opt_vec3(&args, "target");
+            if (size.is_some()
+                || inner_cone.is_some()
+                || outer_cone.is_some()
+                || spread.is_some()
+                || vis.is_some()
+                || target_pt.is_some())
+                && let Some(lid) = res.light_id
+                && let Ok(mut eng) = shared.engine.lock()
+            {
+                if let Some(l) = eng.scene_mut().lights.get_mut(&lid) {
+                    if let Some(s) = size { l.size = [s[0].max(0.02), s[1].max(0.02)]; }
+                    if let Some(ic) = inner_cone { l.inner_cone_deg = ic.clamp(1.0, 88.0); }
+                    if let Some(oc) = outer_cone { l.outer_cone_deg = oc.clamp(l.inner_cone_deg + 0.5, 89.5); }
+                    if let Some(sp) = spread { l.spread_deg = sp.clamp(5.0, 180.0); }
+                    if let Some(v) = vis { l.visible_to_camera = v; }
+                    if let Some(tgt) = target_pt {
+                        let d = (Vec3::from_array(tgt) - l.position).normalize_or(Vec3::NEG_Y);
+                        l.direction = d;
+                        l.up = if d.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+                    }
+                }
+                eng.scene_mut().bump_version();
+            }
+            Ok(ToolCallOutput::text(res))
         }
         #[cfg(feature = "full-tools")]
         "light_update" => {
+            let lid = LightId(req_u64(&args, "light_id")?);
             let cmd = Command::UpdateLight {
-                light_id: LightId(req_u64(&args, "light_id")?),
+                light_id: lid,
                 position: opt_vec3(&args, "position"),
                 direction: opt_vec3(&args, "direction"),
                 color: opt_vec3(&args, "color"),
@@ -769,7 +816,35 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 cast_shadows: args.get("cast_shadows").and_then(|v| v.as_bool()),
                 enabled: args.get("enabled").and_then(|v| v.as_bool()),
             };
-            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+            let res = exec_one(shared, cmd)?;
+            let size = args.get("size").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() >= 2 {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32])
+                } else {
+                    None
+                }
+            });
+            let inner_cone = opt_f32(&args, "inner_cone_deg");
+            let outer_cone = opt_f32(&args, "outer_cone_deg");
+            let spread = opt_f32(&args, "spread_deg");
+            let vis = args.get("visible_to_camera").and_then(|v| v.as_bool());
+            if (size.is_some()
+                || inner_cone.is_some()
+                || outer_cone.is_some()
+                || spread.is_some()
+                || vis.is_some())
+                && let Ok(mut eng) = shared.engine.lock()
+            {
+                if let Some(l) = eng.scene_mut().lights.get_mut(&lid) {
+                    if let Some(s) = size { l.size = [s[0].max(0.02), s[1].max(0.02)]; }
+                    if let Some(ic) = inner_cone { l.inner_cone_deg = ic.clamp(1.0, 88.0); }
+                    if let Some(oc) = outer_cone { l.outer_cone_deg = oc.clamp(l.inner_cone_deg + 0.5, 89.5); }
+                    if let Some(sp) = spread { l.spread_deg = sp.clamp(5.0, 180.0); }
+                    if let Some(v) = vis { l.visible_to_camera = v; }
+                }
+                eng.scene_mut().bump_version();
+            }
+            Ok(ToolCallOutput::text(res))
         }
         #[cfg(feature = "full-tools")]
         "light_delete" => {

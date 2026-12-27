@@ -143,6 +143,30 @@ pub enum ProceduralSurface {
         #[serde(default = "default_rough_var")]
         roughness_variation: f32,
     },
+    /// World-space triplanar chamfered industrial armor/concrete panel seams + weathered grime & roughness breakup.
+    IndustrialPanel {
+        #[serde(default = "default_panel_size")]
+        panel_size: f32,
+        #[serde(default = "default_seam_width")]
+        seam_width: f32,
+        #[serde(default = "default_grime_strength")]
+        grime_strength: f32,
+        #[serde(default = "default_bump_med")]
+        bump_strength: f32,
+        #[serde(default = "default_rough_var")]
+        roughness_variation: f32,
+    },
+    /// Infinite-resolution non-repeating world-space micro-cratered lunar basalt regolith.
+    LunarRegolith {
+        #[serde(default = "default_regolith_scale")]
+        scale: f32,
+        #[serde(default = "default_crater_density")]
+        crater_density: f32,
+        #[serde(default = "default_bump_asphalt")]
+        bump_strength: f32,
+        #[serde(default = "default_rough_var")]
+        roughness_variation: f32,
+    },
 }
 
 fn default_marble_vein() -> [f32; 3] { [0.36, 0.37, 0.40] }
@@ -169,6 +193,11 @@ fn default_water_scale() -> f32 { 2.4 }
 fn default_water_bump() -> f32 { 0.22 }
 fn default_water_chop() -> f32 { 0.65 }
 fn default_geneva_scale() -> f32 { 18.0 }
+fn default_panel_size() -> f32 { 3.0 }
+fn default_seam_width() -> f32 { 0.045 }
+fn default_grime_strength() -> f32 { 0.30 }
+fn default_regolith_scale() -> f32 { 0.45 }
+fn default_crater_density() -> f32 { 0.72 }
 
 fn default_sss_radius() -> [f32; 3] { [1.0, 0.35, 0.18] }
 fn default_sss_color() -> [f32; 3] { [1.0, 0.88, 0.78] }

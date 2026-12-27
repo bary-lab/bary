@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Bary v2.5.0 — Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine</title>
+<meta name="description" content="849 KiB pure-CPU CAD + 3.67 MiB zero-dep GPU Path Tracer + 53 MiB Cinema Pro (OIDN 2.5.1). Faster than Blender 5.3.1 Cycles across 4K enterprise landmarks, 974K-tri cities & commercial product films." />
+<style>
+  :root {
+    --bg: #07090d; --surface: #0e121a; --surface2: #151b26; --border: rgba(255,255,255,0.09);
+    --text: #eef2f7; --muted: #93a1b5; --accent: #2ee59d; --accent2: #4da6ff; --warn: #f59e0b;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", sans-serif; line-height: 1.6; overflow-x: hidden; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 0 24px; }
+  nav { position: sticky; top: 0; z-index: 50; backdrop-filter: blur(18px); background: rgba(7,9,13,0.78); border-bottom: 1px solid var(--border); }
+  .nav-in { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
+  .brand { font-weight: 800; font-size: 1.15rem; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; color: #fff; }
+  .brand-pill { font-size: 0.72rem; background: rgba(46,229,157,0.14); color: var(--accent); border: 1px solid rgba(46,229,157,0.35); padding: 2px 9px; border-radius: 999px; font-weight: 700; }
+  .nav-links { display: flex; gap: 22px; font-size: 0.9rem; color: var(--muted); flex-wrap: wrap; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover { color: #fff; text-decoration: none; }
+  .hero { padding: 80px 0 56px; text-align: center; background: radial-gradient(ellipse 80% 50% at 50% -10%, rgba(46,229,157,0.13), transparent 70%), radial-gradient(ellipse 60% 40% at 80% 10%, rgba(77,166,255,0.10), transparent 70%); }
+  .eyebrow { display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 0.82rem; margin-bottom: 22px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  h1 { font-size: clamp(2.2rem, 5vw, 3.85rem); font-weight: 800; letter-spacing: -0.035em; line-height: 1.1; max-width: 960px; margin: 0 auto 20px; }
+  .grad { background: linear-gradient(120deg, #fff 20%, #2ee59d 65%, #4da6ff 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .sub { font-size: 1.12rem; color: var(--muted); max-width: 760px; margin: 0 auto 32px; }
+  .cta-row { display: flex; justify-content: center; gap: 14px; flex-wrap: wrap; margin-bottom: 44px; }
+  .btn { padding: 13px 24px; border-radius: 12px; font-weight: 700; font-size: 0.95rem; transition: transform .15s, opacity .15s; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; border: none; }
+  .btn:hover { transform: translateY(-1px); text-decoration: none; }
+  .btn-primary { background: var(--accent); color: #04130c; }
+  .btn-sec { background: var(--surface2); color: #fff; border: 1px solid var(--border); }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-top: 12px; }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; text-align: left; }
+  .kpi-num { font-size: 1.85rem; font-weight: 800; letter-spacing: -0.03em; color: #fff; }
+  .kpi-num span { color: var(--accent); }
+  .kpi-lbl { font-size: 0.84rem; color: var(--muted); margin-top: 4px; }
+  section { padding: 64px 0; border-top: 1px solid var(--border); }
+  h2 { font-size: clamp(1.6rem, 3vw, 2.3rem); font-weight: 800; letter-spacing: -0.025em; margin-bottom: 10px; }
+  .sec-sub { color: var(--muted); margin-bottom: 28px; max-width: 780px; }
+  .tabs { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 22px; }
+  .tab { padding: 10px 18px; border-radius: 11px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); font-weight: 600; font-size: 0.9rem; cursor: pointer; transition: all .15s; }
+  .tab.active { background: rgba(46,229,157,0.14); color: var(--accent); border-color: rgba(46,229,157,0.5); }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; margin-bottom: 22px; }
+  .card-head { padding: 16px 22px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .badge { font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; font-weight: 700; background: rgba(46,229,157,0.14); color: var(--accent); }
+  .badge-o { background: rgba(245,158,11,0.15); color: #fbbf24; }
+  .card img { width: 100%; display: block; height: auto; background: #04060a; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; }
+  /* Interactive Before/After Clay vs PBR Slider */
+  .ba-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; user-select: none; cursor: ew-resize; background: #05070b; }
+  .ba-wrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  .ba-top { clip-path: inset(0 50% 0 0); }
+  .ba-line { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #fff; box-shadow: 0 0 12px rgba(0,0,0,0.8); pointer-events: none; }
+  .ba-handle { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); width: 42px; height: 42px; border-radius: 50%; background: rgba(7,9,13,0.88); border: 2px solid #fff; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 0.9rem; pointer-events: none; }
+  .ba-tag { position: absolute; top: 14px; padding: 5px 12px; border-radius: 8px; background: rgba(7,9,13,0.78); font-size: 0.78rem; font-weight: 700; backdrop-filter: blur(8px); }
+  .ba-tag.l { left: 14px; color: #e2e8f0; }
+  .ba-tag.r { right: 14px; color: var(--accent); }
+  .ba-range { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; z-index: 5; }
+  /* Size bars */
+  .bar-row { margin-bottom: 16px; }
+  .bar-meta { display: flex; justify-content: space-between; font-size: 0.9rem; margin-bottom: 6px; }
+  .bar-track { height: 12px; background: var(--surface2); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; }
+  /* Code installer */
+  .code-box { position: relative; background: #05070c; border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86rem; color: #d6e2f5; overflow-x: auto; white-space: pre; }
+  .copy-btn { position: absolute; top: 12px; right: 12px; background: var(--surface2); color: #fff; border: 1px solid var(--border); padding: 5px 12px; border-radius: 8px; font-size: 0.78rem; cursor: pointer; font-weight: 600; }
+  .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+  footer { padding: 40px 0 60px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.88rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 16px; }
+</style>
+</head>
+<body>
+<nav>
+  <div class="wrap nav-in">
+    <div class="brand">◆ Bary <span class="brand-pill">v2.5.0</span></div>
+    <div class="nav-links">
+      <a href="#showcase">4K Trilogy</a>
+      <a href="#sliders">Clay ↔ PBR</a>
+      <a href="#tiers">849 KiB Tiers</a>
+      <a href="#install">Quick Start</a>
+      <a href="https://bary-lab.github.io/bary-web/" target="_blank">▶ Live WebGPU Demo</a>
+      <a href="https://github.com/bary-lab/bary" target="_blank">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="eyebrow"><span class="dot"></span> Pure-Rust Headless 3D, Parametric CAD &amp; GPU Path Tracer · Zero Python · Zero GUI</div>
+    <h1><span class="grad">849 KiB to Cinema 4K.</span><br/>Faster Than Cycles on Every Track.</h1>
+    <p class="sub">From an 849 KiB zero-GPU CPU CAD/STEP binary to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1 — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="#install">Install in 10 Seconds ↓</a>
+      <a class="btn btn-sec" href="https://bary-lab.github.io/bary-web/" target="_blank">▶ Launch bary-web WebGPU Demo</a>
+      <a class="btn btn-sec" href="https://github.com/bary-lab/bary" target="_blank">★ View on GitHub</a>
+    </div>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-num"><span>849</span> KiB</div><div class="kpi-lbl"><code>bary-lite</code> pure-CPU CAD + CPU PT + ISO STEP + Slim MCP (1,568× smaller than Blender)</div></div>
+      <div class="kpi"><div class="kpi-num"><span>3/3</span> Films</div><div class="kpi-lbl">20s 6-shot 4K-Wide cinema benchmarks faster than Cycles (<code>1.30×</code> / <code>1.38×</code> / <code>2.17×</code>)</div></div>
+      <div class="kpi"><div class="kpi-num"><span>22.7×</span> Import</div><div class="kpi-lbl"><code>79.5 ms</code> vs <code>1,804 ms</code> loading a 974,433-triangle live OpenStreetMap Lower Manhattan</div></div>
+      <div class="kpi"><div class="kpi-num"><span>51/53</span> Scenes</div><div class="kpi-lbl">Faster than Blender 5.3.1 Cycles across Khronos, Poly Haven &amp; 8.73M-tri Blender Splashes</div></div>
+    </div>
+  </div>
+</header>
+
+<section id="showcase">
+  <div class="wrap">
+    <h2>Enterprise 4K &amp; 20-Second 6-Shot Cinema Trilogy</h2>
+    <p class="sec-sub">100% real open-source geometry and 4K CC0 HDRIs rendered head-to-head on Apple M5 Metal GPU (<strong>Left = <code>bary-pro</code> 53 MiB · Right = Blender 5.3.1 Cycles 1.30 GiB</strong>).</p>
+    <div class="tabs" id="track-tabs">
+      <button class="tab active" data-target="track-a">Track A · World Landmark (Eiffel 549K · 1.30× Faster)</button>
+      <button class="tab" data-target="track-b">Track B · Urban OSM City (Manhattan 974K · 1.38× Faster)</button>
+      <button class="tab" data-target="track-c">Track C · Luxury Product &amp; Exploded CAD (Watch 106K · 2.17× Faster)</button>
+    </div>
+
+    <div class="panel active" id="track-a">
+      <div class="card">
+        <div class="card-head">
+          <strong>20s 6-Shot Cinema Film — Paris Eiffel Tower (549,159 Tris · CC-BY-4.0)</strong>
+          <span class="badge">bary-pro 2.79s/f vs Cycles 3.63s/f · 1.30× Faster · Peak 2.44× · 29.61 dB</span>
+        </div>
+        <img src="./assets/enterprise_4k/track_a_eiffel_20s_6shot.webp" alt="Track A 20s 6-Shot Cinema Comparison" loading="eager" />
+      </div>
+      <div class="grid-2">
+        <div class="card"><div class="card-head"><strong>4K Red-Box Overview + 4 Independent Macro Zooms</strong><span class="badge">3840×2160</span></div><img src="./assets/enterprise_4k/track_a_master_redbox.webp" alt="Track A Red-Box Board" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong>4-Tier Engine Matrix (849 KiB → 1.30 GiB)</strong><span class="badge badge-o">15.3× Faster GLB Import</span></div><img src="./assets/enterprise_4k/track_a_4tier.webp" alt="Track A 4-Tier Matrix" loading="lazy" /></div>
+      </div>
+    </div>
+
+    <div class="panel" id="track-b">
+      <div class="card">
+        <div class="card-head">
+          <strong>20s 6-Shot Drone Aerial Film — Lower Manhattan &amp; Brooklyn Bridge (974,433 Tris · OSM ODbL)</strong>
+          <span class="badge">bary-pro 3.67s/f vs Cycles 5.08s/f · 1.38× Faster · 5/6 Shots Won · Peak 2.30×</span>
+        </div>
+        <img src="./assets/enterprise_4k/track_b_manhattan_20s_6shot.webp" alt="Track B 20s Drone Film Comparison" loading="lazy" />
+      </div>
+      <div class="grid-2">
+        <div class="card"><div class="card-head"><strong>4K Wide Urban Masterplan + 4 Landmark Zooms</strong><span class="badge">3,605 Real OSM Buildings</span></div><img src="./assets/enterprise_4k/track_b_master_redbox.webp" alt="Track B Red-Box Board" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong>4-Tier Engine Matrix (974K-Tri City)</strong><span class="badge badge-o">22.7× Import · Lite 1.02s CPU</span></div><img src="./assets/enterprise_4k/track_b_4tier.webp" alt="Track B 4-Tier Matrix" loading="lazy" /></div>
+      </div>
+    </div>
+
+    <div class="panel" id="track-c">
+      <div class="card">
+        <div class="card-head">
+          <strong>20s 6-Shot Luxury Commercial Film + 13-Layer Exploded CAD — Khronos Chronograph Watch (106,414 Tris)</strong>
+          <span class="badge">bary-pro 2.88s/f vs Cycles 6.26s/f · 2.17× Faster · 6/6 Shots Won · Peak 3.14×</span>
+        </div>
+        <img src="./assets/enterprise_4k/track_c_watch_20s_6shot.webp" alt="Track C 20s Luxury Watch Commercial Comparison" loading="lazy" />
+      </div>
+      <div class="grid-2">
+        <div class="card"><div class="card-head"><strong>4K 13-Layer Exploded CAD + 3.5× Native Crop</strong><span class="badge">2.54× Faster · 30.56 dB</span></div><img src="./assets/enterprise_4k/track_c_exploded_compare.webp" alt="Track C Exploded Comparison" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong>4-Tier Commercial Matrix (9/10 Native 4K Faster)</strong><span class="badge badge-o">Up to 3.38× Faster @ 4K</span></div><img src="./assets/enterprise_4k/track_c_4tier.webp" alt="Track C 4-Tier Matrix" loading="lazy" /></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="sliders">
+  <div class="wrap">
+    <h2>Interactive Geometry Verification: Clay Maquette ↔ Full 4K PBR</h2>
+    <p class="sec-sub">Drag the divider on any showcase below to inspect raw architectural/CAD white-model geometry against final physical path-traced PBR output rendered by <code>bary-pro</code>.</p>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><strong>Track A · Eiffel Tower (549K Tris)</strong><span class="badge">Drag Slider</span></div>
+        <div class="ba-wrap" data-ba>
+          <img src="./assets/enterprise_4k/track_a_raw_pbr.webp" alt="Eiffel PBR" />
+          <img class="ba-top" src="./assets/enterprise_4k/track_a_raw_clay.webp" alt="Eiffel Clay" />
+          <div class="ba-line"></div><div class="ba-handle">⇄</div>
+          <span class="ba-tag l">Clay Maquette</span><span class="ba-tag r">4K Physical PBR</span>
+          <input class="ba-range" type="range" min="0" max="100" value="50" aria-label="Compare Eiffel Clay vs PBR" />
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><strong>Track B · Lower Manhattan OSM (974K Tris)</strong><span class="badge">Drag Slider</span></div>
+        <div class="ba-wrap" data-ba>
+          <img src="./assets/enterprise_4k/track_b_raw_pbr.webp" alt="Manhattan PBR" />
+          <img class="ba-top" src="./assets/enterprise_4k/track_b_raw_clay.webp" alt="Manhattan Clay" />
+          <div class="ba-line"></div><div class="ba-handle">⇄</div>
+          <span class="ba-tag l">Urban Planning Maquette</span><span class="ba-tag r">4K Photorealistic PBR</span>
+          <input class="ba-range" type="range" min="0" max="100" value="50" aria-label="Compare Manhattan Clay vs PBR" />
+        </div>
+      </div>
+    </div>
+    <div class="card" style="max-width:780px;margin:20px auto 0;">
+      <div class="card-head"><strong>Track C · Khronos Chronograph Watch (106K Tris · SolidWorks Clay ↔ Luxury Gold PBR)</strong><span class="badge">Drag Slider</span></div>
+      <div class="ba-wrap" data-ba>
+        <img src="./assets/enterprise_4k/track_c_raw_pbr.webp" alt="Watch PBR" />
+        <img class="ba-top" src="./assets/enterprise_4k/track_c_raw_clay.webp" alt="Watch Clay" />
+        <div class="ba-line"></div><div class="ba-handle">⇄</div>
+        <span class="ba-tag l">SolidWorks White Clay</span><span class="ba-tag r">4K Luxury Gold &amp; Sapphire PBR</span>
+        <input class="ba-range" type="range" min="0" max="100" value="50" aria-label="Compare Watch Clay vs PBR" />
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="tiers">
+  <div class="wrap">
+    <h2>3-Tier Binary Footprint vs Desktop DCC</h2>
+    <p class="sec-sub">Ship the exact footprint your container, CI runner, or GPU render farm needs — from sub-1 MiB pure-CPU CAD to self-contained neural-denoised cinema path tracing.</p>
+    <div class="card" style="padding:26px;">
+      <div class="bar-row"><div class="bar-meta"><strong>bary-lite (Pure CPU CAD + CPU Path Tracer + STEP + Slim MCP)</strong><span style="color:var(--accent);font-weight:700;">849 KiB (0.83 MiB)</span></div><div class="bar-track"><div class="bar-fill" style="width:1.2%;background:var(--accent);"></div></div></div>
+      <div class="bar-row"><div class="bar-meta"><strong>bary (Zero-Dep Metal/Vulkan/DX12 GPU Path Tracer + ReSTIR DI + SVGF)</strong><span style="color:var(--accent2);font-weight:700;">3.67 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:3.5%;background:var(--accent2);"></div></div></div>
+      <div class="bar-row"><div class="bar-meta"><strong>bary-pro (Self-Contained Cinema Pro + Apache-2.0 Intel OIDN 2.5.1)</strong><span style="color:#a78bfa;font-weight:700;">53.05 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:11%;background:#a78bfa;"></div></div></div>
+      <div class="bar-row" style="margin-bottom:0;"><div class="bar-meta"><strong>Blender 5.3.1 (Full Desktop GUI DCC Reference)</strong><span style="color:#fbbf24;font-weight:700;">~1,300 MiB (1,568× bary-lite)</span></div><div class="bar-track"><div class="bar-fill" style="width:100%;background:linear-gradient(90deg,#f59e0b,#ef4444);"></div></div></div>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap">
+    <h2>10-Second Quick Start</h2>
+    <p class="sec-sub">Install verified prebuilt binaries via curl, PowerShell, Homebrew, or Scoop, and wire into Claude Code, Cursor, or Antigravity MCP in one line.</p>
+    <div class="tabs" id="inst-tabs">
+      <button class="tab active" data-target="i-curl">macOS / Linux (curl)</button>
+      <button class="tab" data-target="i-brew">Homebrew (macOS/Linux)</button>
+      <button class="tab" data-target="i-ps">Windows (PowerShell / Scoop)</button>
+      <button class="tab" data-target="i-mcp">AI Agent MCP</button>
+    </div>
+    <div class="panel active" id="i-curl">
+      <div class="code-box"><button class="copy-btn" data-copy>Copy</button># Default: 3.67 MiB zero-dep GPU Path Tracer + Slim MCP
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
+
+# Or pick 849 KiB pure-CPU CAD/STEP (lite) or 53 MiB Cinema Pro (pro):
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier lite
+curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier pro</div>
+    </div>
+    <div class="panel" id="i-brew">
+      <div class="code-box"><button class="copy-btn" data-copy>Copy</button>brew tap yingshuaichen/tap
+brew install bary        # 3.67 MiB GPU Path Tracer + MCP
+brew install bary-lite   # 849 KiB Zero-GPU Pure-CPU CAD + STEP</div>
+    </div>
+    <div class="panel" id="i-ps">
+      <div class="code-box"><button class="copy-btn" data-copy>Copy</button># PowerShell direct installer
+irm https://raw.githubusercontent.com/bary-lab/bary/main/install.ps1 | iex
+
+# Or via Scoop bucket
+scoop bucket add yingshuaichen https://github.com/yingshuaichen/scoop-bucket
+scoop install bary bary-lite</div>
+    </div>
+    <div class="panel" id="i-mcp">
+      <div class="code-box"><button class="copy-btn" data-copy>Copy</button># Connect Bary Slim MCP (< 720 tokens) to Claude Code / Cursor / Antigravity
+claude mcp add bary -- ~/.local/bin/bary mcp
+
+# Or ultra-light 849 KiB pure-CPU tier for containers & 3D printing
+claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp</div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap" style="display:flex;justify-content:space-between;width:100%;flex-wrap:wrap;gap:12px;">
+    <div><strong>Bary Lab</strong> · MIT OR Apache-2.0 · Headless Rust 3D/CAD Infrastructure</div>
+    <div style="display:flex;gap:18px;">
+      <a href="https://github.com/bary-lab/bary">bary</a>
+      <a href="https://github.com/bary-lab/bary-web">bary-web</a>
+      <a href="https://bary-lab.github.io/bary-web/">WebGPU Demo</a>
+      <a href="https://github.com/bary-lab/bary/blob/main/docs/SHOWCASE_4K_ENTERPRISE.md">Full 4K Gallery</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+document.querySelectorAll('.tabs').forEach(group => {
+  const btns = group.querySelectorAll('.tab');
+  btns.forEach(btn => btn.addEventListener('click', () => {
+    btns.forEach(b => { b.classList.remove('active'); document.getElementById(b.dataset.target)?.classList.remove('active'); });
+    btn.classList.add('active');
+    document.getElementById(btn.dataset.target)?.classList.add('active');
+  }));
+});
+document.querySelectorAll('[data-ba]').forEach(wrap => {
+  const range = wrap.querySelector('.ba-range');
+  const topImg = wrap.querySelector('.ba-top');
+  const line = wrap.querySelector('.ba-line');
+  const handle = wrap.querySelector('.ba-handle');
+  const upd = v => {
+    topImg.style.clipPath = `inset(0 ${100 - v}% 0 0)`;
+    line.style.left = v + '%';
+    handle.style.left = v + '%';
+  };
+  range.addEventListener('input', e => upd(e.target.value));
+  upd(50);
+});
+document.querySelectorAll('[data-copy]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const code = btn.parentElement.textContent.replace(/^Copy/, '').trim();
+    navigator.clipboard.writeText(code);
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => btn.textContent = 'Copy', 1500);
+  });
+});
+</script>
+</body>
+</html>

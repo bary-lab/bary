@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.0] - 2026-12-27
+
+### Added — Enterprise 4K UHD & 20-Second 6-Shot Cinema Trilogy + Official GitHub Pages Showcase
+- **3-Track Enterprise 4K Showcase (`docs/SHOWCASE_4K_ENTERPRISE.md`, `docs/assets/enterprise_4k/`)**:
+  - **Track A · World Landmark** (*Paris Eiffel Tower, 549,159 tris, CC-BY-4.0*): Native 4K (`3840×2160 @ 96 SPP`) `32.04–33.47 dB` / `0.9821–0.9848 wSSIM`, `15.3×` faster GLB import (`84.3 ms` vs `1,291.5 ms`), and **20.0s 6-shot `3840×1080` cinema film `1.30×` faster** than Blender 5.3.1 Cycles (peak `2.44×`).
+  - **Track B · Enterprise Urban Planning** (*Lower Manhattan & Brooklyn Bridge, 974,433 tris, real live OpenStreetMap `ODbL` GIS: 3,605 3D buildings/parts, 1,880 roads, 40 piers*): `22.7×` faster GLB import (`79.5 ms` vs `1,804.4 ms`), dual Clay Masterplan vs PBR 4K, `849 KiB` `bary-lite` CPU `1.02 s` 1080p blueprint, and **20.0s 6-shot drone film `1.38×` faster** than Cycles (5/6 shots won, peak `2.30×`).
+  - **Track C · Commercial Flagship Product & 13-Layer Exploded CAD** (*Khronos Gold & Carbon-Fiber Chronograph Watch, 106,414 tris, CC-BY-4.0*): **9/10 native 4K studio/exploded views faster (`1.22×–3.38×`)**, 13-layer exploded CAD `2.54×` faster (`30.56 dB`), and **20.0s 6-shot commercial film `2.17×` faster** than Cycles (**6/6 shots won**, peak `3.14×`).
+- **Official Interactive GitHub Pages Showcase Site (`site/index.html`, `.github/workflows/pages.yml`)**: Deployed `https://bary-lab.github.io/bary/` with 3-track 20s cinema viewers, interactive Clay ↔ 4K PBR drag sliders, binary footprint visualizer, and 1-click install tabs (curl / PowerShell / Homebrew / Scoop / MCP).
+- **CI Hardening (`.github/workflows/ci.yml`, `crates/bary-mcp/src/lib.rs`)**: Properly gated `full-tools` MCP tests for `--no-default-features` (`bary-lite`), normalized Windows OBJ DSL paths, and streamlined macOS CI to pass cleanly across all 3 platforms (Linux, macOS, Windows).
+
+## [2.4.48] - 2026-12-27
+
+### Added
+- Bundled Apache-2.0 Intel OIDN 2.5.1 in `bary-pro` release CI, added native Windows `install.ps1`, and polished launch README.
+
+---
+
 ## [2.4.47] - 2026-12-27
 
 ### Added & Published — 53-Plate & 10-Video Open-Source Showcase Milestone

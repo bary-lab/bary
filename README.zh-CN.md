@@ -1,7 +1,8 @@
-# Bary `v2.4.48`
+# Bary `v2.5.0`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
+[![官方展示站](https://img.shields.io/badge/官网-bary--lab.github.io%2Fbary-2ee59d.svg)](https://bary-lab.github.io/bary/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE)
 
 **面向 AI Agent、CI/CD 与 Web 管线的纯 Rust 无头 3D、CAD 与电影级 GPU 路径追踪引擎。**
@@ -9,11 +10,32 @@
 > **零 Python · 零桌面 GUI 包袱 · 告别 1.3 GiB 庞大运行时。** 按场景选择精准档位：
 > - **`bary-lite`（`849 KiB`）** — 纯 CPU 多核路径追踪 + 参数化 CAD / `f64` CSG + DFM 3D 打印质检 + ISO STEP AP214 / STL / 3MF / 自动孔径 PCD 蓝图 + Slim MCP。
 > - **`bary`（`3.67 MiB`）** — 零依赖 `wgpu` Metal/Vulkan/DX12 计算着色器路径追踪（ReSTIR DI、5×5 SVGF、glTF 2.0 骨骼蒙皮与 KHR 光学扩展、AgX、6-AOV EXR/NPY）+ 5 工具精简 / 78 工具全量 MCP。
-> - **`bary-pro`（`53 MiB`）** — 自包含打包 Apache-2.0 **Intel OpenImageDenoise 2.5.1**；在 **53 套成熟开源资产对比（51/53 更快，中位提速 `4.38×`，最高 `14.91×`，含 873 万面 Blender 官方场景）** 与 **10/10 渲染动画** 中快于 Blender 5.3.1 Cycles。
+> - **`bary-pro`（`53 MiB`）** — 自包含打包 Apache-2.0 **Intel OpenImageDenoise 2.5.1**；在 **53 套成熟开源资产对比（51/53 更快，中位提速 `4.38×`，最高 `14.91×`）**、**10/10 渲染动画** 及 **3/3 企业级 4K 20 秒六镜头电影级大片（快 `1.30×–2.17×`）** 中全面快于 Blender 5.3.1 Cycles。
 >
-> **在 `bary` 中由 AI 无头创作与光追 → 在 [`bary-web`](https://github.com/bary-lab/bary-web) 中确定性校验与浏览器交互交付（[▶ 在线 WebGPU 演示](https://bary-lab.github.io/bary-web/)）。**
+> **访问 [▶ 官方 4K 交互展示站（含白模↔PBR 拖拽对比）](https://bary-lab.github.io/bary/) · 在 `bary` 中无头创作 → 在 [`bary-web`](https://github.com/bary-lab/bary-web) 浏览器交付（[▶ 在线 WebGPU 演示](https://bary-lab.github.io/bary-web/)）。**
 
-[English README](./README.md) · [**53 图 + 10 视频成熟开源全集画廊**](./docs/SHOWCASE_50_GALLERY.md) · [权威基准报告](./benchmarks/BENCHMARK_REPORT.md) · [全版本演进分析 v0.1→v2.4.47](./docs/EVOLUTION_v0.1_to_v2.4.md) · [架构与治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md) · [许可说明](./LICENSE-COMMERCIAL.md)
+[English README](./README.md) · [**企业级 4K 20 秒大片三部曲**](./docs/SHOWCASE_4K_ENTERPRISE.md) · [**53 图 + 10 视频成熟开源全集画廊**](./docs/SHOWCASE_50_GALLERY.md) · [权威基准报告](./benchmarks/BENCHMARK_REPORT.md) · [全版本演进分析 v0.1→v2.4.47](./docs/EVOLUTION_v0.1_to_v2.4.md) · [架构与治理](./ARCHITECTURE.md) · [变更日志](./CHANGELOG.md)
+
+---
+
+## 企业级 4K 超高清 & 20 秒六镜头电影级大片三部曲 *（3 / 3 全胜 Blender 5.3.1 Cycles）*
+
+> **100% 真实开源资产**，同机 Apple M5 Metal 实测 **原生 4K（`3840×2160 @ 96 SPP`）** 与 **20 秒 6 镜头 4K 宽幅电影对比（`3840×1080 @ 24 fps`，`480 帧`）**（**左 = `bary-pro` `53 MiB` ｜ 右 = Blender 5.3.1 Cycles `1.30 GiB`**）。完整 4K 红框标位板、白模对比与四档矩阵见 [`docs/SHOWCASE_4K_ENTERPRISE.md`](./docs/SHOWCASE_4K_ENTERPRISE.md) 及 [**官网展示页**](https://bary-lab.github.io/bary/)。
+
+| **Track A · 世界地标：巴黎埃菲尔铁塔**（`549,159` 面 · CC-BY-4.0）— **快 `1.30×`**（导入快 `15.3×` · 4K 精度 `32.04 dB`） |
+| :---: |
+| ![Track A 20 秒 6 镜头埃菲尔铁塔对比：左 bary-pro vs 右 Blender 5.3.1 Cycles](./docs/assets/enterprise_4k/track_a_eiffel_20s_6shot.webp) |
+| *6 种电影级运镜（掠水推镜 / 穿穹仰拍 / 长焦微距滑轨 / 垂直螺旋拉升 / 塔顶环绕 / 无人机大拉远）· `bary-pro 2.79 s/帧` vs Cycles `3.63 s/帧`（单镜最高快 `2.44×`）* |
+
+| **Track B · 企业级城市规划：纽约曼哈顿下城 & 布鲁克林大桥**（`974,433` 面 · 真实 OSM `ODbL`）— **快 `1.38×`**（导入快 `22.7×`） |
+| :---: |
+| ![Track B 20 秒 6 镜头曼哈顿下城航拍对比：左 bary-pro vs 右 Blender 5.3.1 Cycles](./docs/assets/enterprise_4k/track_b_manhattan_20s_6shot.webp) |
+| *3,605 栋真实三维建筑体块、1,880 条街路、40 座码头、世贸一号楼与布鲁克林大桥 · `bary-pro 3.67 s/帧` vs Cycles `5.08 s/帧`（6 镜赢 5 镜，最高快 `2.30×`）* |
+
+| **Track C · 商业高奢产品 & 13 层精密爆炸装配：Khronos 黄金碳纤计时表**（`106,414` 面 · CC-BY-4.0）— **快 `2.17×`** |
+| :---: |
+| ![Track C 20 秒 6 镜头高奢计时表商业与爆炸大片对比：左 bary-pro vs 右 Blender 5.3.1 Cycles](./docs/assets/enterprise_4k/track_c_watch_20s_6shot.webp) |
+| *蓝宝石表镜、18K 金甲表圈、3.87 万面滚花表冠与第 5 镜 13 层轴向爆炸拆解 · **6/6 镜头全胜**（`2.88 s/帧` vs `6.26 s/帧`）且 **9/10 原生 4K 静帧更快（最高 `3.38×`）*** |
 
 ---
 
@@ -55,8 +77,10 @@ curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh 
 ```powershell
 # Windows (x86_64 PowerShell)
 irm https://raw.githubusercontent.com/bary-lab/bary/main/install.ps1 | iex
-# 或安装 849 KiB 纯 CPU 轻量版：
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/bary-lab/bary/main/install.ps1))) -Tier lite
+# 或通过 Scoop / Homebrew 一键安装：
+scoop bucket add yingshuaichen https://github.com/yingshuaichen/scoop-bucket && scoop install bary bary-lite
+# macOS / Linux Homebrew：
+brew tap yingshuaichen/tap && brew install bary bary-lite
 ```
 
 ### 一行接入 Claude Code / Cursor / Antigravity

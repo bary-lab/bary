@@ -244,7 +244,7 @@ const _: () = assert!(std::mem::size_of::<RestirParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuReservoir>().is_multiple_of(16));
 
 const INVALID_TEX_ID: u32 = u32::MAX;
-const MAX_EMISSIVE_CDF_TRIS: usize = 1024;
+const MAX_EMISSIVE_CDF_TRIS: usize = 8192;
 const SKY_CDF_W: usize = 256;
 const SKY_CDF_H: usize = 128;
 const SKY_CDF_LEN: usize = SKY_CDF_H + SKY_CDF_H * SKY_CDF_W + 4;
@@ -1352,9 +1352,12 @@ impl GpuPathTracer {
             self.last_denoiser_label = if cfg.denoise { "svgf_5x5" } else { "raw" };
         }
 
-        // Advance temporal state for next video frame (normal & ReSTIR buffers already copied inside batched encoder!)
+        // Advance temporal state for next video frame (always track prev_camera so per-frame OIDN
+        // sequences also render true physical shutter_angle camera motion blur!)
         if cfg.temporal_reuse {
             self.commit_temporal_frame(scene, &cam, use_restir);
+        } else {
+            self.prev_camera = Some(cam.clone());
         }
 
         let rgba = self.readback_output_texture(w, h)?;
@@ -3392,6 +3395,35 @@ fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPt
             bump_strength,
             roughness_variation,
         } => (10.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
+        ProceduralSurface::IndustrialPanel {
+            panel_size,
+            seam_width,
+            grime_strength,
+            bump_strength,
+            roughness_variation,
+        } => (
+            11.0,
+            1.0 / panel_size.max(0.1),
+            seam_width.clamp(0.005, 0.25),
+            *bump_strength,
+            [grime_strength.clamp(0.0, 1.0); 3],
+            *roughness_variation,
+            0.0,
+        ),
+        ProceduralSurface::LunarRegolith {
+            scale,
+            crater_density,
+            bump_strength,
+            roughness_variation,
+        } => (
+            12.0,
+            scale.max(0.02),
+            crater_density.clamp(0.0, 1.5),
+            *bump_strength,
+            [0.5; 3],
+            *roughness_variation,
+            0.0,
+        ),
     };
 
     let resolve_tex = |tid: Option<TextureId>| -> u32 {

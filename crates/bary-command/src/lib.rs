@@ -2520,7 +2520,9 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
             if let Some(v) = chromatic_aberration { env.chromatic_aberration = v.clamp(0.0, 0.02); }
             if let Some(v) = film_grain { env.film_grain = v.clamp(0.0, 0.25); }
             if let Some(v) = bokeh_blades { env.bokeh_blades = v; }
-            if let Some(v) = shutter_angle { env.shutter_angle = v.clamp(0.0, 1.0); }
+            if let Some(v) = shutter_angle {
+                env.shutter_angle = if v > 1.0 { (v / 360.0).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
+            }
             Ok(CommandResult {
                 summary: "Updated cinema environment, atmosphere & optics".into(),
                 ..Default::default()
