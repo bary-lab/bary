@@ -275,6 +275,22 @@ fn eval_cpu_surface(
     (albedo, metallic, roughness, emissive, shade_n)
 }
 
+/// Turquin (2019) / Kulla-Conty multi-scattering GGX energy compensation matching GPU `pathtrace.wgsl`.
+#[inline]
+fn ggx_multiscatter_comp(ndotv: f32, rough: f32, f0: Vec3) -> Vec3 {
+    let r = rough.clamp(0.02, 1.0);
+    let r2 = r * r;
+    let mu = ndotv.clamp(0.03, 1.0);
+    let sm = mu.sqrt();
+    let loss = (1.03807 - 2.44414 * sm + 1.07835 * mu) * r
+        + (-3.04430 + 9.91360 * sm - 5.77735 * mu) * r2
+        + (1.92957 - 6.35941 * sm + 4.37736 * mu) * (r2 * r);
+    let ess = (1.0 - loss.max(0.0)).clamp(0.25, 1.0);
+    let f0c = f0.clamp(Vec3::ZERO, Vec3::ONE);
+    let f_avg = f0c + (Vec3::ONE - f0c) * (1.0 / 21.0);
+    (Vec3::ONE + f_avg * ((1.0 - ess) / ess)).clamp(Vec3::ONE, Vec3::splat(4.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn ggx_eval(n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32, cc: f32, cc_rough: f32) -> Vec3 {
@@ -294,7 +310,8 @@ fn ggx_eval(n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32
     let g = (ndotv / (ndotv * (1.0 - k) + k)) * (ndotl / (ndotl * (1.0 - k) + k));
     let f0 = Vec3::splat(0.04).lerp(albedo, metallic);
     let f = fresnel_schlick(vdoth, f0);
-    let spec = (f * (d * g / (4.0 * ndotv * ndotl).max(1e-4))).min(Vec3::splat(30.0));
+    let ms = ggx_multiscatter_comp(ndotv, rough, f0);
+    let spec = (f * ms * (d * g / (4.0 * ndotv * ndotl).max(1e-4))).min(Vec3::splat(30.0));
     let diff = (Vec3::ONE - f) * (1.0 - metallic) * albedo * INV_PI;
     let mut out = diff + spec;
     if cc > 0.01 {
@@ -302,7 +319,8 @@ fn ggx_eval(n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32
         let ca2 = ca * ca;
         let cd = ca2 / (PI * (ndoth * ndoth * (ca2 - 1.0) + 1.0).powi(2)).max(1e-6);
         let cf = fresnel_schlick(vdoth, Vec3::splat(0.04));
-        out += (cf * (cc * cd * 0.25 / (ndotv * ndotl).max(0.05))).min(Vec3::splat(16.0));
+        out = out * (1.0 - cc * cf.x)
+            + (cf * (cc * cd * 0.25 / (ndotv * ndotl).max(0.05))).min(Vec3::splat(16.0));
     }
     out
 }
@@ -1206,7 +1224,8 @@ pub fn render_cpu_pathtrace(
                                     let l_o = ggx_lambda(ndotv, a);
                                     let l_i = ggx_lambda(ndotl, a);
                                     let g2_g1 = (1.0 + l_o) / (1.0 + l_o + l_i);
-                                    throughput *= (fh * (g2_g1 / spec_p)).min(Vec3::splat(10.0));
+                                    let ms = ggx_multiscatter_comp(ndotv, roughness, f0);
+                                    throughput *= (fh * ms * (g2_g1 / spec_p)).min(Vec3::splat(10.0));
                                     rd = wi;
                                     prev_spec = roughness < 0.14;
                                     let ndoth = shade_n.dot(hn).max(1e-4);
@@ -1618,5 +1637,15 @@ mod tests {
         let saw_unlit = reimported.materials.values().any(|m| m.name == "UnlitCard" && m.unlit);
         let saw_lit = reimported.materials.values().any(|m| m.name == "LitCard" && !m.unlit);
         assert!(saw_unlit && saw_lit, "KHR_materials_unlit round-trip flag mismatch");
+    }
+
+    #[test]
+    fn cpu_multiscatter_ggx_preserves_rough_metal_energy() {
+        let f0_gold = Vec3::new(1.0, 0.78, 0.34);
+        let smooth_c = ggx_multiscatter_comp(0.7, 0.05, f0_gold);
+        let rough_c = ggx_multiscatter_comp(0.7, 0.90, f0_gold);
+        // Smooth metal needs near-1.0 compensation; rough metal must boost energy > 1.25x to conserve flux
+        assert!(smooth_c.x < 1.05, "smooth metal should not over-compensate: {smooth_c:?}");
+        assert!(rough_c.x > 1.25 && rough_c.x < 2.5, "rough metal must recover multi-scatter energy: {rough_c:?}");
     }
 }

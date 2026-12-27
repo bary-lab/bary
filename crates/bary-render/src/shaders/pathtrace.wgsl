@@ -1986,6 +1986,43 @@ fn get_aniso_alpha(roughness: f32, anisotropy: f32) -> vec2<f32> {
     return vec2<f32>(max(a / aspect, 0.002), max(a * aspect, 0.002));
 }
 
+/// Estevez & Kulla (SIGGRAPH 2017) Charlie microfiber NDF + Neubelt-Pettineo visibility
+/// matching Blender 5.3.1 Principled BSDF v2 and Khronos `KHR_materials_sheen`.
+fn charlie_sheen_alpha(roughness: f32) -> f32 {
+    return clamp(max(roughness * roughness, 0.22), 0.22, 0.85);
+}
+
+fn charlie_sheen_albedo(mu: f32, alpha: f32) -> f32 {
+    let c = clamp(mu, 0.0, 1.0);
+    let g = pow(1.0 - c, 2.5);
+    return clamp(0.14 + 0.16 * alpha + (0.52 - 0.20 * alpha) * g, 0.0, 0.90);
+}
+
+fn eval_charlie_sheen(
+    n: vec3<f32>,
+    wo: vec3<f32>,
+    wi: vec3<f32>,
+    sheen: f32,
+    sheen_tint: vec3<f32>,
+    alpha: f32,
+) -> vec3<f32> {
+    if (sheen <= 0.005) {
+        return vec3<f32>(0.0);
+    }
+    let ndotl = max(dot(n, wi), 0.0);
+    let ndotv = max(dot(n, wo), 0.0);
+    if (ndotl <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let h = safe_normalize(wo + wi, n);
+    let ndoth = clamp(dot(n, h), 0.0, 1.0);
+    let inv_a = 1.0 / alpha;
+    let sin2h = max(1.0 - ndoth * ndoth, 0.0078125);
+    let d_charlie = (2.0 + inv_a) * pow(sin2h, inv_a * 0.5) * (0.5 * INV_PI);
+    let vis = 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 0.15);
+    return sheen * sheen_tint * min(d_charlie * vis, 8.0);
+}
+
 struct BsdfEval {
     f: vec3<f32>,
     pdf: f32,
@@ -2057,9 +2094,15 @@ fn eval_principled_bsdf(
     let diff_f_atten = mix(f_spec, f_v_rough * ess_d, roughness);
     var diff = (vec3<f32>(1.0) - diff_f_atten) * (1.0 - metallic) * diff_col * INV_PI;
 
-    if (sheen > 0.01) {
-        let fres = pow(1.0 - ndotl, 4.0) * pow(1.0 - ndotv, 2.0);
-        diff += sheen * sheen_tint * (0.25 + 1.8 * fres) * INV_PI * (1.0 - metallic);
+    // Physically based Charlie microfiber sheen with directional-albedo energy conservation
+    var sheen_col = vec3<f32>(0.0);
+    var sheen_base_scale = 1.0;
+    if (sheen > 0.005) {
+        let sa = charlie_sheen_alpha(roughness);
+        sheen_col = eval_charlie_sheen(n, wo, wi, sheen, sheen_tint, sa);
+        let max_tint = max(sheen_tint.r, max(sheen_tint.g, sheen_tint.b));
+        let e_sh = max(charlie_sheen_albedo(ndotv, sa), charlie_sheen_albedo(ndotl, sa));
+        sheen_base_scale = clamp(1.0 - sheen * max_tint * e_sh, 0.05, 1.0);
     }
 
     var cc = vec3<f32>(0.0);
@@ -2083,7 +2126,8 @@ fn eval_principled_bsdf(
     let pdf_diff = ndotl * INV_PI;
     let pdf = sanitize_f32(mix(mix(pdf_diff, pdf_spec, spec_prob), pdf_cc, cc_prob), 1e-6);
 
-    return BsdfEval(sanitize_radiance((diff + min(spec, vec3<f32>(50.0))) * coat_atten + min(cc, vec3<f32>(50.0))), max(pdf, 1e-6));
+    let base_layer = (diff + min(spec, vec3<f32>(50.0))) * sheen_base_scale + sheen_col;
+    return BsdfEval(sanitize_radiance(base_layer * coat_atten + min(cc, vec3<f32>(50.0))), max(pdf, 1e-6));
 }
 
 // ============================================================================
@@ -3325,7 +3369,13 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let g_ratio = ggx_g2_aniso(v_l, l_l, aa.x, aa.y) / max(ggx_g1_aniso(v_l, aa.x, aa.y), 1e-4);
                     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
                     let eff_p = (1.0 - cc_prob) * spec_prob;
-                    throughput *= min(sanitize_radiance(coat_atten_v * f_h * g_ratio * ms_comp / max(eff_p, 0.015)), vec3<f32>(12.0));
+                    let sh_sa_s = charlie_sheen_alpha(roughness);
+                    let sh_scale_s = select(
+                        1.0,
+                        clamp(1.0 - sheen * max(sheen_tint.r, max(sheen_tint.g, sheen_tint.b)) * charlie_sheen_albedo(ndotv, sh_sa_s), 0.05, 1.0),
+                        sheen > 0.005
+                    );
+                    throughput *= min(sanitize_radiance(coat_atten_v * sh_scale_s * f_h * g_ratio * ms_comp / max(eff_p, 0.015)), vec3<f32>(12.0));
                     prev_was_specular = roughness < 0.09;
                     prev_bsdf_pdf = ggx_g1_aniso(v_l, aa.x, aa.y) * ggx_d_aniso(h_l, aa.x, aa.y) / max(4.0 * ndotv, 1e-4) * eff_p;
                     rd = wi;
@@ -3403,7 +3453,16 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         rd = sample_cosine_hemisphere(shade_n, &seed);
                         ro = offset_ray(hit.pos, hit.geom_normal);
                         let diff_col = mix(albedo, mix(albedo, sss_color, 0.35), subsurface);
-                        throughput *= sanitize_radiance(coat_atten_v * diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough * ess_d) / eff_p);
+                        var base_w = diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough * ess_d);
+                        if (sheen > 0.005) {
+                            let sa = charlie_sheen_alpha(roughness);
+                            let sh_f = eval_charlie_sheen(shade_n, wo, rd, sheen, sheen_tint, sa);
+                            let max_t = max(sheen_tint.r, max(sheen_tint.g, sheen_tint.b));
+                            let e_sh = max(charlie_sheen_albedo(ndotv, sa), charlie_sheen_albedo(max(dot(shade_n, rd), 0.0), sa));
+                            let sh_scale = clamp(1.0 - sheen * max_t * e_sh, 0.05, 1.0);
+                            base_w = base_w * sh_scale + sh_f * PI;
+                        }
+                        throughput *= sanitize_radiance(coat_atten_v * base_w / eff_p);
                         prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;
                     }
                     prev_was_specular = false;

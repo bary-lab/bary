@@ -2752,4 +2752,79 @@ mod tests {
             unlit_bright.mean_luminance()
         );
     }
+
+    #[test]
+    fn charlie_sheen_conserves_energy_and_creates_grazing_velvet_rim_under_sky_gi() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+
+        let build = |albedo: [f32; 4], sheen: f32, sheen_tint: [f32; 3]| {
+            let mut s = bary_scene::Scene::new_empty("CharlieSheenTest");
+            // Pure bright white studio dome with zero analytic lights -> exercises indirect GI sheen & white-furnace conservation!
+            s.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+            s.environment.sky_zenith = [0.85, 0.85, 0.85];
+            s.environment.sky_horizon = [0.85, 0.85, 0.85];
+            s.environment.ground_color = [0.85, 0.85, 0.85];
+            s.environment.ambient_intensity = 1.0;
+            s.environment.sun_color = [0.0, 0.0, 0.0];
+            s.environment.exposure = 1.0;
+
+            let mut mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Velvet");
+            mat.base_color = albedo;
+            mat.roughness = 0.75;
+            mat.sheen = sheen;
+            mat.sheen_tint = sheen_tint;
+            let mat_id = s.add_material(mat);
+            s.create_primitive_entity(
+                "sphere",
+                bary_geo::PrimitiveSpec::UvSphere { radius: 1.0, segments: 32, rings: 20 },
+                bary_math::Transform::IDENTITY,
+                Some(mat_id),
+                vec![],
+            );
+            s.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.0);
+            s.active_camera_mut().target = bary_math::Vec3::ZERO;
+            s
+        };
+
+        let cfg = PathTraceConfig {
+            width: 64,
+            height: 64,
+            samples: 16,
+            max_bounces: 3,
+            denoise: false,
+            ..Default::default()
+        };
+        let dark_no_sheen = pt
+            .render_offline(&build([0.04, 0.02, 0.06, 1.0], 0.0, [1.0, 1.0, 1.0]), &cfg)
+            .expect("dark no sheen");
+        let dark_velvet = pt
+            .render_offline(&build([0.04, 0.02, 0.06, 1.0], 1.0, [0.95, 0.85, 1.0]), &cfg)
+            .expect("dark velvet");
+        let white_velvet = pt
+            .render_offline(&build([0.95, 0.95, 0.95, 1.0], 1.0, [1.0, 1.0, 1.0]), &cfg)
+            .expect("white velvet");
+
+        let px_lum = |frame: &RenderFrameOutput, x: u32, y: u32| -> f32 {
+            let i = ((y * frame.width + x) * 4) as usize;
+            (0.2126 * frame.rgba[i] as f32 + 0.7152 * frame.rgba[i + 1] as f32 + 0.0722 * frame.rgba[i + 2] as f32) / 255.0
+        };
+        // Sphere radius 1.0 at z=3.0 (fov 45 deg) spans ~25px radius; (55, 32) is grazing limb, (32, 32) is center
+        let rim_plain = px_lum(&dark_no_sheen, 55, 32);
+        let rim_velvet = px_lum(&dark_velvet, 55, 32);
+        let ctr_velvet = px_lum(&dark_velvet, 32, 32);
+        assert!(
+            rim_velvet > rim_plain + 0.06 && rim_velvet > ctr_velvet * 1.15,
+            "Charlie microfiber sheen must brighten grazing velvet rim under pure sky GI: plain={rim_plain:.3}, rim={rim_velvet:.3}, ctr={ctr_velvet:.3}"
+        );
+        // White-furnace energy conservation: white velvet center must stay <= background dome luminance (no energy creation!)
+        let bg_lum = px_lum(&white_velvet, 2, 2);
+        let white_ctr = px_lum(&white_velvet, 32, 32);
+        assert!(
+            white_ctr <= bg_lum + 0.06,
+            "Charlie sheen violated white-furnace energy conservation: sphere={white_ctr:.3} > dome={bg_lum:.3}"
+        );
+    }
 }

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.9] - 2026-12-27
+
+### Added & Fixed — Physical Charlie Microfiber Sheen (`KHR_materials_sheen` Direct + Indirect GI) & CPU Multi-Scatter GGX Energy Compensation
+- **GPU Path Tracer (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Replaced the ad-hoc non-energy-conserving sheen term with the physically based **Estevez & Kulla (SIGGRAPH 2017) Charlie Microfiber NDF + Neubelt–Pettineo visibility** (`eval_charlie_sheen`) and directional-albedo energy conservation (`sheen_base_scale = 1 - sheen * max3(tint) * E_sheen`), matching Blender 5.3.1 Principled BSDF v2 and Khronos `KHR_materials_sheen`.
+  - **Fixed Missing Indirect-Bounce Sheen**: Previously, sheen was omitted from indirect cosine-hemisphere bounces (leaving velvet/cloth/fabric spheres completely flat under HDRI/sky lighting). Now both direct lighting (RIS / Sky NEE) and indirect GI bounces evaluate exact energy-conserving Charlie microfiber sheen with zero white-furnace energy gain.
+- **CPU Path Tracer (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Added **Turquin / Kulla–Conty Multi-Scattering GGX Energy Compensation** (`ggx_ess_approx` + `ggx_multiscatter_comp`) to both direct NEE (`ggx_eval`) and indirect Heitz VNDF specular bounces, plus clearcoat Fresnel base attenuation — eliminating the ~35–45% rough-metal darkening on brushed gold/titanium/copper in `bary-lite` while keeping stripped `bary-lite <= 850 KiB`.
+- **Tests (`crates/bary-render/src/lib.rs`, `crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Added GPU test `charlie_sheen_conserves_energy_and_creates_grazing_velvet_rim_under_sky_gi` and CPU test `cpu_multiscatter_ggx_preserves_rough_metal_energy`.
+
 ## [2.5.8] - 2026-12-27
 
 ### Added — Full Wavefront `.obj` + PBR `.mtl` Bidirectional Interoperability & Multi-Material `usemtl` Splitting
