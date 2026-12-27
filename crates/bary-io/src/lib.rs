@@ -1068,6 +1068,108 @@ def Xform "World" {
     }
 
     #[test]
+    fn usd_full_roundtrip_clearcoat_alpha_mask_usdlux_lights_and_camera() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+        use bary_scene::{AlphaMode, Light, LightKind, MaterialId, PbrMaterial};
+
+        let mut scene = Scene::new_empty("UsdCinemaParity");
+        let coat_mat = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "CarClearcoat".into(),
+            base_color: [0.85, 0.12, 0.10, 1.0],
+            metallic: 0.4,
+            roughness: 0.22,
+            clearcoat: 0.92,
+            clearcoat_roughness: 0.06,
+            double_sided: true,
+            ..PbrMaterial::default_clay(MaterialId(0), "")
+        });
+        let leaf_mat = scene.add_material(PbrMaterial {
+            id: MaterialId(0),
+            name: "LeafCutout".into(),
+            base_color: [0.2, 0.65, 0.18, 0.9],
+            alpha_mode: AlphaMode::Mask,
+            alpha_cutoff: 0.42,
+            ..PbrMaterial::default_clay(MaterialId(0), "")
+        });
+        scene.create_primitive_entity("Hood", PrimitiveSpec::Cube { size: [1.0, 0.2, 1.0] }, Transform::IDENTITY, Some(coat_mat), vec![]);
+        scene.create_primitive_entity("Leaf", PrimitiveSpec::Plane { width: 1.0, depth: 1.0, subdivisions_x: 1, subdivisions_z: 1 }, Transform::IDENTITY, Some(leaf_mat), vec![]);
+
+        let aim_dir = Vec3::new(0.4, -0.8, -0.45).normalize();
+        let lid1 = scene.alloc_light_id();
+        let mut spot_l = Light::point(lid1, "KeySpot", Vec3::new(2.0, 5.0, 3.0), [1.0, 0.92, 0.85], 120.0, 25.0);
+        spot_l.kind = LightKind::Spot;
+        spot_l.direction = aim_dir;
+        spot_l.inner_cone_deg = 18.0;
+        spot_l.outer_cone_deg = 36.0;
+        spot_l.size = [0.15, 0.15];
+        scene.lights.insert(lid1, spot_l);
+
+        let lid2 = scene.alloc_light_id();
+        let rect_l = Light::rect_area(
+            lid2,
+            "SoftboxRect",
+            Vec3::new(-3.0, 4.0, 1.0),
+            Vec3::new(0.6, -0.7, -0.3).normalize(),
+            [2.4, 1.2],
+            [0.9, 0.95, 1.0],
+            45.0,
+            false,
+        );
+        scene.lights.insert(lid2, rect_l);
+
+        let lid3 = scene.alloc_light_id();
+        let mut off_l = Light::point(lid3, "DisabledFill", Vec3::ZERO, [1.0, 1.0, 1.0], 10.0, 10.0);
+        off_l.enabled = false;
+        scene.lights.insert(lid3, off_l);
+
+        let cam = scene.active_camera_mut();
+        cam.name = "HeroCam".into();
+        cam.position = Vec3::new(4.0, 2.5, 6.0);
+        cam.target = Vec3::new(0.0, 0.5, 0.0);
+        cam.fov_y_deg = 32.0;
+        cam.near = 0.05;
+        cam.far = 250.0;
+
+        let usda = usd::export_usda_string(&scene);
+        assert!(usda.contains("ShapingAPI"));
+        assert!(usda.contains("def Camera \"HeroCam\""));
+        assert!(!usda.contains("DisabledFill"));
+
+        let mut restored = Scene::new_empty("UsdCinemaRestored");
+        usd::import_usda_str(&mut restored, &usda).expect("import full usda");
+
+        let rc = restored.materials.values().find(|m| m.name.contains("CarClearcoat")).unwrap();
+        assert!((rc.clearcoat - 0.92).abs() < 1e-3);
+        assert!((rc.clearcoat_roughness - 0.06).abs() < 1e-3);
+        assert!(rc.double_sided);
+
+        let rl = restored.materials.values().find(|m| m.name.contains("LeafCutout")).unwrap();
+        assert_eq!(rl.alpha_mode, AlphaMode::Mask);
+        assert!((rl.alpha_cutoff - 0.42).abs() < 1e-3);
+
+        let spot = restored.lights.values().find(|l| l.name.contains("KeySpot")).expect("spot light");
+        assert_eq!(spot.kind, LightKind::Spot);
+        assert!(spot.direction.dot(aim_dir) > 0.999, "spot direction drifted: {:?} vs {:?}", spot.direction, aim_dir);
+        assert!((spot.outer_cone_deg - 36.0).abs() < 0.2);
+        assert!((spot.inner_cone_deg - 18.0).abs() < 0.3);
+
+        let rect = restored.lights.values().find(|l| l.name.contains("SoftboxRect")).expect("rect light");
+        assert_eq!(rect.kind, LightKind::RectArea);
+        assert!((rect.size[0] - 2.4).abs() < 1e-2 && (rect.size[1] - 1.2).abs() < 1e-2);
+        assert_eq!(restored.lights.len(), 2, "disabled light must not be exported");
+
+        let rcam = restored.active_camera();
+        let orig_fwd = (Vec3::new(0.0, 0.5, 0.0) - Vec3::new(4.0, 2.5, 6.0)).normalize();
+        let rest_fwd = (rcam.target - rcam.position).normalize();
+        assert!((rcam.position - Vec3::new(4.0, 2.5, 6.0)).length() < 1e-3);
+        assert!(rest_fwd.dot(orig_fwd) > 0.999);
+        assert!((rcam.fov_y_deg - 32.0).abs() < 0.2);
+        assert!((rcam.near - 0.05).abs() < 1e-3 && (rcam.far - 250.0).abs() < 0.2);
+    }
+
+    #[test]
     fn usd_malformed_negative_counts_oob_nan_and_non_manifold_never_panic() {
         let cases = [
             "",

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.12] - 2026-12-28
+
+### Added & Fixed — Full Pixar OpenUSD (`.usda`) `UsdLux` Aim/ShapingAPI, `Camera`, and `UsdPreviewSurface` Clearcoat/AlphaMask/DoubleSided Parity
+- **Fixed `UsdLux` Light Orientation & Added Bidirectional Light Import (`crates/bary-io/src/usd.rs`)**:
+  - Fixed a real OpenUSD export bug where `DistantLight`, `RectLight`, `DiskLight`, and `Spot` lights emitted `xformOp:translate` without `xformOp:rotateXYZ` or `xformOpOrder` (leaving every exported light aimed along world `-Z` in Blender, Houdini, Maya, and Omniverse), omitted area `inputs:width`/`inputs:height`/`inputs:radius`, omitted `ShapingAPI` spotlight cones, and exported disabled lights.
+  - Added full Pass-3 `UsdLux` import reconstructing `DistantLight`, `SphereLight`, `Spot` (`ShapingAPI` `cone:angle`/`cone:softness`), `RectLight`, and `DiskLight` with exact world aim directions and physical dimensions.
+- **Added OpenUSD `Camera` Bidirectional Export & Import (`crates/bary-io/src/usd.rs`)**:
+  - Exports and imports `def Camera` with full look-at transform, 35mm full-frame aperture (`36×24 mm`), exact `focalLength ↔ fov_y_deg` conversion, and `clippingRange`.
+- **Extended `UsdPreviewSurface` PBR Parity (`crates/bary-io/src/usd.rs`)**:
+  - Added bidirectional support for `inputs:clearcoat`, `inputs:clearcoatRoughness`, `inputs:opacityThreshold` (`AlphaMode::Mask`), and mesh `uniform bool doubleSided` — with **0 B added to `bary-lite`** (`full-io` gated).
+
 ## [2.5.11] - 2026-12-28
 
 ### Added & Fixed — Complete `KHR_materials_sheen` `sheen_roughness` Pipeline + Zero-Overhead GPU Packing

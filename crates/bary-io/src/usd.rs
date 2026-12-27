@@ -6,8 +6,8 @@
 use crate::IoError;
 use crate::triangulate::triangulate_polygon_ear_clip;
 use bary_geo::{TriMesh, Vertex};
-use bary_math::{Transform, Vec2, Vec3};
-use bary_scene::{Entity, EntityId, LightKind, MaterialId, PbrMaterial, Scene};
+use bary_math::{Mat3, Quat, Transform, Vec2, Vec3};
+use bary_scene::{AlphaMode, Entity, EntityId, Light, LightKind, MaterialId, PbrMaterial, Scene};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -73,6 +73,19 @@ fn finite_or(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
 }
 
+/// Build an orthonormal orientation quaternion whose local `-Z` points along `dir`
+/// and local `+Y` aligns as closely as possible with `up_hint` (matching OpenUSD Camera & UsdLux).
+fn look_dir_quat(dir: Vec3, up_hint: Vec3) -> Quat {
+    let fwd = dir.normalize_or(Vec3::NEG_Z);
+    let mut up = up_hint.normalize_or(Vec3::Y);
+    if fwd.dot(up).abs() > 0.999 {
+        up = if fwd.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+    }
+    let right = fwd.cross(up).normalize_or(Vec3::X);
+    let true_up = right.cross(fwd).normalize_or(Vec3::Y);
+    Quat::from_mat3(&Mat3::from_cols(right, true_up, -fwd)).normalize()
+}
+
 /// Export the visible `Scene` into Pixar OpenUSD ASCII (`.usda`) text.
 pub fn export_usda_string(scene: &Scene) -> String {
     let mut out = String::new();
@@ -127,11 +140,31 @@ pub fn export_usda_string(scene: &Scene) -> String {
             "                float inputs:ior = {:.4}",
             finite_or(mat.ior, 1.5).clamp(1.0, 4.0)
         );
-        let _ = writeln!(
-            out,
-            "                float inputs:opacity = {:.4}",
+        let opacity = if mat.transmission > 1e-4 {
             (1.0 - finite_or(mat.transmission, 0.0).clamp(0.0, 1.0) * 0.85).clamp(0.05, 1.0)
-        );
+        } else {
+            finite_or(mat.base_color[3], 1.0).clamp(0.0, 1.0)
+        };
+        let _ = writeln!(out, "                float inputs:opacity = {:.4}", opacity);
+        if mat.alpha_mode == AlphaMode::Mask {
+            let _ = writeln!(
+                out,
+                "                float inputs:opacityThreshold = {:.4}",
+                finite_or(mat.alpha_cutoff, 0.5).clamp(0.001, 1.0)
+            );
+        }
+        if mat.clearcoat > 1e-4 {
+            let _ = writeln!(
+                out,
+                "                float inputs:clearcoat = {:.4}",
+                finite_or(mat.clearcoat, 0.0).clamp(0.0, 1.0)
+            );
+            let _ = writeln!(
+                out,
+                "                float inputs:clearcoatRoughness = {:.4}",
+                finite_or(mat.clearcoat_roughness, 0.1).clamp(0.01, 1.0)
+            );
+        }
         let _ = writeln!(
             out,
             "                color3f inputs:emissiveColor = ({:.4}, {:.4}, {:.4})",
@@ -196,6 +229,9 @@ pub fn export_usda_string(scene: &Scene) -> String {
             && let Some(mpath) = mat_paths.get(&mid)
         {
             let _ = writeln!(out, "        rel material:binding = <{mpath}>");
+            if scene.materials.get(&mid).is_some_and(|m| m.double_sided) {
+                let _ = writeln!(out, "        uniform bool doubleSided = 1");
+            }
         }
 
         // faceVertexCounts
@@ -263,8 +299,11 @@ pub fn export_usda_string(scene: &Scene) -> String {
         let _ = writeln!(out, "    }}\n");
     }
 
-    // 3. Lights
+    // 3. Lights (UsdLux with full aim rotation, area geometry & ShapingAPI spotlights)
     for (&lid, light) in &scene.lights {
+        if !light.enabled {
+            continue;
+        }
         let lname = format!("{}_{}", sanitize_usd_ident(&light.name), lid.0);
         let usd_type = match light.kind {
             LightKind::Directional => "DistantLight",
@@ -272,7 +311,15 @@ pub fn export_usda_string(scene: &Scene) -> String {
             LightKind::RectArea => "RectLight",
             LightKind::DiskArea => "DiskLight",
         };
-        let _ = writeln!(out, "    def {usd_type} \"{lname}\"");
+        let is_spot = light.kind == LightKind::Spot;
+        if is_spot {
+            let _ = writeln!(
+                out,
+                "    def {usd_type} \"{lname}\" (\n        prepend apiSchemas = [\"ShapingAPI\"]\n    )"
+            );
+        } else {
+            let _ = writeln!(out, "    def {usd_type} \"{lname}\"");
+        }
         let _ = writeln!(out, "    {{");
         let _ = writeln!(
             out,
@@ -286,12 +333,112 @@ pub fn export_usda_string(scene: &Scene) -> String {
             "        float inputs:intensity = {:.4}",
             finite_or(light.intensity, 1.0).max(0.0)
         );
+        match light.kind {
+            LightKind::RectArea => {
+                let _ = writeln!(
+                    out,
+                    "        float inputs:width = {:.4}",
+                    finite_or(light.size[0], 1.0).max(0.01)
+                );
+                let _ = writeln!(
+                    out,
+                    "        float inputs:height = {:.4}",
+                    finite_or(light.size[1], 1.0).max(0.01)
+                );
+            }
+            LightKind::DiskArea => {
+                let _ = writeln!(
+                    out,
+                    "        float inputs:radius = {:.4}",
+                    (finite_or(light.size[0], 1.0) * 0.5).max(0.01)
+                );
+            }
+            LightKind::Point | LightKind::Spot => {
+                let _ = writeln!(
+                    out,
+                    "        float inputs:radius = {:.4}",
+                    finite_or(light.size[0], 0.1).max(0.01)
+                );
+                if is_spot {
+                    let outer = finite_or(light.outer_cone_deg, 45.0).clamp(1.0, 89.0);
+                    let inner = finite_or(light.inner_cone_deg, 25.0).clamp(0.0, outer);
+                    let softness = (1.0 - inner / outer.max(1e-3)).clamp(0.0, 1.0);
+                    let _ = writeln!(out, "        float inputs:shaping:cone:angle = {:.4}", outer);
+                    let _ = writeln!(out, "        float inputs:shaping:cone:softness = {:.4}", softness);
+                }
+            }
+            LightKind::Directional => {
+                let _ = writeln!(out, "        float inputs:angle = 0.5300");
+            }
+        }
+        let rot_q = look_dir_quat(light.direction, light.up);
+        let rot = Transform {
+            translation: light.position,
+            rotation: rot_q,
+            scale: Vec3::ONE,
+        }
+        .euler_deg();
         let _ = writeln!(
             out,
             "        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})",
             finite_or(light.position.x, 0.0),
             finite_or(light.position.y, 0.0),
             finite_or(light.position.z, 0.0),
+        );
+        let _ = writeln!(
+            out,
+            "        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
+            finite_or(rot.x, 0.0),
+            finite_or(rot.y, 0.0),
+            finite_or(rot.z, 0.0),
+        );
+        let _ = writeln!(
+            out,
+            "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]"
+        );
+        let _ = writeln!(out, "    }}\n");
+    }
+
+    // 4. Active Camera (OpenUSD right-handed Y-up, local -Z forward, 35mm full-frame aperture)
+    if let Some(cam) = scene.cameras.get(&scene.active_camera) {
+        let cname = sanitize_usd_ident(&cam.name);
+        let fwd = (cam.target - cam.position).normalize_or(Vec3::NEG_Z);
+        let rot_q = look_dir_quat(fwd, cam.up);
+        let rot = Transform {
+            translation: cam.position,
+            rotation: rot_q,
+            scale: Vec3::ONE,
+        }
+        .euler_deg();
+        let fov_rad = finite_or(cam.fov_y_deg, 45.0).clamp(5.0, 150.0).to_radians();
+        let vert_ap = 24.0f32;
+        let horiz_ap = 36.0f32;
+        let focal_len = (vert_ap * 0.5) / (fov_rad * 0.5).tan().max(1e-4);
+        let near = finite_or(cam.near, 0.01).max(1e-4);
+        let far = finite_or(cam.far, 500.0).max(near + 0.1);
+        let _ = writeln!(out, "    def Camera \"{cname}\"");
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "        float focalLength = {:.4}", focal_len);
+        let _ = writeln!(out, "        float horizontalAperture = {:.4}", horiz_ap);
+        let _ = writeln!(out, "        float verticalAperture = {:.4}", vert_ap);
+        let _ = writeln!(out, "        float2 clippingRange = ({:.5}, {:.4})", near, far);
+        let _ = writeln!(
+            out,
+            "        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})",
+            finite_or(cam.position.x, 0.0),
+            finite_or(cam.position.y, 0.0),
+            finite_or(cam.position.z, 0.0),
+        );
+        let _ = writeln!(
+            out,
+            "        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
+            finite_or(rot.x, 0.0),
+            finite_or(rot.y, 0.0),
+            finite_or(rot.z, 0.0),
+        );
+        let _ = writeln!(
+            out,
+            "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]"
         );
         let _ = writeln!(out, "    }}\n");
     }
@@ -349,11 +496,28 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
             if let Some(ior) = parse_scalar(block, "inputs:ior") {
                 mat.ior = finite_or(ior, 1.5).clamp(1.0, 4.0);
             }
+            if let Some(ot) = parse_scalar(block, "inputs:opacityThreshold") {
+                let ot = finite_or(ot, 0.5).clamp(0.0, 1.0);
+                if ot > 0.0 {
+                    mat.alpha_mode = AlphaMode::Mask;
+                    mat.alpha_cutoff = ot;
+                }
+            }
             if let Some(op) = parse_scalar(block, "inputs:opacity") {
                 let op = finite_or(op, 1.0).clamp(0.0, 1.0);
                 if op < 0.999 {
-                    mat.transmission = ((1.0 - op) / 0.85).clamp(0.0, 1.0);
+                    if mat.alpha_mode == AlphaMode::Mask {
+                        mat.base_color[3] = op;
+                    } else {
+                        mat.transmission = ((1.0 - op) / 0.85).clamp(0.0, 1.0);
+                    }
                 }
+            }
+            if let Some(cc) = parse_scalar(block, "inputs:clearcoat") {
+                mat.clearcoat = finite_or(cc, 0.0).clamp(0.0, 1.0);
+            }
+            if let Some(ccr) = parse_scalar(block, "inputs:clearcoatRoughness") {
+                mat.clearcoat_roughness = finite_or(ccr, 0.1).clamp(0.01, 1.0);
             }
             if let Some(em) = parse_tuple3(block, "inputs:emissiveColor") {
                 let er = finite_or(em[0], 0.0).max(0.0);
@@ -463,6 +627,12 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                     let bound_mat = parse_rel_path(block, "material:binding")
                         .and_then(|p| mat_by_path.get(&p).copied())
                         .or(default_mat);
+                    if let Some(mid) = bound_mat
+                        && parse_bool(block, "doubleSided") == Some(true)
+                        && let Some(m) = scene.materials.get_mut(&mid)
+                    {
+                        m.double_sided = true;
+                    }
 
                     let mesh_id = scene.add_mesh(format!("{ename}_Mesh"), mesh);
                     let eid = scene.alloc_entity_id();
@@ -492,6 +662,119 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
             cursor = end_idx;
         } else {
             break;
+        }
+    }
+
+    // Pass 3: Parse UsdLux lights (`DistantLight`, `SphereLight` + optional `ShapingAPI`, `RectLight`, `DiskLight`)
+    for (prefix, base_kind) in [
+        ("def DistantLight \"", LightKind::Directional),
+        ("def SphereLight \"", LightKind::Point),
+        ("def RectLight \"", LightKind::RectArea),
+        ("def DiskLight \"", LightKind::DiskArea),
+    ] {
+        let mut lcur = 0usize;
+        while lcur < text.len()
+            && let Some(pos) = text[lcur..].find(prefix)
+        {
+            let name_start = lcur + pos + prefix.len();
+            let Some(name_end_rel) = text[name_start..].find('"') else {
+                break;
+            };
+            let lname = text[name_start..name_start + name_end_rel].to_string();
+            if let Some((block, end_idx)) = extract_brace_block(text, name_start + name_end_rel) {
+                let t = parse_tuple3(block, "xformOp:translate").unwrap_or([0.0, 0.0, 0.0]);
+                let r = parse_tuple3(block, "xformOp:rotateXYZ").unwrap_or([0.0, 0.0, 0.0]);
+                let tf = Transform::from_euler_deg(Vec3::from_array(t), Vec3::from_array(r), Vec3::ONE)
+                    .sanitized();
+                let dir = (tf.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y);
+                let up = (tf.rotation * Vec3::Y).normalize_or(Vec3::Y);
+                let color = parse_tuple3(block, "inputs:color")
+                    .map(|c| [finite_or(c[0], 1.0).clamp(0.0, 10.0), finite_or(c[1], 1.0).clamp(0.0, 10.0), finite_or(c[2], 1.0).clamp(0.0, 10.0)])
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let intensity = parse_scalar(block, "inputs:intensity")
+                    .map(|v| finite_or(v, 1.0).max(0.0))
+                    .unwrap_or(1.0);
+                let mut kind = base_kind;
+                let mut inner_cone_deg = 25.0f32;
+                let mut outer_cone_deg = 45.0f32;
+                if base_kind == LightKind::Point
+                    && let Some(cone) = parse_scalar(block, "inputs:shaping:cone:angle")
+                {
+                    kind = LightKind::Spot;
+                    outer_cone_deg = finite_or(cone, 45.0).clamp(1.0, 89.0);
+                    let softness = parse_scalar(block, "inputs:shaping:cone:softness")
+                        .map(|s| finite_or(s, 0.25).clamp(0.0, 1.0))
+                        .unwrap_or(0.25);
+                    inner_cone_deg = (outer_cone_deg * (1.0 - softness)).clamp(0.0, outer_cone_deg);
+                }
+                let size = match kind {
+                    LightKind::RectArea => [
+                        parse_scalar(block, "inputs:width").unwrap_or(1.0).clamp(0.01, 200.0),
+                        parse_scalar(block, "inputs:height").unwrap_or(1.0).clamp(0.01, 200.0),
+                    ],
+                    LightKind::DiskArea => {
+                        let d = (parse_scalar(block, "inputs:radius").unwrap_or(0.5) * 2.0).clamp(0.01, 200.0);
+                        [d, d]
+                    }
+                    LightKind::Point | LightKind::Spot => {
+                        let rad = parse_scalar(block, "inputs:radius").unwrap_or(0.1).clamp(0.01, 50.0);
+                        [rad, rad]
+                    }
+                    LightKind::Directional => [1.0, 1.0],
+                };
+                let lid = scene.alloc_light_id();
+                scene.lights.insert(lid, Light {
+                    id: lid,
+                    name: lname,
+                    kind,
+                    position: Vec3::from_array(t),
+                    direction: dir,
+                    color,
+                    intensity,
+                    unit: bary_scene::LightUnit::Legacy,
+                    range: 25.0,
+                    inner_cone_deg,
+                    outer_cone_deg,
+                    cast_shadows: true,
+                    enabled: true,
+                    size,
+                    up,
+                    spread_deg: 180.0,
+                    visible_to_camera: false,
+                });
+                lcur = end_idx;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Pass 4: Parse primary `def Camera "<name>"` block into active camera
+    if let Some(pos) = text.find("def Camera \"") {
+        let name_start = pos + "def Camera \"".len();
+        if let Some(name_end_rel) = text[name_start..].find('"') {
+            let cname = text[name_start..name_start + name_end_rel].to_string();
+            if let Some((block, _)) = extract_brace_block(text, name_start + name_end_rel) {
+                let t = parse_tuple3(block, "xformOp:translate").unwrap_or([6.0, 4.5, 7.5]);
+                let r = parse_tuple3(block, "xformOp:rotateXYZ").unwrap_or([0.0, 0.0, 0.0]);
+                let tf = Transform::from_euler_deg(Vec3::from_array(t), Vec3::from_array(r), Vec3::ONE)
+                    .sanitized();
+                let fwd = (tf.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+                let up = (tf.rotation * Vec3::Y).normalize_or(Vec3::Y);
+                let focal = parse_scalar(block, "focalLength").unwrap_or(28.97).max(1.0);
+                let vert_ap = parse_scalar(block, "verticalAperture").unwrap_or(24.0).max(1.0);
+                let fov_y_deg = (2.0 * (vert_ap * 0.5 / focal).atan()).to_degrees().clamp(5.0, 150.0);
+                let cam = scene.active_camera_mut();
+                cam.name = cname;
+                cam.position = Vec3::from_array(t);
+                cam.target = cam.position + fwd * 5.0;
+                cam.up = up;
+                cam.fov_y_deg = fov_y_deg;
+                if let Some((near, far)) = parse_tuple2(block, "clippingRange") {
+                    cam.near = near.clamp(1e-4, 100.0);
+                    cam.far = far.max(cam.near + 0.1);
+                }
+            }
         }
     }
 
@@ -532,6 +815,31 @@ fn parse_scalar(block: &str, key: &str) -> Option<f32> {
     let line = after[eq + 1..].lines().next()?.trim();
     let v: f32 = line.split_whitespace().next()?.parse().ok()?;
     v.is_finite().then_some(v)
+}
+
+fn parse_bool(block: &str, key: &str) -> Option<bool> {
+    let idx = block.find(key)?;
+    let after = &block[idx + key.len()..];
+    let eq = after.find('=')?;
+    let tok = after[eq + 1..].lines().next()?.split_whitespace().next()?;
+    match tok {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_tuple2(block: &str, key: &str) -> Option<(f32, f32)> {
+    let idx = block.find(key)?;
+    let after = &block[idx + key.len()..];
+    let p0 = after.find('(')?;
+    let p1 = after[p0..].find(')')?;
+    let inner = &after[p0 + 1..p0 + p1];
+    let nums: Vec<f32> = inner
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect();
+    (nums.len() >= 2).then(|| (nums[0], nums[1]))
 }
 
 fn parse_tuple3(block: &str, key: &str) -> Option<[f32; 3]> {
