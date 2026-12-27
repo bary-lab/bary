@@ -1,24 +1,26 @@
-//! Hardened Wavefront `.obj` Importer & Exporter.
+//! Hardened Wavefront `.obj` + PBR `.mtl` Importer & Exporter.
 //! Supports negative relative vertex/UV/normal indices (`f -1 -2 -3`), concave/convex N-gons
 //! via ear-clipping triangulation, automatic normal reconstruction when normals are missing,
+//! multi-material `usemtl` splitting, full PBR `.mtl` (`Kd`, `Ke`, `Pr`/`Ns`, `Pm`, `Pc`, `Pcr`,
+//! `Ps`, `Ni`, `d`/`Tr`, `Tf`, `illum`, plus `map_Kd`/`map_Ke`/`map_Bump` under `full-io`),
 //! and zero-panic handling of malformed lines / NaN coordinates / out-of-bounds indices.
 
 use crate::IoError;
 use crate::triangulate::triangulate_polygon_ear_clip;
 use bary_geo::{TriMesh, Vertex};
 use bary_math::{Transform, Vec2, Vec3};
-use bary_scene::{Entity, EntityId, Scene};
+use bary_scene::{AlphaMode, Entity, EntityId, MaterialId, PbrMaterial, Scene};
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// Import a Wavefront `.obj` file from disk into `scene`, returning created entity IDs.
+/// Import a Wavefront `.obj` file (and any referenced `.mtl` libraries) from disk into `scene`.
 pub fn import_obj(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
     let content = std::fs::read_to_string(path)?;
     let default_name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("ImportedOBJ");
-    import_obj_str(scene, &content, default_name)
+    import_obj_with_base_dir(scene, &content, default_name, path.parent())
 }
 
 /// Import Wavefront `.obj` text directly from memory into `scene`.
@@ -28,35 +30,61 @@ pub fn import_obj_str(
     content: &str,
     default_name: &str,
 ) -> Result<Vec<EntityId>, IoError> {
+    import_obj_with_base_dir(scene, content, default_name, None)
+}
+
+/// Import Wavefront `.obj` text with an optional base directory for resolving `mtllib` and textures.
+pub fn import_obj_with_base_dir(
+    scene: &mut Scene,
+    content: &str,
+    default_name: &str,
+    base_dir: Option<&Path>,
+) -> Result<Vec<EntityId>, IoError> {
     let mut positions: Vec<Vec3> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     let mut uvs: Vec<Vec2> = Vec::new();
+    let mut mtl_map: Vec<(String, MaterialId)> = Vec::new();
 
     struct ObjGroup {
         name: String,
+        mat_name: Option<String>,
         verts: Vec<Vertex>,
         indices: Vec<u32>,
         all_have_normals: bool,
     }
 
     let mut groups: Vec<ObjGroup> = Vec::new();
-    let mut cur_name = if default_name.is_empty() {
+    let mut cur_obj_name = if default_name.is_empty() {
         "ImportedOBJ".to_string()
     } else {
         default_name.to_string()
     };
+    let mut cur_mat_name: Option<String> = None;
     let mut cur_verts: Vec<Vertex> = Vec::new();
     let mut cur_indices: Vec<u32> = Vec::new();
     let mut cur_all_have_normals = true;
+    let mut obj_sub_split = false;
 
     let flush_group = |groups: &mut Vec<ObjGroup>,
-                       name: &str,
+                       obj_name: &str,
+                       mat_name: &Option<String>,
+                       sub_split: bool,
                        verts: &mut Vec<Vertex>,
                        indices: &mut Vec<u32>,
                        all_have_normals: &mut bool| {
         if !indices.is_empty() {
+            let group_name = if sub_split {
+                if let Some(m) = mat_name {
+                    format!("{obj_name}_{m}")
+                } else {
+                    obj_name.to_string()
+                }
+            } else {
+                obj_name.to_string()
+            };
             groups.push(ObjGroup {
-                name: name.to_string(),
+                name: group_name,
+                mat_name: mat_name.clone(),
                 verts: std::mem::take(verts),
                 indices: std::mem::take(indices),
                 all_have_normals: *all_have_normals,
@@ -73,68 +101,68 @@ pub fn import_obj_str(
         let mut parts = line.split_whitespace();
         let Some(tag) = parts.next() else { continue };
         match tag {
+            "mtllib" => {
+                if let Some(dir) = base_dir {
+                    let rest = line[tag.len()..].trim();
+                    if !rest.is_empty() {
+                        let mtl_path = dir.join(rest);
+                        if let Ok(mtl_text) = std::fs::read_to_string(&mtl_path) {
+                            let parsed = parse_mtl_str(scene, &mtl_text, mtl_path.parent());
+                            mtl_map.extend(parsed);
+                        }
+                    }
+                }
+            }
+            "usemtl" => {
+                let mname = line[tag.len()..].trim();
+                let next_mat = (!mname.is_empty()).then(|| mname.to_string());
+                if !cur_indices.is_empty() && cur_mat_name != next_mat {
+                    flush_group(
+                        &mut groups,
+                        &cur_obj_name,
+                        &cur_mat_name,
+                        true,
+                        &mut cur_verts,
+                        &mut cur_indices,
+                        &mut cur_all_have_normals,
+                    );
+                    obj_sub_split = true;
+                }
+                cur_mat_name = next_mat;
+            }
             "o" | "g" => {
                 flush_group(
                     &mut groups,
-                    &cur_name,
+                    &cur_obj_name,
+                    &cur_mat_name,
+                    obj_sub_split,
                     &mut cur_verts,
                     &mut cur_indices,
                     &mut cur_all_have_normals,
                 );
+                obj_sub_split = false;
                 if let Some(n) = parts.next() {
-                    cur_name = n.to_string();
+                    cur_obj_name = n.to_string();
                 }
             }
             "v" => {
-                let Some(x) = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                else {
+                let Some(x) = next_finite_opt(&mut parts) else {
                     positions.push(Vec3::ZERO);
                     continue;
                 };
-                let y = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
-                let z = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
+                let y = next_finite_opt(&mut parts).unwrap_or(0.0);
+                let z = next_finite_opt(&mut parts).unwrap_or(0.0);
                 positions.push(Vec3::new(x, y, z));
             }
             "vn" => {
-                let x = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
-                let y = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(1.0);
-                let z = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
+                let x = next_finite_opt(&mut parts).unwrap_or(0.0);
+                let y = next_finite_opt(&mut parts).unwrap_or(1.0);
+                let z = next_finite_opt(&mut parts).unwrap_or(0.0);
                 normals.push(Vec3::new(x, y, z).normalize_or(Vec3::Y));
             }
             "vt" => {
-                let u = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
-                let v = parts
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
+                let u = next_finite_opt(&mut parts).unwrap_or(0.0);
+                let v = next_finite_opt(&mut parts).unwrap_or(0.0);
                 uvs.push(Vec2::new(u, v));
             }
             "f" => {
@@ -179,7 +207,9 @@ pub fn import_obj_str(
     }
     flush_group(
         &mut groups,
-        &cur_name,
+        &cur_obj_name,
+        &cur_mat_name,
+        obj_sub_split,
         &mut cur_verts,
         &mut cur_indices,
         &mut cur_all_have_normals,
@@ -192,6 +222,17 @@ pub fn import_obj_str(
         if !group.all_have_normals {
             bary_geo::compute_crease_normals(&mut mesh, 38.0);
         }
+        let resolved_mat = group
+            .mat_name
+            .as_deref()
+            .and_then(|name| {
+                mtl_map
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == name)
+                    .map(|&(_, id)| id)
+            })
+            .or(default_mat);
         let mesh_id = scene.add_mesh(format!("{}_Mesh", group.name), mesh);
         let eid = scene.alloc_entity_id();
         scene.entities.insert(
@@ -202,7 +243,7 @@ pub fn import_obj_str(
                 parent: None,
                 transform: Transform::IDENTITY,
                 mesh_id: Some(mesh_id),
-                material_id: default_mat,
+                material_id: resolved_mat,
                 primitive: None,
                 geo_node_graph: None,
                 rig: None,
@@ -218,6 +259,238 @@ pub fn import_obj_str(
     }
     scene.bump_version();
     Ok(created)
+}
+
+#[inline(never)]
+fn next_finite_opt(parts: &mut std::str::SplitWhitespace<'_>) -> Option<f32> {
+    parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+#[inline(never)]
+fn next_rgb_opt(parts: &mut std::str::SplitWhitespace<'_>) -> Option<[f32; 3]> {
+    let r = next_finite_opt(parts)?;
+    let g = next_finite_opt(parts).unwrap_or(r);
+    let b = next_finite_opt(parts).unwrap_or(g);
+    Some([r, g, b])
+}
+
+/// Parse a Wavefront `.mtl` (standard + Blender PBR extensions) string into `scene.materials`.
+/// Returns `(material_name, MaterialId)` pairs in declaration order; guaranteed zero panics.
+#[inline(never)]
+pub fn parse_mtl_str(
+    scene: &mut Scene,
+    content: &str,
+    base_dir: Option<&Path>,
+) -> Vec<(String, MaterialId)> {
+    #[cfg(not(feature = "full-io"))]
+    let _ = base_dir;
+
+    let mut parsed: Vec<(String, MaterialId)> = Vec::new();
+    let mut cur: Option<PbrMaterial> = None;
+    let mut has_explicit_pr = false;
+    let mut has_explicit_tf = false;
+
+    let flush = |scene: &mut Scene,
+                 parsed: &mut Vec<(String, MaterialId)>,
+                 cur: &mut Option<PbrMaterial>| {
+        if let Some(mat) = cur.take() {
+            let name = mat.name.clone();
+            let id = scene.add_material(mat);
+            parsed.push((name, id));
+        }
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else { continue };
+        if tag == "newmtl" {
+            flush(scene, &mut parsed, &mut cur);
+            has_explicit_pr = false;
+            has_explicit_tf = false;
+            let name = line[tag.len()..].trim();
+            let name = if name.is_empty() { "MtlMaterial" } else { name };
+            cur = Some(PbrMaterial::default_clay(MaterialId(0), name));
+            continue;
+        }
+        let Some(mat) = cur.as_mut() else { continue };
+        match tag {
+            "Kd" => {
+                if let Some([r, g, b]) = next_rgb_opt(&mut parts) {
+                    mat.base_color[0] = r.clamp(0.0, 1.0);
+                    mat.base_color[1] = g.clamp(0.0, 1.0);
+                    mat.base_color[2] = b.clamp(0.0, 1.0);
+                }
+            }
+            "Ke" => {
+                if let Some([r, g, b]) = next_rgb_opt(&mut parts) {
+                    let r = r.max(0.0);
+                    let g = g.max(0.0);
+                    let b = b.max(0.0);
+                    let peak = r.max(g).max(b);
+                    if peak > 1.0 {
+                        mat.emissive = [r / peak, g / peak, b / peak];
+                        mat.emissive_strength = peak;
+                    } else {
+                        mat.emissive = [r, g, b];
+                        mat.emissive_strength = 1.0;
+                    }
+                }
+            }
+            "Pr" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.roughness = v.clamp(0.01, 1.0);
+                    has_explicit_pr = true;
+                }
+            }
+            "Ns" => {
+                if !has_explicit_pr
+                    && let Some(ns) = next_finite_opt(&mut parts)
+                {
+                    mat.roughness = (2.0 / (ns.max(0.0) + 2.0)).sqrt().clamp(0.02, 1.0);
+                }
+            }
+            "Pm" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.metallic = v.clamp(0.0, 1.0);
+                }
+            }
+            "Pc" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.clearcoat = v.clamp(0.0, 1.0);
+                }
+            }
+            "Pcr" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.clearcoat_roughness = v.clamp(0.01, 1.0);
+                }
+            }
+            "Ps" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.sheen = v.clamp(0.0, 1.0);
+                }
+            }
+            "aniso" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.anisotropy = v.clamp(0.0, 1.0);
+                }
+            }
+            "anisor" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.anisotropy_rotation = v;
+                }
+            }
+            "Ni" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.ior = v.clamp(1.0, 3.0);
+                }
+            }
+            "d" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    let a = v.clamp(0.0, 1.0);
+                    mat.base_color[3] = a;
+                    if a < 0.999 && !has_explicit_tf && mat.transmission < 0.01 {
+                        mat.alpha_mode = AlphaMode::Blend;
+                    }
+                }
+            }
+            "Tr" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    let a = (1.0 - v).clamp(0.0, 1.0);
+                    mat.base_color[3] = a;
+                    if a < 0.999 && !has_explicit_tf && mat.transmission < 0.01 {
+                        mat.alpha_mode = AlphaMode::Blend;
+                    }
+                }
+            }
+            "Tf" => {
+                if let Some([r, g, b]) = next_rgb_opt(&mut parts) {
+                    let t = ((r + g + b) / 3.0).clamp(0.0, 1.0);
+                    if t > 0.01 && (mat.transmission > 0.01 || mat.base_color[3] < 0.999 || t < 0.999)
+                    {
+                        mat.transmission = t;
+                        has_explicit_tf = true;
+                        mat.alpha_mode = AlphaMode::Opaque;
+                    }
+                }
+            }
+            "illum" => {
+                if let Some(mode) = parts.next().and_then(|s| s.parse::<u32>().ok())
+                    && (mode == 6 || mode == 7)
+                    && mat.transmission < 0.01
+                    && mat.base_color[3] < 0.999
+                {
+                    mat.transmission = (1.0 - mat.base_color[3]).clamp(0.0, 1.0);
+                    mat.alpha_mode = AlphaMode::Opaque;
+                }
+            }
+            #[cfg(feature = "full-io")]
+            "map_Kd" | "map_Ke" | "map_Bump" | "bump" | "norm" => {
+                if let Some(dir) = base_dir
+                    && let Some(tex_rel) = extract_mtl_map_path(line[tag.len()..].trim())
+                    && let Some(tid) = load_mtl_texture(scene, &dir.join(tex_rel), tag == "map_Kd" || tag == "map_Ke")
+                {
+                    match tag {
+                        "map_Kd" => mat.albedo_texture = Some(tid),
+                        "map_Ke" => mat.emissive_texture = Some(tid),
+                        _ => mat.normal_texture = Some(tid),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(scene, &mut parsed, &mut cur);
+    parsed
+}
+
+#[cfg(feature = "full-io")]
+fn extract_mtl_map_path(rest: &str) -> Option<&str> {
+    // Skip optional Wavefront map flags like `-bm 1.0`, `-s 1 1 1`, `-o 0 0 0` and grab the file path.
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.starts_with('-') {
+            let skip = match tok {
+                "-o" | "-s" | "-t" => 4,
+                "-mm" => 3,
+                "-bm" | "-blendu" | "-blendv" | "-boost" | "-cc" | "-clamp" | "-imfchan"
+                | "-texres" => 2,
+                _ => 1,
+            };
+            i += skip;
+        } else {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "full-io")]
+fn load_mtl_texture(scene: &mut Scene, path: &Path, srgb: bool) -> Option<bary_scene::TextureId> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mtl_tex")
+        .to_string();
+    Some(scene.add_texture(bary_scene::TextureData {
+        id: bary_scene::TextureId(0),
+        name,
+        width,
+        height,
+        srgb,
+        pixels: img.into_raw(),
+        generation: 1,
+    }))
 }
 
 fn parse_obj_index(token: Option<&str>, len: usize) -> Option<usize> {
@@ -239,11 +512,115 @@ fn parse_obj_index(token: Option<&str>, len: usize) -> Option<usize> {
     }
 }
 
-/// Export all visible meshes in `scene` to a Wavefront `.obj` file (in world space).
-pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
-    let mut out = String::from("# Exported by Bary Studio\n");
-    let mut v_offset = 1u32;
+fn sanitize_obj_ident(name: &str, fallback: &str) -> String {
+    let mut s = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            s.push(ch);
+        } else if ch.is_whitespace() {
+            s.push('_');
+        }
+    }
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
 
+#[inline(never)]
+fn push_mtl_f1(out: &mut String, tag: &str, v: f32) {
+    let _ = writeln!(out, "{tag} {v:.6}");
+}
+
+#[inline(never)]
+fn push_mtl_f3(out: &mut String, tag: &str, a: f32, b: f32, c: f32) {
+    let _ = writeln!(out, "{tag} {a:.6} {b:.6} {c:.6}");
+}
+
+/// Export all visible meshes in `scene` to a Wavefront `.obj` file + companion PBR `.mtl` library.
+pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
+    // 1. Collect unique materials used by visible entities (sorted `Vec` scan -> zero HashMap bloat)
+    let mut used_mats: Vec<(MaterialId, String)> = Vec::new();
+    for (&eid, ent) in &scene.entities {
+        if !scene.is_effectively_visible(eid) || ent.mesh_id.is_none() {
+            continue;
+        }
+        if let Some(mid) = ent.material_id
+            && scene.materials.contains_key(&mid)
+            && !used_mats.iter().any(|&(id, _)| id == mid)
+        {
+            let base = sanitize_obj_ident(&scene.materials[&mid].name, "Material");
+            let mut unique = base.clone();
+            let mut suffix = 2u32;
+            while used_mats.iter().any(|(_, n)| n == &unique) {
+                unique = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            used_mats.push((mid, unique));
+        }
+    }
+
+    let mut out = String::from("# Exported by Bary Studio\n");
+    if !used_mats.is_empty() {
+        let mtl_path = path.with_extension("mtl");
+        if let Some(mtl_fname) = mtl_path.file_name().and_then(|s| s.to_str()) {
+            let _ = writeln!(out, "mtllib {mtl_fname}");
+        }
+        let mut mtl = String::from("# Exported by Bary Studio (PBR Wavefront MTL)\n");
+        for &(mid, ref mtl_name) in &used_mats {
+            let m = &scene.materials[&mid];
+            let r = m.roughness.clamp(0.01, 1.0);
+            let ns = (2.0 / (r * r) - 2.0).clamp(0.0, 1000.0);
+            let f0 = ((m.ior - 1.0) / (m.ior + 1.0)).powi(2).clamp(0.02, 1.0);
+            let er = m.emissive[0] * m.emissive_strength;
+            let eg = m.emissive[1] * m.emissive_strength;
+            let eb = m.emissive[2] * m.emissive_strength;
+
+            let _ = writeln!(mtl, "\nnewmtl {mtl_name}");
+            push_mtl_f3(
+                &mut mtl,
+                "Kd",
+                m.base_color[0].clamp(0.0, 1.0),
+                m.base_color[1].clamp(0.0, 1.0),
+                m.base_color[2].clamp(0.0, 1.0),
+            );
+            mtl.push_str("Ka 0.000000 0.000000 0.000000\n");
+            push_mtl_f3(&mut mtl, "Ks", f0, f0, f0);
+            push_mtl_f1(&mut mtl, "Ns", ns);
+            push_mtl_f1(&mut mtl, "Pr", r);
+            push_mtl_f1(&mut mtl, "Pm", m.metallic.clamp(0.0, 1.0));
+            if m.clearcoat > 1e-4 {
+                push_mtl_f1(&mut mtl, "Pc", m.clearcoat.clamp(0.0, 1.0));
+                push_mtl_f1(&mut mtl, "Pcr", m.clearcoat_roughness.clamp(0.01, 1.0));
+            }
+            if m.sheen > 1e-4 {
+                push_mtl_f1(&mut mtl, "Ps", m.sheen.clamp(0.0, 1.0));
+            }
+            if m.anisotropy > 1e-4 {
+                push_mtl_f1(&mut mtl, "aniso", m.anisotropy.clamp(0.0, 1.0));
+                if m.anisotropy_rotation.abs() > 1e-4 {
+                    push_mtl_f1(&mut mtl, "anisor", m.anisotropy_rotation);
+                }
+            }
+            if er > 1e-5 || eg > 1e-5 || eb > 1e-5 {
+                push_mtl_f3(&mut mtl, "Ke", er, eg, eb);
+            }
+            push_mtl_f1(&mut mtl, "Ni", m.ior.clamp(1.0, 3.0));
+            if m.transmission > 0.01 {
+                let tr = m.transmission.clamp(0.0, 1.0);
+                push_mtl_f1(&mut mtl, "d", (1.0 - tr).clamp(0.0, 1.0));
+                push_mtl_f3(&mut mtl, "Tf", tr, tr, tr);
+                mtl.push_str("illum 7\n");
+            } else {
+                push_mtl_f1(&mut mtl, "d", m.base_color[3].clamp(0.0, 1.0));
+                mtl.push_str("illum 2\n");
+            }
+        }
+        crate::write_file_ensuring_parent(&mtl_path, mtl.as_bytes())?;
+    }
+
+    let mut v_offset = 1u32;
     for (&eid, ent) in &scene.entities {
         if !scene.is_effectively_visible(eid) {
             continue;
@@ -254,11 +631,16 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
         };
         let world_mesh = asset.mesh.transformed(scene.world_matrix(eid));
         let _ = writeln!(out, "o {}", ent.name.replace(' ', "_"));
+        if let Some(mat_id) = ent.material_id
+            && let Some((_, mtl_name)) = used_mats.iter().find(|&&(id, _)| id == mat_id)
+        {
+            let _ = writeln!(out, "usemtl {mtl_name}");
+        }
         for v in &world_mesh.vertices {
             let px = if v.position[0].is_finite() { v.position[0] } else { 0.0 };
             let py = if v.position[1].is_finite() { v.position[1] } else { 0.0 };
             let pz = if v.position[2].is_finite() { v.position[2] } else { 0.0 };
-            let _ = writeln!(out, "v {px:.6} {py:.6} {pz:.6}");
+            push_mtl_f3(&mut out, "v", px, py, pz);
         }
         for v in &world_mesh.vertices {
             let u = if v.uv[0].is_finite() { v.uv[0] } else { 0.0 };
@@ -267,7 +649,7 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
         }
         for v in &world_mesh.vertices {
             let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y);
-            let _ = writeln!(out, "vn {:.6} {:.6} {:.6}", n.x, n.y, n.z);
+            push_mtl_f3(&mut out, "vn", n.x, n.y, n.z);
         }
         for tri in world_mesh.indices.chunks_exact(3) {
             let a = tri[0] + v_offset;
@@ -279,4 +661,110 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
     }
 
     crate::write_file_ensuring_parent(path, out.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bary_geo::PrimitiveSpec;
+
+    #[test]
+    fn obj_mtl_pbr_roundtrip_and_multi_material_splitting() {
+        let mut scene = Scene::new_empty("ObjMtlRoundtrip");
+        let mut gold = PbrMaterial::default_clay(MaterialId(0), "Brushed Gold");
+        gold.base_color = [0.95, 0.78, 0.35, 1.0];
+        gold.metallic = 0.96;
+        gold.roughness = 0.22;
+        gold.anisotropy = 0.65;
+        let gold_id = scene.add_material(gold);
+
+        let mut neon = PbrMaterial::default_clay(MaterialId(0), "NeonSign");
+        neon.base_color = [0.1, 0.1, 0.1, 1.0];
+        neon.emissive = [0.2, 0.8, 1.0];
+        neon.emissive_strength = 4.0;
+        let neon_id = scene.add_material(neon);
+
+        let mut glass = PbrMaterial::default_clay(MaterialId(0), "SapphireGlass");
+        glass.base_color = [0.85, 0.92, 1.0, 1.0];
+        glass.roughness = 0.04;
+        glass.ior = 1.77;
+        glass.transmission = 0.94;
+        glass.clearcoat = 0.5;
+        glass.clearcoat_roughness = 0.08;
+        let glass_id = scene.add_material(glass);
+
+        scene.create_primitive_entity(
+            "GoldBar",
+            PrimitiveSpec::Cube { size: [1.0, 0.5, 0.5] },
+            Transform::from_translation(Vec3::new(-1.5, 0.25, 0.0)),
+            Some(gold_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "NeonBar",
+            PrimitiveSpec::Cube { size: [1.0, 0.5, 0.5] },
+            Transform::from_translation(Vec3::new(0.0, 0.25, 0.0)),
+            Some(neon_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "Crystal",
+            PrimitiveSpec::Cube { size: [1.0, 0.5, 0.5] },
+            Transform::from_translation(Vec3::new(1.5, 0.25, 0.0)),
+            Some(glass_id),
+            vec![],
+        );
+
+        let obj_path = std::env::temp_dir().join("bary_v258_pbr_mtl_test.obj");
+        let mtl_path = obj_path.with_extension("mtl");
+        export_obj(&scene, &obj_path).expect("export obj+mtl");
+        assert!(mtl_path.exists(), "companion .mtl file must be written");
+
+        let mut reimported = Scene::new_empty("Reimported");
+        let ids = import_obj(&mut reimported, &obj_path).expect("import obj+mtl");
+        let _ = std::fs::remove_file(&obj_path);
+        let _ = std::fs::remove_file(&mtl_path);
+
+        assert_eq!(ids.len(), 3);
+        let mat_of = |name: &str| -> &PbrMaterial {
+            let eid = reimported.find_entity_by_name(name).expect("entity exists");
+            let mid = reimported.entities[&eid].material_id.expect("material bound");
+            &reimported.materials[&mid]
+        };
+
+        let g = mat_of("GoldBar");
+        assert!((g.base_color[0] - 0.95).abs() < 1e-3 && (g.metallic - 0.96).abs() < 1e-3);
+        assert!((g.roughness - 0.22).abs() < 1e-3 && (g.anisotropy - 0.65).abs() < 1e-3);
+
+        let n = mat_of("NeonBar");
+        assert!((n.emissive_strength - 4.0).abs() < 1e-2 && (n.emissive[2] - 1.0).abs() < 1e-2);
+
+        let gl = mat_of("Crystal");
+        assert!((gl.ior - 1.77).abs() < 1e-3 && (gl.transmission - 0.94).abs() < 1e-2);
+        assert!((gl.clearcoat - 0.5).abs() < 1e-3 && (gl.clearcoat_roughness - 0.08).abs() < 1e-3);
+
+        // Verify single-object multi-material `usemtl` splitting & legacy Phong Ns + Tr fallback
+        let mtl_dir = std::env::temp_dir().join("bary_v258_split_test");
+        let _ = std::fs::create_dir_all(&mtl_dir);
+        let split_mtl = mtl_dir.join("parts.mtl");
+        let split_obj = mtl_dir.join("parts.obj");
+        std::fs::write(
+            &split_mtl,
+            "newmtl RedPaint\nKd 0.9 0.1 0.1\nNs 100\n\nnewmtl TintSheet\nKd 0.2 0.8 0.9\nTr 0.6\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &split_obj,
+            "mtllib parts.mtl\no DualPart\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nusemtl RedPaint\nf 1 2 3\nusemtl TintSheet\nf 2 4 3\n",
+        )
+        .unwrap();
+        let mut split_scene = Scene::new_empty("Split");
+        let split_ids = import_obj(&mut split_scene, &split_obj).expect("import split obj");
+        let _ = std::fs::remove_dir_all(&mtl_dir);
+        assert_eq!(split_ids.len(), 2, "mid-object usemtl must split into 2 entities");
+        let m0 = &split_scene.materials[&split_scene.entities[&split_ids[0]].material_id.unwrap()];
+        let m1 = &split_scene.materials[&split_scene.entities[&split_ids[1]].material_id.unwrap()];
+        assert!((m0.base_color[0] - 0.9).abs() < 1e-3 && m0.roughness < 0.25);
+        assert!((m1.base_color[3] - 0.4).abs() < 1e-3 && m1.alpha_mode == AlphaMode::Blend);
+    }
 }

@@ -14,7 +14,6 @@ use bary_geo::{BooleanOp, CinemaAssetSpec, PrimitiveSpec};
 use bary_math::Vec3;
 use bary_scene::{CameraId, EntityId, InterpolationMode, MaterialId, SkyModel, ToneMapper, TrackTarget};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -868,12 +867,43 @@ fn face_selector_to_normal(state: &ExecState, stage: &CallExpr, idx: usize) -> O
 // Bary-Pipe Executor
 // ============================================================================
 
+/// Lightweight string-keyed map backed by a flat `Vec` (faster than SipHash `HashMap`
+/// for typical DSL variable tables and avoids 4 separate SwissTable monomorphizations).
+struct StrMap<V>(Vec<(String, V)>);
+
+impl<V> StrMap<V> {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn get(&self, key: &str) -> Option<&V> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn insert(&mut self, key: String, val: V) {
+        if let Some(slot) = self.0.iter_mut().find(|(k, _)| k == &key) {
+            slot.1 = val;
+        } else {
+            self.0.push((key, val));
+        }
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl<V> IntoIterator for StrMap<V> {
+    type Item = (String, V);
+    type IntoIter = std::vec::IntoIter<(String, V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 struct ExecState {
-    vars: HashMap<String, EntityId>,
-    groups: HashMap<String, Vec<EntityId>>,
+    vars: StrMap<EntityId>,
+    groups: StrMap<Vec<EntityId>>,
     created_group: Vec<EntityId>,
-    scalars: HashMap<String, ScalarVal>,
-    mat_cache: HashMap<String, u64>,
+    scalars: StrMap<ScalarVal>,
+    mat_cache: StrMap<u64>,
     exports: Vec<Value>,
     renders: Vec<Value>,
     audit_report: Option<Value>,
@@ -885,11 +915,11 @@ struct ExecState {
 impl ExecState {
     fn new(opts: PipeOptions) -> Self {
         Self {
-            vars: HashMap::new(),
-            groups: HashMap::new(),
+            vars: StrMap::new(),
+            groups: StrMap::new(),
             created_group: Vec::new(),
-            scalars: HashMap::new(),
-            mat_cache: HashMap::new(),
+            scalars: StrMap::new(),
+            mat_cache: StrMap::new(),
             exports: Vec::new(),
             renders: Vec::new(),
             audit_report: None,

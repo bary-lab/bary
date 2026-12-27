@@ -10,7 +10,7 @@ use bary_geo::{
 };
 use bary_math::{Aabb, Mat4, Ray, Transform, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -127,7 +127,7 @@ pub struct Scene {
     #[serde(default)]
     pub version: u64,
     #[serde(skip)]
-    bvh_cache: HashMap<MeshId, (u64, MeshBvh)>,
+    bvh_cache: Vec<(MeshId, u64, MeshBvh)>,
 }
 
 impl Default for Scene {
@@ -161,7 +161,7 @@ impl Scene {
             gravity: [0.0, -9.81, 0.0],
             next_id: 10,
             version: 1,
-            bvh_cache: HashMap::new(),
+            bvh_cache: Vec::new(),
         }
     }
 
@@ -610,15 +610,16 @@ impl Scene {
     /// Ensure cached SAH BVH is up-to-date for a mesh.
     pub fn get_or_build_bvh(&mut self, mesh_id: MeshId) -> Option<&MeshBvh> {
         let mesh_gen = self.meshes.get(&mesh_id)?.mesh.generation;
-        let needs_rebuild = match self.bvh_cache.get(&mesh_id) {
-            Some((cached_gen, _)) => *cached_gen != mesh_gen,
-            None => true,
-        };
-        if needs_rebuild {
-            let bvh = MeshBvh::build(&self.meshes.get(&mesh_id)?.mesh);
-            self.bvh_cache.insert(mesh_id, (mesh_gen, bvh));
+        if let Some(idx) = self.bvh_cache.iter().position(|(id, _, _)| *id == mesh_id) {
+            if self.bvh_cache[idx].1 != mesh_gen {
+                let bvh = MeshBvh::build(&self.meshes.get(&mesh_id)?.mesh);
+                self.bvh_cache[idx] = (mesh_id, mesh_gen, bvh);
+            }
+            return Some(&self.bvh_cache[idx].2);
         }
-        self.bvh_cache.get(&mesh_id).map(|(_, bvh)| bvh)
+        let bvh = MeshBvh::build(&self.meshes.get(&mesh_id)?.mesh);
+        self.bvh_cache.push((mesh_id, mesh_gen, bvh));
+        self.bvh_cache.last().map(|(_, _, bvh)| bvh)
     }
 
     /// Exact BVH-accelerated world-space raycast across all visible entities.
@@ -641,7 +642,7 @@ impl Scene {
             let local_ray = ray.transformed_by(inv_mat);
             // Make sure BVH exists
             let _ = self.get_or_build_bvh(mesh_id);
-            let Some((_, bvh)) = self.bvh_cache.get(&mesh_id) else {
+            let Some((_, _, bvh)) = self.bvh_cache.iter().find(|(id, _, _)| *id == mesh_id) else {
                 continue;
             };
             let Some(asset) = self.meshes.get(&mesh_id) else {

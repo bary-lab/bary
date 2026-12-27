@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.8] - 2026-12-27
+
+### Added — Full Wavefront `.obj` + PBR `.mtl` Bidirectional Interoperability & Multi-Material `usemtl` Splitting
+- **Wavefront `.obj` + PBR `.mtl` Exporter (`crates/bary-io/src/obj.rs`)**:
+  - `export_obj` now writes a companion PBR `.mtl` material library alongside `.obj` with `mtllib` and per-entity `usemtl` bindings, serializing `Kd`, `Ka`, `Ks`, `Ns`, Blender/PBR `Pr` (roughness), `Pm` (metallic), `Pc`/`Pcr` (clearcoat), `Ps` (sheen), `aniso`/`anisor` (anisotropy), HDR `Ke` (`emissive * emissive_strength`), `Ni` (IOR), `d` (opacity), `Tf` (transmission), and `illum` with deterministic deduplicated material identifiers.
+- **Wavefront `.obj` + PBR `.mtl` Importer (`crates/bary-io/src/obj.rs`)**:
+  - Added `parse_mtl_str` and `import_obj_with_base_dir` parsing `mtllib`, `usemtl` (including mid-object multi-material face splitting so single-mesh multi-material OBJ exports from Blender/Sketchfab retain every material cleanly!), `Kd`, HDR `Ke` (recovering `emissive_strength > 1.0`), `Pr` (with legacy Phong `Ns` roughness fallback), `Pm`, `Pc`, `Pcr`, `Ps`, `aniso`/`anisor`, `Ni`, `d`/`Tr`, `Tf`, `illum`, plus `map_Kd`/`map_Ke`/`map_Bump`/`bump`/`norm` texture loading under `full-io`.
+  - Implemented with zero `HashMap`/`HashSet` monomorphizations, plus eliminated 5 redundant SwissTable monomorphizations in `dsl.rs` (`StrMap`), `state.rs` (sorted session `Vec`), `scene.rs` (`bvh_cache`), and `gltf_io.rs` (open-addressing FNV-1a dedup), shrinking stripped `bary-lite` to **`849.03 KiB`** (`+1,104 B` headroom below 850 KiB) and `bary` to **`3.71 MiB`**.
+
 ## [2.5.7] - 2026-12-27
 
 ### Added & Fixed — Full glTF 2.0 `KHR_materials_unlit` Support (GPU/CPU Path Tracers, glTF Import/Export & DSL) + `macos-15` CI Runner Migration

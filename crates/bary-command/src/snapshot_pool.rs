@@ -16,7 +16,7 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::sync::{Arc, Weak};
 
@@ -362,8 +362,8 @@ pub(crate) fn compute_pool_stats<'a>(
     snapshot_count: usize,
     snapshots: impl Iterator<Item = &'a CompactSceneSnapshot>,
 ) -> HistoryPoolStats {
-    let mut seen_meshes: HashSet<usize> = HashSet::new();
-    let mut seen_textures: HashSet<usize> = HashSet::new();
+    let mut seen_meshes: Vec<usize> = Vec::new();
+    let mut seen_textures: Vec<usize> = Vec::new();
     let mut stats = HistoryPoolStats {
         undo_entries,
         redo_entries,
@@ -377,7 +377,8 @@ pub(crate) fn compute_pool_stats<'a>(
             stats.total_mesh_refs += 1;
             stats.unshared_mesh_bytes_estimate += bytes;
             let ptr = Arc::as_ptr(mesh_arc) as usize;
-            if seen_meshes.insert(ptr) {
+            if let Err(pos) = seen_meshes.binary_search(&ptr) {
+                seen_meshes.insert(pos, ptr);
                 stats.unique_meshes += 1;
                 stats.unique_mesh_bytes += bytes;
             }
@@ -387,7 +388,8 @@ pub(crate) fn compute_pool_stats<'a>(
             stats.total_texture_refs += 1;
             stats.unshared_texture_bytes_estimate += bytes;
             let ptr = Arc::as_ptr(tex_arc) as usize;
-            if seen_textures.insert(ptr) {
+            if let Err(pos) = seen_textures.binary_search(&ptr) {
+                seen_textures.insert(pos, ptr);
                 stats.unique_textures += 1;
                 stats.unique_texture_bytes += bytes;
             }
@@ -598,26 +600,19 @@ fn read_indices_le(bytes: &[u8], count: usize) -> Result<Vec<u32>, CommandError>
 /// Saves multi-texture 2D PBR scenes 50×–150× faster than JSON integer-array serialization while
 /// producing even smaller files than v2 gzip-JSON.
 pub(crate) fn serialize_compact_barys(scene: &Scene) -> Result<Vec<u8>, CommandError> {
-    // 1. Deduplicate identical meshes (same bit-exact vertices & indices)
-    let mut mesh_buckets: HashMap<(usize, usize, u64), Vec<MeshId>> =
-        HashMap::with_capacity(scene.meshes.len());
-    let mut mesh_remap: HashMap<MeshId, MeshId> = HashMap::new();
+    // 1. Deduplicate identical meshes (same bit-exact vertices & indices; zero extra HashMaps!)
+    let mut mesh_seen: Vec<(u64, MeshId)> = Vec::with_capacity(scene.meshes.len());
+    let mut mesh_remap: Vec<(MeshId, MeshId)> = Vec::new();
     let mut compact_meshes: Vec<(MeshId, &MeshAsset)> = Vec::with_capacity(scene.meshes.len());
 
     for (&mid, asset) in &scene.meshes {
-        let key = (
-            asset.mesh.vertices.len(),
-            asset.mesh.indices.len(),
-            hash_trimesh_geometry(&asset.mesh),
-        );
-        let bucket = mesh_buckets.entry(key).or_default();
-        if let Some(&canonical_id) = bucket
-            .iter()
-            .find(|&&cid| tri_mesh_geometry_eq(&scene.meshes[&cid].mesh, &asset.mesh))
-        {
-            mesh_remap.insert(mid, canonical_id);
+        let h = hash_trimesh_geometry(&asset.mesh);
+        if let Some(&(_, canonical_id)) = mesh_seen.iter().find(|&&(ch, cid)| {
+            ch == h && tri_mesh_geometry_eq(&scene.meshes[&cid].mesh, &asset.mesh)
+        }) {
+            mesh_remap.push((mid, canonical_id));
         } else {
-            bucket.push(mid);
+            mesh_seen.push((h, mid));
             compact_meshes.push((mid, asset));
         }
     }
@@ -628,40 +623,35 @@ pub(crate) fn serialize_compact_barys(scene: &Scene) -> Result<Vec<u8>, CommandE
         let mut remapped = scene.entities.clone();
         for ent in remapped.values_mut() {
             if let Some(mid) = ent.mesh_id
-                && let Some(&canonical_id) = mesh_remap.get(&mid)
+                && let Ok(idx) = mesh_remap.binary_search_by_key(&mid, |&(k, _)| k)
             {
-                ent.mesh_id = Some(canonical_id);
+                ent.mesh_id = Some(mesh_remap[idx].1);
             }
         }
         Cow::Owned(remapped)
     };
 
     // 2. Deduplicate identical textures (same dimensions, colorspace & raw RGBA pixels)
-    let mut tex_buckets: HashMap<(u32, u32, bool, usize, u64), Vec<TextureId>> =
-        HashMap::with_capacity(scene.textures.len());
-    let mut tex_remap: HashMap<TextureId, TextureId> = HashMap::new();
+    let mut tex_seen: Vec<(u64, TextureId)> = Vec::with_capacity(scene.textures.len());
+    let mut tex_remap: Vec<(TextureId, TextureId)> = Vec::new();
     let mut compact_textures: Vec<(TextureId, &TextureData)> =
         Vec::with_capacity(scene.textures.len());
 
     for (&tid, tex) in &scene.textures {
-        let key = (
-            tex.width,
-            tex.height,
-            tex.srgb,
-            tex.pixels.len(),
-            hash_bytes(0xcbf2_9ce4_8422_2325, &tex.pixels),
-        );
-        let bucket = tex_buckets.entry(key).or_default();
-        if let Some(&canonical_id) = bucket.iter().find(|&&cid| {
+        let h = hash_bytes(0xcbf2_9ce4_8422_2325, &tex.pixels);
+        if let Some(&(_, canonical_id)) = tex_seen.iter().find(|&&(ch, cid)| {
+            if ch != h {
+                return false;
+            }
             let other = &scene.textures[&cid];
             other.width == tex.width
                 && other.height == tex.height
                 && other.srgb == tex.srgb
                 && other.pixels == tex.pixels
         }) {
-            tex_remap.insert(tid, canonical_id);
+            tex_remap.push((tid, canonical_id));
         } else {
-            bucket.push(tid);
+            tex_seen.push((h, tid));
             compact_textures.push((tid, tex));
         }
     }
@@ -672,9 +662,9 @@ pub(crate) fn serialize_compact_barys(scene: &Scene) -> Result<Vec<u8>, CommandE
         let mut remapped = scene.materials.clone();
         let remap_slot = |slot: &mut Option<TextureId>| {
             if let Some(tid) = *slot
-                && let Some(&canonical_id) = tex_remap.get(&tid)
+                && let Ok(idx) = tex_remap.binary_search_by_key(&tid, |&(k, _)| k)
             {
-                *slot = Some(canonical_id);
+                *slot = Some(tex_remap[idx].1);
             }
         };
         for mat in remapped.values_mut() {

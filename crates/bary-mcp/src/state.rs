@@ -5,7 +5,6 @@ use crate::render_types::{
 use crate::render_types::{BaryRenderer, GpuContext, GpuPathTracer};
 use bary_command::CommandEngine;
 use bary_scene::Scene;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "gpu")]
 use std::sync::OnceLock;
@@ -400,18 +399,19 @@ impl SharedEngine {
 #[derive(Clone)]
 pub struct SessionPool {
     default_session: SharedEngine,
-    sessions: Arc<RwLock<HashMap<String, SharedEngine>>>,
+    sessions: Arc<RwLock<Vec<(String, SharedEngine)>>>,
 }
 
 impl SessionPool {
     pub const DEFAULT_SESSION_ID: &'static str = "default";
 
     pub fn new(default_session: SharedEngine) -> Self {
-        let mut map = HashMap::new();
-        map.insert(Self::DEFAULT_SESSION_ID.to_string(), default_session.clone());
         Self {
-            default_session,
-            sessions: Arc::new(RwLock::new(map)),
+            default_session: default_session.clone(),
+            sessions: Arc::new(RwLock::new(vec![(
+                Self::DEFAULT_SESSION_ID.to_string(),
+                default_session,
+            )])),
         }
     }
 
@@ -426,20 +426,26 @@ impl SessionPool {
             return self.default_session.clone();
         }
         if let Ok(read) = self.sessions.read()
-            && let Some(existing) = read.get(key)
+            && let Ok(idx) = read.binary_search_by(|(k, _)| k.as_str().cmp(key))
         {
-            return existing.clone();
+            return read[idx].1.clone();
         }
         let mut write = self.sessions.write().expect("session pool rwlock poisoned");
-        write
-            .entry(key.to_string())
-            .or_insert_with(|| {
+        match write.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+            Ok(idx) => write[idx].1.clone(),
+            Err(pos) => {
                 let fresh_engine = Arc::new(Mutex::new(CommandEngine::new(
                     Scene::new_empty(format!("Session:{key}")),
                 )));
-                SharedEngine::new(fresh_engine, Arc::clone(&self.default_session.viewport), None)
-            })
-            .clone()
+                let eng = SharedEngine::new(
+                    fresh_engine,
+                    Arc::clone(&self.default_session.viewport),
+                    None,
+                );
+                write.insert(pos, (key.to_string(), eng.clone()));
+                eng
+            }
+        }
     }
 
     /// Remove a non-default session to reclaim its scene and Undo memory immediately.
@@ -448,8 +454,11 @@ impl SessionPool {
         if key.is_empty() || key == Self::DEFAULT_SESSION_ID {
             return false;
         }
-        if let Ok(mut write) = self.sessions.write() {
-            write.remove(key).is_some()
+        if let Ok(mut write) = self.sessions.write()
+            && let Ok(idx) = write.binary_search_by(|(k, _)| k.as_str().cmp(key))
+        {
+            write.remove(idx);
+            true
         } else {
             false
         }
@@ -457,13 +466,10 @@ impl SessionPool {
 
     /// Sorted list of active session identifiers.
     pub fn list_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .sessions
+        self.sessions
             .read()
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        ids.sort();
-        ids
+            .map(|m| m.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {

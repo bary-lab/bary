@@ -28,7 +28,9 @@ use bary_math::{Mat4, Transform, Vec3};
 use bary_scene::{Entity, Light, LightId, PbrMaterial, TextureData};
 use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "full-io")]
+use std::collections::HashMap;
 use std::path::Path;
 
 #[cfg(feature = "full-io")]
@@ -2944,6 +2946,7 @@ impl GlbExportContext<'_> {
 }
 
 /// Exact quantized (position, normal, uv) vertex deduplication for compact indexed glTF export.
+/// Uses a zero-HashMap open-addressing FNV-1a index table (O(1) lookup, zero SwissTable bloat).
 /// Processes triangles in triplets so any out-of-bounds or degenerate index never misaligns faces.
 fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
     let q = |v: f32, scale: f64| -> i64 {
@@ -2953,7 +2956,10 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
             0
         }
     };
-    let mut map: HashMap<[i64; 8], u32> = HashMap::with_capacity(mesh.vertices.len());
+    let table_cap = (mesh.vertices.len().max(16) * 2).next_power_of_two();
+    let mask = table_cap - 1;
+    let mut table: Vec<u32> = vec![u32::MAX; table_cap];
+    let mut keys: Vec<[i64; 8]> = Vec::with_capacity(mesh.vertices.len());
     let mut out_verts: Vec<Vertex> = Vec::with_capacity(mesh.vertices.len());
     let mut out_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
     let v_len = mesh.vertices.len();
@@ -2977,11 +2983,27 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
                 q(v.uv[0], 1e6),
                 q(v.uv[1], 1e6),
             ];
-            *slot = *map.entry(key).or_insert_with(|| {
-                let idx = out_verts.len() as u32;
-                out_verts.push(v);
-                idx
-            });
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &word in &key {
+                h = (h ^ (word as u64)).wrapping_mul(0x1000_0000_01b3);
+            }
+            let mut b = (h as usize) & mask;
+            loop {
+                let entry = table[b];
+                if entry == u32::MAX {
+                    let idx = out_verts.len() as u32;
+                    table[b] = idx;
+                    keys.push(key);
+                    out_verts.push(v);
+                    *slot = idx;
+                    break;
+                }
+                if keys[entry as usize] == key {
+                    *slot = entry;
+                    break;
+                }
+                b = (b + 1) & mask;
+            }
         }
         if mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[2] != mapped[0] {
             out_indices.extend_from_slice(&mapped);

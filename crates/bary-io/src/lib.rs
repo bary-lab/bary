@@ -176,6 +176,7 @@ mod tests {
         assert_eq!(ids_obj.len(), studio.entities.len());
         assert_eq!(imported_obj.total_triangles(), orig_tris);
         let _ = std::fs::remove_file(&obj_path);
+        let _ = std::fs::remove_file(obj_path.with_extension("mtl"));
 
         // OpenUSD (.usda) round-trip
         let usd_path = std::env::temp_dir().join("bary_studio_test_roundtrip.usda");
