@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Bary v2.5.0 — Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine</title>
-<meta name="description" content="849 KiB pure-CPU CAD + 3.67 MiB zero-dep GPU Path Tracer + 53 MiB Cinema Pro (OIDN 2.5.1). Faster than Blender 5.3.1 Cycles across 4K enterprise landmarks, 974K-tri cities & commercial product films." />
+<title>Bary v2.5.2 — Headless Pure-Rust 3D, CAD &amp; GPU Path-Tracing Engine</title>
+<meta name="description" content="849 KiB pure-CPU CAD + 3.69 MiB zero-dep GPU Path Tracer + 53 MiB Cinema Pro (OIDN 2.5.1). Faster than Blender 5.3.1 Cycles across 4K enterprise landmarks, 974K-tri cities &amp; commercial product films." />
 <style>
   :root {
     --bg: #07090d; --surface: #0e121a; --surface2: #151b26; --border: rgba(255,255,255,0.09);
@@ -20,9 +20,14 @@
   .nav-in { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
   .brand { font-weight: 800; font-size: 1.15rem; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; color: #fff; }
   .brand-pill { font-size: 0.72rem; background: rgba(46,229,157,0.14); color: var(--accent); border: 1px solid rgba(46,229,157,0.35); padding: 2px 9px; border-radius: 999px; font-weight: 700; }
-  .nav-links { display: flex; gap: 22px; font-size: 0.9rem; color: var(--muted); flex-wrap: wrap; }
+  .nav-right { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  .nav-links { display: flex; gap: 20px; font-size: 0.9rem; color: var(--muted); flex-wrap: wrap; align-items: center; }
   .nav-links a { color: var(--muted); }
   .nav-links a:hover { color: #fff; text-decoration: none; }
+  .lang-switch { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 2px; gap: 2px; }
+  .lang-btn { background: transparent; color: var(--muted); border: none; padding: 4px 10px; border-radius: 999px; font-size: 0.76rem; font-weight: 700; cursor: pointer; transition: all .15s; }
+  .lang-btn.active { background: rgba(46,229,157,0.18); color: var(--accent); }
+  .lang-btn:hover:not(.active) { color: #fff; }
   .hero { padding: 80px 0 56px; text-align: center; background: radial-gradient(ellipse 80% 50% at 50% -10%, rgba(46,229,157,0.13), transparent 70%), radial-gradient(ellipse 60% 40% at 80% 10%, rgba(77,166,255,0.10), transparent 70%); }
   .eyebrow { display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 0.82rem; margin-bottom: 22px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
@@ -53,7 +58,6 @@
   .badge-o { background: rgba(245,158,11,0.15); color: #fbbf24; }
   .card img { width: 100%; display: block; height: auto; background: #04060a; }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; }
-  /* Interactive Before/After Clay vs PBR Slider */
   .ba-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; user-select: none; cursor: ew-resize; background: #05070b; }
   .ba-wrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .ba-top { clip-path: inset(0 50% 0 0); }
@@ -63,12 +67,10 @@
   .ba-tag.l { left: 14px; color: #e2e8f0; }
   .ba-tag.r { right: 14px; color: var(--accent); }
   .ba-range { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; z-index: 5; }
-  /* Size bars */
   .bar-row { margin-bottom: 16px; }
-  .bar-meta { display: flex; justify-content: space-between; font-size: 0.9rem; margin-bottom: 6px; }
+  .bar-meta { display: flex; justify-content: space-between; font-size: 0.9rem; margin-bottom: 6px; gap: 12px; }
   .bar-track { height: 12px; background: var(--surface2); border-radius: 999px; overflow: hidden; }
   .bar-fill { height: 100%; border-radius: 999px; }
-  /* Code installer */
   .code-box { position: relative; background: #05070c; border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86rem; color: #d6e2f5; overflow-x: auto; white-space: pre; }
   .copy-btn { position: absolute; top: 12px; right: 12px; background: var(--surface2); color: #fff; border: 1px solid var(--border); padding: 5px 12px; border-radius: 8px; font-size: 0.78rem; cursor: pointer; font-weight: 600; }
   .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
@@ -78,86 +80,92 @@
 <body>
 <nav>
   <div class="wrap nav-in">
-    <div class="brand">◆ Bary <span class="brand-pill">v2.5.0</span></div>
-    <div class="nav-links">
-      <a href="#showcase">4K Trilogy</a>
-      <a href="#sliders">Clay ↔ PBR</a>
-      <a href="#tiers">849 KiB Tiers</a>
-      <a href="#install">Quick Start</a>
-      <a href="https://bary-lab.github.io/bary-web/" target="_blank">▶ Live WebGPU Demo</a>
-      <a href="https://github.com/bary-lab/bary" target="_blank">GitHub ↗</a>
+    <div class="brand">◆ Bary <span class="brand-pill">v2.5.2</span></div>
+    <div class="nav-right">
+      <div class="nav-links">
+        <a href="#showcase" data-i18n="nav_trilogy">4K Trilogy</a>
+        <a href="#sliders" data-i18n="nav_sliders">Clay ↔ PBR</a>
+        <a href="#tiers" data-i18n="nav_tiers">849 KiB Tiers</a>
+        <a href="#install" data-i18n="nav_install">Quick Start</a>
+        <a href="https://bary-lab.github.io/bary-web/" target="_blank" data-i18n="nav_webgpu">▶ Live WebGPU Demo</a>
+        <a href="https://github.com/bary-lab/bary" target="_blank">GitHub ↗</a>
+      </div>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button class="lang-btn active" data-lang="en">EN</button>
+        <button class="lang-btn" data-lang="zh">中文</button>
+      </div>
     </div>
   </div>
 </nav>
 
 <header class="hero">
   <div class="wrap">
-    <div class="eyebrow"><span class="dot"></span> Pure-Rust Headless 3D, Parametric CAD &amp; GPU Path Tracer · Zero Python · Zero GUI</div>
-    <h1><span class="grad">849 KiB to Cinema 4K.</span><br/>Faster Than Cycles on Every Track.</h1>
-    <p class="sub">From an 849 KiB zero-GPU CPU CAD/STEP binary to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1 — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.</p>
+    <div class="eyebrow"><span class="dot"></span> <span data-i18n="eyebrow">Pure-Rust Headless 3D, Parametric CAD &amp; GPU Path Tracer · Zero Python · Zero GUI</span></div>
+    <h1><span class="grad" data-i18n="hero_h1_a">849 KiB to Cinema 4K.</span><br/><span data-i18n="hero_h1_b">Faster Than Cycles on Every Track.</span></h1>
+    <p class="sub" data-i18n="hero_sub">From an 849 KiB zero-GPU CPU CAD/STEP binary to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1 and 5-level Mipmap Bloom — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="#install">Install in 10 Seconds ↓</a>
-      <a class="btn btn-sec" href="https://bary-lab.github.io/bary-web/" target="_blank">▶ Launch bary-web WebGPU Demo</a>
-      <a class="btn btn-sec" href="https://github.com/bary-lab/bary" target="_blank">★ View on GitHub</a>
+      <a class="btn btn-primary" href="#install" data-i18n="cta_install">Install in 10 Seconds ↓</a>
+      <a class="btn btn-sec" href="https://bary-lab.github.io/bary-web/" target="_blank" data-i18n="cta_webgpu">▶ Launch bary-web WebGPU Demo</a>
+      <a class="btn btn-sec" href="https://github.com/bary-lab/bary" target="_blank" data-i18n="cta_github">★ View on GitHub</a>
     </div>
     <div class="kpi-grid">
-      <div class="kpi"><div class="kpi-num"><span>849</span> KiB</div><div class="kpi-lbl"><code>bary-lite</code> pure-CPU CAD + CPU PT + ISO STEP + Slim MCP (1,568× smaller than Blender)</div></div>
-      <div class="kpi"><div class="kpi-num"><span>3/3</span> Films</div><div class="kpi-lbl">20s 6-shot 4K-Wide cinema benchmarks faster than Cycles (<code>1.30×</code> / <code>1.38×</code> / <code>2.17×</code>)</div></div>
-      <div class="kpi"><div class="kpi-num"><span>22.7×</span> Import</div><div class="kpi-lbl"><code>79.5 ms</code> vs <code>1,804 ms</code> loading a 974,433-triangle live OpenStreetMap Lower Manhattan</div></div>
-      <div class="kpi"><div class="kpi-num"><span>51/53</span> Scenes</div><div class="kpi-lbl">Faster than Blender 5.3.1 Cycles across Khronos, Poly Haven &amp; 8.73M-tri Blender Splashes</div></div>
+      <div class="kpi"><div class="kpi-num"><span>849</span> KiB</div><div class="kpi-lbl" data-i18n="kpi_1"><code>bary-lite</code> pure-CPU CAD + CPU PT + ISO STEP + Slim MCP (1,568× smaller than Blender)</div></div>
+      <div class="kpi"><div class="kpi-num"><span>3/3</span> <span style="color:#fff" data-i18n="kpi_2_unit">Films</span></div><div class="kpi-lbl" data-i18n="kpi_2">20s 6-shot 4K-Wide cinema benchmarks faster than Cycles (<code>1.30×</code> / <code>1.38×</code> / <code>2.17×</code>)</div></div>
+      <div class="kpi"><div class="kpi-num"><span>22.7×</span> <span style="color:#fff" data-i18n="kpi_3_unit">Import</span></div><div class="kpi-lbl" data-i18n="kpi_3"><code>79.5 ms</code> vs <code>1,804 ms</code> loading a 974,433-triangle live OpenStreetMap Lower Manhattan</div></div>
+      <div class="kpi"><div class="kpi-num"><span>51/53</span> <span style="color:#fff" data-i18n="kpi_4_unit">Scenes</span></div><div class="kpi-lbl" data-i18n="kpi_4">Faster than Blender 5.3.1 Cycles across Khronos, Poly Haven &amp; 8.73M-tri Blender Splashes</div></div>
     </div>
   </div>
 </header>
 
 <section id="showcase">
   <div class="wrap">
-    <h2>Enterprise 4K &amp; 20-Second 6-Shot Cinema Trilogy</h2>
-    <p class="sec-sub">100% real open-source geometry and 4K CC0 HDRIs rendered head-to-head on Apple M5 Metal GPU (<strong>Left = <code>bary-pro</code> 53 MiB · Right = Blender 5.3.1 Cycles 1.30 GiB</strong>).</p>
+    <h2 data-i18n="sec_trilogy_h2">Enterprise 4K &amp; 20-Second 6-Shot Cinema Trilogy</h2>
+    <p class="sec-sub" data-i18n="sec_trilogy_sub">100% real open-source geometry and 4K CC0 HDRIs rendered head-to-head on Apple M5 Metal GPU (<strong>Left = <code>bary-pro</code> 53 MiB · Right = Blender 5.3.1 Cycles 1.30 GiB</strong>).</p>
     <div class="tabs" id="track-tabs">
-      <button class="tab active" data-target="track-a">Track A · World Landmark (Eiffel 549K · 1.30× Faster)</button>
-      <button class="tab" data-target="track-b">Track B · Urban OSM City (Manhattan 974K · 1.38× Faster)</button>
-      <button class="tab" data-target="track-c">Track C · Luxury Product &amp; Exploded CAD (Watch 106K · 2.17× Faster)</button>
+      <button class="tab active" data-target="track-a" data-i18n="tab_a">Track A · World Landmark (Eiffel 549K · 1.30× Faster)</button>
+      <button class="tab" data-target="track-b" data-i18n="tab_b">Track B · Urban OSM City (Manhattan 974K · 1.38× Faster)</button>
+      <button class="tab" data-target="track-c" data-i18n="tab_c">Track C · Luxury Product &amp; Exploded CAD (Watch 106K · 2.17× Faster)</button>
     </div>
 
     <div class="panel active" id="track-a">
       <div class="card">
         <div class="card-head">
-          <strong>20s 6-Shot Cinema Film — Paris Eiffel Tower (549,159 Tris · CC-BY-4.0)</strong>
-          <span class="badge">bary-pro 2.79s/f vs Cycles 3.63s/f · 1.30× Faster · Peak 2.44× · 29.61 dB</span>
+          <strong data-i18n="ta_film_title">20s 6-Shot Cinema Film — Paris Eiffel Tower (549,159 Tris · CC-BY-4.0)</strong>
+          <span class="badge" data-i18n="ta_film_badge">bary-pro 2.79s/f vs Cycles 3.63s/f · 1.30× Faster · Peak 2.44× · 29.61 dB</span>
         </div>
         <img src="./assets/enterprise_4k/track_a_eiffel_20s_6shot.webp" alt="Track A 20s 6-Shot Cinema Comparison" loading="eager" />
       </div>
       <div class="grid-2">
-        <div class="card"><div class="card-head"><strong>4K Red-Box Overview + 4 Independent Macro Zooms</strong><span class="badge">3840×2160</span></div><img src="./assets/enterprise_4k/track_a_master_redbox.webp" alt="Track A Red-Box Board" loading="lazy" /></div>
-        <div class="card"><div class="card-head"><strong>4-Tier Engine Matrix (849 KiB → 1.30 GiB)</strong><span class="badge badge-o">15.3× Faster GLB Import</span></div><img src="./assets/enterprise_4k/track_a_4tier.webp" alt="Track A 4-Tier Matrix" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong data-i18n="ta_redbox_title">4K Red-Box Overview + 4 Independent Macro Zooms</strong><span class="badge">3840×2160</span></div><img src="./assets/enterprise_4k/track_a_master_redbox.webp" alt="Track A Red-Box Board" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong data-i18n="ta_4tier_title">4-Tier Engine Matrix (849 KiB → 1.30 GiB)</strong><span class="badge badge-o" data-i18n="ta_4tier_badge">15.3× Faster GLB Import</span></div><img src="./assets/enterprise_4k/track_a_4tier.webp" alt="Track A 4-Tier Matrix" loading="lazy" /></div>
       </div>
     </div>
 
     <div class="panel" id="track-b">
       <div class="card">
         <div class="card-head">
-          <strong>20s 6-Shot Drone Aerial Film — Lower Manhattan &amp; Brooklyn Bridge (974,433 Tris · OSM ODbL)</strong>
-          <span class="badge">bary-pro 3.67s/f vs Cycles 5.08s/f · 1.38× Faster · 5/6 Shots Won · Peak 2.30×</span>
+          <strong data-i18n="tb_film_title">20s 6-Shot Drone Aerial Film — Lower Manhattan &amp; Brooklyn Bridge (974,433 Tris · OSM ODbL)</strong>
+          <span class="badge" data-i18n="tb_film_badge">bary-pro 3.67s/f vs Cycles 5.08s/f · 1.38× Faster · 5/6 Shots Won · Peak 2.30×</span>
         </div>
         <img src="./assets/enterprise_4k/track_b_manhattan_20s_6shot.webp" alt="Track B 20s Drone Film Comparison" loading="lazy" />
       </div>
       <div class="grid-2">
-        <div class="card"><div class="card-head"><strong>4K Wide Urban Masterplan + 4 Landmark Zooms</strong><span class="badge">3,605 Real OSM Buildings</span></div><img src="./assets/enterprise_4k/track_b_master_redbox.webp" alt="Track B Red-Box Board" loading="lazy" /></div>
-        <div class="card"><div class="card-head"><strong>4-Tier Engine Matrix (974K-Tri City)</strong><span class="badge badge-o">22.7× Import · Lite 1.02s CPU</span></div><img src="./assets/enterprise_4k/track_b_4tier.webp" alt="Track B 4-Tier Matrix" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong data-i18n="tb_redbox_title">4K Wide Urban Masterplan + 4 Landmark Zooms</strong><span class="badge" data-i18n="tb_redbox_badge">3,605 Real OSM Buildings</span></div><img src="./assets/enterprise_4k/track_b_master_redbox.webp" alt="Track B Red-Box Board" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong data-i18n="tb_4tier_title">4-Tier Engine Matrix (974K-Tri City)</strong><span class="badge badge-o" data-i18n="tb_4tier_badge">22.7× Import · Lite 1.02s CPU</span></div><img src="./assets/enterprise_4k/track_b_4tier.webp" alt="Track B 4-Tier Matrix" loading="lazy" /></div>
       </div>
     </div>
 
     <div class="panel" id="track-c">
       <div class="card">
         <div class="card-head">
-          <strong>20s 6-Shot Luxury Commercial Film + 13-Layer Exploded CAD — Khronos Chronograph Watch (106,414 Tris)</strong>
-          <span class="badge">bary-pro 2.88s/f vs Cycles 6.26s/f · 2.17× Faster · 6/6 Shots Won · Peak 3.14×</span>
+          <strong data-i18n="tc_film_title">20s 6-Shot Luxury Commercial Film + 13-Layer Exploded CAD — Khronos Chronograph Watch (106,414 Tris)</strong>
+          <span class="badge" data-i18n="tc_film_badge">bary-pro 2.88s/f vs Cycles 6.26s/f · 2.17× Faster · 6/6 Shots Won · Peak 3.14×</span>
         </div>
         <img src="./assets/enterprise_4k/track_c_watch_20s_6shot.webp" alt="Track C 20s Luxury Watch Commercial Comparison" loading="lazy" />
       </div>
       <div class="grid-2">
-        <div class="card"><div class="card-head"><strong>4K 13-Layer Exploded CAD + 3.5× Native Crop</strong><span class="badge">2.54× Faster · 30.56 dB</span></div><img src="./assets/enterprise_4k/track_c_exploded_compare.webp" alt="Track C Exploded Comparison" loading="lazy" /></div>
-        <div class="card"><div class="card-head"><strong>4-Tier Commercial Matrix (9/10 Native 4K Faster)</strong><span class="badge badge-o">Up to 3.38× Faster @ 4K</span></div><img src="./assets/enterprise_4k/track_c_4tier.webp" alt="Track C 4-Tier Matrix" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong data-i18n="tc_exp_title">4K 13-Layer Exploded CAD + 3.5× Native Crop</strong><span class="badge" data-i18n="tc_exp_badge">2.54× Faster · 30.56 dB</span></div><img src="./assets/enterprise_4k/track_c_exploded_compare.webp" alt="Track C Exploded Comparison" loading="lazy" /></div>
+        <div class="card"><div class="card-head"><strong data-i18n="tc_4tier_title">4-Tier Commercial Matrix (9/10 Native 4K Faster)</strong><span class="badge badge-o" data-i18n="tc_4tier_badge">Up to 3.38× Faster @ 4K</span></div><img src="./assets/enterprise_4k/track_c_4tier.webp" alt="Track C 4-Tier Matrix" loading="lazy" /></div>
       </div>
     </div>
   </div>
@@ -165,37 +173,37 @@
 
 <section id="sliders">
   <div class="wrap">
-    <h2>Interactive Geometry Verification: Clay Maquette ↔ Full 4K PBR</h2>
-    <p class="sec-sub">Drag the divider on any showcase below to inspect raw architectural/CAD white-model geometry against final physical path-traced PBR output rendered by <code>bary-pro</code>.</p>
+    <h2 data-i18n="sec_sliders_h2">Interactive Geometry Verification: Clay Maquette ↔ Full 4K PBR</h2>
+    <p class="sec-sub" data-i18n="sec_sliders_sub">Drag the divider on any showcase below to inspect raw architectural/CAD white-model geometry against final physical path-traced PBR output rendered by <code>bary-pro</code>.</p>
     <div class="grid-2">
       <div class="card">
-        <div class="card-head"><strong>Track A · Eiffel Tower (549K Tris)</strong><span class="badge">Drag Slider</span></div>
+        <div class="card-head"><strong data-i18n="sl_a_title">Track A · Eiffel Tower (549K Tris)</strong><span class="badge" data-i18n="drag_slider">Drag Slider</span></div>
         <div class="ba-wrap" data-ba>
           <img src="./assets/enterprise_4k/track_a_raw_pbr.webp" alt="Eiffel PBR" />
           <img class="ba-top" src="./assets/enterprise_4k/track_a_raw_clay.webp" alt="Eiffel Clay" />
           <div class="ba-line"></div><div class="ba-handle">⇄</div>
-          <span class="ba-tag l">Clay Maquette</span><span class="ba-tag r">4K Physical PBR</span>
+          <span class="ba-tag l" data-i18n="sl_a_l">Clay Maquette</span><span class="ba-tag r" data-i18n="sl_a_r">4K Physical PBR</span>
           <input class="ba-range" type="range" min="0" max="100" value="50" aria-label="Compare Eiffel Clay vs PBR" />
         </div>
       </div>
       <div class="card">
-        <div class="card-head"><strong>Track B · Lower Manhattan OSM (974K Tris)</strong><span class="badge">Drag Slider</span></div>
+        <div class="card-head"><strong data-i18n="sl_b_title">Track B · Lower Manhattan OSM (974K Tris)</strong><span class="badge" data-i18n="drag_slider">Drag Slider</span></div>
         <div class="ba-wrap" data-ba>
           <img src="./assets/enterprise_4k/track_b_raw_pbr.webp" alt="Manhattan PBR" />
           <img class="ba-top" src="./assets/enterprise_4k/track_b_raw_clay.webp" alt="Manhattan Clay" />
           <div class="ba-line"></div><div class="ba-handle">⇄</div>
-          <span class="ba-tag l">Urban Planning Maquette</span><span class="ba-tag r">4K Photorealistic PBR</span>
+          <span class="ba-tag l" data-i18n="sl_b_l">Urban Planning Maquette</span><span class="ba-tag r" data-i18n="sl_b_r">4K Photorealistic PBR</span>
           <input class="ba-range" type="range" min="0" max="100" value="50" aria-label="Compare Manhattan Clay vs PBR" />
         </div>
       </div>
     </div>
     <div class="card" style="max-width:780px;margin:20px auto 0;">
-      <div class="card-head"><strong>Track C · Khronos Chronograph Watch (106K Tris · SolidWorks Clay ↔ Luxury Gold PBR)</strong><span class="badge">Drag Slider</span></div>
+      <div class="card-head"><strong data-i18n="sl_c_title">Track C · Khronos Chronograph Watch (106K Tris · SolidWorks Clay ↔ Luxury Gold PBR)</strong><span class="badge" data-i18n="drag_slider">Drag Slider</span></div>
       <div class="ba-wrap" data-ba>
         <img src="./assets/enterprise_4k/track_c_raw_pbr.webp" alt="Watch PBR" />
         <img class="ba-top" src="./assets/enterprise_4k/track_c_raw_clay.webp" alt="Watch Clay" />
         <div class="ba-line"></div><div class="ba-handle">⇄</div>
-        <span class="ba-tag l">SolidWorks White Clay</span><span class="ba-tag r">4K Luxury Gold &amp; Sapphire PBR</span>
+        <span class="ba-tag l" data-i18n="sl_c_l">SolidWorks White Clay</span><span class="ba-tag r" data-i18n="sl_c_r">4K Luxury Gold &amp; Sapphire PBR</span>
         <input class="ba-range" type="range" min="0" max="100" value="50" aria-label="Compare Watch Clay vs PBR" />
       </div>
     </div>
@@ -204,21 +212,21 @@
 
 <section id="tiers">
   <div class="wrap">
-    <h2>3-Tier Binary Footprint vs Desktop DCC</h2>
-    <p class="sec-sub">Ship the exact footprint your container, CI runner, or GPU render farm needs — from sub-1 MiB pure-CPU CAD to self-contained neural-denoised cinema path tracing.</p>
+    <h2 data-i18n="sec_tiers_h2">3-Tier Binary Footprint vs Desktop DCC</h2>
+    <p class="sec-sub" data-i18n="sec_tiers_sub">Ship the exact footprint your container, CI runner, or GPU render farm needs — from sub-1 MiB pure-CPU CAD to self-contained neural-denoised cinema path tracing.</p>
     <div class="card" style="padding:26px;">
-      <div class="bar-row"><div class="bar-meta"><strong>bary-lite (Pure CPU CAD + CPU Path Tracer + STEP + Slim MCP)</strong><span style="color:var(--accent);font-weight:700;">849 KiB (0.83 MiB)</span></div><div class="bar-track"><div class="bar-fill" style="width:1.2%;background:var(--accent);"></div></div></div>
-      <div class="bar-row"><div class="bar-meta"><strong>bary (Zero-Dep Metal/Vulkan/DX12 GPU Path Tracer + ReSTIR DI + SVGF)</strong><span style="color:var(--accent2);font-weight:700;">3.67 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:3.5%;background:var(--accent2);"></div></div></div>
-      <div class="bar-row"><div class="bar-meta"><strong>bary-pro (Self-Contained Cinema Pro + Apache-2.0 Intel OIDN 2.5.1)</strong><span style="color:#a78bfa;font-weight:700;">53.05 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:11%;background:#a78bfa;"></div></div></div>
-      <div class="bar-row" style="margin-bottom:0;"><div class="bar-meta"><strong>Blender 5.3.1 (Full Desktop GUI DCC Reference)</strong><span style="color:#fbbf24;font-weight:700;">~1,300 MiB (1,568× bary-lite)</span></div><div class="bar-track"><div class="bar-fill" style="width:100%;background:linear-gradient(90deg,#f59e0b,#ef4444);"></div></div></div>
+      <div class="bar-row"><div class="bar-meta"><strong data-i18n="tier_lite">bary-lite (Pure CPU CAD + CPU Path Tracer + STEP + Slim MCP)</strong><span style="color:var(--accent);font-weight:700;">849 KiB (0.83 MiB)</span></div><div class="bar-track"><div class="bar-fill" style="width:1.2%;background:var(--accent);"></div></div></div>
+      <div class="bar-row"><div class="bar-meta"><strong data-i18n="tier_std">bary (Zero-Dep Metal/Vulkan/DX12 GPU Path Tracer + ReSTIR DI + 5-Level Bloom)</strong><span style="color:var(--accent2);font-weight:700;">3.69 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:3.5%;background:var(--accent2);"></div></div></div>
+      <div class="bar-row"><div class="bar-meta"><strong data-i18n="tier_pro">bary-pro (Self-Contained Cinema Pro + Apache-2.0 Intel OIDN 2.5.1)</strong><span style="color:#a78bfa;font-weight:700;">53.05 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:11%;background:#a78bfa;"></div></div></div>
+      <div class="bar-row" style="margin-bottom:0;"><div class="bar-meta"><strong data-i18n="tier_bl">Blender 5.3.1 (Full Desktop GUI DCC Reference)</strong><span style="color:#fbbf24;font-weight:700;" data-i18n="tier_bl_sz">~1,300 MiB (1,568× bary-lite)</span></div><div class="bar-track"><div class="bar-fill" style="width:100%;background:linear-gradient(90deg,#f59e0b,#ef4444);"></div></div></div>
     </div>
   </div>
 </section>
 
 <section id="install">
   <div class="wrap">
-    <h2>10-Second Quick Start</h2>
-    <p class="sec-sub">Install verified prebuilt binaries via curl, PowerShell, Homebrew, or Scoop, and wire into Claude Code, Cursor, or Antigravity MCP in one line.</p>
+    <h2 data-i18n="sec_inst_h2">10-Second Quick Start</h2>
+    <p class="sec-sub" data-i18n="sec_inst_sub">Install verified prebuilt binaries via curl, PowerShell, Homebrew, or Scoop, and wire into Claude Code, Cursor, or Antigravity MCP in one line.</p>
     <div class="tabs" id="inst-tabs">
       <button class="tab active" data-target="i-curl">macOS / Linux (curl)</button>
       <button class="tab" data-target="i-brew">Homebrew (macOS/Linux)</button>
@@ -226,7 +234,7 @@
       <button class="tab" data-target="i-mcp">AI Agent MCP</button>
     </div>
     <div class="panel active" id="i-curl">
-      <div class="code-box"><button class="copy-btn" data-copy>Copy</button># Default: 3.67 MiB zero-dep GPU Path Tracer + Slim MCP
+      <div class="code-box"><button class="copy-btn" data-copy data-i18n="copy_btn">Copy</button># Default: 3.69 MiB zero-dep GPU Path Tracer + Slim MCP
 curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
 # Or pick 849 KiB pure-CPU CAD/STEP (lite) or 53 MiB Cinema Pro (pro):
@@ -234,12 +242,12 @@ curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh 
 curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh -s -- --tier pro</div>
     </div>
     <div class="panel" id="i-brew">
-      <div class="code-box"><button class="copy-btn" data-copy>Copy</button>brew tap yingshuaichen/tap
-brew install bary        # 3.67 MiB GPU Path Tracer + MCP
+      <div class="code-box"><button class="copy-btn" data-copy data-i18n="copy_btn">Copy</button>brew tap yingshuaichen/tap
+brew install bary        # 3.69 MiB GPU Path Tracer + MCP
 brew install bary-lite   # 849 KiB Zero-GPU Pure-CPU CAD + STEP</div>
     </div>
     <div class="panel" id="i-ps">
-      <div class="code-box"><button class="copy-btn" data-copy>Copy</button># PowerShell direct installer
+      <div class="code-box"><button class="copy-btn" data-copy data-i18n="copy_btn">Copy</button># PowerShell direct installer
 irm https://raw.githubusercontent.com/bary-lab/bary/main/install.ps1 | iex
 
 # Or via Scoop bucket
@@ -247,7 +255,7 @@ scoop bucket add yingshuaichen https://github.com/yingshuaichen/scoop-bucket
 scoop install bary bary-lite</div>
     </div>
     <div class="panel" id="i-mcp">
-      <div class="code-box"><button class="copy-btn" data-copy>Copy</button># Connect Bary Slim MCP (< 720 tokens) to Claude Code / Cursor / Antigravity
+      <div class="code-box"><button class="copy-btn" data-copy data-i18n="copy_btn">Copy</button># Connect Bary Slim MCP (< 720 tokens) to Claude Code / Cursor / Antigravity
 claude mcp add bary -- ~/.local/bin/bary mcp
 
 # Or ultra-light 849 KiB pure-CPU tier for containers & 3D printing
@@ -258,17 +266,136 @@ claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp</div>
 
 <footer>
   <div class="wrap" style="display:flex;justify-content:space-between;width:100%;flex-wrap:wrap;gap:12px;">
-    <div><strong>Bary Lab</strong> · MIT OR Apache-2.0 · Headless Rust 3D/CAD Infrastructure</div>
+    <div data-i18n="footer_brand"><strong>Bary Lab</strong> · MIT OR Apache-2.0 · Headless Rust 3D/CAD Infrastructure</div>
     <div style="display:flex;gap:18px;">
       <a href="https://github.com/bary-lab/bary">bary</a>
       <a href="https://github.com/bary-lab/bary-web">bary-web</a>
-      <a href="https://bary-lab.github.io/bary-web/">WebGPU Demo</a>
-      <a href="https://github.com/bary-lab/bary/blob/main/docs/SHOWCASE_4K_ENTERPRISE.md">Full 4K Gallery</a>
+      <a href="https://bary-lab.github.io/bary-web/" data-i18n="footer_webgpu">WebGPU Demo</a>
+      <a href="https://github.com/bary-lab/bary/blob/main/docs/SHOWCASE_4K_ENTERPRISE.md" data-i18n="footer_gallery">Full 4K Gallery</a>
     </div>
   </div>
 </footer>
 
 <script>
+const I18N = {
+  en: {
+    _title: 'Bary v2.5.2 — Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine',
+    nav_trilogy: '4K Trilogy', nav_sliders: 'Clay ↔ PBR', nav_tiers: '849 KiB Tiers', nav_install: 'Quick Start', nav_webgpu: '▶ Live WebGPU Demo',
+    eyebrow: 'Pure-Rust Headless 3D, Parametric CAD & GPU Path Tracer · Zero Python · Zero GUI',
+    hero_h1_a: '849 KiB to Cinema 4K.', hero_h1_b: 'Faster Than Cycles on Every Track.',
+    hero_sub: 'From an 849 KiB zero-GPU CPU CAD/STEP binary to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1 and 5-level Mipmap Bloom — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.',
+    cta_install: 'Install in 10 Seconds ↓', cta_webgpu: '▶ Launch bary-web WebGPU Demo', cta_github: '★ View on GitHub',
+    kpi_1: '<code>bary-lite</code> pure-CPU CAD + CPU PT + ISO STEP + Slim MCP (1,568× smaller than Blender)',
+    kpi_2_unit: 'Films', kpi_2: '20s 6-shot 4K-Wide cinema benchmarks faster than Cycles (<code>1.30×</code> / <code>1.38×</code> / <code>2.17×</code>)',
+    kpi_3_unit: 'Import', kpi_3: '<code>79.5 ms</code> vs <code>1,804 ms</code> loading a 974,433-triangle live OpenStreetMap Lower Manhattan',
+    kpi_4_unit: 'Scenes', kpi_4: 'Faster than Blender 5.3.1 Cycles across Khronos, Poly Haven & 8.73M-tri Blender Splashes',
+    sec_trilogy_h2: 'Enterprise 4K & 20-Second 6-Shot Cinema Trilogy',
+    sec_trilogy_sub: '100% real open-source geometry and 4K CC0 HDRIs rendered head-to-head on Apple M5 Metal GPU (<strong>Left = <code>bary-pro</code> 53 MiB · Right = Blender 5.3.1 Cycles 1.30 GiB</strong>).',
+    tab_a: 'Track A · World Landmark (Eiffel 549K · 1.30× Faster)',
+    tab_b: 'Track B · Urban OSM City (Manhattan 974K · 1.38× Faster)',
+    tab_c: 'Track C · Luxury Product & Exploded CAD (Watch 106K · 2.17× Faster)',
+    ta_film_title: '20s 6-Shot Cinema Film — Paris Eiffel Tower (549,159 Tris · CC-BY-4.0)',
+    ta_film_badge: 'bary-pro 2.79s/f vs Cycles 3.63s/f · 1.30× Faster · Peak 2.44× · 29.61 dB',
+    ta_redbox_title: '4K Red-Box Overview + 4 Independent Macro Zooms',
+    ta_4tier_title: '4-Tier Engine Matrix (849 KiB → 1.30 GiB)', ta_4tier_badge: '15.3× Faster GLB Import',
+    tb_film_title: '20s 6-Shot Drone Aerial Film — Lower Manhattan & Brooklyn Bridge (974,433 Tris · OSM ODbL)',
+    tb_film_badge: 'bary-pro 3.67s/f vs Cycles 5.08s/f · 1.38× Faster · 5/6 Shots Won · Peak 2.30×',
+    tb_redbox_title: '4K Wide Urban Masterplan + 4 Landmark Zooms', tb_redbox_badge: '3,605 Real OSM Buildings',
+    tb_4tier_title: '4-Tier Engine Matrix (974K-Tri City)', tb_4tier_badge: '22.7× Import · Lite 1.02s CPU',
+    tc_film_title: '20s 6-Shot Luxury Commercial Film + 13-Layer Exploded CAD — Khronos Chronograph Watch (106,414 Tris)',
+    tc_film_badge: 'bary-pro 2.88s/f vs Cycles 6.26s/f · 2.17× Faster · 6/6 Shots Won · Peak 3.14×',
+    tc_exp_title: '4K 13-Layer Exploded CAD + 3.5× Native Crop', tc_exp_badge: '2.54× Faster · 30.56 dB',
+    tc_4tier_title: '4-Tier Commercial Matrix (9/10 Native 4K Faster)', tc_4tier_badge: 'Up to 3.38× Faster @ 4K',
+    sec_sliders_h2: 'Interactive Geometry Verification: Clay Maquette ↔ Full 4K PBR',
+    sec_sliders_sub: 'Drag the divider on any showcase below to inspect raw architectural/CAD white-model geometry against final physical path-traced PBR output rendered by <code>bary-pro</code>.',
+    drag_slider: 'Drag Slider',
+    sl_a_title: 'Track A · Eiffel Tower (549K Tris)', sl_a_l: 'Clay Maquette', sl_a_r: '4K Physical PBR',
+    sl_b_title: 'Track B · Lower Manhattan OSM (974K Tris)', sl_b_l: 'Urban Planning Maquette', sl_b_r: '4K Photorealistic PBR',
+    sl_c_title: 'Track C · Khronos Chronograph Watch (106K Tris · SolidWorks Clay ↔ Luxury Gold PBR)', sl_c_l: 'SolidWorks White Clay', sl_c_r: '4K Luxury Gold & Sapphire PBR',
+    sec_tiers_h2: '3-Tier Binary Footprint vs Desktop DCC',
+    sec_tiers_sub: 'Ship the exact footprint your container, CI runner, or GPU render farm needs — from sub-1 MiB pure-CPU CAD to self-contained neural-denoised cinema path tracing.',
+    tier_lite: 'bary-lite (Pure CPU CAD + CPU Path Tracer + STEP + Slim MCP)',
+    tier_std: 'bary (Zero-Dep Metal/Vulkan/DX12 GPU Path Tracer + ReSTIR DI + 5-Level Bloom)',
+    tier_pro: 'bary-pro (Self-Contained Cinema Pro + Apache-2.0 Intel OIDN 2.5.1)',
+    tier_bl: 'Blender 5.3.1 (Full Desktop GUI DCC Reference)', tier_bl_sz: '~1,300 MiB (1,568× bary-lite)',
+    sec_inst_h2: '10-Second Quick Start',
+    sec_inst_sub: 'Install verified prebuilt binaries via curl, PowerShell, Homebrew, or Scoop, and wire into Claude Code, Cursor, or Antigravity MCP in one line.',
+    copy_btn: 'Copy', copied_btn: 'Copied ✓',
+    footer_brand: '<strong>Bary Lab</strong> · MIT OR Apache-2.0 · Headless Rust 3D/CAD Infrastructure',
+    footer_webgpu: 'WebGPU Demo', footer_gallery: 'Full 4K Gallery'
+  },
+  zh: {
+    _title: 'Bary v2.5.2 — 纯 Rust 无头 3D 建模、参数化 CAD 与 GPU 路径追踪引擎',
+    nav_trilogy: '4K 三部曲', nav_sliders: '白模 ↔ PBR', nav_tiers: '849 KiB 分级', nav_install: '快速安装', nav_webgpu: '▶ 在线 WebGPU 演示',
+    eyebrow: '纯 Rust 无头 3D、参数化 CAD 与 GPU 物理光追引擎 · 零 Python · 零桌面 GUI',
+    hero_h1_a: '849 KiB 到影院级 4K。', hero_h1_b: '全赛道速度超越 Cycles。',
+    hero_sub: '从仅 849 KiB 的纯 CPU CAD/STEP 极简二进制，到内置 Intel OIDN 2.5.1 与 5 级金字塔辉光的 53 MiB 自包含 GPU 路径追踪引擎——在 51/53 开源实景场景与全部 3 支 20 秒 6 镜头 4K 宽画幅企业级对比样片中，全面超越 Blender 5.3.1 Cycles。',
+    cta_install: '10 秒极速安装 ↓', cta_webgpu: '▶ 打开 bary-web WebGPU 演示', cta_github: '★ 查看 GitHub 仓库',
+    kpi_1: '<code>bary-lite</code> 纯 CPU 参数化 CAD + CPU 光追 + ISO STEP + 精简 MCP（仅为 Blender 的 1/1,568）',
+    kpi_2_unit: '支大片', kpi_2: '3 支 20 秒 6 镜头 4K 商业对比影片全部快于 Cycles（<code>1.30×</code> / <code>1.38×</code> / <code>2.17×</code>）',
+    kpi_3_unit: '极速导入', kpi_3: '加载 974,433 三角面真实 OpenStreetMap 曼哈顿下城仅需 <code>79.5 ms</code>（对比 Blender <code>1,804 ms</code>）',
+    kpi_4_unit: '实测胜出', kpi_4: '覆盖 Khronos、Poly Haven 及 873 万面 Blender 官方 Splash 场景，速度全面领先',
+    sec_trilogy_h2: '企业级 4K 实拍与 20 秒 6 镜头商业大片三部曲',
+    sec_trilogy_sub: '100% 真实开源几何资产与 4K CC0 环境光贴图，同机 Apple M5 Metal GPU 同参数逐帧对标（<strong>左 = <code>bary-pro</code> 53 MiB · 右 = Blender 5.3.1 Cycles 1.30 GiB</strong>）。',
+    tab_a: '赛道 A · 世界地标（埃菲尔铁塔 54.9 万面 · 快 1.30×）',
+    tab_b: '赛道 B · 真实城市 OSM（曼哈顿下城 97.4 万面 · 快 1.38×）',
+    tab_c: '赛道 C · 高奢产品与爆炸 CAD（计时码表 10.6 万面 · 快 2.17×）',
+    ta_film_title: '20 秒 6 镜头商业电影样片 — 巴黎埃菲尔铁塔（549,159 三角面 · CC-BY-4.0）',
+    ta_film_badge: 'bary-pro 2.79s/帧 vs Cycles 3.63s/帧 · 快 1.30× · 峰值 2.44× · 29.61 dB',
+    ta_redbox_title: '4K 红框总览标位 + 4 处独立 4K 微距实渲',
+    ta_4tier_title: '四档引擎同模矩阵（849 KiB → 1.30 GiB）', ta_4tier_badge: 'GLB 导入快 15.3×',
+    tb_film_title: '20 秒 6 镜头无人机航拍大片 — 纽约曼哈顿下城与布鲁克林大桥（974,433 面 · OSM ODbL）',
+    tb_film_badge: 'bary-pro 3.67s/帧 vs Cycles 5.08s/帧 · 快 1.38× · 5/6 镜头胜出 · 峰值 2.30×',
+    tb_redbox_title: '4K 城市规划全景鸟瞰 + 4 大地标微距', tb_redbox_badge: '3,605 栋真实 OSM 建筑',
+    tb_4tier_title: '百万面级城市四档引擎矩阵', tb_4tier_badge: '导入快 22.7× · Lite 1.02s CPU',
+    tc_film_title: '20 秒 6 镜头高奢商业广告 + 13 层爆炸装配 — Khronos 计时码表（106,414 面）',
+    tc_film_badge: 'bary-pro 2.88s/帧 vs Cycles 6.26s/帧 · 快 2.17× · 6/6 全胜 · 峰值 3.14×',
+    tc_exp_title: '4K 13 层精密爆炸拆解 + 3.5× 原生像素裁切', tc_exp_badge: '快 2.54× · 30.56 dB',
+    tc_4tier_title: '高奢商业四档引擎矩阵（9/10 原生 4K 胜出）', tc_4tier_badge: '原生 4K 最高快 3.38×',
+    sec_sliders_h2: '交互式几何验真：工程白模沙盘 ↔ 全写实 4K PBR',
+    sec_sliders_sub: '左右拖动下方滑块，直接比对零贴图实体白模几何细节与 <code>bary-pro</code> 最终物理路径追踪 PBR 成品渲染。',
+    drag_slider: '拖动对比',
+    sl_a_title: '赛道 A · 巴黎埃菲尔铁塔（54.9 万面）', sl_a_l: '建筑白模沙盘', sl_a_r: '4K 物理 PBR 实渲',
+    sl_b_title: '赛道 B · 曼哈顿下城 OSM（97.4 万面）', sl_b_l: '城市规划体块白模', sl_b_r: '4K 航拍写实 PBR',
+    sl_c_title: '赛道 C · Khronos 计时码表（10.6 万面 · SolidWorks 白模 ↔ 高奢金表 PBR）', sl_c_l: 'SolidWorks 工程白模', sl_c_r: '4K 18K 金与蓝宝石 PBR',
+    sec_tiers_h2: '三档二进制体积对比传统桌面 DCC',
+    sec_tiers_sub: '按容器、CI 流水线或 GPU 渲染集群需求精准选型——从不足 1 MiB 的纯 CPU CAD 到自带神经降噪的影院级光追引擎。',
+    tier_lite: 'bary-lite（纯 CPU CAD + CPU 路径追踪 + ISO STEP + 精简 MCP）',
+    tier_std: 'bary（零依赖 Metal/Vulkan/DX12 GPU 光追 + ReSTIR DI + 5 级广域辉光）',
+    tier_pro: 'bary-pro（自包含影院专业版 + Apache-2.0 Intel OIDN 2.5.1 降噪）',
+    tier_bl: 'Blender 5.3.1（完整桌面 GUI DCC 行业基准）', tier_bl_sz: '约 1,300 MiB（bary-lite 的 1,568 倍）',
+    sec_inst_h2: '10 秒极速上手',
+    sec_inst_sub: '通过 curl、PowerShell、Homebrew 或 Scoop 一键安装官方预编译版本，一行命令接入 Claude Code、Cursor 或 Antigravity MCP。',
+    copy_btn: '复制', copied_btn: '已复制 ✓',
+    footer_brand: '<strong>Bary Lab</strong> · MIT OR Apache-2.0 · 纯 Rust 无头 3D/CAD 基础设施',
+    footer_webgpu: 'WebGPU 演示', footer_gallery: '完整 4K 画廊'
+  }
+};
+
+let currentLang = 'en';
+function setLang(lang) {
+  currentLang = I18N[lang] ? lang : 'en';
+  const dict = I18N[currentLang];
+  document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+  document.title = dict._title;
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const key = el.getAttribute('data-i18n');
+    if (dict[key] !== undefined) el.innerHTML = dict[key];
+  });
+  document.querySelectorAll('.lang-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.lang === currentLang);
+  });
+  try { localStorage.setItem('bary_site_lang', currentLang); } catch (_) {}
+}
+
+document.querySelectorAll('.lang-btn').forEach(btn => {
+  btn.addEventListener('click', () => setLang(btn.dataset.lang));
+});
+
+const urlLang = new URLSearchParams(location.search).get('lang');
+const savedLang = (() => { try { return localStorage.getItem('bary_site_lang'); } catch (_) { return null; } })();
+setLang(urlLang || savedLang || 'en');
+
 document.querySelectorAll('.tabs').forEach(group => {
   const btns = group.querySelectorAll('.tab');
   btns.forEach(btn => btn.addEventListener('click', () => {
@@ -292,10 +419,11 @@ document.querySelectorAll('[data-ba]').forEach(wrap => {
 });
 document.querySelectorAll('[data-copy]').forEach(btn => {
   btn.addEventListener('click', () => {
-    const code = btn.parentElement.textContent.replace(/^Copy/, '').trim();
+    const label = btn.textContent;
+    const code = btn.parentElement.textContent.slice(label.length).trim();
     navigator.clipboard.writeText(code);
-    btn.textContent = 'Copied ✓';
-    setTimeout(() => btn.textContent = 'Copy', 1500);
+    btn.textContent = I18N[currentLang].copied_btn;
+    setTimeout(() => btn.textContent = I18N[currentLang].copy_btn, 1500);
   });
 });
 </script>
