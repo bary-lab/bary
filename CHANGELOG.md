@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.7] - 2026-12-27
+
+### Added & Fixed — Full glTF 2.0 `KHR_materials_unlit` Support (GPU/CPU Path Tracers, glTF Import/Export & DSL) + `macos-15` CI Runner Migration
+- **Scene & glTF 2.0 `KHR_materials_unlit` (`crates/bary-scene/src/material.rs`, `crates/bary-io/src/gltf_io.rs`)**:
+  - Added `PbrMaterial::unlit: bool` (`#[serde(default)]`) with full bidirectional Khronos `KHR_materials_unlit` glTF 2.0 import and export (`extensionsUsed` + `"KHR_materials_unlit": {}`), achieving 1:1 parity with `bary-web`.
+- **GPU, CPU Path Tracer & CPU Studio Preview (`crates/bary-render/src/{pathtracer.rs,shaders/pathtrace.wgsl}`, `crates/bary-io/src/{cpu_pathtrace.rs,cpu_preview.rs}`)**:
+  - Packed `KHR_materials_unlit` into bit 1 of `GpuPtMaterial.alpha_meta[1]` (zero struct size growth, preserving bit 0 for emissive CDF MIS) and hashed `m.unlit` in `compute_scene_fingerprint`.
+  - Implemented shadeless constant-color evaluation (`throughput * albedo`, skipping direct lighting & ReSTIR DI) identically across all three renderers: GPU path tracer (`bary`/`bary-pro`), pure-CPU path tracer (`bary-lite`), and Zero-GPU studio preview rasterizer (`cpu_preview`).
+- **Bary-Pipe DSL (`crates/bary-mcp/src/dsl.rs`)**: Added `unlit=true` keyword support in `mat(...)`.
+- **Zero-HashMap Lookup & Binary Hygiene (`crates/bary-mcp/src/audit.rs`, `crates/bary-io/src/gltf_io.rs`)**: Replaced `HashMap<MeshId, CachedMeshBvh>` in `audit.rs` with sorted `Vec` binary search and dense-index glTF image/material/UV-transform `HashMap<usize, ...>` tables with O(1) `Vec` indexing, keeping stripped `bary-lite` at **`849.11 KiB`** (`<= 850 KiB`) and `bary` at **`3.69 MiB`**.
+- **CI Reliability (`.github/workflows/{ci,release}.yml`)**: Migrated macOS runner label from congested `macos-latest` (`macos-26` queue timeouts) to stable Apple Silicon `macos-15`.
+
 ## [2.5.6] - 2026-12-27
 
 ### Added & Fixed — ISO 10303-214 STEP AP214 Valid `FACE` Topology, Coplanar Quad Merging & PBR `COLOUR_RGB` Material Styles

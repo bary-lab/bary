@@ -2139,6 +2139,7 @@ fn apply_pipe_modifier(
                 .kw_val(&["emit", "emissive"])
                 .and_then(|e| expr_to_vec3(state, e));
             let emit_str = stage.opt_num(state, 99, &["emit_strength", "emissive_strength"]);
+            let unlit = stage.bool_arg(state, 99, &["unlit"], false);
 
             let has_overrides = color.is_some()
                 || rough.is_some()
@@ -2148,7 +2149,8 @@ fn apply_pipe_modifier(
                 || disp.is_some()
                 || clearcoat.is_some()
                 || emit_col.is_some()
-                || emit_str.is_some();
+                || emit_str.is_some()
+                || unlit;
 
             let mat_id = if !has_overrides
                 && let Some(ref p) = preset
@@ -2216,6 +2218,13 @@ fn apply_pipe_modifier(
                     },
                 )?;
                 let mid = res.material_id.ok_or_else(|| "failed to create material".to_string())?.0;
+                if unlit
+                    && let Ok(mut eng) = shared.engine.lock()
+                    && let Some(m) = eng.scene_mut().materials.get_mut(&bary_scene::MaterialId(mid))
+                {
+                    m.unlit = true;
+                    eng.scene_mut().bump_version();
+                }
                 if !has_overrides
                     && let Some(p) = preset
                 {

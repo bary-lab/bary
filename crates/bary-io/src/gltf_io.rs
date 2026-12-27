@@ -236,18 +236,22 @@ pub fn import_gltf_bytes_at_time(
     // 4. Decode images safely (embedded bufferViews, data URIs, or external relative files).
     //    We lazily register textures into `scene.textures` keyed by `(img_idx, srgb)` so that
     //    albedo/emissive maps are tagged sRGB while normal/metallic-roughness maps stay linear!
-    let mut decoded_images: HashMap<usize, DecodedImage> = HashMap::new();
+    let img_count = gltf_doc.images().len();
+    let mut decoded_images: Vec<Option<DecodedImage>> = (0..img_count).map(|_| None).collect();
     for img in gltf_doc.images() {
-        if let Ok(decoded) = load_image_safe(&img, &buffers, base_dir) {
-            decoded_images.insert(img.index(), decoded);
+        if let Ok(decoded) = load_image_safe(&img, &buffers, base_dir)
+            && let Some(slot) = decoded_images.get_mut(img.index())
+        {
+            *slot = Some(decoded);
         }
     }
-    let mut tex_cache: HashMap<(usize, bool), TextureId> = HashMap::new();
+    let mut tex_cache: Vec<[Option<TextureId>; 2]> = vec![[None, None]; img_count];
     let mut resolve_tex = |scene: &mut Scene, img_idx: usize, srgb: bool| -> Option<TextureId> {
-        if let Some(&tid) = tex_cache.get(&(img_idx, srgb)) {
+        let srgb_slot = usize::from(srgb);
+        if let Some(tid) = tex_cache.get(img_idx).and_then(|pair| pair[srgb_slot]) {
             return Some(tid);
         }
-        let decoded = decoded_images.get(&img_idx)?;
+        let decoded = decoded_images.get(img_idx)?.as_ref()?;
         let tid = scene.add_texture(TextureData {
             id: TextureId(0),
             name: decoded.name.clone(),
@@ -257,15 +261,18 @@ pub fn import_gltf_bytes_at_time(
             pixels: decoded.pixels.clone(),
             generation: 1,
         });
-        tex_cache.insert((img_idx, srgb), tid);
+        if let Some(pair) = tex_cache.get_mut(img_idx) {
+            pair[srgb_slot] = Some(tid);
+        }
         Some(tid)
     };
 
     // 5. Import materials including all 4 PBR maps, alphaMode, alphaCutoff, doubleSided,
     //    KHR_texture_transform, and KHR_materials_* extensions.
     let raw_materials = root_json.get("materials").and_then(|v| v.as_array());
-    let mut mat_map: HashMap<usize, MaterialId> = HashMap::new();
-    let mut mat_uv_transforms: HashMap<usize, GltfUvTransform> = HashMap::new();
+    let mat_count = gltf_doc.materials().len();
+    let mut mat_map: Vec<Option<MaterialId>> = vec![None; mat_count];
+    let mut mat_uv_transforms: Vec<Option<GltfUvTransform>> = vec![None; mat_count];
 
     for mat in gltf_doc.materials() {
         let pbr = mat.pbr_metallic_roughness();
@@ -308,6 +315,7 @@ pub fn import_gltf_bytes_at_time(
         let mut absorption_color = [1.0f32; 3];
         let mut absorption_distance = 100.0f32;
         let mut dispersion = 0.0f32;
+        let mut unlit = false;
         let lin_to_srgb = |c: f32| -> f32 {
             let x = c.clamp(0.0, 1.0);
             if x <= 0.0031308 {
@@ -321,10 +329,15 @@ pub fn import_gltf_bytes_at_time(
         if let Some(mat_idx) = mat.index()
             && let Some(raw_mat) = raw_materials.and_then(|arr| arr.get(mat_idx))
         {
-            if let Some(uv_tf) = extract_material_uv_transform(raw_mat) {
-                mat_uv_transforms.insert(mat_idx, uv_tf);
+            if let Some(uv_tf) = extract_material_uv_transform(raw_mat)
+                && let Some(slot) = mat_uv_transforms.get_mut(mat_idx)
+            {
+                *slot = Some(uv_tf);
             }
             if let Some(exts) = raw_mat.get("extensions").and_then(|v| v.as_object()) {
+                if exts.contains_key("KHR_materials_unlit") {
+                    unlit = true;
+                }
                 if let Some(es) = exts
                     .get("KHR_materials_emissive_strength")
                     .and_then(|e| e.get("emissiveStrength"))
@@ -553,11 +566,14 @@ pub fn import_gltf_bytes_at_time(
             specular_factor,
             specular_color,
             dispersion,
+            unlit,
             ..PbrMaterial::default_clay(MaterialId(0), "")
         };
         let mid = scene.add_material(pbr_mat);
-        if let Some(idx) = mat.index() {
-            mat_map.insert(idx, mid);
+        if let Some(idx) = mat.index()
+            && let Some(slot) = mat_map.get_mut(idx)
+        {
+            *slot = Some(mid);
         }
     }
 
@@ -1795,8 +1811,8 @@ fn import_node(
     raw_nodes: Option<&Vec<Value>>,
     raw_punctual_lights: Option<&Vec<Value>>,
     imported_light_nodes: &mut BTreeSet<usize>,
-    mat_map: &HashMap<usize, MaterialId>,
-    mat_uv_transforms: &HashMap<usize, GltfUvTransform>,
+    mat_map: &[Option<MaterialId>],
+    mat_uv_transforms: &[Option<GltfUvTransform>],
     default_mat: Option<MaterialId>,
     imported_mesh_cache: &mut HashMap<MeshCacheKey, MeshId>,
     visited_nodes: &mut BTreeSet<usize>,
@@ -1878,7 +1894,7 @@ fn import_node(
             };
             let prim_mat_idx = prim.material().index();
             let uv_tf = prim_mat_idx
-                .and_then(|idx| mat_uv_transforms.get(&idx).copied())
+                .and_then(|idx| mat_uv_transforms.get(idx).copied().flatten())
                 .unwrap_or_default();
             let neg_bake = mesh_bake_mat.is_some();
             let cache_key = (gltf_mesh_idx, pidx, uv_tf.bits_key(), neg_bake, skin_cache_key);
@@ -2070,7 +2086,7 @@ fn import_node(
             };
 
             let mat_id = prim_mat_idx
-                .and_then(|idx| mat_map.get(&idx).copied())
+                .and_then(|idx| mat_map.get(idx).copied().flatten())
                 .or(default_mat);
 
             if let Some(ref inst_tfs) = gpu_instances {
@@ -2382,6 +2398,9 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         }
 
         let mut ext_map = serde_json::Map::new();
+        if mat.unlit {
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_unlit", json!({}));
+        }
         if has_emissive && (mat.emissive_strength - 1.0).abs() > 1e-4 {
             push_gltf_ext_f32(&mut extensions_used, &mut ext_map, "KHR_materials_emissive_strength", "emissiveStrength", mat.emissive_strength.max(0.0));
         }

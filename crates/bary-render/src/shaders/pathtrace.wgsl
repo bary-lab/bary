@@ -2840,13 +2840,31 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
 
+            // KHR_materials_unlit (bit 1 of alpha_meta.y): constant-color shadeless surface
+            if ((mat.alpha_meta.y & 2u) != 0u) {
+                if (is_primary) {
+                    sample_emit += sanitize_radiance(throughput * albedo);
+                    if (s == 0u) {
+                        first_albedo = vec3<f32>(1.0);
+                        first_rough = 1.0;
+                        first_normal = shade_n;
+                        first_depth = accum_ray_t;
+                        first_entity = f32(inst.info.y);
+                        first_flags = 1.0;
+                    }
+                } else {
+                    radiance += clamp_fireflies_spectral(throughput * albedo, INDIRECT_FIREFLY_CLAMP, spectral_channel);
+                }
+                break;
+            }
+
             if (luma(emit_rgb) > 1e-4) {
                 if (is_primary) {
                     sample_emit += sanitize_radiance(throughput * emit_rgb);
                 } else {
                     var emit_mis = 1.0;
-                    // Exact Veach MIS against Emissive Mesh Light CDF (alpha_meta.y == 1u) to avoid double counting
-                    if (!prev_was_specular && mat.alpha_meta.y == 1u && n_lights > 0u && hit.tri_world_area > 1e-7) {
+                    // Exact Veach MIS against Emissive Mesh Light CDF (alpha_meta.y bit 0) to avoid double counting
+                    if (!prev_was_specular && (mat.alpha_meta.y & 1u) != 0u && n_lights > 0u && hit.tri_world_area > 1e-7) {
                         let tri_power = max(luma(emit_rgb) * hit.tri_world_area * PI, 1e-6);
                         let p_pick = select(tri_power / total_power, 1.0, n_lights <= 2u);
                         let cos_e = max(abs(dot(-rd, hit.geom_normal)), 1e-4);
@@ -3548,6 +3566,9 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// velvet sheen, or custom IOR / tinted/scaled dielectric specular), routing primary direct
 /// lighting identically to exact inline per-sample RIS in `cs_pathtrace` with zero double-count.
 fn restir_skip_material(mat: GpuPtMaterial, metallic: f32) -> bool {
+    if ((mat.alpha_meta.y & 2u) != 0u) {
+        return true;
+    }
     let transmission = mat.params.z * (1.0 - metallic);
     if (transmission >= 0.85 || mat.sss_params.w > 0.05 || mat.sss_radius.w > 0.02 || mat.optics.w > 0.02) {
         return true;

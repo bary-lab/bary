@@ -2599,6 +2599,7 @@ fn compute_scene_fingerprint(scene: &Scene) -> u64 {
         }
         mix(&mut h, m.alpha_mode as u64);
         mix(&mut h, u64::from(m.double_sided));
+        mix(&mut h, u64::from(m.unlit));
         for tid in [
             m.albedo_texture,
             m.normal_texture,
@@ -3160,7 +3161,7 @@ fn pack_pt_lights_and_emissive(
         emissive_added += tris.len();
         out.extend(tris);
         if let Some(gm) = gpu_mats.get_mut(mat_idx as usize) {
-            gm.alpha_meta[1] = 1; // Flag: all triangles of this material are in Light CDF -> apply Veach MIS
+            gm.alpha_meta[1] |= 1; // Bit 0: all triangles of this material are in Light CDF -> apply Veach MIS
         }
     }
 
@@ -3600,7 +3601,7 @@ fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPt
         ],
         alpha_meta: [
             alpha_mode,
-            0,
+            if m.unlit { 2 } else { 0 }, // bit 0 = emissive CDF MIS, bit 1 = KHR_materials_unlit
             resolve_tex(m.anisotropy_texture),
             pack_irid_aniso_meta(
                 m.iridescence,

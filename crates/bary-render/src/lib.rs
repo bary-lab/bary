@@ -2704,4 +2704,52 @@ mod tests {
             f_sheen.mean_luminance()
         );
     }
+
+    #[test]
+    fn khr_materials_unlit_renders_constant_color_in_zero_light_dark_room() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+
+        let build = |unlit: bool| {
+            let mut s = bary_scene::Scene::new_empty("UnlitTest");
+            s.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+            s.environment.ambient_intensity = 0.0;
+            s.environment.sun_color = [0.0, 0.0, 0.0];
+            s.environment.exposure = 1.0;
+
+            let mut mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Card");
+            mat.base_color = [0.95, 0.25, 0.15, 1.0];
+            mat.unlit = unlit;
+            let mat_id = s.add_material(mat);
+            s.create_primitive_entity(
+                "card",
+                bary_geo::PrimitiveSpec::Cube { size: [4.0, 4.0, 0.2] },
+                bary_math::Transform::IDENTITY,
+                Some(mat_id),
+                vec![],
+            );
+            s.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.0);
+            s.active_camera_mut().target = bary_math::Vec3::ZERO;
+            s
+        };
+
+        let cfg = PathTraceConfig {
+            width: 64,
+            height: 64,
+            samples: 8,
+            max_bounces: 2,
+            denoise: false,
+            ..Default::default()
+        };
+        let lit_dark = pt.render_offline(&build(false), &cfg).expect("lit dark");
+        let unlit_bright = pt.render_offline(&build(true), &cfg).expect("unlit bright");
+        assert!(lit_dark.mean_luminance() < 0.01, "lit mesh in 0-light room must stay dark");
+        assert!(
+            unlit_bright.mean_luminance() > 0.20,
+            "KHR_materials_unlit mesh in 0-light room must stay brightly shaded, got {:.4}",
+            unlit_bright.mean_luminance()
+        );
+    }
 }

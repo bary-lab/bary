@@ -34,6 +34,7 @@ struct CpuMat {
     /// `[albedo, mr, emissive, normal]` index into `textures`, or `u16::MAX` if unset.
     tex: [u16; 4],
     normal_scale: f32,
+    unlit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -870,6 +871,7 @@ pub fn render_cpu_pathtrace(
                 find_tex(m.normal_texture),
             ],
             normal_scale: m.normal_scale.clamp(0.0, 4.0),
+            unlit: m.unlit,
         }
     };
     mats.push(pack_mat(&PbrMaterial::default_clay(bary_scene::MaterialId(0), "Default")));
@@ -1063,6 +1065,11 @@ pub fn render_cpu_pathtrace(
 
                             if !hit.front_face && m.sigma_a.max_element() > 0.0 {
                                 throughput *= (-m.sigma_a * hit.t).exp();
+                            }
+
+                            if m.unlit {
+                                rad += throughput * albedo;
+                                break;
                             }
 
                             rad += throughput * emissive;
@@ -1550,5 +1557,66 @@ mod tests {
         let spike = Vec3::new(100_000.0, 100_000.0, 100_000.0);
         let spike_l = luma(soft_clamp_fireflies(spike, knee));
         assert!(spike_l > knee * 2.9 && spike_l < knee * 3.001, "asymptotic ceiling violated: {spike_l}");
+    }
+
+    #[test]
+    fn cpu_khr_materials_unlit_and_gltf_roundtrip() {
+        let mut scene = Scene::new_empty("unlit_roundtrip");
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        let mut lit_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "LitCard");
+        lit_mat.base_color = [0.95, 0.25, 0.15, 1.0];
+        let lit_id = scene.add_material(lit_mat);
+        let mut unlit_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "UnlitCard");
+        unlit_mat.base_color = [0.95, 0.25, 0.15, 1.0];
+        unlit_mat.unlit = true;
+        let unlit_id = scene.add_material(unlit_mat);
+
+        scene.create_primitive_entity(
+            "left_lit",
+            PrimitiveSpec::Cube { size: [1.8, 2.4, 0.2] },
+            Transform::from_translation(Vec3::new(-1.1, 0.0, 0.0)),
+            Some(lit_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "right_unlit",
+            PrimitiveSpec::Cube { size: [1.8, 2.4, 0.2] },
+            Transform::from_translation(Vec3::new(1.1, 0.0, 0.0)),
+            Some(unlit_id),
+            vec![],
+        );
+        // Place a tiny back-facing directional light (dir = +Z -> shining from -Z behind the cards)
+        // so the studio 3-point fallback rig is NOT synthesized while the camera-facing +Z side stays dark.
+        let l = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "BackDim",
+            Vec3::Z,
+            [1.0, 1.0, 1.0],
+            0.002,
+        );
+        scene.lights.insert(l.id, l);
+
+        let mut cam = Camera::default_perspective(CameraId(1));
+        cam.position = Vec3::new(0.0, 0.0, 4.0);
+        cam.target = Vec3::ZERO;
+        let rgba = render_cpu_pathtrace(&scene, &cam, 64, 32, 4, 2, false);
+        let px_r = |x: usize, y: usize| rgba[(y * 64 + x) * 4] as f32 / 255.0;
+        let lit_r = px_r(16, 16);
+        let unlit_r = px_r(48, 16);
+        assert!(
+            lit_r < 0.05 && unlit_r > 0.55,
+            "expected lit_r ({lit_r:.3}) dark and unlit_r ({unlit_r:.3}) bright"
+        );
+
+        // Verify GLB export + re-import preserves KHR_materials_unlit losslessly
+        let glb = crate::gltf_io::export_glb_bytes(&scene).expect("export glb");
+        let glb_str = String::from_utf8_lossy(&glb);
+        assert!(glb_str.contains("KHR_materials_unlit"), "exported GLB missing KHR_materials_unlit");
+        let mut reimported = Scene::new_empty("reimport");
+        crate::gltf_io::import_gltf_bytes_at_time(&mut reimported, &glb, None, None).expect("import glb");
+        let saw_unlit = reimported.materials.values().any(|m| m.name == "UnlitCard" && m.unlit);
+        let saw_lit = reimported.materials.values().any(|m| m.name == "LitCard" && !m.unlit);
+        assert!(saw_unlit && saw_lit, "KHR_materials_unlit round-trip flag mismatch");
     }
 }

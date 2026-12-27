@@ -13,7 +13,6 @@ use crate::render_types::{OffscreenRenderRequest, ShadingMode};
 use bary_scene::{EntityId, Light, MeshId, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditIssue {
@@ -197,27 +196,36 @@ struct CachedMeshBvh {
     is_closed: bool,
 }
 
-fn build_scene_bvh_cache(scene: &Scene) -> HashMap<MeshId, CachedMeshBvh> {
-    let mut cache = HashMap::with_capacity(scene.meshes.len());
+type BvhCache = Vec<(MeshId, CachedMeshBvh)>;
+
+fn build_scene_bvh_cache(scene: &Scene) -> BvhCache {
+    // `scene.meshes` is a sorted `BTreeMap<MeshId, MeshAsset>`, so pushing in order yields
+    // a sorted `Vec` with O(log M) lookup and zero HashMap monomorphization overhead.
+    let mut cache = Vec::with_capacity(scene.meshes.len());
     for (&mid, asset) in &scene.meshes {
         let stats = asset.mesh.topology_stats();
         let bvh = MeshBvh::build(&asset.mesh);
-        cache.insert(
+        cache.push((
             mid,
             CachedMeshBvh {
                 bvh,
                 is_closed: stats.triangle_count >= 4 && stats.boundary_edges == 0,
             },
-        );
+        ));
     }
     cache
+}
+
+#[inline]
+fn lookup_bvh_cache(cache: &[(MeshId, CachedMeshBvh)], mid: MeshId) -> Option<&CachedMeshBvh> {
+    cache.binary_search_by_key(&mid, |&(m, _)| m).ok().map(|i| &cache[i].1)
 }
 
 fn narrowphase_pair_penetrates(
     scene: &Scene,
     ea: EntityId,
     eb: EntityId,
-    bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
+    bvh_cache: &[(MeshId, CachedMeshBvh)],
     eps: f32,
 ) -> (bool, usize) {
     let (Some(a), Some(b)) = (scene.entities.get(&ea), scene.entities.get(&eb)) else {
@@ -229,7 +237,7 @@ fn narrowphase_pair_penetrates(
     let (Some(asset_a), Some(asset_b)) = (scene.meshes.get(&ma), scene.meshes.get(&mb)) else {
         return (false, 0);
     };
-    let (Some(ca), Some(cb)) = (bvh_cache.get(&ma), bvh_cache.get(&mb)) else {
+    let (Some(ca), Some(cb)) = (lookup_bvh_cache(bvh_cache, ma), lookup_bvh_cache(bvh_cache, mb)) else {
         return (false, 0);
     };
     let res = meshes_penetrate_bvh(
@@ -288,7 +296,7 @@ fn compute_support_y_bvh(
     eid: EntityId,
     b: &Aabb,
     all_boxes: &[EntityBoxEntry],
-    bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
+    bvh_cache: &[(MeshId, CachedMeshBvh)],
 ) -> f32 {
     let cx = 0.5 * (b.min.x + b.max.x);
     let cz = 0.5 * (b.min.z + b.max.z);
@@ -327,7 +335,8 @@ fn compute_support_y_bvh(
         let Some(mid_o) = ent_o.mesh_id else {
             continue;
         };
-        let (Some(asset_o), Some(cached_o)) = (scene.meshes.get(&mid_o), bvh_cache.get(&mid_o))
+        let (Some(asset_o), Some(cached_o)) =
+            (scene.meshes.get(&mid_o), lookup_bvh_cache(bvh_cache, mid_o))
         else {
             continue;
         };
@@ -390,7 +399,7 @@ fn has_overhead_or_parent_support(
     name: &str,
     b: &Aabb,
     all_boxes: &[EntityBoxEntry],
-    bvh_cache: &HashMap<MeshId, CachedMeshBvh>,
+    bvh_cache: &[(MeshId, CachedMeshBvh)],
 ) -> bool {
     if is_ceiling_or_pendant_name(name) {
         return true;
@@ -446,7 +455,8 @@ fn has_overhead_or_parent_support(
         let Some(mid_o) = scene.entities.get(oid).and_then(|e| e.mesh_id) else {
             continue;
         };
-        let (Some(asset_o), Some(cached_o)) = (scene.meshes.get(&mid_o), bvh_cache.get(&mid_o))
+        let (Some(asset_o), Some(cached_o)) =
+            (scene.meshes.get(&mid_o), lookup_bvh_cache(bvh_cache, mid_o))
         else {
             continue;
         };

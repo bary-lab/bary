@@ -298,6 +298,9 @@ pub struct PbrMaterial {
     /// Native GPU 3D procedural micro-surface pattern (bump + roughness + albedo variation).
     #[serde(default)]
     pub procedural_surface: ProceduralSurface,
+    /// Constant-color shadeless material (`KHR_materials_unlit`, default `false`).
+    #[serde(default)]
+    pub unlit: bool,
 }
 
 impl PbrMaterial {
@@ -340,6 +343,7 @@ impl PbrMaterial {
             specular_color: [1.0, 1.0, 1.0],
             dispersion: 0.0,
             procedural_surface: ProceduralSurface::None,
+            unlit: false,
         }
     }
 

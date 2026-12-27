@@ -74,6 +74,7 @@ fn render_single_view(
         let emissive = mat
             .map(|m| Vec3::new(m.emissive[0], m.emissive[1], m.emissive[2]) * m.emissive_strength)
             .unwrap_or(Vec3::ZERO);
+        let unlit = mat.is_some_and(|m| m.unlit);
         let spec_pow = (2.0 / (roughness * roughness + 1e-4) - 2.0).clamp(4.0, 256.0);
 
         let world_m: Mat4 = scene.world_matrix(eid);
@@ -147,30 +148,34 @@ fn render_single_view(
                     }
                     zbuf[zi] = z;
 
-                    let wp = v0.world * w0 + v1.world * w1 + v2.world * w2;
-                    let n = (v0.normal * w0 + v1.normal * w1 + v2.normal * w2).normalize_or(Vec3::Y);
-                    let view = (cam_pos - wp).normalize_or(Vec3::Z);
-                    let n_face = if n.dot(view) < 0.0 { -n } else { n };
+                    let lit = if unlit {
+                        base_col
+                    } else {
+                        let wp = v0.world * w0 + v1.world * w1 + v2.world * w2;
+                        let n = (v0.normal * w0 + v1.normal * w1 + v2.normal * w2).normalize_or(Vec3::Y);
+                        let view = (cam_pos - wp).normalize_or(Vec3::Z);
+                        let n_face = if n.dot(view) < 0.0 { -n } else { n };
 
-                    let diff_col = base_col * (1.0 - metallic * 0.85);
-                    let spec_col = Vec3::splat(0.04).lerp(base_col, metallic);
+                        let diff_col = base_col * (1.0 - metallic * 0.85);
+                        let spec_col = Vec3::splat(0.04).lerp(base_col, metallic);
 
-                    let ndl_k = n_face.dot(key_dir).max(0.0);
-                    let ndl_f = n_face.dot(fill_dir).max(0.0);
-                    let ndl_r = n_face.dot(rim_dir).max(0.0);
+                        let ndl_k = n_face.dot(key_dir).max(0.0);
+                        let ndl_f = n_face.dot(fill_dir).max(0.0);
+                        let ndl_r = n_face.dot(rim_dir).max(0.0);
 
-                    let hk = (key_dir + view).normalize_or(n_face);
-                    let hr = (rim_dir + view).normalize_or(n_face);
-                    let sk = n_face.dot(hk).max(0.0).powf(spec_pow) * (0.25 + 0.75 * (1.0 - roughness));
-                    let sr = n_face.dot(hr).max(0.0).powf(spec_pow * 0.7) * 0.45;
+                        let hk = (key_dir + view).normalize_or(n_face);
+                        let hr = (rim_dir + view).normalize_or(n_face);
+                        let sk = n_face.dot(hk).max(0.0).powf(spec_pow) * (0.25 + 0.75 * (1.0 - roughness));
+                        let sr = n_face.dot(hr).max(0.0).powf(spec_pow * 0.7) * 0.45;
 
-                    let hemi = Vec3::new(0.16, 0.19, 0.24)
-                        .lerp(Vec3::new(0.32, 0.38, 0.46), n_face.y * 0.5 + 0.5);
-                    let lit = diff_col * (hemi + Vec3::new(1.0, 0.95, 0.88) * ndl_k * 1.15
-                        + Vec3::new(0.55, 0.72, 0.96) * ndl_f * 0.48
-                        + Vec3::new(0.95, 0.85, 0.70) * ndl_r * 0.35)
-                        + spec_col * (Vec3::new(1.0, 0.96, 0.90) * sk * 1.4 + Vec3::splat(sr))
-                        + emissive;
+                        let hemi = Vec3::new(0.16, 0.19, 0.24)
+                            .lerp(Vec3::new(0.32, 0.38, 0.46), n_face.y * 0.5 + 0.5);
+                        diff_col * (hemi + Vec3::new(1.0, 0.95, 0.88) * ndl_k * 1.15
+                            + Vec3::new(0.55, 0.72, 0.96) * ndl_f * 0.48
+                            + Vec3::new(0.95, 0.85, 0.70) * ndl_r * 0.35)
+                            + spec_col * (Vec3::new(1.0, 0.96, 0.90) * sk * 1.4 + Vec3::splat(sr))
+                            + emissive
+                    };
 
                     let p = ((off_y + py) * stride_px + (off_x + px)) * 4;
                     let mapped = agx_punchy_tonemap(lit);
