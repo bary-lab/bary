@@ -1,6 +1,6 @@
 # Bary Architecture & Open-Core Governance
 
-Bary (`v2.2.0`) is an **AI-native, headless-first, pure-Rust 3D creation engine** shipped as a 3-tier binary line (`bary-lite` `898 KiB` zero-GPU CAD + CPU Path Tracer, `bary` `3.88 MiB` standalone GPU Path Tracer + ReSTIR DI, and `bary-pro` `53 MiB` self-contained Cinema Pro with Apache-2.0 Intel OIDN 2.x), designed for deterministic multi-agent collaboration, Cycles-class native GPU path tracing, and lossless 1:1 WebGPU handoff to [`bary-web`](https://github.com/bary-lab/bary-web).
+Bary (`v2.4.48`) is an **AI-native, headless-first, pure-Rust 3D creation engine** shipped as a 3-tier binary line (`bary-lite` `849 KiB` zero-GPU CAD + Multi-Core CPU Path Tracer, `bary` `3.67 MiB` standalone GPU Path Tracer + ReSTIR DI, and `bary-pro` `53 MiB` self-contained Cinema Pro with Apache-2.0 Intel OIDN 2.5), designed for deterministic multi-agent collaboration, Cycles-class native GPU path tracing, and lossless 1:1 WebGPU handoff to [`bary-web`](https://github.com/bary-lab/bary-web).
 
 ---
 

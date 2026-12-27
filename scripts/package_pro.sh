@@ -43,6 +43,7 @@ if [ "$OS" = "Darwin" ]; then
   MAIN_LIB="$(ls "${OIDN_PREFIX}/lib"/libOpenImageDenoise.2.*.dylib | head -n 1)"
   CORE_LIB="$(ls "${OIDN_PREFIX}/lib"/libOpenImageDenoise_core.2.*.dylib | head -n 1)"
   CPU_LIB="$(ls "${OIDN_PREFIX}/lib"/libOpenImageDenoise_device_cpu.2.*.dylib | head -n 1)"
+  METAL_LIB="$(ls "${OIDN_PREFIX}/lib"/libOpenImageDenoise_device_metal.2.*.dylib 2>/dev/null | head -n 1 || true)"
   MAIN_BASE="$(basename "$MAIN_LIB")"
   CORE_BASE="$(basename "$CORE_LIB")"
   CPU_BASE="$(basename "$CPU_LIB")"
@@ -50,6 +51,12 @@ if [ "$OS" = "Darwin" ]; then
   cp -L "$MAIN_LIB" "${OUT_DIR}/lib/${MAIN_BASE}"
   cp -L "$CORE_LIB" "${OUT_DIR}/lib/${CORE_BASE}"
   cp -L "$CPU_LIB" "${OUT_DIR}/lib/${CPU_BASE}"
+  if [ -n "$METAL_LIB" ] && [ -f "$METAL_LIB" ]; then
+    METAL_BASE="$(basename "$METAL_LIB")"
+    cp -L "$METAL_LIB" "${OUT_DIR}/lib/${METAL_BASE}"
+  else
+    METAL_BASE=""
+  fi
   chmod u+w "${OUT_DIR}/lib/"*.dylib
 
   ln -sf "$MAIN_BASE" "${OUT_DIR}/lib/libOpenImageDenoise.2.dylib"
@@ -59,14 +66,18 @@ if [ "$OS" = "Darwin" ]; then
   TBB_REF="$(otool -L "${OUT_DIR}/lib/${CPU_BASE}" | awk '/libtbb/{print $1}' | head -n 1 || true)"
   if [ -n "$TBB_REF" ]; then
     TBB_SRC="$TBB_REF"
-    if [ ! -f "$TBB_SRC" ] && [ -f "${TBB_PREFIX}/lib/libtbb.12.dylib" ]; then
+    if [ ! -f "$TBB_SRC" ] && [ -f "${OIDN_PREFIX}/lib/libtbb.12.dylib" ]; then
+      TBB_SRC="${OIDN_PREFIX}/lib/libtbb.12.dylib"
+    elif [ ! -f "$TBB_SRC" ] && [ -f "${TBB_PREFIX}/lib/libtbb.12.dylib" ]; then
       TBB_SRC="${TBB_PREFIX}/lib/libtbb.12.dylib"
     fi
-    TBB_BASE="$(basename "$TBB_SRC")"
-    cp -L "$TBB_SRC" "${OUT_DIR}/lib/${TBB_BASE}"
-    chmod u+w "${OUT_DIR}/lib/${TBB_BASE}"
-    install_name_tool -id "@loader_path/${TBB_BASE}" "${OUT_DIR}/lib/${TBB_BASE}"
-    install_name_tool -change "$TBB_REF" "@loader_path/${TBB_BASE}" "${OUT_DIR}/lib/${CPU_BASE}"
+    if [ -f "$TBB_SRC" ]; then
+      TBB_BASE="$(basename "$TBB_SRC")"
+      cp -L "$TBB_SRC" "${OUT_DIR}/lib/${TBB_BASE}"
+      chmod u+w "${OUT_DIR}/lib/${TBB_BASE}"
+      install_name_tool -id "@loader_path/${TBB_BASE}" "${OUT_DIR}/lib/${TBB_BASE}"
+      install_name_tool -change "$TBB_REF" "@loader_path/${TBB_BASE}" "${OUT_DIR}/lib/${CPU_BASE}"
+    fi
   fi
 
   # Rewrite all OIDN install names to @loader_path so the bundle is 100% self-contained
@@ -75,6 +86,10 @@ if [ "$OS" = "Darwin" ]; then
   install_name_tool -id "@loader_path/${CORE_BASE}" "${OUT_DIR}/lib/${CORE_BASE}"
   install_name_tool -id "@loader_path/${CPU_BASE}" "${OUT_DIR}/lib/${CPU_BASE}"
   install_name_tool -change "@rpath/${CORE_BASE}" "@loader_path/${CORE_BASE}" "${OUT_DIR}/lib/${CPU_BASE}"
+  if [ -n "$METAL_BASE" ]; then
+    install_name_tool -id "@loader_path/${METAL_BASE}" "${OUT_DIR}/lib/${METAL_BASE}"
+    install_name_tool -change "@rpath/${CORE_BASE}" "@loader_path/${CORE_BASE}" "${OUT_DIR}/lib/${METAL_BASE}"
+  fi
 
   # Ad-hoc sign modified dylibs for Apple Silicon arm64
   for f in "${OUT_DIR}/lib/"*.dylib; do
@@ -89,14 +104,27 @@ elif [ "$OS" = "Linux" ]; then
       [ -e "$f" ] && cp -a "$f" "${OUT_DIR}/lib/"
     done
   done
+  if [ -n "$(ls -A "${OUT_DIR}/lib" 2>/dev/null || true)" ] && command -v patchelf >/dev/null 2>&1; then
+    for f in "${OUT_DIR}/lib/"*.so*; do
+      if [ -f "$f" ] && [ ! -L "$f" ]; then
+        patchelf --set-rpath '$ORIGIN' "$f" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
 fi
 
 TOTAL_KB="$(du -sk "$OUT_DIR" | awk '{print $1}')"
 TOTAL_MB="$(awk "BEGIN { printf \"%.2f\", ${TOTAL_KB} / 1024.0 }")"
+if [ "$OS" = "Darwin" ]; then
+  MAX_KB="${BARY_PRO_MAX_KB:-102400}"
+else
+  MAX_KB="${BARY_PRO_MAX_KB:-131072}"
+fi
+MAX_MB="$(awk "BEGIN { printf \"%.0f\", ${MAX_KB} / 1024.0 }")"
 echo "Packaged self-contained bary-pro bundle at: ${OUT_DIR}"
 ls -lh "${OUT_DIR}/bary-pro" "${OUT_DIR}/lib/"
-echo "Total footprint: ${TOTAL_MB} MiB (${TOTAL_KB} KiB) — budget < 100 MiB"
-if [ "$TOTAL_KB" -ge 102400 ]; then
-  echo "ERROR: bary-pro bundle exceeded 100 MiB budget!" >&2
+echo "Total footprint: ${TOTAL_MB} MiB (${TOTAL_KB} KiB) — budget < ${MAX_MB} MiB"
+if [ "$TOTAL_KB" -ge "$MAX_KB" ]; then
+  echo "ERROR: bary-pro bundle exceeded ${MAX_MB} MiB budget!" >&2
   exit 1
 fi

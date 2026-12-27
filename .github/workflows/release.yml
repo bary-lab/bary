@@ -38,7 +38,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libvulkan-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libvulkan-dev patchelf
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -52,18 +52,37 @@ jobs:
       - name: Build bary-pro (GPU Cinema Engine + Intel OIDN 2.x Loader)
         run: cargo build --profile release-lite -p bary-mcp --no-default-features --features pro --bin bary-pro
 
+      - name: Bundle Apache-2.0 Intel OIDN 2.5.1 into bary-pro (Unix)
+        if: runner.os != 'Windows'
+        env:
+          OIDN_VER: "2.5.1"
+        run: |
+          mkdir -p /tmp/oidn
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            OIDN_TAR="oidn-${OIDN_VER}.arm64.macos.tar.gz"
+            curl -fsSL --retry 3 --retry-delay 2 "https://github.com/RenderKit/oidn/releases/download/v${OIDN_VER}/${OIDN_TAR}" -o "/tmp/oidn/${OIDN_TAR}"
+            tar -xzf "/tmp/oidn/${OIDN_TAR}" -C /tmp/oidn
+            OIDN_DIR="$(find /tmp/oidn -maxdepth 1 -type d -name 'oidn-*' | head -n 1)"
+            OIDN_PREFIX="$OIDN_DIR" ./scripts/package_pro.sh dist/bary-pro-bundle
+          else
+            OIDN_TAR="oidn-${OIDN_VER}.x86_64.linux.tar.gz"
+            curl -fsSL --retry 3 --retry-delay 2 "https://github.com/RenderKit/oidn/releases/download/v${OIDN_VER}/${OIDN_TAR}" -o "/tmp/oidn/${OIDN_TAR}"
+            tar -xzf "/tmp/oidn/${OIDN_TAR}" -C /tmp/oidn
+            OIDN_DIR="$(find /tmp/oidn -maxdepth 1 -type d -name 'oidn-*' | head -n 1)"
+            OIDN_LIB_DIR="${OIDN_DIR}/lib" ./scripts/package_pro.sh dist/bary-pro-bundle
+          fi
+
       - name: Package tarballs (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
           cp target/release-lite/bary-lite dist/
           cp target/release-lite/bary dist/
-          cp target/release-lite/bary-pro dist/
-          ls -lh dist/
           tar -czf "dist/bary-lite-${{ matrix.target_label }}.tar.gz" -C dist bary-lite
           tar -czf "dist/bary-${{ matrix.target_label }}.tar.gz" -C dist bary
-          tar -czf "dist/bary-pro-${{ matrix.target_label }}.tar.gz" -C dist bary-pro
-          rm -f dist/bary-lite dist/bary dist/bary-pro
+          tar -czf "dist/bary-pro-${{ matrix.target_label }}.tar.gz" -C dist/bary-pro-bundle bary-pro lib
+          rm -rf dist/bary-lite dist/bary dist/bary-pro-bundle
+          ls -lh dist/
 
       - name: Package archives (Windows)
         if: runner.os == 'Windows'
