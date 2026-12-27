@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.18] - 2026-12-28
+
+### Added — Real-Time Viewport Rasterizer Full 10/10 Khronos PBR Parity (`Iridescence` + `Anisotropy` + `Beer-Lambert Volume Glass`)
+- **Viewport Rasterizer Cinema Material Upgrade (`crates/bary-render/src/{types.rs,shaders/pbr.wgsl}`)**:
+  - Expanded `MaterialUniform` cleanly to `160 B` (`10 × vec4<f32>`, matching `bary-web 2.4.18` 1:1) and wired **Belcour & Barla (2017) `KHR_materials_iridescence`** thin-film Airy interference across direct specular & studio IBL.
+  - Added **Khronos/Heitz/Burley `KHR_materials_anisotropy`** (`distribution_ggx_aniso`, height-correlated Smith `visibility_ggx_aniso`, tangent-space rotation, and Filament `aniso_bent_reflect` IBL) so brushed titanium, machined steel, and spun-gold watch dials look crisp in real-time viewport preview.
+  - Added **Beer-Lambert Volumetric Absorption** (`absorption_color`, `absorption_distance`) with grazing optical-depth boost on transmitted dielectric glass (`amber_whisky`, `rose_perfume`, emerald/sapphire crystal) and hardened `agx_curve_1d_scalar` table indexing (`var tbl`) — with **0 B added to `bary-lite`** (`gpu`-only).
+
 ## [2.5.17] - 2026-12-28
 
 ### Upgraded & Fixed — 3MF Core Spec 1.2.3 Shared `<object>` Resource Deduplication, `<item transform>` Instancing & Exact IEC sRGB `displaycolor`

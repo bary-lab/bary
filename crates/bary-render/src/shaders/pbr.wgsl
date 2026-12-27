@@ -31,6 +31,9 @@ struct MaterialUniform {
     khr_flags: vec4<f32>,     // x = unlit, y = alpha_mode (0/1/2), z = alpha_cutoff, w = normal_scale
     spec_params: vec4<f32>,   // rgb = linear specular_color, w = specular_factor
     sheen_params: vec4<f32>,  // rgb = linear sheen_color (tint * weight), w = sheen_roughness
+    irid_params: vec4<f32>,   // x = iridescence, y = iridescence_ior, z = thickness_nm, w = pad
+    aniso_params: vec4<f32>,  // x = anisotropy, y = cos(rot), z = sin(rot), w = rot_rad
+    volume_params: vec4<f32>, // rgb = linear absorption_color, w = optical_depth
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -117,6 +120,85 @@ fn distribution_ggx(n: vec3<f32>, h: vec3<f32>, roughness: f32) -> f32 {
     let ndoth2 = ndoth * ndoth;
     let denom = ndoth2 * (a2 - 1.0) + 1.0;
     return a2 / max(PI * denom * denom, 1e-6);
+}
+
+// Khronos / Heitz / Burley Anisotropic GGX NDF & Height-Correlated Smith Visibility
+fn distribution_ggx_aniso(ndoth: f32, tdoth: f32, bdoth: f32, at: f32, ab: f32) -> f32 {
+    let a2 = at * ab;
+    let f = vec3<f32>(ab * tdoth, at * bdoth, a2 * ndoth);
+    let w2 = a2 / max(dot(f, f), 1e-8);
+    return a2 * w2 * w2 / PI;
+}
+
+fn visibility_ggx_aniso(ndotv: f32, ndotl: f32, tdotv: f32, bdotv: f32, tdotl: f32, bdotl: f32, at: f32, ab: f32) -> f32 {
+    let lv = ndotl * length(vec3<f32>(at * tdotv, ab * bdotv, ndotv));
+    let ll = ndotv * length(vec3<f32>(at * tdotl, ab * bdotl, ndotl));
+    return 0.5 / max(lv + ll, 1e-5);
+}
+
+// Filament bent-normal anisotropic reflection vector for IBL
+fn aniso_bent_reflect(v: vec3<f32>, n: vec3<f32>, ab_dir: vec3<f32>, aniso: f32, roughness: f32) -> vec3<f32> {
+    if (aniso <= 0.001) {
+        return safe_normalize(reflect(-v, n), n);
+    }
+    let aniso_t = safe_normalize(cross(ab_dir, v), n);
+    let bent_n = safe_normalize(cross(aniso_t, ab_dir), n);
+    let bent = safe_normalize(mix(n, bent_n, aniso * clamp(5.0 * roughness, 0.0, 1.0) * 0.5), n);
+    return safe_normalize(reflect(-v, bent), n);
+}
+
+// Belcour & Barla (SIGGRAPH 2017) analytical thin-film Airy interference (KHR_materials_iridescence)
+fn eval_irid_sensitivity(opd: f32, shift: vec3<f32>) -> vec3<f32> {
+    let phase = 2.0 * PI * opd * 1e-9;
+    let val = vec3<f32>(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    let pos = vec3<f32>(1.6810e+06, 1.7953e+06, 2.2084e+06);
+    let v_var = vec3<f32>(4.3278e+09, 9.3046e+09, 6.6121e+09);
+    var xyz = val * sqrt(2.0 * PI * v_var) * cos(pos * phase + shift) * exp(-v_var * phase * phase);
+    xyz.x += 9.7470e-14 * sqrt(2.0 * PI * 4.5282e+09) * cos(2.2399e+06 * phase + shift.x) * exp(-4.5282e+09 * phase * phase);
+    xyz /= 1.0685e-7;
+    let xyz_to_rgb = mat3x3<f32>(
+        vec3<f32>( 3.2404542, -0.9692660,  0.0556434),
+        vec3<f32>(-1.5371385,  1.8760108, -0.2040259),
+        vec3<f32>(-0.4985314,  0.0415560,  1.0572252),
+    );
+    return xyz_to_rgb * xyz;
+}
+
+fn eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thin_film_thickness: f32, base_f0: vec3<f32>) -> vec3<f32> {
+    let irid_ior = mix(outside_ior, eta2, smoothstep(0.0, 0.03, thin_film_thickness));
+    let sin2_t2 = (outside_ior / max(irid_ior, 1.0)) * (outside_ior / max(irid_ior, 1.0)) * (1.0 - cos_theta1 * cos_theta1);
+    let cos_t2_sq = 1.0 - sin2_t2;
+    if (cos_t2_sq < 0.0) {
+        return vec3<f32>(1.0);
+    }
+    let cos_t2 = sqrt(cos_t2_sq);
+    let r0 = pow((irid_ior - outside_ior) / max(irid_ior + outside_ior, 1e-4), 2.0);
+    let r12 = r0 + (1.0 - r0) * pow(clamp(1.0 - cos_theta1, 0.0, 1.0), 5.0);
+    let t121 = 1.0 - r12;
+    let phi12 = select(0.0, PI, irid_ior < outside_ior);
+    let phi21 = PI - phi12;
+
+    let base_ior = (vec3<f32>(1.0) + sqrt(clamp(base_f0, vec3<f32>(0.0), vec3<f32>(0.999))))
+                 / max(vec3<f32>(1.0) - sqrt(clamp(base_f0, vec3<f32>(0.0), vec3<f32>(0.999))), vec3<f32>(1e-4));
+    let r1 = pow((base_ior - vec3<f32>(irid_ior)) / max(base_ior + vec3<f32>(irid_ior), vec3<f32>(1e-4)), vec3<f32>(2.0));
+    let r23 = r1 + (vec3<f32>(1.0) - r1) * pow(clamp(1.0 - cos_t2, 0.0, 1.0), 5.0);
+    let phi23 = select(vec3<f32>(0.0), vec3<f32>(PI), base_ior < vec3<f32>(irid_ior));
+
+    let opd = 2.0 * irid_ior * thin_film_thickness * cos_t2;
+    let phi = vec3<f32>(phi21) + phi23;
+    let r123 = clamp(vec3<f32>(r12) * r23, vec3<f32>(1e-5), vec3<f32>(0.9999));
+    let r123_sqrt = sqrt(r123);
+    let rs = (vec3<f32>(t121 * t121) * r23) / max(vec3<f32>(1.0) - r123, vec3<f32>(1e-4));
+
+    var c0 = vec3<f32>(r12) + rs;
+    var i_col = c0;
+    var cm = rs - vec3<f32>(t121);
+    for (var m = 1; m <= 2; m++) {
+        cm *= r123_sqrt;
+        let sm = 2.0 * eval_irid_sensitivity(f32(m) * opd, f32(m) * phi);
+        i_col += cm * sm;
+    }
+    return clamp(i_col, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn geometry_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
@@ -244,7 +326,7 @@ fn sample_shadow_pcss(shadow_pos: vec4<f32>, frag_xy: vec2<f32>) -> f32 {
 
 // Blender 5.3.1 calibrated 25-stop AgX Punchy tone mapping + exact IEC 61966-2-1 sRGB EOTF
 fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
-    let tbl = array<f32, 23>(
+    var tbl = array<f32, 23>(
         0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555,
         0.13984, 0.18287, 0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833,
         0.78577, 0.84625, 0.89479, 0.93620, 0.96856, 0.99790, 1.00000,
@@ -296,17 +378,19 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         n = -n;
     }
 
-    // Normal mapping if bound (safe Gram-Schmidt tangent frame immune to parallel tangent)
+    // Build orthonormal tangent frame for normal mapping & KHR_materials_anisotropy
     let normal_scale = max(sanitize_f32(mat.khr_flags.w, 1.0), 0.0);
+    let up_axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.99);
+    let fallback_t = safe_normalize(cross(up_axis, n), vec3<f32>(1.0, 0.0, 0.0));
+    var t_frame = safe_normalize(in.world_tangent.xyz - n * dot(n, in.world_tangent.xyz), fallback_t);
+    var b_frame = safe_normalize(cross(n, t_frame), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
     if (mat.extra.z > 0.5) {
-        let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.99);
-        let fallback_t = safe_normalize(cross(up, n), vec3<f32>(1.0, 0.0, 0.0));
-        let t = safe_normalize(in.world_tangent.xyz - n * dot(n, in.world_tangent.xyz), fallback_t);
-        let b = safe_normalize(cross(n, t), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
         var map_n = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - 1.0;
         map_n.x *= normal_scale;
         map_n.y *= normal_scale;
-        n = safe_normalize(t * map_n.x + b * map_n.y + n * map_n.z, n);
+        n = safe_normalize(t_frame * map_n.x + b_frame * map_n.y + n * map_n.z, n);
+        t_frame = safe_normalize(t_frame - n * dot(n, t_frame), fallback_t);
+        b_frame = safe_normalize(cross(n, t_frame), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
     }
 
     var albedo_sample = mat.base_color * in.vert_color;
@@ -359,7 +443,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 
     let v = safe_normalize(cam.camera_pos.xyz - in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
     let ndotv = max(dot(n, v), 0.001);
-    let r_vec = safe_normalize(reflect(-v, n), n);
+    let anisotropy = clamp(sanitize_f32(mat.aniso_params.x, 0.0), 0.0, 1.0);
+    let a_t = safe_normalize(t_frame * mat.aniso_params.y + b_frame * mat.aniso_params.z, t_frame);
+    let a_b = safe_normalize(cross(n, a_t), b_frame);
+    let r_vec = aniso_bent_reflect(v, n, a_b, anisotropy, roughness);
+    let r_iso = safe_normalize(reflect(-v, n), n);
 
     let ior = max(sanitize_f32(mat.extra.x, 1.5), 1.01);
     let f0_ior = pow((ior - 1.0) / (ior + 1.0), 2.0);
@@ -367,7 +455,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let dielectric_f0 = min(vec3<f32>(f0_ior) * max(mat.spec_params.rgb, vec3<f32>(0.0)), vec3<f32>(1.0)) * spec_factor;
     let f0 = mix(dielectric_f0, albedo, metallic);
     let f90 = mix(vec3<f32>(spec_factor), vec3<f32>(1.0), metallic);
-    let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
+    let irid_fac = clamp(sanitize_f32(mat.irid_params.x, 0.0), 0.0, 1.0);
+    let irid_ior = clamp(sanitize_f32(mat.irid_params.y, 1.3), 1.0, 3.0);
+    let irid_thick = max(sanitize_f32(mat.irid_params.z, 400.0), 0.0);
+    let eff_f0 = select(f0, mix(f0, eval_iridescence(1.0, irid_ior, ndotv, irid_thick, f0), irid_fac), irid_fac > 0.001);
+    let ms_comp = ggx_multiscatter_comp(ndotv, roughness, eff_f0);
 
     let clearcoat = clamp(sanitize_f32(mat.pbr_params.z, 0.0), 0.0, 1.0);
     let cc_rough = clamp(sanitize_f32(mat.pbr_params.w, 0.1), 0.04, 1.0);
@@ -421,11 +513,23 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         }
 
         let h = safe_normalize(v + l_dir, n);
-        let ndf = distribution_ggx(n, h, roughness);
-        let g = geometry_smith(n, v, l_dir, roughness);
-        let f = fresnel_schlick_f90(max(dot(h, v), 0.0), f0, f90);
+        let vdoth = max(dot(h, v), 0.0);
+        let f_base = fresnel_schlick_f90(vdoth, f0, f90);
+        let f = select(f_base, mix(f_base, eval_iridescence(1.0, irid_ior, vdoth, irid_thick, f0), irid_fac), irid_fac > 0.001);
 
-        let spec = ((ndf * g * f) / max(4.0 * ndotv * ndotl, 1e-5)) * ms_comp;
+        var spec: vec3<f32>;
+        if (anisotropy > 0.001) {
+            let a_iso = max(roughness * roughness, 0.0016);
+            let at = max(mix(a_iso, 1.0, anisotropy * anisotropy), 0.0016);
+            let ab = a_iso;
+            let d_aniso = distribution_ggx_aniso(max(dot(n, h), 0.0), dot(a_t, h), dot(a_b, h), at, ab);
+            let vis_aniso = visibility_ggx_aniso(ndotv, ndotl, dot(a_t, v), dot(a_b, v), dot(a_t, l_dir), dot(a_b, l_dir), at, ab);
+            spec = (d_aniso * vis_aniso * f) * ms_comp;
+        } else {
+            let ndf = distribution_ggx(n, h, roughness);
+            let g = geometry_smith(n, v, l_dir, roughness);
+            spec = ((ndf * g * f) / max(4.0 * ndotv * ndotl, 1e-5)) * ms_comp;
+        }
         let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic) * (1.0 - mat.emissive.w * 0.85);
         let sheen_l = eval_charlie_sheen(n, v, l_dir, sheen_col, sheen_rough);
         var contrib = ((kd * albedo / PI + spec) * sheen_scale + sheen_l) * coat_atten * radiance * ndotl * vis;
@@ -442,18 +546,18 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         lo += sanitize_radiance(contrib);
     }
 
-    // Procedural Studio / Sky IBL (Multi-Scatter GGX + Sheen + Clearcoat)
-    let f_ibl = fresnel_schlick_f90(ndotv, f0, f90 * vec3<f32>(1.0 - roughness * 0.5));
+    // Procedural Studio / Sky IBL (Multi-Scatter GGX + Iridescence + Anisotropy + Sheen + Clearcoat)
+    let f_ibl = fresnel_schlick_f90(ndotv, eff_f0, f90 * vec3<f32>(1.0 - roughness * 0.5));
     let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
     let irradiance = sample_sky_ibl(n, 0.95);
     let prefiltered = sample_sky_ibl(r_vec, roughness);
     let env_diffuse = kd_ibl * albedo * irradiance;
     let env_spec = prefiltered * f_ibl * ms_comp * (1.0 - roughness * 0.45);
-    let env_sheen = select(vec3<f32>(0.0), sample_sky_ibl(r_vec, sheen_rough) * sheen_col * sheen_albedo_v, max_sheen > 0.001);
-    let env_cc = select(vec3<f32>(0.0), sample_sky_ibl(r_vec, cc_rough) * (clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x), clearcoat > 0.01);
+    let env_sheen = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, sheen_rough) * sheen_col * sheen_albedo_v, max_sheen > 0.001);
+    let env_cc = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, cc_rough) * (clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x), clearcoat > 0.01);
     var ambient = sanitize_radiance((((env_diffuse + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
 
-    // Glass / transmission refraction with exact front/back eta switching & Total Internal Reflection (TIR)
+    // Glass / transmission refraction with exact front/back eta switching, TIR & Beer-Lambert volume absorption
     let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0);
     if (transmission > 0.01) {
         let eta = select(ior, 1.0 / ior, front_facing);
@@ -462,12 +566,17 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         var refr_dir: vec3<f32>;
         if (sin2_t >= 1.0) {
             // Total Internal Reflection (TIR): reflect cleanly without sqrt NaN
-            refr_dir = r_vec;
+            refr_dir = r_iso;
         } else {
             let cos_t = sqrt(max(0.0, 1.0 - sin2_t));
-            refr_dir = safe_normalize(-eta * v + (eta * cos_i - cos_t) * n, r_vec);
+            refr_dir = safe_normalize(-eta * v + (eta * cos_i - cos_t) * n, r_iso);
         }
-        let refr_col = sample_sky_ibl(refr_dir, roughness * 0.4) * albedo;
+        var vol_atten = vec3<f32>(1.0);
+        if (mat.volume_params.w > 1e-5) {
+            let safe_abs = clamp(mat.volume_params.rgb, vec3<f32>(1e-4), vec3<f32>(1.0));
+            vol_atten = exp(log(safe_abs) * min(mat.volume_params.w / max(ndotv, 0.35), 24.0));
+        }
+        let refr_col = sample_sky_ibl(refr_dir, roughness * 0.4) * albedo * vol_atten;
         ambient = mix(ambient, refr_col * 0.9 + env_spec * 1.4, transmission * 0.8);
     }
 

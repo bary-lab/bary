@@ -200,6 +200,9 @@ pub struct MaterialUniform {
     pub khr_flags: [f32; 4],
     pub spec_params: [f32; 4],
     pub sheen_params: [f32; 4],
+    pub irid_params: [f32; 4],
+    pub aniso_params: [f32; 4],
+    pub volume_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -270,6 +273,33 @@ impl MaterialUniform {
                 srgb_lin(mat.sheen_tint[2]) * sh,
                 mat.sheen_roughness.clamp(0.07, 1.0),
             ],
+            irid_params: [
+                mat.iridescence.clamp(0.0, 1.0),
+                mat.iridescence_ior.clamp(1.0, 3.0),
+                mat.iridescence_thickness_nm.clamp(0.0, 1200.0),
+                0.0,
+            ],
+            aniso_params: {
+                let rot = if mat.anisotropy_rotation.is_finite() {
+                    mat.anisotropy_rotation
+                } else {
+                    0.0
+                };
+                let (s, c) = rot.sin_cos();
+                [mat.anisotropy.clamp(0.0, 1.0), c, s, rot]
+            },
+            volume_params: {
+                let ar = srgb_lin(mat.absorption_color[0]);
+                let ag = srgb_lin(mat.absorption_color[1]);
+                let ab = srgb_lin(mat.absorption_color[2]);
+                let has_abs = (1.0 - ar).abs() > 1e-3 || (1.0 - ag).abs() > 1e-3 || (1.0 - ab).abs() > 1e-3;
+                let opt_depth = if has_abs && mat.absorption_distance.is_finite() && mat.absorption_distance > 1e-4 {
+                    (0.35 / mat.absorption_distance.max(0.02)).min(16.0)
+                } else {
+                    0.0
+                };
+                [ar, ag, ab, opt_depth]
+            },
         }
     }
 }

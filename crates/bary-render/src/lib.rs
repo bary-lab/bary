@@ -3044,4 +3044,79 @@ mod tests {
             "viewport rasterizer must discard AlphaMode::Mask blocker and render KHR_materials_unlit cyan cube: rgb=({r},{g},{b})"
         );
     }
+
+    #[test]
+    fn viewport_rasterizer_renders_iridescence_anisotropy_and_volume_glass() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut renderer = BaryRenderer::new(ctx);
+        assert_eq!(std::mem::size_of::<crate::types::MaterialUniform>(), 160);
+
+        let mut scene = bary_scene::Scene::new_empty("ViewportVolumeIridAniso");
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.sky_zenith = [0.9, 0.9, 0.9];
+        scene.environment.sky_horizon = [0.85, 0.85, 0.85];
+        scene.environment.ground_color = [0.7, 0.7, 0.7];
+        scene.environment.sun_color = [1.0, 1.0, 1.0];
+
+        // Emerald Beer-Lambert volume glass sphere in center
+        let mut emerald = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "EmeraldGlass");
+        emerald.base_color = [0.98, 0.98, 0.98, 1.0];
+        emerald.metallic = 0.0;
+        emerald.roughness = 0.06;
+        emerald.ior = 1.54;
+        emerald.transmission = 0.96;
+        emerald.absorption_color = [0.06, 0.92, 0.25];
+        emerald.absorption_distance = 0.18;
+        let em_id = scene.add_material(emerald);
+        scene.create_primitive_entity(
+            "emerald_sphere",
+            bary_geo::PrimitiveSpec::UvSphere { radius: 1.0, segments: 24, rings: 16 },
+            bary_math::Transform::IDENTITY,
+            Some(em_id),
+            vec![],
+        );
+
+        // Iridescent + anisotropic sphere on the right
+        let mut irid_aniso = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "IridAniso");
+        irid_aniso.base_color = [0.9, 0.9, 0.9, 1.0];
+        irid_aniso.metallic = 0.95;
+        irid_aniso.roughness = 0.22;
+        irid_aniso.anisotropy = 0.85;
+        irid_aniso.anisotropy_rotation = 0.5;
+        irid_aniso.iridescence = 0.95;
+        irid_aniso.iridescence_ior = 1.6;
+        irid_aniso.iridescence_thickness_nm = 380.0;
+        let ia_id = scene.add_material(irid_aniso);
+        scene.create_primitive_entity(
+            "irid_aniso_sphere",
+            bary_geo::PrimitiveSpec::UvSphere { radius: 0.7, segments: 24, rings: 16 },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(1.8, 0.0, 0.0)),
+            Some(ia_id),
+            vec![],
+        );
+
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.6);
+        scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        let frame = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 96,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("viewport render with iridescence + anisotropy + Beer-Lambert glass");
+        let idx = ((32 * 96 + 48) * 4) as usize;
+        let (r, g, b) = (frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]);
+        assert!(
+            g > r.saturating_add(25) && g > b.saturating_add(15),
+            "Beer-Lambert emerald glass must transmit predominantly green radiance in viewport: rgb=({r},{g},{b})"
+        );
+    }
 }
