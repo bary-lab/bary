@@ -183,6 +183,16 @@ pub struct BaryMaterial {
     pub anisotropy: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub anisotropy_rotation: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specular_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specular_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub iridescence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iridescence_ior: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iridescence_thickness: Option<f32>,
     pub alpha_mode: BaryAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -688,6 +698,27 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                     clean_f32(m.anisotropy_rotation)
                 } else {
                     0.0
+                },
+                specular_factor: if (m.specular_factor - 1.0).abs() > 1e-4 {
+                    Some(clean_f32(m.specular_factor.clamp(0.0, 1.0)))
+                } else {
+                    None
+                },
+                specular_color: if m.specular_color[0].min(m.specular_color[1]).min(m.specular_color[2]) < 0.995 {
+                    Some(clean_arr3(m.specular_color))
+                } else {
+                    None
+                },
+                iridescence: clean_f32(m.iridescence),
+                iridescence_ior: if m.iridescence > 1e-4 {
+                    Some(clean_f32(m.iridescence_ior.clamp(1.0, 3.0)))
+                } else {
+                    None
+                },
+                iridescence_thickness: if m.iridescence > 1e-4 {
+                    Some(clean_f32(m.iridescence_thickness_nm.clamp(0.0, 1200.0)))
+                } else {
+                    None
                 },
                 alpha_mode: m.alpha_mode.into(),
                 alpha_cutoff: clean_f32(m.alpha_cutoff),
@@ -1266,6 +1297,21 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         if let Some(sr) = m.sheen_roughness {
             pbr.sheen_roughness = sr.clamp(0.0, 1.0);
         }
+        if let Some(sf) = m.specular_factor {
+            pbr.specular_factor = sf.clamp(0.0, 1.0);
+        }
+        if let Some(sc) = m.specular_color {
+            pbr.specular_color = sc;
+        }
+        if m.iridescence > 1e-4 {
+            pbr.iridescence = m.iridescence.clamp(0.0, 1.0);
+            if let Some(iior) = m.iridescence_ior {
+                pbr.iridescence_ior = iior.clamp(1.0, 2.5);
+            }
+            if let Some(ith) = m.iridescence_thickness {
+                pbr.iridescence_thickness_nm = ith.clamp(0.0, 1200.0);
+            }
+        }
         scene.materials.insert(mid, pbr);
         mat_map.insert(m.id.clone(), mid);
     }
@@ -1433,6 +1479,11 @@ mod tests {
         velvet.anisotropy_rotation = 0.4;
         velvet.clearcoat = 0.5;
         velvet.clearcoat_roughness = 0.07;
+        velvet.specular_factor = 0.65;
+        velvet.specular_color = [1.0, 0.5, 0.25];
+        velvet.iridescence = 0.85;
+        velvet.iridescence_ior = 1.55;
+        velvet.iridescence_thickness_nm = 480.0;
         scene.add_material(velvet);
 
         let mut hud = PbrMaterial::default_clay(MaterialId(0), "UnlitHud");
@@ -1453,6 +1504,11 @@ mod tests {
         assert!((v.anisotropy - 0.65).abs() < 1e-3);
         assert!((v.anisotropy_rotation - 0.4).abs() < 1e-3);
         assert!((v.clearcoat - 0.5).abs() < 1e-3);
+        assert!((v.specular_factor - 0.65).abs() < 1e-3);
+        assert!((v.specular_color[1] - 0.5).abs() < 1e-3);
+        assert!((v.iridescence - 0.85).abs() < 1e-3);
+        assert!((v.iridescence_ior - 1.55).abs() < 1e-3);
+        assert!((v.iridescence_thickness_nm - 480.0).abs() < 1e-2);
 
         let h = imported.materials.values().find(|m| m.name == "UnlitHud").unwrap();
         assert!(h.unlit);

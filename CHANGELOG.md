@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.13] - 2026-12-28
+
+### Fixed & Added — Direct-Lighting & ReSTIR DI `KHR_materials_iridescence` Fix + `BarySceneIR v1` Full 7-KHR Material Parity
+- **Fixed Missing Thin-Film Iridescence on Direct Lighting & ReSTIR DI (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - Previously `eval_iridescence` (Belcour & Barla 2017 Airy thin-film interference) was evaluated only on indirect specular bounces and glass Fresnel — completely missing from `eval_principled_bsdf` (direct analytic NEE, multi-light RIS, Sky-CDF NEE, and glass reflection splits) AND omitted from `restir_skip_material` (causing ReSTIR DI to strip iridescence on primary hits in multi-light scenes).
+  - Wired exact `vdoth` thin-film interference directly into `eval_principled_bsdf` with energy-conserving diffuse attenuation and routed iridescent materials cleanly through inline RIS via `restir_skip_material`.
+  - Added GPU test `iridescence_shifts_direct_specular_hue_under_analytic_light_and_restir` verifying chromatic thin-film highlights under both 1-light NEE and 4-light ReSTIR DI.
+- **Cross-Repo `BarySceneIR v1` Full 7-KHR Parity (`crates/bary-io/src/bary_ir.rs`)**:
+  - Added optional backward-compatible `specularFactor`, `specularColor`, `iridescence`, `iridescenceIor`, and `iridescenceThickness` fields to `BaryMaterial` (**0 B added to `bary-lite`**).
+
 ## [2.5.12] - 2026-12-28
 
 ### Added & Fixed — Full Pixar OpenUSD (`.usda`) `UsdLux` Aim/ShapingAPI, `Camera`, and `UsdPreviewSurface` Clearcoat/AlphaMask/DoubleSided Parity

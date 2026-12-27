@@ -2890,4 +2890,93 @@ mod tests {
             "sheen_roughness must control Charlie sheen angular spread: tight=({tight_ctr:.3}, rim={tight_rim:.3}), broad=({broad_ctr:.3}, rim={broad_rim:.3})"
         );
     }
+
+    #[test]
+    fn iridescence_shifts_direct_specular_hue_under_analytic_light_and_restir() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+
+        let build = |iridescence: f32, num_lights: usize| {
+            let mut s = bary_scene::Scene::new_empty("DirectIridescenceTest");
+            // Zero ambient sky so 100% of luminance comes from direct analytic lights (NEE / ReSTIR DI)
+            s.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+            s.environment.sky_zenith = [0.0, 0.0, 0.0];
+            s.environment.sky_horizon = [0.0, 0.0, 0.0];
+            s.environment.ground_color = [0.0, 0.0, 0.0];
+            s.environment.ambient_intensity = 0.0;
+            s.environment.sun_color = [0.0, 0.0, 0.0];
+            s.environment.exposure = 1.0;
+
+            let mut mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "IridSphere");
+            mat.base_color = [0.04, 0.04, 0.04, 1.0];
+            mat.metallic = 0.0;
+            mat.roughness = 0.28;
+            mat.iridescence = iridescence;
+            mat.iridescence_ior = 1.65;
+            mat.iridescence_thickness_nm = 380.0;
+            let mat_id = s.add_material(mat);
+            s.create_primitive_entity(
+                "sphere",
+                bary_geo::PrimitiveSpec::UvSphere { radius: 1.0, segments: 32, rings: 20 },
+                bary_math::Transform::IDENTITY,
+                Some(mat_id),
+                vec![],
+            );
+            // Pure white frontal + slight offset lights (1 light -> direct NEE; 4 lights -> ReSTIR DI path)
+            for i in 0..num_lights {
+                let lid = s.alloc_light_id();
+                let x = (i as f32 - (num_lights as f32 - 1.0) * 0.5) * 0.6;
+                s.lights.insert(
+                    lid,
+                    bary_scene::Light::point(
+                        lid,
+                        format!("WhiteL{i}"),
+                        bary_math::Vec3::new(x, 0.4, 3.2),
+                        [1.0, 1.0, 1.0],
+                        35.0 / num_lights as f32,
+                        25.0,
+                    ),
+                );
+            }
+            s.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.0);
+            s.active_camera_mut().target = bary_math::Vec3::ZERO;
+            s
+        };
+
+        let cfg = PathTraceConfig {
+            width: 64,
+            height: 64,
+            samples: 16,
+            max_bounces: 2,
+            denoise: false,
+            ..Default::default()
+        };
+        let chroma_span = |frame: &RenderFrameOutput| -> f32 {
+            // Measure peak RGB chromatic spread across the central specular highlight region
+            let mut max_spread = 0.0f32;
+            for y in 22..42 {
+                for x in 22..42 {
+                    let i = ((y * frame.width + x) * 4) as usize;
+                    let r = frame.rgba[i] as f32 / 255.0;
+                    let g = frame.rgba[i + 1] as f32 / 255.0;
+                    let b = frame.rgba[i + 2] as f32 / 255.0;
+                    max_spread = max_spread.max(r.max(g).max(b) - r.min(g).min(b));
+                }
+            }
+            max_spread
+        };
+
+        for num_lights in [1usize, 4usize] {
+            let plain = pt.render_offline(&build(0.0, num_lights), &cfg).expect("plain");
+            let irid = pt.render_offline(&build(1.0, num_lights), &cfg).expect("iridescent");
+            let sp_plain = chroma_span(&plain);
+            let sp_irid = chroma_span(&irid);
+            assert!(
+                sp_plain < 0.04 && sp_irid > 0.14,
+                "KHR_materials_iridescence must colorize direct specular under {num_lights} white light(s): plain_chroma={sp_plain:.3}, irid_chroma={sp_irid:.3}"
+            );
+        }
+    }
 }
