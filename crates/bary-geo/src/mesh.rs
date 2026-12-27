@@ -394,8 +394,11 @@ impl TriMesh {
         let inv_cell = 1.0 / cell;
         let eps2 = (eps as f64) * (eps as f64);
 
-        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> =
+        // Reuse `HashMap<(i64, i64, i64), usize>` with an intrusive `next_in_cell` index chain
+        // (avoids per-cell Vec heap allocations and duplicate SwissTable monomorphization).
+        let mut grid: HashMap<(i64, i64, i64), usize> =
             HashMap::with_capacity(self.vertices.len());
+        let mut next_in_cell: Vec<usize> = Vec::with_capacity(self.vertices.len());
         let mut new_verts: Vec<Vertex> = Vec::with_capacity(self.vertices.len());
         let mut remap = vec![0u32; self.vertices.len()];
 
@@ -404,6 +407,7 @@ impl TriMesh {
             if !p.is_finite() {
                 let nid = new_verts.len() as u32;
                 new_verts.push(v);
+                next_in_cell.push(usize::MAX);
                 remap[old_idx] = nid;
                 continue;
             }
@@ -415,8 +419,9 @@ impl TriMesh {
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                            for &cand_idx in bucket {
+                        if let Some(&head) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            let mut cand_idx = head;
+                            while cand_idx != usize::MAX {
                                 let cp = new_verts[cand_idx].pos();
                                 let ddx = p.x as f64 - cp.x as f64;
                                 let ddy = p.y as f64 - cp.y as f64;
@@ -425,6 +430,7 @@ impl TriMesh {
                                     found = Some(cand_idx);
                                     break 'search;
                                 }
+                                cand_idx = next_in_cell[cand_idx];
                             }
                         }
                     }
@@ -436,7 +442,8 @@ impl TriMesh {
             } else {
                 let nid = new_verts.len();
                 new_verts.push(v);
-                grid.entry((cx, cy, cz)).or_default().push(nid);
+                let prev = grid.insert((cx, cy, cz), nid).unwrap_or(usize::MAX);
+                next_in_cell.push(prev);
                 remap[old_idx] = nid as u32;
             }
         }

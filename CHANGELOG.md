@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.17] - 2026-12-28
+
+### Upgraded & Fixed — 3MF Core Spec 1.2.3 Shared `<object>` Resource Deduplication, `<item transform>` Instancing & Exact IEC sRGB `displaycolor`
+- **Shared `<object>` Instancing & Positive-Determinant Mirrored Winding (`crates/bary-io/src/threemf.rs`)**:
+  - Deduplicated repeated `(MeshId, MaterialId, mirrored)` parts into shared local-space `<object>` resources referenced via 3MF Core Spec §4.1.2 `<item objectid="..." transform="..."/>` Z-up millimeter row-vector matrices — dramatically reducing `.3mf` XML/ZIP sizes on repeated CAD bolts, columns, and multi-part assemblies with **zero HashMap bloat in `bary-lite`**.
+  - Handled negatively-scaled mirrored CAD entities (`det < 0`) cleanly by emitting a winding-flipped X-mirrored `<object>` paired with a strictly positive-determinant `<item transform>` so Bambu Studio, PrusaSlicer, OrcaSlicer, and Cura never report inverted manifold normals.
+- **Fixed 3MF `displaycolor` Linear-to-sRGB Encoding (`crates/bary-io/src/threemf.rs`)**:
+  - Encoded Bary linear `base_color` RGB through exact IEC 61966-2-1 sRGB transfer before formatting `#RRGGBBAA` per 3MF Core Spec §5.1.1 (fixing darkened midtone slicer preview colors).
+
 ## [2.5.16] - 2026-12-28
 
 ### Upgraded & Fixed — Standalone HTML Exporter WebGPU Cinema Upgrade (`Cook-Torrance GGX` + `AgX Punchy` + Multi-Light + XSS Fix)

@@ -29,8 +29,6 @@ use bary_scene::{Entity, Light, LightId, PbrMaterial, TextureData};
 use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "full-io")]
-use std::collections::HashMap;
 use std::path::Path;
 
 #[cfg(feature = "full-io")]
@@ -605,7 +603,7 @@ pub fn import_gltf_bytes_at_time(
     let (node_local_mats, node_world_mats) = evaluate_gltf_pose(&gltf_doc, &buffers, anim_time);
 
     // Mesh cache keyed by `(gltf_mesh_idx, prim_idx, uv_transform_bits, neg_bake, skin_node_key)`
-    let mut imported_mesh_cache: HashMap<MeshCacheKey, MeshId> = HashMap::new();
+    let mut imported_mesh_cache: Vec<(MeshCacheKey, MeshId)> = Vec::new();
 
     let raw_nodes = root_json.get("nodes").and_then(|v| v.as_array());
     let raw_punctual_lights = root_json
@@ -1824,7 +1822,7 @@ fn import_node(
     mat_map: &[Option<MaterialId>],
     mat_uv_transforms: &[Option<GltfUvTransform>],
     default_mat: Option<MaterialId>,
-    imported_mesh_cache: &mut HashMap<MeshCacheKey, MeshId>,
+    imported_mesh_cache: &mut Vec<(MeshCacheKey, MeshId)>,
     visited_nodes: &mut BTreeSet<usize>,
     created: &mut Vec<EntityId>,
 ) -> Result<(), IoError> {
@@ -1943,7 +1941,9 @@ fn import_node(
                 format!("{node_name}_prim{pidx}")
             };
 
-            let mesh_id = if let Some(&cached_mid) = imported_mesh_cache.get(&cache_key) {
+            let mesh_id = if let Some(&(_, cached_mid)) =
+                imported_mesh_cache.iter().find(|&&(k, _)| k == cache_key)
+            {
                 cached_mid
             } else {
                 let mut positions = read_accessor_vecn::<3>(
@@ -2119,7 +2119,7 @@ fn import_node(
                 }
 
                 let mid = scene.add_mesh(format!("{name}_Mesh"), tri_mesh);
-                imported_mesh_cache.insert(cache_key, mid);
+                imported_mesh_cache.push((cache_key, mid));
                 mid
             };
 
