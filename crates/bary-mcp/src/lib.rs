@@ -130,6 +130,10 @@ mod tests {
         )
         .unwrap();
         assert!(
+            resp["error"].is_null(),
+            "tool {name} returned JSON-RPC error: {resp}"
+        );
+        assert!(
             resp["result"]["isError"].is_null(),
             "tool {name} returned error: {resp}"
         );
@@ -137,6 +141,7 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn ai_audit_and_autofix_repairs_floating_penetrating_and_degenerate_scene() {
         use bary_geo::{PrimitiveSpec, TriMesh, Vertex};
@@ -495,6 +500,7 @@ mod tests {
         assert_eq!(sum_undone["entities"].as_array().unwrap().len(), 2);
     }
 
+    #[cfg(feature = "full-tools")]
     #[test]
     fn mcp_mesh_edit_on_non_manifold_entity_handled_gracefully() {
         use bary_geo::{TriMesh, Vertex};
@@ -1329,9 +1335,10 @@ v 2 1 0
 f 4 5 6
 ";
         std::fs::write(&obj_path, obj_src).unwrap();
+        let path_str = obj_path.to_string_lossy().replace('\\', "/");
         let script = format!(
             "clear()\n$asm = import(\"{}\") | rot(-90, 0, 0) | mat(\"brass\")\n",
-            obj_path.display()
+            path_str
         );
         let res = dsl::execute_bary_pipe(d.shared(), &script)
             .expect("multi-part OBJ import pipe");
