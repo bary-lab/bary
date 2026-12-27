@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.5] - 2026-12-27
+
+### Fixed & Optimized — ReSTIR DI Full KHR Material Fidelity, Complete GPU Cache Fingerprinting & `849 KiB` `bary-lite` Footprint Recovery
+- **GPU Path Tracer & ReSTIR DI (`crates/bary-render/src/shaders/pathtrace.wgsl`, `pathtracer.rs`)**:
+  - **Fixed Silent Drop of 4 glTF KHR Material Extensions under Multi-Light ReSTIR DI (`light_count > 2`)**: Previously, `cs_restir_init` and `cs_restir_spatial` hardcoded `anisotropy = 0.0`, `sheen = 0.0`, and `spec_tint = vec3(1.0)` (ignoring `KHR_materials_anisotropy`, `KHR_materials_sheen`, `KHR_materials_specular`, and non-default `KHR_materials_ior` dielectric F0 on primary direct lighting whenever a scene had `>= 3` lights!). Added a shared `restir_skip_material(mat, metallic)` predicate synchronized identically across `cs_pathtrace` and `cs_restir_init`, routing primary direct lighting on anisotropic/sheen/tinted-specular/custom-IOR/transmissive/SSS hits cleanly to exact inline per-sample Principled BSDF RIS with zero double-counting while retaining full-speed ReSTIR DI on standard surfaces.
+  - **Fixed Stale GPU Material & Light Cache Bug (`compute_scene_fingerprint`)**: Extended `compute_scene_fingerprint` in `pathtracer.rs` to hash all Principled v2 / KHR material attributes (`sheen`, `sheen_tint`, `anisotropy`, `anisotropy_rotation`, `specular_factor`, `specular_color`, `subsurface*`, `absorption*`, `dispersion`, `iridescence*`, `emissive_strength`, `clearcoat_roughness`, `alpha_mode`, `alpha_cutoff`, `normal_scale`, texture IDs) and light attributes (`kind`, `unit`, `size`, `spread_deg`, cones, `visible_to_camera`), preventing stale GPU buffer reuse across edits or `scene.version` collisions. Added GPU regression test `restir_preserves_khr_anisotropy_sheen_ior_and_specular_factor`.
+  - **Fast Single-Texel Inner-BVH Alpha Cutout & 16-SPP Empty-Sky Early-Exit**: Added `sample_pt_alpha_fast` in `trace_ray`, `trace_shadow_anyhit`, and `cs_restir_init` (replacing 4-tap bilinear sRGB texture fetches during inner-BVH `AlphaMode::Mask` alpha tests), and synchronized 16-SPP empty-sky adaptive early-exit across `cs_pathtrace` and `cs_restir_init` (`Eiffel` 549K tris `1,080.0 ms → 1,047.3 ms`, `-3.0%` at `77.29 dB` parity).
+- **Binary Footprint Optimization (`crates/bary-io/src/svg_blueprint.rs`, `gltf_io.rs`)**:
+  - Eliminated the last remaining `core::slice::sort::unstable::quicksort` (`driftsort`) monomorphization (`-2.6 KiB`) and redundant `HashMap` monomorphizations (`svg_blueprint.rs` bore/edge tables, `gltf_io.rs` texture/material/mesh/exportability caches) in favor of compact shared in-place heapsort and sorted `Vec`/`BTreeSet` lookups.
+  - **Restored `bary-lite` stripped binary from `865.25 KiB` back down to `849.08 KiB` (`869,456 B`, `-16.17 KiB`, 48 Mach-O `__TEXT` pages)** and **`bary` from `3.71 MiB` to `3.69 MiB` (`3,869,792 B`)** with 100% feature parity (including `v2.5.4` native Watts/Candela/Lux physical light units!).
+
 ## [2.5.4] - 2026-12-27
 
 ### Added — Native Physical Light Units (`Watts` / `Candela` / `Lux`) Aligned 1:1 with Blender Cycles & glTF `KHR_lights_punctual` (P0-3)

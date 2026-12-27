@@ -375,6 +375,28 @@ fn sample_pt_texture(tex_id: u32, uv: vec2<f32>, is_srgb: bool) -> vec4<f32> {
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
+/// Ultra-fast single-texel alpha lookup for inner-BVH `AlphaMode::Mask` cutout tests:
+/// avoids 4-tap bilinear VRAM reads and RGB channel unpacking inside tight ray/shadow loops.
+fn sample_pt_alpha_fast(tex_id: u32, uv: vec2<f32>) -> f32 {
+    let tex_count = arrayLength(&pt_textures);
+    if (tex_id == INVALID_TEX_ID || tex_id >= tex_count) {
+        return 1.0;
+    }
+    let tinfo = pt_textures[tex_id];
+    let tw = tinfo.width;
+    let th = tinfo.height;
+    let texel_len = arrayLength(&pt_texels);
+    if (tw == 0u || th == 0u || texel_len == 0u) {
+        return 1.0;
+    }
+    let u_wrap = fract(sanitize_f32(uv.x, 0.0));
+    let v_wrap = fract(sanitize_f32(uv.y, 0.0));
+    let x = min(u32(u_wrap * f32(tw)), tw - 1u);
+    let y = min(u32(v_wrap * f32(th)), th - 1u);
+    let packed = pt_texels[min(tinfo.offset + y * tw + x, texel_len - 1u)];
+    return f32((packed >> 24u) & 0xFFu) * (1.0 / 255.0);
+}
+
 /// Analytical world-space TBN derived from world-transformed triangle edges & UV differentials
 /// (OpenGL / glTF 2.0 right-handed convention: +T = +U, +B = -V = cross(N, T) * tangent.w).
 fn compute_surface_tbn(
@@ -1179,7 +1201,7 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                                 var eff_alpha = imat.proc_extra2.z;
                                 let alb_tid = imat.tex_ids.x;
                                 if (alb_tid != INVALID_TEX_ID) {
-                                    eff_alpha *= sample_pt_texture(alb_tid, hit_uv, false).a;
+                                    eff_alpha *= sample_pt_alpha_fast(alb_tid, hit_uv);
                                 }
                                 if (eff_alpha < imat.proc_extra2.w) {
                                     continue;
@@ -1472,7 +1494,7 @@ fn trace_shadow_anyhit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> vec3<f32> {
                                 let imat = materials[cur_mat];
                                 var eff_alpha = imat.proc_extra2.z;
                                 if (imat.tex_ids.x != INVALID_TEX_ID) {
-                                    eff_alpha *= sample_pt_texture(imat.tex_ids.x, hit_uv, false).a;
+                                    eff_alpha *= sample_pt_alpha_fast(imat.tex_ids.x, hit_uv);
                                 }
                                 if (eff_alpha < imat.proc_extra2.w) {
                                     continue;
@@ -2468,9 +2490,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spp_dispatch = max(pt.counts.w & 0xFFFFu, 1u);
     let use_restir_di = (pt.counts.w & 0x10000u) != 0u;
 
-    // Variance-Guided Adaptive Sampling early-exit (after >= 32 SPP warmup):
-    // Already-converged smooth pixels return immediately while edges, glass, clearcoat & shadows run full SPP!
-    if (base_sample >= 32u) {
+    // Variance-Guided Adaptive Sampling early-exit:
+    // - Pure empty-sky pixels may converge after >= 16 SPP (zero geometry, zero fog, pinhole camera)
+    // - Smooth interior surfaces converge after >= 32 SPP while edges, glass, clearcoat & shadows run full SPP!
+    if (base_sample >= 16u) {
         let prev_flags = u32(max(sanitize_f32(gbuf_motion[pixel_idx].w, 0.0), 0.0) + 0.5);
         if ((prev_flags & 2u) != 0u) {
             return;
@@ -2839,12 +2862,12 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             // ----------------------------------------------------------------
             // Ultra-Fast Direct Lighting: ReSTIR DI (handled by cs_restir_* on primary hits
-            // when use_restir_di && n_lights > 2 && transmission < 0.85), Exact NEE, or Fast RIS!
+            // when use_restir_di && n_lights > 2 && !restir_skip_material), Exact NEE, or Fast RIS!
             // Evaluates exact (1 - transmission) opaque lobe direct lighting up to T < 0.995
             // (matching Cycles Principled BSDF on architectural glazing & tinted glass canopies!).
             // ----------------------------------------------------------------
             let eval_opaque_lobe = (transmission < 0.995) && (hit.front_face || transmission < 0.5);
-            let skip_primary_nee = use_restir_di && is_primary && n_lights > 2u && transmission < 0.85 && subsurface <= 0.05;
+            let skip_primary_nee = use_restir_di && is_primary && n_lights > 2u && !restir_skip_material(mat, metallic);
             if (!skip_primary_nee && eval_opaque_lobe && n_lights > 0u) {
                 let opaque_weight = 1.0 - transmission;
                 if (n_lights <= 2u) {
@@ -3431,7 +3454,18 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         accum_buf[pixel_idx] = vec4<f32>(sanitize_radiance(sum_rad / avg_albedo), n_f);
         gbuf_albedo[pixel_idx] = vec4<f32>(avg_albedo, clamp(sanitize_f32(first_rough, 0.5), 0.01, 1.0));
         gbuf_normal[pixel_idx] = vec4<f32>(avg_normal, first_depth);
-        gbuf_motion[pixel_idx] = vec4<f32>(first_motion.x, first_motion.y, first_entity, first_flags);
+        var out_flags = first_flags;
+        if (spp_dispatch >= 16u && same_inst && chunk_inst == 0u
+            && pt.fog_params.x <= 0.00005 && pt.cam_pos.w <= 0.0001 && shutter < 0.001)
+        {
+            let mean_l = sum_lum / n_f;
+            let var_l = max(sum_lum2 / n_f - mean_l * mean_l, 0.0);
+            let std_err = sqrt(var_l / n_f);
+            if (std_err < 0.006 * (mean_l + 0.05)) {
+                out_flags = f32(u32(max(sanitize_f32(first_flags, 0.0), 0.0) + 0.5) | 2u);
+            }
+        }
+        gbuf_motion[pixel_idx] = vec4<f32>(first_motion.x, first_motion.y, first_entity, out_flags);
         gbuf_emission[pixel_idx] = vec4<f32>(sum_emit, n_f);
     } else {
         let stored_alb_r = gbuf_albedo[pixel_idx];
@@ -3452,6 +3486,26 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let prev_n = gbuf_normal[pixel_idx];
         let aa_nrm = safe_normalize(mix(prev_n.xyz, avg_normal, blend_w), avg_normal);
         gbuf_normal[pixel_idx] = vec4<f32>(aa_nrm, prev_n.w);
+
+        // Pure empty-sky early-exit at >= 16 SPP (zero geometry hits across chunks, zero fog, pinhole camera)
+        if (new_spp >= 15.5 && new_spp < 31.5 && same_inst && chunk_inst == 0u
+            && pt.fog_params.x <= 0.00005 && pt.cam_pos.w <= 0.0001 && shutter < 0.001)
+        {
+            let mot = gbuf_motion[pixel_idx];
+            if (mot.z < 0.5) {
+                let mean_l = sum_lum / n_f;
+                let var_l = max(sum_lum2 / n_f - mean_l * mean_l, 0.0);
+                let std_err = sqrt(var_l / new_spp);
+                let prev_total = sanitize_radiance(prev_a.rgb) * stored_alb / prev_spp + sanitize_radiance(prev_e.rgb) / prev_espp;
+                let prev_l = luma(prev_total);
+                if (std_err < 0.006 * (max(prev_l, mean_l) + 0.05)
+                    && abs(mean_l - prev_l) < 0.015 * (prev_l + 0.05))
+                {
+                    let flags_u = u32(max(sanitize_f32(mot.w, 0.0), 0.0) + 0.5) | 2u;
+                    gbuf_motion[pixel_idx] = vec4<f32>(mot.x, mot.y, mot.z, f32(flags_u));
+                }
+            }
+        }
 
         // Mark converged pixels after >= 32 SPP using exact instance-ID + geometric-normal
         // silhouette tracking: normal-mapped brick/wood/plaster walls & dark converged shadows
@@ -3488,6 +3542,27 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 //   1. cs_restir_init:    Primary hit + M=16 RIS + Visibility Reuse + Temporal Reuse
 //   2. cs_restir_spatial: 2-Pass Pairwise-MIS Spatial Reuse + Final Veach-MIS Shading
 // ============================================================================
+
+/// Returns true when a primary-hit material uses Principled BSDF / glTF KHR lobes not stored
+/// in the compact 6-vec4 `GpuReservoir` (transmissive glass, SSS, anisotropic brushed metals,
+/// velvet sheen, or custom IOR / tinted/scaled dielectric specular), routing primary direct
+/// lighting identically to exact inline per-sample RIS in `cs_pathtrace` with zero double-count.
+fn restir_skip_material(mat: GpuPtMaterial, metallic: f32) -> bool {
+    let transmission = mat.params.z * (1.0 - metallic);
+    if (transmission >= 0.85 || mat.sss_params.w > 0.05 || mat.sss_radius.w > 0.02 || mat.optics.w > 0.02) {
+        return true;
+    }
+    if (mat.proc_meta.x < 0.5) {
+        let ior = max(mat.params.y, 1.01);
+        let ior_r = (ior - 1.0) / (ior + 1.0);
+        let ior_scale = (ior_r * ior_r) / 0.04;
+        let st = min(mat.proc_extra.rgb * mat.proc_meta.z * ior_scale, vec3<f32>(2.5));
+        if (abs(st.r - 1.0) > 0.03 || abs(st.g - 1.0) > 0.03 || abs(st.b - 1.0) > 0.03) {
+            return true;
+        }
+    }
+    return false;
+}
 
 fn restir_eval_target(
     surf_pos: vec3<f32>,
@@ -3548,9 +3623,9 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     // Synchronized Adaptive Sampling early-exit: if cs_pathtrace already converged & skipped
-    // this pixel, skip the primary ray, M=12 RIS, shadow ray, AND both spatial reuse passes!
+    // this pixel (sky >= 16 SPP or interior >= 32 SPP), skip primary ray, RIS, shadow ray & spatial reuse!
     let expected_spp = f32(rp.sample_idx + rp.spp_weight);
-    if (rp.sample_idx >= 32u && accum_buf[pixel_idx].w + 0.5 < expected_spp) {
+    if (rp.sample_idx >= 16u && accum_buf[pixel_idx].w + 0.5 < expected_spp) {
         res_dst[pixel_idx] = empty_reservoir();
         return;
     }
@@ -3603,7 +3678,7 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mat_c = materials[min(hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
         var alpha_c = mat_c.proc_extra2.z;
         if (mat_c.tex_ids.x != INVALID_TEX_ID) {
-            alpha_c *= sample_pt_texture(mat_c.tex_ids.x, hit.uv, true).a;
+            alpha_c *= sample_pt_alpha_fast(mat_c.tex_ids.x, hit.uv);
         }
         if (mat_c.alpha_meta.x == 2u && alpha_c < 0.999 && rand_f32(&seed) >= alpha_c) {
             accum_t += hit.t;
@@ -3623,23 +3698,28 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inst = instances[min(hit.inst_idx, max(pt.extra.z, 1u) - 1u)];
     let local_pos = (inst.world_to_local * vec4<f32>(hit.pos, 1.0)).xyz;
     let mat = materials[min(hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
-    let transmission = mat.params.z;
-    if (transmission >= 0.85 || mat.sss_params.w > 0.05) {
+    var metallic = mat.base_color.w;
+    var mr_sampled = false;
+    var mr_s = vec4<f32>(1.0);
+    if (mat.tex_ids.z != INVALID_TEX_ID) {
+        mr_s = sample_pt_texture(mat.tex_ids.z, hit.uv, false);
+        metallic = clamp(metallic * mr_s.b, 0.0, 1.0);
+        mr_sampled = true;
+    }
+    if (restir_skip_material(mat, metallic)) {
         res_dst[pixel_idx] = empty_reservoir();
         return;
     }
 
+    let transmission = mat.params.z * (1.0 - metallic);
     let surf = eval_procedural_surface(mat, hit.pos, local_pos, hit.normal, true);
     var albedo = surf.albedo;
     if (mat.tex_ids.x != INVALID_TEX_ID) {
         albedo *= sample_pt_texture(mat.tex_ids.x, hit.uv, true).rgb;
     }
-    var metallic = mat.base_color.w;
     var roughness = surf.roughness;
-    if (mat.tex_ids.z != INVALID_TEX_ID) {
-        let mr_s = sample_pt_texture(mat.tex_ids.z, hit.uv, false);
+    if (mr_sampled) {
         roughness = clamp(roughness * mr_s.g, 0.012, 1.0);
-        metallic = clamp(metallic * mr_s.b, 0.0, 1.0);
     }
     var shade_n = surf.normal;
     if (mat.tex_ids.y != INVALID_TEX_ID) {

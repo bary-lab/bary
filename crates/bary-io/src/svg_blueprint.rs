@@ -4,9 +4,42 @@
 use crate::IoError;
 use bary_math::{Aabb, Vec3};
 use bary_scene::Scene;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
+
+/// Compact O(N log N) in-place heapsort (avoids multi-KiB `driftsort`/`hashbrown` bloat in `bary-lite`).
+fn heapsort_by<T, F: Fn(&T, &T) -> bool>(arr: &mut [T], is_gt: F) {
+    let n = arr.len();
+    if n < 2 {
+        return;
+    }
+    let sift = |a: &mut [T], mut root: usize, end: usize| loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut max_i = root;
+        if is_gt(&a[left], &a[max_i]) {
+            max_i = left;
+        }
+        let right = left + 1;
+        if right < end && is_gt(&a[right], &a[max_i]) {
+            max_i = right;
+        }
+        if max_i == root {
+            break;
+        }
+        a.swap(root, max_i);
+        root = max_i;
+    };
+    for start in (0..n / 2).rev() {
+        sift(arr, start, n);
+    }
+    for end in (1..n).rev() {
+        arr.swap(0, end);
+        sift(arr, 0, end);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct WorldTri {
@@ -131,12 +164,13 @@ fn detect_vertical_bores(tris: &[WorldTri]) -> Vec<DetectedBore> {
         return Vec::new();
     }
     let qxz = |p: Vec3| -> (i64, i64) { ((p.x * 2000.0).round() as i64, (p.z * 2000.0).round() as i64) };
-    let mut adj: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(wall_tris.len() * 2);
+    let mut adj: Vec<((i64, i64), usize)> = Vec::with_capacity(wall_tris.len() * 3);
     for (ti, t) in wall_tris.iter().enumerate() {
         for p in [t.p0, t.p1, t.p2] {
-            adj.entry(qxz(p)).or_default().push(ti);
+            adj.push((qxz(p), ti));
         }
     }
+    heapsort_by(&mut adj, |a, b| a.0 > b.0);
 
     let mut visited = vec![false; wall_tris.len()];
     let mut bores = Vec::new();
@@ -153,33 +187,37 @@ fn detect_vertical_bores(tris: &[WorldTri]) -> Vec<DetectedBore> {
             comp.push(u);
             let t = wall_tris[u];
             for p in [t.p0, t.p1, t.p2] {
-                if let Some(nbrs) = adj.get(&qxz(p)) {
-                    for &v in nbrs {
-                        if !visited[v] {
-                            visited[v] = true;
-                            stack.push(v);
-                        }
+                let k = qxz(p);
+                let mut i = adj.partition_point(|e| e.0 < k);
+                while i < adj.len() && adj[i].0 == k {
+                    let v = adj[i].1;
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
                     }
+                    i += 1;
                 }
             }
         }
         if comp.len() < 8 {
             continue;
         }
-        // Gather unique XZ ring points without a separate HashMap monomorphization
-        let mut ring: Vec<((i64, i64), f32, f32)> = Vec::with_capacity(comp.len() * 3);
+        // Gather unique XZ ring points without a HashMap or driftsort monomorphization
+        let mut ring_keys: Vec<(i64, i64)> = Vec::new();
+        let mut pts: Vec<(f32, f32)> = Vec::new();
         for &ti in &comp {
             let t = wall_tris[ti];
             for p in [t.p0, t.p1, t.p2] {
-                ring.push((qxz(p), p.x, p.z));
+                let k = qxz(p);
+                if !ring_keys.contains(&k) {
+                    ring_keys.push(k);
+                    pts.push((p.x, p.z));
+                }
             }
         }
-        ring.sort_unstable_by_key(|r| r.0);
-        ring.dedup_by_key(|r| r.0);
-        if ring.len() < 6 {
+        if pts.len() < 6 {
             continue;
         }
-        let pts: Vec<(f32, f32)> = ring.into_iter().map(|(_, x, z)| (x, z)).collect();
         // Use bounding-box center & circumscribed radius so uneven BSP split vertices along
         // chord midpoints never bias the measured bore center or shrink the true Ø diameter!
         let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -279,24 +317,28 @@ fn quant_key(p: Vec3) -> (i64, i64, i64) {
 /// Extract sharp crease (> 28 deg), boundary, and view-silhouette edges for crisp CAD linework.
 fn extract_feature_edges(tris: &[WorldTri], view_dir: Vec3) -> Vec<(Vec3, Vec3)> {
     type EdgeKey = ((i64, i64, i64), (i64, i64, i64));
-    let mut map: HashMap<EdgeKey, (Vec3, Vec3, Vec3, Option<Vec3>)> =
-        HashMap::with_capacity(tris.len());
+    let mut raw: Vec<(EdgeKey, Vec3, Vec3, Vec3)> = Vec::with_capacity(tris.len() * 3);
     for tri in tris {
         for (a, b) in [(tri.p0, tri.p1), (tri.p1, tri.p2), (tri.p2, tri.p0)] {
             let ka = quant_key(a);
             let kb = quant_key(b);
             let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
-            map.entry(key)
-                .and_modify(|e| {
-                    if e.3.is_none() {
-                        e.3 = Some(tri.normal);
-                    }
-                })
-                .or_insert((a, b, tri.normal, None));
+            raw.push((key, a, b, tri.normal));
         }
     }
-    let mut out = Vec::with_capacity(map.len() / 2);
-    for (_, (a, b, n1, n2_opt)) in map {
+    heapsort_by(&mut raw, |x, y| x.0 > y.0);
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    let mut i = 0usize;
+    while i < raw.len() {
+        let (key, a, b, n1) = raw[i];
+        let mut n2_opt = None;
+        let mut j = i + 1;
+        while j < raw.len() && raw[j].0 == key {
+            if n2_opt.is_none() {
+                n2_opt = Some(raw[j].3);
+            }
+            j += 1;
+        }
         let keep = match n2_opt {
             None => true, // boundary edge
             Some(n2) => {
@@ -308,6 +350,7 @@ fn extract_feature_edges(tris: &[WorldTri], view_dir: Vec3) -> Vec<(Vec3, Vec3)>
         if keep {
             out.push((a, b));
         }
+        i = j;
     }
     out
 }
@@ -501,38 +544,7 @@ pub fn export_svg_blueprint_string(scene: &Scene) -> String {
             (mid.dot(iso_dir), t)
         })
         .collect();
-    // Compact O(N log N) in-place heapsort by depth (avoids ~3 KiB driftsort monomorphization)
-    let n_iso = iso_tris.len();
-    if n_iso > 1 {
-        let sift = |arr: &mut [(f32, &WorldTri)], mut root: usize, end: usize| {
-            loop {
-                let left = root * 2 + 1;
-                if left >= end {
-                    break;
-                }
-                let mut max_i = root;
-                if arr[left].0.total_cmp(&arr[max_i].0).is_gt() {
-                    max_i = left;
-                }
-                let right = left + 1;
-                if right < end && arr[right].0.total_cmp(&arr[max_i].0).is_gt() {
-                    max_i = right;
-                }
-                if max_i == root {
-                    break;
-                }
-                arr.swap(root, max_i);
-                root = max_i;
-            }
-        };
-        for start in (0..n_iso / 2).rev() {
-            sift(&mut iso_tris, start, n_iso);
-        }
-        for end in (1..n_iso).rev() {
-            iso_tris.swap(0, end);
-            sift(&mut iso_tris, 0, end);
-        }
-    }
+    heapsort_by(&mut iso_tris, |a, b| a.0.total_cmp(&b.0).is_gt());
 
     let tri_step = (iso_tris.len() / 5500).max(1);
     svg.push_str("  <g stroke=\"#0F172A\" stroke-width=\"0.25\">\n");

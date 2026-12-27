@@ -2585,4 +2585,123 @@ mod tests {
         assert!(r_red.rgba[center] > r_red.rgba[center + 2].saturating_add(30));
         assert!(r_blue.rgba[center + 2] > r_blue.rgba[center].saturating_add(30));
     }
+
+    #[test]
+    fn restir_preserves_khr_anisotropy_sheen_ior_and_specular_factor() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+
+        let build_3light_sphere = |customize: fn(&mut bary_scene::PbrMaterial)| {
+            let mut s = bary_scene::Scene::new_empty("RestirKhrTest");
+            s.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+            s.environment.ambient_intensity = 0.0;
+            s.environment.sun_color = [0.0, 0.0, 0.0];
+            s.environment.exposure = 1.0;
+
+            let mut mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Target");
+            mat.base_color = [0.02, 0.02, 0.02, 1.0];
+            mat.roughness = 0.12;
+            mat.metallic = 0.0;
+            customize(&mut mat);
+            let mat_id = s.add_material(mat);
+            s.create_primitive_entity(
+                "sphere",
+                bary_geo::PrimitiveSpec::UvSphere {
+                    radius: 1.0,
+                    segments: 48,
+                    rings: 24,
+                },
+                bary_math::Transform::IDENTITY,
+                Some(mat_id),
+                vec![],
+            );
+            // 3 lights => activates ReSTIR DI (`light_count > 2`)
+            for (i, (pos, inten)) in [
+                ([0.0, 2.5, 4.0], 80.0),
+                ([-3.0, 2.0, 2.5], 35.0),
+                ([3.0, 2.0, 2.5], 35.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let lid = bary_scene::LightId((i + 1) as u64);
+                let p = bary_math::Vec3::from_array(pos);
+                s.lights.insert(
+                    lid,
+                    bary_scene::Light {
+                        id: lid,
+                        name: format!("L{i}"),
+                        kind: bary_scene::LightKind::RectArea,
+                        position: p,
+                        direction: (-p).normalize(),
+                        color: [1.0, 1.0, 1.0],
+                        intensity: inten,
+                        unit: bary_scene::LightUnit::Legacy,
+                        range: 30.0,
+                        inner_cone_deg: 25.0,
+                        outer_cone_deg: 60.0,
+                        cast_shadows: true,
+                        enabled: true,
+                        size: [1.5, 1.5],
+                        up: bary_math::Vec3::Y,
+                        spread_deg: 180.0,
+                        visible_to_camera: false,
+                    },
+                );
+            }
+            s.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.2);
+            s.active_camera_mut().target = bary_math::Vec3::ZERO;
+            s.active_camera_mut().fov_y_deg = 42.0;
+            s
+        };
+
+        let cfg = PathTraceConfig {
+            width: 96,
+            height: 96,
+            samples: 32,
+            max_bounces: 2,
+            denoise: false,
+            ..Default::default()
+        };
+
+        // 1. KHR_materials_specular (`specular_factor = 0.0`) vs KHR_materials_ior (`ior = 2.4`):
+        //    Previously ReSTIR DI ignored both, giving identical F0=0.04 plastic highlights!
+        let s_nospec = build_3light_sphere(|m| {
+            m.specular_factor = 0.0;
+        });
+        let s_highior = build_3light_sphere(|m| {
+            m.ior = 2.4;
+        });
+        let f_nospec = pt.render_offline(&s_nospec, &cfg).expect("no-spec");
+        let f_highior = pt.render_offline(&s_highior, &cfg).expect("high-ior");
+        assert!(
+            f_highior.mean_luminance() > f_nospec.mean_luminance() * 2.2,
+            "ReSTIR DI must preserve KHR_materials_specular & KHR_materials_ior (nospec={:.4}, highior={:.4})",
+            f_nospec.mean_luminance(),
+            f_highior.mean_luminance()
+        );
+
+        // 2. KHR_materials_sheen (`sheen = 1.0` velvet) on 3-light scene:
+        let s_nosheen = build_3light_sphere(|m| {
+            m.roughness = 0.85;
+            m.specular_factor = 0.0;
+            m.sheen = 0.0;
+        });
+        let s_sheen = build_3light_sphere(|m| {
+            m.roughness = 0.85;
+            m.specular_factor = 0.0;
+            m.sheen = 1.0;
+            m.sheen_tint = [1.0, 0.4, 0.8];
+        });
+        let f_nosheen = pt.render_offline(&s_nosheen, &cfg).expect("no-sheen");
+        let f_sheen = pt.render_offline(&s_sheen, &cfg).expect("sheen");
+        assert!(
+            f_sheen.mean_luminance() > f_nosheen.mean_luminance() * 2.5,
+            "ReSTIR DI must preserve KHR_materials_sheen (nosheen={:.4}, sheen={:.4})",
+            f_nosheen.mean_luminance(),
+            f_sheen.mean_luminance()
+        );
+    }
 }

@@ -2562,16 +2562,59 @@ fn compute_scene_fingerprint(scene: &Scene) -> u64 {
             m.emissive[0],
             m.emissive[1],
             m.emissive[2],
+            m.emissive_strength,
             m.transmission,
             m.ior,
             m.clearcoat,
+            m.clearcoat_roughness,
+            m.sheen,
+            m.sheen_tint[0],
+            m.sheen_tint[1],
+            m.sheen_tint[2],
+            m.anisotropy,
+            m.anisotropy_rotation,
+            m.specular_factor,
+            m.specular_color[0],
+            m.specular_color[1],
+            m.specular_color[2],
+            m.subsurface,
+            m.subsurface_color[0],
+            m.subsurface_color[1],
+            m.subsurface_color[2],
+            m.subsurface_radius[0],
+            m.subsurface_radius[1],
+            m.subsurface_radius[2],
+            m.absorption_color[0],
+            m.absorption_color[1],
+            m.absorption_color[2],
+            m.absorption_distance,
+            m.dispersion,
+            m.iridescence,
+            m.iridescence_ior,
+            m.iridescence_thickness_nm,
+            m.alpha_cutoff,
+            m.normal_scale,
         ] {
             mix(&mut h, f.to_bits() as u64);
+        }
+        mix(&mut h, m.alpha_mode as u64);
+        mix(&mut h, u64::from(m.double_sided));
+        for tid in [
+            m.albedo_texture,
+            m.normal_texture,
+            m.metallic_roughness_texture,
+            m.emissive_texture,
+            m.anisotropy_texture,
+        ] {
+            mix(&mut h, tid.map_or(u64::MAX, |t| t.0));
         }
     }
     for (&lid, l) in &scene.lights {
         mix(&mut h, lid.0);
         mix(&mut h, u64::from(l.enabled));
+        mix(&mut h, l.kind as u64);
+        mix(&mut h, l.unit as u64);
+        mix(&mut h, u64::from(l.visible_to_camera));
         for f in [
             l.position.x,
             l.position.y,
@@ -2583,6 +2626,11 @@ fn compute_scene_fingerprint(scene: &Scene) -> u64 {
             l.color[1],
             l.color[2],
             l.intensity,
+            l.size[0],
+            l.size[1],
+            l.spread_deg,
+            l.inner_cone_deg,
+            l.outer_cone_deg,
         ] {
             mix(&mut h, f.to_bits() as u64);
         }

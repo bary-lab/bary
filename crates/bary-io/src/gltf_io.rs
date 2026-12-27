@@ -2276,7 +2276,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     };
 
     // 1. Pack textures as embedded PNG buffer views (deduplicating identical name+dimensions+pixels)
-    let mut tex_idx_map: HashMap<TextureId, usize> = HashMap::new();
+    let mut tex_idx_map: Vec<(TextureId, usize)> = Vec::new();
     let mut packed_tex_dedup: Vec<(String, u32, u32, TextureId, usize)> = Vec::new();
     for (&tid, tex) in &scene.textures {
         if let Some(&(_, _, _, _, existing_t_idx)) = packed_tex_dedup.iter().find(|(n, w, h, orig_tid, _)| {
@@ -2288,7 +2288,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                     .get(orig_tid)
                     .is_some_and(|orig| orig.pixels == tex.pixels)
         }) {
-            tex_idx_map.insert(tid, existing_t_idx);
+            tex_idx_map.push((tid, existing_t_idx));
             continue;
         }
         if let Ok(png_bytes) = crate::png_enc::encode_rgba8_png(tex.width, tex.height, &tex.pixels) {
@@ -2309,13 +2309,16 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             }));
             let t_idx = gltf_textures.len();
             gltf_textures.push(json!({ "source": img_idx }));
-            tex_idx_map.insert(tid, t_idx);
+            tex_idx_map.push((tid, t_idx));
             packed_tex_dedup.push((tex.name.clone(), tex.width, tex.height, tid, t_idx));
         }
     }
+    let find_tex = |tid: TextureId| -> Option<usize> {
+        tex_idx_map.iter().find(|e| e.0 == tid).map(|e| e.1)
+    };
 
     // 2. Pack PBR materials + all 4 core texture slots + KHR_* extensions
-    let mut mat_idx_map: HashMap<MaterialId, usize> = HashMap::new();
+    let mut mat_idx_map: Vec<(MaterialId, usize)> = Vec::new();
     for (&mid, mat) in &scene.materials {
         let bc3 = gltf_srgb3_to_lin([mat.base_color[0], mat.base_color[1], mat.base_color[2]], 1.0);
         let base_color_linear = [bc3[0], bc3[1], bc3[2], mat.base_color[3].clamp(0.0, 1.0)];
@@ -2325,12 +2328,12 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             "roughnessFactor": mat.roughness.clamp(0.0, 1.0),
         });
         if let Some(tid) = mat.albedo_texture
-            && let Some(&t_idx) = tex_idx_map.get(&tid)
+            && let Some(t_idx) = find_tex(tid)
         {
             pbr["baseColorTexture"] = gltf_tex_ref(t_idx);
         }
         if let Some(tid) = mat.metallic_roughness_texture
-            && let Some(&t_idx) = tex_idx_map.get(&tid)
+            && let Some(t_idx) = find_tex(tid)
         {
             pbr["metallicRoughnessTexture"] = gltf_tex_ref(t_idx);
         }
@@ -2364,7 +2367,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             mat_obj["alphaCutoff"] = json!(mat.alpha_cutoff.clamp(0.0, 1.0));
         }
         if let Some(tid) = mat.normal_texture
-            && let Some(&t_idx) = tex_idx_map.get(&tid)
+            && let Some(t_idx) = find_tex(tid)
         {
             mat_obj["normalTexture"] = if (mat.normal_scale - 1.0).abs() > 1e-4 {
                 json!({ "index": t_idx, "scale": mat.normal_scale })
@@ -2373,7 +2376,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             };
         }
         if let Some(tid) = mat.emissive_texture
-            && let Some(&t_idx) = tex_idx_map.get(&tid)
+            && let Some(t_idx) = find_tex(tid)
         {
             mat_obj["emissiveTexture"] = gltf_tex_ref(t_idx);
         }
@@ -2415,7 +2418,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                 aobj.insert("anisotropyRotation".into(), json!(mat.anisotropy_rotation));
             }
             if let Some(tid) = mat.anisotropy_texture
-                && let Some(&t_idx) = tex_idx_map.get(&tid)
+                && let Some(t_idx) = find_tex(tid)
             {
                 aobj.insert("anisotropyTexture".into(), gltf_tex_ref(t_idx));
             }
@@ -2457,7 +2460,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
 
         let idx = gltf_materials.len();
         gltf_materials.push(mat_obj);
-        mat_idx_map.insert(mid, idx);
+        mat_idx_map.push((mid, idx));
     }
 
     // 3. Build parent-child export tree (preserving group parents with visible mesh descendants)
@@ -2473,7 +2476,8 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         }
     }
 
-    let mut exportable_memo: HashMap<EntityId, bool> = HashMap::new();
+    let mut exportable_yes: BTreeSet<EntityId> = BTreeSet::new();
+    let mut exportable_no: BTreeSet<EntityId> = BTreeSet::new();
     let mut export_ctx = GlbExportContext {
         scene,
         bin: &mut bin,
@@ -2482,7 +2486,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         gltf_meshes: &mut gltf_meshes,
         gltf_nodes: &mut gltf_nodes,
         mat_idx_map: &mat_idx_map,
-        mesh_cache: HashMap::new(),
+        mesh_cache: Vec::new(),
         children_map: &children_map,
     };
 
@@ -2493,12 +2497,14 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             scene,
             root_eid,
             &children_map,
-            &mut exportable_memo,
+            &mut exportable_yes,
+            &mut exportable_no,
             &mut BTreeSet::new(),
         ) && let Some(node_idx) = export_ctx.export_node_recursive(
             root_eid,
             Mat4::IDENTITY,
-            &mut exportable_memo,
+            &mut exportable_yes,
+            &mut exportable_no,
             &mut visited_export,
         ) {
             root_nodes.push(node_idx);
@@ -2615,11 +2621,15 @@ fn is_entity_exportable(
     scene: &Scene,
     eid: EntityId,
     children_map: &BTreeMap<EntityId, Vec<EntityId>>,
-    memo: &mut HashMap<EntityId, bool>,
+    memo_yes: &mut BTreeSet<EntityId>,
+    memo_no: &mut BTreeSet<EntityId>,
     visiting: &mut BTreeSet<EntityId>,
 ) -> bool {
-    if let Some(&cached) = memo.get(&eid) {
-        return cached;
+    if memo_yes.contains(&eid) {
+        return true;
+    }
+    if memo_no.contains(&eid) {
+        return false;
     }
     if !visiting.insert(eid) {
         return false;
@@ -2631,14 +2641,20 @@ fn is_entity_exportable(
     } else if let Some(children) = children_map.get(&eid) {
         children
             .iter()
-            .any(|&cid| is_entity_exportable(scene, cid, children_map, memo, visiting))
+            .any(|&cid| is_entity_exportable(scene, cid, children_map, memo_yes, memo_no, visiting))
     } else {
         false
     };
     visiting.remove(&eid);
-    memo.insert(eid, result);
+    if result {
+        memo_yes.insert(eid);
+    } else {
+        memo_no.insert(eid);
+    }
     result
 }
+
+type ExportMeshKey = (MeshId, Option<MaterialId>, bool);
 
 struct GlbExportContext<'a> {
     scene: &'a Scene,
@@ -2647,8 +2663,8 @@ struct GlbExportContext<'a> {
     accessors: &'a mut Vec<Value>,
     gltf_meshes: &'a mut Vec<Value>,
     gltf_nodes: &'a mut Vec<Value>,
-    mat_idx_map: &'a HashMap<MaterialId, usize>,
-    mesh_cache: HashMap<(MeshId, Option<MaterialId>, bool), usize>,
+    mat_idx_map: &'a [(MaterialId, usize)],
+    mesh_cache: Vec<(ExportMeshKey, usize)>,
     children_map: &'a BTreeMap<EntityId, Vec<EntityId>>,
 }
 
@@ -2700,7 +2716,7 @@ impl GlbExportContext<'_> {
         neg_det: bool,
     ) -> Option<usize> {
         let cache_key = (mid, material_id, neg_det);
-        if let Some(&cached_idx) = self.mesh_cache.get(&cache_key) {
+        if let Some(&(_, cached_idx)) = self.mesh_cache.iter().find(|(k, _)| *k == cache_key) {
             return Some(cached_idx);
         }
         let asset = self.scene.meshes.get(&mid)?;
@@ -2813,7 +2829,7 @@ impl GlbExportContext<'_> {
             "indices": idx_acc,
         });
         if let Some(mat_id) = material_id
-            && let Some(&m_idx) = self.mat_idx_map.get(&mat_id)
+            && let Some(m_idx) = self.mat_idx_map.iter().find(|e| e.0 == mat_id).map(|e| e.1)
         {
             prim["material"] = json!(m_idx);
         }
@@ -2822,7 +2838,7 @@ impl GlbExportContext<'_> {
             "name": asset.name,
             "primitives": [prim],
         }));
-        self.mesh_cache.insert(cache_key, m_idx);
+        self.mesh_cache.push((cache_key, m_idx));
         Some(m_idx)
     }
 
@@ -2830,7 +2846,8 @@ impl GlbExportContext<'_> {
         &mut self,
         eid: EntityId,
         parent_reflection: Mat4,
-        exportable_memo: &mut HashMap<EntityId, bool>,
+        exportable_yes: &mut BTreeSet<EntityId>,
+        exportable_no: &mut BTreeSet<EntityId>,
         visited: &mut BTreeSet<EntityId>,
     ) -> Option<usize> {
         if !visited.insert(eid) {
@@ -2869,12 +2886,14 @@ impl GlbExportContext<'_> {
                     self.scene,
                     cid,
                     self.children_map,
-                    exportable_memo,
+                    exportable_yes,
+                    exportable_no,
                     &mut BTreeSet::new(),
                 ) && let Some(c_node_idx) = self.export_node_recursive(
                     cid,
                     child_reflection,
-                    exportable_memo,
+                    exportable_yes,
+                    exportable_no,
                     visited,
                 ) {
                     child_node_indices.push(c_node_idx);
