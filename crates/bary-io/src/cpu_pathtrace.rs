@@ -102,14 +102,14 @@ fn luma(v: Vec3) -> f32 {
 
 /// Energy-conserving rational soft-knee firefly compressor matching GPU `pathtrace.wgsl`:
 /// strictly linear below `knee`, smooth roll-off toward `3 * knee` above.
-#[inline(never)]
+#[inline]
 fn soft_clamp_fireflies(c: Vec3, knee: f32) -> Vec3 {
     let clean = c.max(Vec3::ZERO);
     let lum = luma(clean);
     if lum > knee {
-        let headroom = knee * 2.0;
+        let h = knee * 2.0;
         let ex = lum - knee;
-        clean * ((knee + headroom * (ex / (ex + headroom))) / lum)
+        clean * ((knee + h * (ex / (ex + h))) / lum)
     } else {
         clean
     }
@@ -128,7 +128,6 @@ fn rand_f32(seed: &mut u32) -> f32 {
     (*seed as f32) * (1.0 / 4_294_967_296.0)
 }
 
-#[inline(never)]
 fn make_onb(n: Vec3) -> (Vec3, Vec3, Vec3) {
     let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
     let t = up.cross(n).normalize_or(Vec3::X);
@@ -145,7 +144,7 @@ fn sample_cosine_hemi(n: Vec3, seed: &mut u32) -> Vec3 {
     (t * (r * phi.cos()) + b * (r * phi.sin()) + nn * (1.0 - r2).max(0.0).sqrt()).normalize_or(nn)
 }
 
-#[inline(never)]
+#[inline]
 fn ggx_lambda(ndotv: f32, alpha: f32) -> f32 {
     let c = ndotv.max(1e-4);
     let tan2 = (1.0 - c * c).max(0.0) / (c * c);
@@ -170,7 +169,7 @@ fn sample_ggx_vndf(n: Vec3, wo: Vec3, alpha: f32, seed: &mut u32) -> Vec3 {
     (t * (alpha * nh.x) + b * (alpha * nh.y) + nn * nh.z.max(1e-4)).normalize_or(nn)
 }
 
-#[inline(never)]
+#[inline]
 fn fresnel_schlick(cos_t: f32, f0: Vec3) -> Vec3 {
     f0 + (Vec3::ONE - f0) * (1.0 - cos_t.clamp(0.0, 1.0)).powi(5)
 }
@@ -711,29 +710,27 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
         }
         let rad = srgb3(l.color) * l.intensity;
         let dir = l.direction.normalize_or(Vec3::NEG_Y);
-        let up_h = if dir.dot(Vec3::Y).abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-        let u_ax = up_h.cross(dir).normalize_or(Vec3::X);
-        let v_ax = dir.cross(u_ax).normalize_or(Vec3::Y);
+        let (u_ax, v_ax, _) = make_onb(dir);
+        let lum = luma(rad);
         let (kind, hw, hh, area, pwr) = match l.kind {
-            LightKind::Directional => (0, 0.0, 0.0, 1.0, luma(rad) * 10.0),
-            LightKind::Point => (1, 0.06, 0.06, 0.05, luma(rad) * 4.0 * PI),
+            LightKind::Directional => (0, 0.0, 0.0, 1.0, lum * 10.0),
+            LightKind::Point => (1, 0.06, 0.06, 0.05, lum * 4.0 * PI),
             LightKind::Spot => {
                 let outer_deg = l.outer_cone_deg.clamp(0.5, 89.5);
                 let inner_deg = l.inner_cone_deg.clamp(0.1, outer_deg);
                 let cos_inner = inner_deg.to_radians().cos();
                 let cos_outer = outer_deg.to_radians().cos();
-                let solid_ang = (2.0 * PI * (1.0 - cos_outer)).max(0.05);
-                (4, cos_inner, cos_outer, 0.05, luma(rad) * solid_ang)
+                (4, cos_inner, cos_outer, 0.05, lum * (2.0 * PI * (1.0 - cos_outer)).max(0.05))
             }
             LightKind::RectArea => {
                 let w = l.size[0].max(0.05);
                 let h = l.size[1].max(0.05);
-                (2, w * 0.5, h * 0.5, w * h, luma(rad) * w * h * PI)
+                (2, w * 0.5, h * 0.5, w * h, lum * w * h * PI)
             }
             LightKind::DiskArea => {
                 let r = l.size[0].max(0.05) * 0.5;
                 let a = PI * r * r;
-                (3, r, r, a, luma(rad) * a * PI)
+                (3, r, r, a, lum * a * PI)
             }
         };
         out.push(CpuLight {
@@ -1091,20 +1088,17 @@ pub fn render_cpu_pathtrace(
                                 let p_pick = (l.power / total_power).max(1e-5);
                                 let (wi, dist, l_contrib, l_pdf) = match l.kind {
                                     0 => (-l.dir, INF, l.radiance, 0.0),
-                                    1 => {
-                                        let to_l = l.pos - hit.pos;
-                                        let d2 = to_l.length_squared().max(1e-4);
-                                        let d = d2.sqrt();
-                                        (to_l / d, (d - 0.004).max(0.001), l.radiance / d2, 0.0)
-                                    }
-                                    4 => {
+                                    1 | 4 => {
                                         let to_l = l.pos - hit.pos;
                                         let d2 = to_l.length_squared().max(1e-4);
                                         let d = d2.sqrt();
                                         let wi = to_l / d;
-                                        let cos_ang = (-wi).dot(l.dir);
-                                        let t = ((cos_ang - l.hh) / (l.hw - l.hh).max(1e-4)).clamp(0.0, 1.0);
-                                        let spot = t * t * (3.0 - 2.0 * t);
+                                        let spot = if l.kind == 4 {
+                                            let t = (((-wi).dot(l.dir) - l.hh) / (l.hw - l.hh).max(1e-4)).clamp(0.0, 1.0);
+                                            t * t * (3.0 - 2.0 * t)
+                                        } else {
+                                            1.0
+                                        };
                                         (wi, (d - 0.004).max(0.001), l.radiance * (spot / d2), 0.0)
                                     }
                                     _ => {
@@ -1138,7 +1132,7 @@ pub fn render_cpu_pathtrace(
                                             1.0
                                         };
                                         let c = throughput * (1.0 - m.transmission) * f * l_contrib * (vis * ndotl * mis / p_pick);
-                                        rad += soft_clamp_fireflies(c, if b == 0 { 1e9 } else { 32.0 });
+                                        rad += if b == 0 { c.max(Vec3::ZERO) } else { soft_clamp_fireflies(c, 32.0) };
                                     }
                                 }
                             }
