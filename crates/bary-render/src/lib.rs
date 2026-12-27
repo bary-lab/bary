@@ -2827,4 +2827,67 @@ mod tests {
             "Charlie sheen violated white-furnace energy conservation: sphere={white_ctr:.3} > dome={bg_lum:.3}"
         );
     }
+
+    #[test]
+    fn charlie_sheen_roughness_controls_grazing_rim_profile() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut pt = GpuPathTracer::new(ctx);
+
+        let build = |sheen_roughness: f32| {
+            let mut s = bary_scene::Scene::new_empty("SheenRoughTest");
+            s.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+            s.environment.sky_zenith = [0.85, 0.85, 0.85];
+            s.environment.sky_horizon = [0.85, 0.85, 0.85];
+            s.environment.ground_color = [0.85, 0.85, 0.85];
+            s.environment.ambient_intensity = 1.0;
+            s.environment.sun_color = [0.0, 0.0, 0.0];
+            s.environment.exposure = 1.0;
+
+            let mut mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "VelvetSR");
+            mat.base_color = [0.03, 0.02, 0.04, 1.0];
+            mat.roughness = 0.75; // constant base roughness: only sheen_roughness changes!
+            mat.sheen = 1.0;
+            mat.sheen_tint = [1.0, 0.95, 1.0];
+            mat.sheen_roughness = sheen_roughness;
+            let mat_id = s.add_material(mat);
+            s.create_primitive_entity(
+                "sphere",
+                bary_geo::PrimitiveSpec::UvSphere { radius: 1.0, segments: 32, rings: 20 },
+                bary_math::Transform::IDENTITY,
+                Some(mat_id),
+                vec![],
+            );
+            s.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.0);
+            s.active_camera_mut().target = bary_math::Vec3::ZERO;
+            s
+        };
+
+        let cfg = PathTraceConfig {
+            width: 64,
+            height: 64,
+            samples: 24,
+            max_bounces: 3,
+            denoise: false,
+            ..Default::default()
+        };
+        let tight = pt.render_offline(&build(0.22), &cfg).expect("tight velvet");
+        let broad = pt.render_offline(&build(0.92), &cfg).expect("broad cloth");
+
+        let px_lum = |frame: &RenderFrameOutput, x: u32, y: u32| -> f32 {
+            let i = ((y * frame.width + x) * 4) as usize;
+            (0.2126 * frame.rgba[i] as f32 + 0.7152 * frame.rgba[i + 1] as f32 + 0.0722 * frame.rgba[i + 2] as f32) / 255.0
+        };
+        let tight_ctr = px_lum(&tight, 32, 32);
+        let broad_ctr = px_lum(&broad, 32, 32);
+        let tight_rim = px_lum(&tight, 55, 32);
+        let broad_rim = px_lum(&broad, 55, 32);
+        // Tight velvet concentrates sheen at the grazing limb (higher rim/center contrast, darker center)
+        // whereas broad rough cloth (sheen_roughness=0.92) lifts the center face significantly!
+        assert!(
+            broad_ctr > tight_ctr + 0.04 && (tight_rim / tight_ctr.max(0.01)) > (broad_rim / broad_ctr.max(0.01)),
+            "sheen_roughness must control Charlie sheen angular spread: tight=({tight_ctr:.3}, rim={tight_rim:.3}), broad=({broad_ctr:.3}, rim={broad_rim:.3})"
+        );
+    }
 }

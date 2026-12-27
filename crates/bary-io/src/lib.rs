@@ -727,6 +727,7 @@ mod tests {
             roughness: 0.2,
             sheen: 0.65,
             sheen_tint: [1.0, 0.75, 0.55],
+            sheen_roughness: 0.28,
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             ..PbrMaterial::default_clay(MaterialId(0), "")
@@ -767,6 +768,7 @@ mod tests {
         assert_eq!(r_opaque.alpha_mode, AlphaMode::Opaque);
         assert!(!r_opaque.double_sided);
         assert!((r_opaque.sheen - 0.65).abs() < 0.05);
+        assert!((r_opaque.sheen_roughness - 0.28).abs() < 1e-3);
     }
 
     #[test]

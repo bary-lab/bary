@@ -679,7 +679,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 sheen,
                 sheen_color,
                 sheen_roughness: if sheen > 0.0 {
-                    Some(clean_f32(m.roughness.clamp(0.25, 1.0)))
+                    Some(clean_f32(m.sheen_roughness.clamp(0.0, 1.0)))
                 } else {
                     None
                 },
@@ -1263,6 +1263,9 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         if let Some(ccr) = m.clearcoat_roughness {
             pbr.clearcoat_roughness = ccr.clamp(0.0, 1.0);
         }
+        if let Some(sr) = m.sheen_roughness {
+            pbr.sheen_roughness = sr.clamp(0.0, 1.0);
+        }
         scene.materials.insert(mid, pbr);
         mat_map.insert(m.id.clone(), mid);
     }
@@ -1425,6 +1428,7 @@ mod tests {
         velvet.base_color = [0.2, 0.05, 0.25, 1.0];
         velvet.sheen = 0.8;
         velvet.sheen_tint = [1.0, 0.75, 0.9];
+        velvet.sheen_roughness = 0.26;
         velvet.anisotropy = 0.65;
         velvet.anisotropy_rotation = 0.4;
         velvet.clearcoat = 0.5;
@@ -1445,6 +1449,7 @@ mod tests {
         let v = imported.materials.values().find(|m| m.name == "VelvetAniso").unwrap();
         assert!((v.sheen - 0.8).abs() < 1e-3);
         assert!((v.sheen_tint[1] - 0.75).abs() < 1e-2);
+        assert!((v.sheen_roughness - 0.26).abs() < 1e-3);
         assert!((v.anisotropy - 0.65).abs() < 1e-3);
         assert!((v.anisotropy_rotation - 0.4).abs() < 1e-3);
         assert!((v.clearcoat - 0.5).abs() < 1e-3);

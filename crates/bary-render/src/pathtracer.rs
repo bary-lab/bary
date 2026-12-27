@@ -2571,6 +2571,7 @@ fn compute_scene_fingerprint(scene: &Scene) -> u64 {
             m.sheen_tint[0],
             m.sheen_tint[1],
             m.sheen_tint[2],
+            m.sheen_roughness,
             m.anisotropy,
             m.anisotropy_rotation,
             m.specular_factor,
@@ -3601,7 +3602,8 @@ fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPt
         ],
         alpha_meta: [
             alpha_mode,
-            if m.unlit { 2 } else { 0 }, // bit 0 = emissive CDF MIS, bit 1 = KHR_materials_unlit
+            // bit 0 = emissive CDF MIS, bit 1 = KHR_materials_unlit, bits 8..15 = sheen_roughness u8
+            (if m.unlit { 2 } else { 0 }) | (((m.sheen_roughness.clamp(0.0, 1.0) * 255.0).round() as u32) << 8),
             resolve_tex(m.anisotropy_texture),
             pack_irid_aniso_meta(
                 m.iridescence,

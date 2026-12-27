@@ -204,6 +204,7 @@ fn default_sss_color() -> [f32; 3] { [1.0, 0.88, 0.78] }
 fn default_white3() -> [f32; 3] { [1.0, 1.0, 1.0] }
 fn default_one() -> f32 { 1.0 }
 fn default_alpha_cutoff() -> f32 { 0.5 }
+fn default_sheen_roughness() -> f32 { 0.5 }
 
 /// Alpha blending / masking mode (glTF 2.0 & `bary.scene.v1` compatible).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -277,6 +278,9 @@ pub struct PbrMaterial {
     pub sheen: f32,
     #[serde(default = "default_white3")]
     pub sheen_tint: [f32; 3],
+    /// Charlie microfiber sheen roughness (`0..=1`, `KHR_materials_sheen` / Blender Principled BSDF v2, default `0.5`).
+    #[serde(default = "default_sheen_roughness")]
+    pub sheen_roughness: f32,
     /// Beer-Lambert volume absorption color at `absorption_distance` (for colored glass/liquid).
     #[serde(default = "default_white3")]
     pub absorption_color: [f32; 3],
@@ -336,6 +340,7 @@ impl PbrMaterial {
             iridescence_thickness_nm: default_irid_thickness(),
             sheen: 0.0,
             sheen_tint: [1.0, 1.0, 1.0],
+            sheen_roughness: 0.5,
             absorption_color: [1.0, 1.0, 1.0],
             absorption_distance: 1.0,
             normal_scale: 1.0,
@@ -556,6 +561,7 @@ impl PbrMaterial {
                 m.roughness = if velvet { 0.78 } else { 0.85 };
                 m.sheen = if velvet { 0.92 } else { 0.45 };
                 m.sheen_tint = if velvet { [0.95, 0.48, 0.52] } else { [1.0, 0.98, 0.94] };
+                m.sheen_roughness = if velvet { 0.30 } else { 0.75 };
                 m.procedural_surface = ProceduralSurface::FabricWeave {
                     secondary_color: if velvet {
                         [0.24, 0.05, 0.08]

@@ -695,6 +695,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let sss_rad = opt_vec3(&args, "subsurface_radius");
             let sheen = opt_f32(&args, "sheen");
             let sheen_tint = opt_vec3(&args, "sheen_tint");
+            let sheen_roughness = opt_f32(&args, "sheen_roughness");
             let aniso = opt_f32(&args, "anisotropy");
             let abs_col = opt_vec3(&args, "absorption_color");
             let abs_dist = opt_f32(&args, "absorption_distance");
@@ -711,6 +712,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 || sss_rad.is_some()
                 || sheen.is_some()
                 || sheen_tint.is_some()
+                || sheen_roughness.is_some()
                 || aniso.is_some()
                 || abs_col.is_some()
                 || abs_dist.is_some()
@@ -726,6 +728,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     if let Some(v) = sss_rad { m.subsurface_radius = [v[0].max(0.001), v[1].max(0.001), v[2].max(0.001)]; }
                     if let Some(v) = sheen { m.sheen = v.clamp(0.0, 1.0); }
                     if let Some(v) = sheen_tint { m.sheen_tint = v; }
+                    if let Some(v) = sheen_roughness { m.sheen_roughness = v.clamp(0.0, 1.0); }
                     if let Some(v) = aniso { m.anisotropy = v.clamp(0.0, 1.0); }
                     if let Some(v) = abs_col { m.absorption_color = v; }
                     if let Some(v) = abs_dist { m.absorption_distance = v.max(0.0005); }

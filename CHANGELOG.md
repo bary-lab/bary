@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.11] - 2026-12-28
+
+### Added & Fixed — Complete `KHR_materials_sheen` `sheen_roughness` Pipeline + Zero-Overhead GPU Packing
+- **Material Model (`crates/bary-scene/src/material.rs`)**:
+  - Added dedicated `PbrMaterial::sheen_roughness: f32` (default `0.5`, matching Blender 5.3.1 Principled BSDF v2; tuned `0.30` for plush `velvet` and `0.75` for matte `linen_fabric` presets).
+- **glTF 2.0 / `BarySceneIR v1` / Wavefront `.mtl` Interoperability (`crates/bary-io`)**:
+  - Fixed `crates/bary-io/src/gltf_io.rs` which previously ignored `KHR_materials_sheen.sheenRoughnessFactor` on import and omitted it on export (causing glTF viewers to default sheen roughness to `0.0`). Both import (Khronos spec default `0.0` when extension object omits it) and export now round-trip `sheenRoughnessFactor` losslessly.
+  - Wired exact `sheen_roughness` in `BarySceneIR v1` (`bary_ir.rs`, replacing the previous `roughness` approximation) and Wavefront PBR `.mtl` (`obj.rs`, `Psr`).
+- **GPU Path Tracer (`crates/bary-render/src/{pathtracer.rs,shaders/pathtrace.wgsl}`)**:
+  - Packed `sheen_roughness` into unused bits `8..15` of `GpuPtMaterial::alpha_meta[1]` (**0 B GPU struct growth**), hashed it in `compute_scene_fingerprint`, and replaced surface-roughness fallback in `charlie_sheen_alpha` with exact Khronos quadratic mapping (`clamp(sheen_rough, 0.12, 1.0)^2`) across direct RIS, Sky NEE, specular attenuation, and indirect GI bounces.
+
 ## [2.5.10] - 2026-12-27
 
 ### Added — Official 10th-Patch Release: Full KHR PBR `BarySceneIR v1` Parity + Cumulative `v2.5.1 → v2.5.10` Milestone

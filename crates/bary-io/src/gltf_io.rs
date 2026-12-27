@@ -314,6 +314,7 @@ pub fn import_gltf_bytes_at_time(
         let mut iridescence_thickness_nm = 400.0f32;
         let mut sheen = 0.0f32;
         let mut sheen_tint = [1.0f32; 3];
+        let mut sheen_roughness = 0.5f32;
         let mut absorption_color = [1.0f32; 3];
         let mut absorption_distance = 100.0f32;
         let mut dispersion = 0.0f32;
@@ -435,26 +436,32 @@ pub fn import_gltf_bytes_at_time(
                     }
                     .clamp(0.0, 1200.0);
                 }
-                if let Some(sheen_arr) = exts
-                    .get("KHR_materials_sheen")
-                    .and_then(|e| e.get("sheenColorFactor"))
-                    .and_then(|v| v.as_array())
-                    && sheen_arr.len() >= 3
-                {
-                    let r = sheen_arr[0].as_f64().unwrap_or(0.0) as f32;
-                    let g = sheen_arr[1].as_f64().unwrap_or(0.0) as f32;
-                    let b = sheen_arr[2].as_f64().unwrap_or(0.0) as f32;
-                    if r.is_finite() && g.is_finite() && b.is_finite() {
-                        let max_c = r.max(g).max(b).clamp(0.0, 1.0);
-                        if max_c > 1e-5 {
-                            sheen = max_c;
-                            sheen_tint = [
-                                lin_to_srgb((r / max_c).clamp(0.0, 1.0)),
-                                lin_to_srgb((g / max_c).clamp(0.0, 1.0)),
-                                lin_to_srgb((b / max_c).clamp(0.0, 1.0)),
-                            ];
+                if let Some(sheen_ext) = exts.get("KHR_materials_sheen").and_then(|v| v.as_object()) {
+                    if let Some(sheen_arr) = sheen_ext.get("sheenColorFactor").and_then(|v| v.as_array())
+                        && sheen_arr.len() >= 3
+                    {
+                        let r = sheen_arr[0].as_f64().unwrap_or(0.0) as f32;
+                        let g = sheen_arr[1].as_f64().unwrap_or(0.0) as f32;
+                        let b = sheen_arr[2].as_f64().unwrap_or(0.0) as f32;
+                        if r.is_finite() && g.is_finite() && b.is_finite() {
+                            let max_c = r.max(g).max(b).clamp(0.0, 1.0);
+                            if max_c > 1e-5 {
+                                sheen = max_c;
+                                sheen_tint = [
+                                    lin_to_srgb((r / max_c).clamp(0.0, 1.0)),
+                                    lin_to_srgb((g / max_c).clamp(0.0, 1.0)),
+                                    lin_to_srgb((b / max_c).clamp(0.0, 1.0)),
+                                ];
+                            }
                         }
                     }
+                    // Khronos KHR_materials_sheen specifies default sheenRoughnessFactor = 0.0
+                    sheen_roughness = sheen_ext
+                        .get("sheenRoughnessFactor")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
+                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
                 }
                 if let Some(vol_ext) = exts.get("KHR_materials_volume").and_then(|v| v.as_object()) {
                     if let Some(att_arr) = vol_ext.get("attenuationColor").and_then(|v| v.as_array())
@@ -562,6 +569,7 @@ pub fn import_gltf_bytes_at_time(
             iridescence_thickness_nm,
             sheen,
             sheen_tint,
+            sheen_roughness,
             absorption_color,
             absorption_distance,
             normal_scale,
@@ -2422,6 +2430,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             let s = mat.sheen.clamp(0.0, 1.0);
             push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_sheen", json!({
                 "sheenColorFactor": gltf_srgb3_to_lin(mat.sheen_tint, s),
+                "sheenRoughnessFactor": mat.sheen_roughness.clamp(0.0, 1.0),
             }));
         }
         let abs_min = mat.absorption_color[0].min(mat.absorption_color[1]).min(mat.absorption_color[2]);

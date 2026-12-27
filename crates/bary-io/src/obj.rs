@@ -373,6 +373,11 @@ pub fn parse_mtl_str(
                     mat.sheen = v.clamp(0.0, 1.0);
                 }
             }
+            "Psr" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.sheen_roughness = v.clamp(0.0, 1.0);
+                }
+            }
             "aniso" => {
                 if let Some(v) = next_finite_opt(&mut parts) {
                     mat.anisotropy = v.clamp(0.0, 1.0);
@@ -596,6 +601,7 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
             }
             if m.sheen > 1e-4 {
                 push_mtl_f1(&mut mtl, "Ps", m.sheen.clamp(0.0, 1.0));
+                push_mtl_f1(&mut mtl, "Psr", m.sheen_roughness.clamp(0.0, 1.0));
             }
             if m.anisotropy > 1e-4 {
                 push_mtl_f1(&mut mtl, "aniso", m.anisotropy.clamp(0.0, 1.0));

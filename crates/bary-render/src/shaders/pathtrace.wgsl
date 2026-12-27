@@ -1988,8 +1988,9 @@ fn get_aniso_alpha(roughness: f32, anisotropy: f32) -> vec2<f32> {
 
 /// Estevez & Kulla (SIGGRAPH 2017) Charlie microfiber NDF + Neubelt-Pettineo visibility
 /// matching Blender 5.3.1 Principled BSDF v2 and Khronos `KHR_materials_sheen`.
-fn charlie_sheen_alpha(roughness: f32) -> f32 {
-    return clamp(max(roughness * roughness, 0.22), 0.22, 0.85);
+fn charlie_sheen_alpha(sheen_roughness: f32) -> f32 {
+    let r = clamp(sheen_roughness, 0.12, 1.0);
+    return r * r;
 }
 
 fn charlie_sheen_albedo(mu: f32, alpha: f32) -> f32 {
@@ -2040,6 +2041,7 @@ fn eval_principled_bsdf(
     anisotropy: f32,
     sheen: f32,
     sheen_tint: vec3<f32>,
+    sheen_rough: f32,
     subsurface: f32,
     sss_color: vec3<f32>,
     sss_radius: vec3<f32>,
@@ -2098,7 +2100,7 @@ fn eval_principled_bsdf(
     var sheen_col = vec3<f32>(0.0);
     var sheen_base_scale = 1.0;
     if (sheen > 0.005) {
-        let sa = charlie_sheen_alpha(roughness);
+        let sa = charlie_sheen_alpha(sheen_rough);
         sheen_col = eval_charlie_sheen(n, wo, wi, sheen, sheen_tint, sa);
         let max_tint = max(sheen_tint.r, max(sheen_tint.g, sheen_tint.b));
         let e_sh = max(charlie_sheen_albedo(ndotv, sa), charlie_sheen_albedo(ndotl, sa));
@@ -2767,6 +2769,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             var anisotropy = mat.sss_radius.w;
             let sheen = mat.optics.w;
             let sheen_tint = mat.optics.rgb;
+            let sheen_rough = f32((mat.alpha_meta.y >> 8u) & 0xFFu) * (1.0 / 255.0);
             let dispersion = mat.proc_extra2.x;
             let packed_ia = mat.alpha_meta.w;
             let irid_factor = f32(packed_ia & 0xFFu) * (1.0 / 255.0);
@@ -2940,7 +2943,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                             if (ndotl > 0.0) {
                                 let bsdf = eval_principled_bsdf(
                                     onb, wo, ls.wi, albedo, metallic, roughness,
-                                    clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
+                                    clearcoat, cc_rough, anisotropy, sheen, sheen_tint, sheen_rough, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
                                 );
                                 if (luma(bsdf.f) > 1e-6) {
                                     let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(ls.wi, hit.geom_normal) >= 0.0);
@@ -3007,7 +3010,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (r_ls.valid && r_phat > 1e-7) {
                         let bsdf = eval_principled_bsdf(
                             onb, wo, r_ls.wi, albedo, metallic, roughness,
-                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
+                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, sheen_rough, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
                         );
                         if (luma(bsdf.f) > 1e-6) {
                             let sh_off = select(-hit.geom_normal, hit.geom_normal, dot(r_ls.wi, hit.geom_normal) >= 0.0);
@@ -3042,7 +3045,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (ndotl_s > 1e-4) {
                         let bsdf_s = eval_principled_bsdf(
                             onb, wo, sk.dir, albedo, metallic, roughness,
-                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
+                            clearcoat, cc_rough, anisotropy, sheen, sheen_tint, sheen_rough, subsurface, sss_color, mat.sss_radius.rgb, spec_tint
                         );
                         if (luma(bsdf_s.f) > 1e-6) {
                             let sh_off_s = select(-hit.geom_normal, hit.geom_normal, dot(sk.dir, hit.geom_normal) >= 0.0);
@@ -3206,10 +3209,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                             let r_vis = trace_shadow_transmittance_n(offset_ray(r_hit.shadow_pos, r_hit.geom_normal), r_ls.wi, r_ls.dist, select(vec3<f32>(0.0), medium_sigma_a, !hit.front_face && in_dielectric), 2u);
                                             if (max(r_vis.r, max(r_vis.g, r_vis.b)) > 0.005) {
                                                 let r_onb = make_onb(r_surf.normal);
+                                                let r_sheen_rough = f32((r_mat.alpha_meta.y >> 8u) & 0xFFu) * (1.0 / 255.0);
                                                 let r_bsdf = eval_principled_bsdf(
                                                     r_onb, -r_rd, r_ls.wi, r_albedo, r_metal, r_rough,
                                                     r_surf.clearcoat, clamp(r_mat.emissive.w, 0.01, 0.8), r_mat.sss_radius.w,
-                                                    r_mat.optics.w, r_mat.optics.rgb, r_mat.sss_params.w, r_mat.sss_params.rgb, r_mat.sss_radius.rgb, vec3<f32>(1.0)
+                                                    r_mat.optics.w, r_mat.optics.rgb, r_sheen_rough, r_mat.sss_params.w, r_mat.sss_params.rgb, r_mat.sss_radius.rgb, vec3<f32>(1.0)
                                                 );
                                                 refl_col += (r_bsdf.f * r_ls.radiance_div_pdf * r_vis * r_ndotl) / p_pick;
                                             }
@@ -3369,7 +3373,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let g_ratio = ggx_g2_aniso(v_l, l_l, aa.x, aa.y) / max(ggx_g1_aniso(v_l, aa.x, aa.y), 1e-4);
                     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
                     let eff_p = (1.0 - cc_prob) * spec_prob;
-                    let sh_sa_s = charlie_sheen_alpha(roughness);
+                    let sh_sa_s = charlie_sheen_alpha(sheen_rough);
                     let sh_scale_s = select(
                         1.0,
                         clamp(1.0 - sheen * max(sheen_tint.r, max(sheen_tint.g, sheen_tint.b)) * charlie_sheen_albedo(ndotv, sh_sa_s), 0.05, 1.0),
@@ -3455,7 +3459,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let diff_col = mix(albedo, mix(albedo, sss_color, 0.35), subsurface);
                         var base_w = diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough * ess_d);
                         if (sheen > 0.005) {
-                            let sa = charlie_sheen_alpha(roughness);
+                            let sa = charlie_sheen_alpha(sheen_rough);
                             let sh_f = eval_charlie_sheen(shade_n, wo, rd, sheen, sheen_tint, sa);
                             let max_t = max(sheen_tint.r, max(sheen_tint.g, sheen_tint.b));
                             let e_sh = max(charlie_sheen_albedo(ndotv, sa), charlie_sheen_albedo(max(dot(shade_n, rd), 0.0), sa));
@@ -3671,7 +3675,7 @@ fn restir_eval_target(
     let onb = make_onb(surf_nrm);
     let bsdf = eval_principled_bsdf(
         onb, wo, ls.wi, surf_alb, metallic, roughness,
-        clearcoat, cc_rough, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0)
+        clearcoat, cc_rough, 0.0, 0.0, vec3<f32>(0.0), 0.5, 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0)
     );
     let ph = luma(bsdf.f * ls.radiance_div_pdf * ndotl);
     return select(0.0, ph, is_finite_f32(ph) && ph > 1e-7);
@@ -4066,7 +4070,7 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let onb = make_onb(q_nrm);
                     let bsdf = eval_principled_bsdf(
                         onb, wo, ls.wi, q_alb, q_metal, q_rough,
-                        q_cc, q_ccr, 0.0, 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0)
+                        q_cc, q_ccr, 0.0, 0.0, vec3<f32>(0.0), 0.5, 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0)
                     );
                     if (luma(bsdf.f) > 1e-6) {
                         let p_pick = max(lights[best_l].color_int.w / max(pt.fog_params.w, 1e-6), 1e-6);
