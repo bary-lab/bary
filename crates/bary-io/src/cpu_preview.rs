@@ -2,6 +2,7 @@
 //! Supports perspective & 2x2 quad-view contact sheets, smooth vertex normals, 3-point studio
 //! lighting, Blinn-Phong metallic specular, and subtle AgX-like filmic tone mapping.
 
+use crate::cpu_pathtrace::{agx_punchy_tonemap, lin_to_srgb_u8};
 use bary_math::{Mat4, Vec3, Vec4};
 use bary_scene::{Camera, Scene};
 
@@ -10,27 +11,6 @@ struct RasterVert {
     clip: Vec4,
     world: Vec3,
     normal: Vec3,
-}
-
-#[inline]
-fn srgb_encode(v: f32) -> u8 {
-    let x = v.clamp(0.0, 1.0);
-    let s = if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    };
-    (s.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-#[inline]
-fn filmic_tonemap(x: f32) -> f32 {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    ((x * (a * x + b)) / (x * (c * x + d) + e)).clamp(0.0, 1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,9 +173,10 @@ fn render_single_view(
                         + emissive;
 
                     let p = ((off_y + py) * stride_px + (off_x + px)) * 4;
-                    out_rgba[p] = srgb_encode(filmic_tonemap(lit.x));
-                    out_rgba[p + 1] = srgb_encode(filmic_tonemap(lit.y));
-                    out_rgba[p + 2] = srgb_encode(filmic_tonemap(lit.z));
+                    let mapped = agx_punchy_tonemap(lit);
+                    out_rgba[p] = lin_to_srgb_u8(mapped.x);
+                    out_rgba[p + 1] = lin_to_srgb_u8(mapped.y);
+                    out_rgba[p + 2] = lin_to_srgb_u8(mapped.z);
                     out_rgba[p + 3] = 255;
                 }
             }
@@ -226,44 +207,18 @@ pub fn render_cpu_studio_preview(
 
     let hw = w / 2;
     let hh = h / 2;
-    let views = [
-        (0usize, 0usize, active),
-        (
-            hw as usize,
-            0usize,
-            Camera {
-                position: center + Vec3::new(0.0, 0.0, dist),
-                target: center,
-                up: Vec3::Y,
-                fov_y_deg: 36.0,
-                ..scene.active_camera().clone()
-            },
-        ),
-        (
-            0usize,
-            hh as usize,
-            Camera {
-                position: center + Vec3::new(dist, 0.0, 0.0),
-                target: center,
-                up: Vec3::Y,
-                fov_y_deg: 36.0,
-                ..scene.active_camera().clone()
-            },
-        ),
-        (
-            hw as usize,
-            hh as usize,
-            Camera {
-                position: center + Vec3::new(0.0, dist, 0.001),
-                target: center,
-                up: Vec3::NEG_Z,
-                fov_y_deg: 36.0,
-                ..scene.active_camera().clone()
-            },
-        ),
+    let ortho_specs = [
+        (hw as usize, 0usize, Vec3::new(0.0, 0.0, dist), Vec3::Y),
+        (0usize, hh as usize, Vec3::new(dist, 0.0, 0.0), Vec3::Y),
+        (hw as usize, hh as usize, Vec3::new(0.0, dist, 0.001), Vec3::NEG_Z),
     ];
-
-    for (ox, oy, cam) in views {
+    render_single_view(scene, &active, hw, hh, &mut rgba, w as usize, 0, 0);
+    for (ox, oy, off, up) in ortho_specs {
+        let mut cam = active.clone();
+        cam.position = center + off;
+        cam.target = center;
+        cam.up = up;
+        cam.fov_y_deg = 36.0;
         let vw = if ox == 0 { hw } else { w - hw };
         let vh = if oy == 0 { hh } else { h - hh };
         render_single_view(scene, &cam, vw, vh, &mut rgba, w as usize, ox, oy);

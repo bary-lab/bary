@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.1] - 2026-12-27
+
+### Added & Fixed — CPU Path Tracer Full PBR Texture + Spot Cone Parity & GPU Volumetric Dual-Domain RIS
+- **CPU Path Tracer (`crates/bary-io/src/cpu_pathtrace.rs`, shared by `849 KiB` `bary-lite` & `bary --cpu`)**:
+  - **Fixed `LightKind::Spot` cone bug**: Replaced omnidirectional point fallback with dedicated physical spotlight cone evaluation (`cos_inner`/`cos_outer` Hermite smoothstep + solid-angle power weighting matching GPU `pathtrace.wgsl`).
+  - **Added zero-copy bilinear UV texture sampling & vertex colors**: Samples `albedo_texture`, `metallic_roughness_texture` (glTF `G=roughness, B=metallic`), `emissive_texture`, tangent-space `normal_texture` (`normal_scale`), interpolated vertex colors (`COLOR_0`), and per-material `clearcoat_roughness`.
+  - **Verified A/B gain**: On Track C Khronos Chronograph Watch (`106,491` tris, 4K dial textures), CPU vs GPU PSNR jumped **`+6.08 dB`** (`11.16 dB -> 17.24 dB`, MSE cut **`4.05×`**) while render time improved (`5,480 ms -> 5,298 ms`) and stripped `bary-lite` stayed at **`849.08 KiB`** (`869,456 B`, only `+48 B` vs `v2.5.0`!).
+- **CPU Studio Preview (`crates/bary-io/src/cpu_preview.rs`)**: Deduplicated tonemapper and sRGB encoder to share exact Blender 5.3.1 AgX Punchy display transform with `cpu_pathtrace.rs`.
+- **GPU Path Tracer & Postprocess (`crates/bary-render/src/shaders/{pathtrace,postprocess}.wgsl`)**:
+  - **Unbiased Dual-Domain Kulla-Fajardo Equi-Angular Volumetric Light RIS**: Splits analytic lights (`kind < 5`) and emissive mesh triangles (`kind == 5`) into dedicated non-overlapping RIS domains so floodlight/headlight volumetric beams are never starved by dense emissive meshes.
+  - **3D Ridged-Multifractal `LunarRegolith`**: Full 3D `(gx, gy, gz)` relief gradients for steep crater walls & ridges.
+  - **ReSTIR DI & Optical Anamorphic Streak Glare**: Upgraded ReSTIR initial candidates `M = 12 -> 16` (`120.0` firefly ceiling) and added optical horizontal anamorphic streaks strictly on blazing HDR bloom peaks (`> 1.65`) when bloom is enabled (`52.38 dB` zero-regression parity on non-bloom scenes).
+
 ## [2.5.0] - 2026-12-27
 
 ### Added — Enterprise 4K UHD & 20-Second 6-Shot Cinema Trilogy + Official GitHub Pages Showcase

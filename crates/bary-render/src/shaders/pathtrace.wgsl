@@ -610,10 +610,13 @@ fn eval_proc_height(kind: u32, p: vec3<f32>, scale: f32, detail: f32, extra: f32
         let n2 = noise3d(p * scale * 9.5);
         return clamp(n1 * 0.72 + n2 * 0.28, 0.0, 1.0);
     } else if (kind == 12u) {
-        // Multi-scale infinite non-repeating lunar basalt regolith (crater bowls + raised rims + fine grit)
+        // Multi-scale infinite non-repeating 3D ridged-multifractal lunar basalt regolith + micro-craters + scree grit
         let q = p * scale;
-        let fine = fbm3d(q * 3.8, min(oct, 3u));
-        let grit = noise3d(q * 15.0) * 0.18;
+        let f1 = 1.0 - abs(noise3d(q * 2.4) * 2.0 - 1.0);
+        let f2 = 1.0 - abs(noise3d(q * 5.8 + vec3<f32>(7.1, 3.3, 11.9)) * 2.0 - 1.0);
+        let ridged = (f1 * f1 * 0.62 + f2 * f2 * 0.38);
+        let fine = fbm3d(q * 3.8, min(oct, 4u));
+        let grit = noise3d(q * 18.0) * 0.16 + noise3d(q * 42.0) * 0.08;
         // 2 octaves of jittered Voronoi crater rings in XZ
         var c_h = 0.0;
         for (var layer = 0u; layer < 2u; layer++) {
@@ -629,11 +632,11 @@ fn eval_proc_height(kind: u32, p: vec3<f32>, scale: f32, detail: f32, extra: f32
             let d = length(fl - vec2<f32>(0.22 + jx * 0.56, 0.22 + jy * 0.56)) / max(rad, 0.08);
             if (present < clamp(detail * 0.78, 0.15, 0.95) && d < 1.35) {
                 let bowl = (1.0 - smoothstep(0.0, 0.92, d)) * -0.85;
-                let rim = exp(-pow((d - 0.98) / 0.16, 2.0)) * 0.32;
+                let rim = exp(-pow((d - 0.98) / 0.16, 2.0)) * 0.36;
                 c_h += (bowl + rim) * l_amp;
             }
         }
-        return clamp(0.48 + (fine - 0.5) * 0.55 + grit + c_h, 0.0, 1.0);
+        return clamp(0.44 * fine + 0.34 * ridged + grit + c_h * 0.52, 0.0, 1.0);
     }
     return 0.5;
 }
@@ -772,16 +775,17 @@ fn eval_procedural_surface(
         }
         return res;
     } else if (kind == 12u) {
-        // Infinite non-repeating world-space LunarRegolith
-        res.albedo = mat.base_color.rgb * clamp(0.68 + h0 * 0.66, 0.35, 1.25);
-        res.roughness = clamp(mat.params.x + (0.5 - h0) * r_var, 0.55, 0.99);
+        // Infinite non-repeating 3D ridged-multifractal LunarRegolith (full 3D gx/gy/gz relief on steep crater walls!)
+        res.albedo = mat.base_color.rgb * clamp(0.58 + h0 * 0.84, 0.28, 1.30);
+        res.roughness = clamp(mat.params.x + (0.5 - h0) * r_var, 0.48, 0.98);
         if (is_primary && bump > 0.002) {
-            let eps = 0.035;
-            let gx = eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 2u) - h0;
-            let gz = eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 2u) - h0;
-            let grad = vec3<f32>(gx, 0.0, gz) / eps;
+            let eps = 0.025;
+            let gx = eval_proc_height(kind, p + vec3<f32>(eps, 0.0, 0.0), scale, detail, extra2, 4u) - h0;
+            let gy = eval_proc_height(kind, p + vec3<f32>(0.0, eps, 0.0), scale, detail, extra2, 4u) - h0;
+            let gz = eval_proc_height(kind, p + vec3<f32>(0.0, 0.0, eps), scale, detail, extra2, 4u) - h0;
+            let grad = vec3<f32>(gx, gy, gz) / eps;
             let surf_grad = grad - base_n * dot(grad, base_n);
-            res.normal = safe_normalize(base_n - surf_grad * bump * 0.14, base_n);
+            res.normal = safe_normalize(base_n - surf_grad * bump * 0.18, base_n);
         }
         return res;
     }
@@ -2253,46 +2257,135 @@ fn eval_volumetric_fog(
         }
     }
 
-    // 2. Kulla-Fajardo Equi-Angular Volumetric Light RIS (M=8 for rich outdoor stadium god rays!)
+    // 2. Unbiased Dual-Domain Kulla-Fajardo Equi-Angular Volumetric Light RIS:
+    //    Domain A: Dedicated stratified RIS strictly over analytic lights (`kind < 5u`: sun/point/spot/rect/disk)
+    //              so stadium floodlight shafts & vehicle headlight beams are NEVER starved by thousands of emissive tris!
+    //    Domain B: Secondary CDF RIS strictly over emissive triangles (`kind == 5u`), skipping `kind < 5u` (zero double-count!).
     if (n_lights > 0u) {
-        let is_dense_fog = (base_density * max_d) >= 0.06;
-        let vol_m = min(n_lights, select(4u, 8u, steps > 1u && is_dense_fog));
-        var w_sum = 0.0;
-        var best_p = ro;
-        var best_ls: LightSample;
-        best_ls.valid = false;
-        var best_unoccl = vec3<f32>(0.0);
-        var best_phat = 0.0;
+        var n_analytic = 0u;
+        let scan_cap = min(n_lights, 128u);
+        for (var ai = 0u; ai < scan_cap; ai++) {
+            if (u32(lights[ai].pos_kind.w + 0.5) >= 5u) {
+                break;
+            }
+            n_analytic += 1u;
+        }
 
-        for (var m = 0u; m < vol_m; m++) {
-            let l_idx = pick_light_by_cdf(rand_f32(seed));
-            let l = lights[l_idx];
-            let p_pick = max(l.color_int.w / total_power, 1e-6);
-            let kind = u32(l.pos_kind.w + 0.5);
+        // Domain A: Analytic lights (spot/rect/point/directional volumetric shafts!)
+        if (n_analytic > 0u) {
+            let vol_m = min(n_analytic, select(4u, 8u, steps > 1u));
+            var w_sum = 0.0;
+            var best_p = ro;
+            var best_ls: LightSample;
+            best_ls.valid = false;
+            var best_unoccl = vec3<f32>(0.0);
+            var best_phat = 0.0;
+            let p_pick = 1.0 / f32(n_analytic);
 
-            let u1 = rand_f32(seed);
-            let u2 = rand_f32(seed);
-            let u_s = fract(qmc_offset + (f32(m) + rand_f32(seed)) / f32(vol_m));
+            for (var m = 0u; m < vol_m; m++) {
+                let l_idx = select(
+                    min(u32(rand_f32(seed) * f32(n_analytic)), n_analytic - 1u),
+                    m,
+                    vol_m == n_analytic
+                );
+                let l = lights[l_idx];
+                let kind = u32(l.pos_kind.w + 0.5);
+                let u1 = rand_f32(seed);
+                let u2 = rand_f32(seed);
+                let u_s = fract(qmc_offset + (f32(m) + rand_f32(seed)) / f32(vol_m));
 
-            var lp_ref = l.pos_kind.xyz;
-            if (kind == 3u) {
-                let sx = (u1 * 2.0 - 1.0) * l.u_axis_halfw.w;
-                let sy = (u2 * 2.0 - 1.0) * l.v_axis_halfh.w;
-                lp_ref = l.pos_kind.xyz + l.u_axis_halfw.xyz * sx + l.v_axis_halfh.xyz * sy;
-            } else if (kind == 4u) {
-                let rad = sqrt(max(u1, 0.0)) * l.u_axis_halfw.w;
-                let ang = TWO_PI * u2;
-                lp_ref = l.pos_kind.xyz + l.u_axis_halfw.xyz * (rad * cos(ang)) + l.v_axis_halfh.xyz * (rad * sin(ang));
-            } else if (kind == 5u) {
+                var lp_ref = l.pos_kind.xyz;
+                if (kind == 3u) {
+                    let sx = (u1 * 2.0 - 1.0) * l.u_axis_halfw.w;
+                    let sy = (u2 * 2.0 - 1.0) * l.v_axis_halfh.w;
+                    lp_ref = l.pos_kind.xyz + l.u_axis_halfw.xyz * sx + l.v_axis_halfh.xyz * sy;
+                } else if (kind == 4u) {
+                    let rad = sqrt(max(u1, 0.0)) * l.u_axis_halfw.w;
+                    let ang = TWO_PI * u2;
+                    lp_ref = l.pos_kind.xyz + l.u_axis_halfw.xyz * (rad * cos(ang)) + l.v_axis_halfh.xyz * (rad * sin(ang));
+                }
+
+                var t_s = 0.0;
+                var pdf_t = 1.0 / max(max_d, 1e-4);
+                if (kind >= 1u) {
+                    let delta = dot(lp_ref - ro, rd);
+                    let perp = (ro + rd * delta) - lp_ref;
+                    let d_perp = max(length(perp), 0.08);
+                    let theta_a = atan2(-delta, d_perp);
+                    let theta_b = atan2(max_d - delta, d_perp);
+                    let d_theta = max(theta_b - theta_a, 1e-4);
+                    let theta = theta_a + u_s * d_theta;
+                    t_s = clamp(delta + d_perp * tan(theta), 0.002, max_d - 0.002);
+                    let u_t = t_s - delta;
+                    pdf_t = d_perp / max(d_theta * (d_perp * d_perp + u_t * u_t), 1e-5);
+                } else {
+                    t_s = u_s * max_d;
+                }
+
+                let p = ro + rd * t_s;
+                let sigma_t = base_density * exp(-max(p.y, 0.0) * falloff);
+                if (sigma_t <= 1e-5) {
+                    continue;
+                }
+                let ls = sample_single_light_det(l_idx, p, u1, u2);
+                if (!ls.valid) {
+                    continue;
+                }
+                let ph = phase_hg(dot(rd, ls.wi), g);
+                let avg_cam_y = max(0.5 * (ro.y + p.y), 0.0);
+                let tr_cam = exp(-base_density * exp(-avg_cam_y * falloff) * t_s);
+                let avg_lt_y = max(0.5 * (p.y + select(p.y + ls.wi.y * 8.0, lp_ref.y, kind >= 1u)), 0.0);
+                let tr_light = exp(-base_density * exp(-avg_lt_y * falloff) * min(ls.dist, 160.0));
+                let unoccl = (tr_cam * sigma_t * fog_alb * ph * ls.radiance_div_pdf * tr_light) / max(pdf_t, 1e-5);
+                let p_hat = luma(unoccl);
+                let w_m = select(0.0, p_hat / p_pick, is_finite_f32(p_hat) && p_hat > 1e-7);
+                if (w_m > 0.0) {
+                    w_sum += w_m;
+                    if (rand_f32(seed) * w_sum < w_m) {
+                        best_p = p;
+                        best_ls = ls;
+                        best_unoccl = unoccl;
+                        best_phat = p_hat;
+                    }
+                }
+            }
+
+            if (best_ls.valid && best_phat > 1e-7 && w_sum > 0.0) {
+                let vis = trace_shadow_transmittance_n(best_p, best_ls.wi, best_ls.dist, vec3<f32>(0.0), 2u);
+                if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
+                    let ris_scale = w_sum / (f32(vol_m) * best_phat);
+                    let contrib = best_unoccl * vis * ris_scale;
+                    inscatter += clamp_fireflies(contrib, 64.0);
+                }
+            }
+        }
+
+        // Domain B: Emissive mesh triangles (`kind == 5u`, skipped if candidate falls in analytic range)
+        if (n_lights > n_analytic) {
+            let em_m = select(1u, 3u, steps > 1u);
+            var w_sum = 0.0;
+            var best_p = ro;
+            var best_ls: LightSample;
+            best_ls.valid = false;
+            var best_unoccl = vec3<f32>(0.0);
+            var best_phat = 0.0;
+
+            for (var m = 0u; m < em_m; m++) {
+                let l_idx = pick_light_by_cdf(rand_f32(seed));
+                let l = lights[l_idx];
+                let kind = u32(l.pos_kind.w + 0.5);
+                if (kind < 5u) {
+                    continue;
+                }
+                let p_pick = max(l.color_int.w / total_power, 1e-6);
+                let u1 = rand_f32(seed);
+                let u2 = rand_f32(seed);
+                let u_s = fract(qmc_offset + (f32(m) + rand_f32(seed)) / f32(em_m));
                 let sr1 = sqrt(max(u1, 0.0));
                 let bu = 1.0 - sr1;
                 let bv = u2 * sr1;
-                lp_ref = l.pos_kind.xyz + l.u_axis_halfw.xyz * bu + l.v_axis_halfh.xyz * bv;
-            }
+                let lp_ref = l.pos_kind.xyz + l.u_axis_halfw.xyz * bu + l.v_axis_halfh.xyz * bv;
 
-            var t_s = 0.0;
-            var pdf_t = 1.0 / max(max_d, 1e-4);
-            if (kind >= 1u) {
                 let delta = dot(lp_ref - ro, rd);
                 let perp = (ro + rd * delta) - lp_ref;
                 let d_perp = max(length(perp), 0.08);
@@ -2300,47 +2393,45 @@ fn eval_volumetric_fog(
                 let theta_b = atan2(max_d - delta, d_perp);
                 let d_theta = max(theta_b - theta_a, 1e-4);
                 let theta = theta_a + u_s * d_theta;
-                t_s = clamp(delta + d_perp * tan(theta), 0.002, max_d - 0.002);
+                let t_s = clamp(delta + d_perp * tan(theta), 0.002, max_d - 0.002);
                 let u_t = t_s - delta;
-                pdf_t = d_perp / max(d_theta * (d_perp * d_perp + u_t * u_t), 1e-5);
-            } else {
-                t_s = u_s * max_d;
-            }
+                let pdf_t = d_perp / max(d_theta * (d_perp * d_perp + u_t * u_t), 1e-5);
 
-            let p = ro + rd * t_s;
-            let sigma_t = base_density * exp(-max(p.y, 0.0) * falloff);
-            if (sigma_t <= 1e-5) {
-                continue;
-            }
-            let ls = sample_single_light_det(l_idx, p, u1, u2);
-            if (!ls.valid) {
-                continue;
-            }
-            let ph = phase_hg(dot(rd, ls.wi), g);
-            let avg_cam_y = max(0.5 * (ro.y + p.y), 0.0);
-            let tr_cam = exp(-base_density * exp(-avg_cam_y * falloff) * t_s);
-            let avg_lt_y = max(0.5 * (p.y + select(p.y + ls.wi.y * 8.0, lp_ref.y, kind >= 1u)), 0.0);
-            let tr_light = exp(-base_density * exp(-avg_lt_y * falloff) * min(ls.dist, 160.0));
-            let unoccl = (tr_cam * sigma_t * fog_alb * ph * ls.radiance_div_pdf * tr_light) / max(pdf_t, 1e-5);
-            let p_hat = luma(unoccl);
-            let w_m = select(0.0, p_hat / p_pick, is_finite_f32(p_hat) && p_hat > 1e-7);
-            if (w_m > 0.0) {
-                w_sum += w_m;
-                if (rand_f32(seed) * w_sum < w_m) {
-                    best_p = p;
-                    best_ls = ls;
-                    best_unoccl = unoccl;
-                    best_phat = p_hat;
+                let p = ro + rd * t_s;
+                let sigma_t = base_density * exp(-max(p.y, 0.0) * falloff);
+                if (sigma_t <= 1e-5) {
+                    continue;
+                }
+                let ls = sample_single_light_det(l_idx, p, u1, u2);
+                if (!ls.valid) {
+                    continue;
+                }
+                let ph = phase_hg(dot(rd, ls.wi), g);
+                let avg_cam_y = max(0.5 * (ro.y + p.y), 0.0);
+                let tr_cam = exp(-base_density * exp(-avg_cam_y * falloff) * t_s);
+                let avg_lt_y = max(0.5 * (p.y + lp_ref.y), 0.0);
+                let tr_light = exp(-base_density * exp(-avg_lt_y * falloff) * min(ls.dist, 160.0));
+                let unoccl = (tr_cam * sigma_t * fog_alb * ph * ls.radiance_div_pdf * tr_light) / max(pdf_t, 1e-5);
+                let p_hat = luma(unoccl);
+                let w_m = select(0.0, p_hat / p_pick, is_finite_f32(p_hat) && p_hat > 1e-7);
+                if (w_m > 0.0) {
+                    w_sum += w_m;
+                    if (rand_f32(seed) * w_sum < w_m) {
+                        best_p = p;
+                        best_ls = ls;
+                        best_unoccl = unoccl;
+                        best_phat = p_hat;
+                    }
                 }
             }
-        }
 
-        if (best_ls.valid && best_phat > 1e-7 && w_sum > 0.0) {
-            let vis = trace_shadow_transmittance_n(best_p, best_ls.wi, best_ls.dist, vec3<f32>(0.0), 2u);
-            if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
-                let ris_scale = w_sum / (f32(vol_m) * best_phat);
-                let contrib = best_unoccl * vis * ris_scale;
-                inscatter += clamp_fireflies(contrib, 64.0);
+            if (best_ls.valid && best_phat > 1e-7 && w_sum > 0.0) {
+                let vis = trace_shadow_transmittance_n(best_p, best_ls.wi, best_ls.dist, vec3<f32>(0.0), 2u);
+                if (max(vis.r, max(vis.g, vis.b)) > 0.005) {
+                    let ris_scale = w_sum / (f32(em_m) * best_phat);
+                    let contrib = best_unoccl * vis * ris_scale;
+                    inscatter += clamp_fireflies(contrib, 64.0);
+                }
             }
         }
     }
@@ -3550,8 +3641,8 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let opaque_weight = 1.0 - transmission;
     let entity_id = f32(inst.info.y);
 
-    // 1. Draw M = 12 Initial RIS Light Candidates (backed by O(1) Walker-Vose Alias Table)
-    let m_init = min(max(n_lights, 4u), 12u);
+    // 1. Draw M = 16 Initial RIS Light Candidates (backed by O(1) Walker-Vose Alias Table)
+    let m_init = min(max(n_lights, 4u), 16u);
     var w_sum = 0.0;
     var best_l = 0u;
     var best_u1 = 0.5;
@@ -3811,7 +3902,7 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let opaque_weight = q.surf_meta.w;
                         let contrib = clamp_fireflies(
                             opaque_weight * bsdf.f * ls.radiance_div_pdf * vis * ndotl * final_W * mis_w,
-                            40.0
+                            120.0
                         );
                         let stored_alb = max(sanitize_radiance(gbuf_albedo[pixel_idx].rgb), vec3<f32>(0.04));
                         let prev_a = accum_buf[pixel_idx];

@@ -222,7 +222,26 @@ fn cs_tonemap_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let exposure = max(sanitize_f32(pp.exposure, 1.0), 0.0);
     hdr = sanitize_radiance(hdr * exposure);
     if (pp.bloom_intensity > 0.0005) {
-        hdr += sanitize_radiance(src_bloom[idx].rgb) * max(sanitize_f32(pp.bloom_intensity, 0.0), 0.0);
+        let bi = max(sanitize_f32(pp.bloom_intensity, 0.0), 0.0);
+        hdr += sanitize_radiance(src_bloom[idx].rgb) * bi;
+        // Cinema Optical Anamorphic Streak Glare strictly on blazing HDR peaks (luma > 1.8 in bloom buffer!)
+        let s_offs = array<i32, 6>(6, 13, 22, 34, 49, 68);
+        let s_wgts = array<f32, 6>(0.24, 0.19, 0.14, 0.095, 0.06, 0.032);
+        var streak = vec3<f32>(0.0);
+        let w_i = i32(pp.width);
+        let gy = u32(gid.y) * pp.width;
+        for (var si = 0; si < 6; si++) {
+            let x1 = u32(clamp(i32(gid.x) + s_offs[si], 0, w_i - 1));
+            let x2 = u32(clamp(i32(gid.x) - s_offs[si], 0, w_i - 1));
+            let c1 = sanitize_radiance(src_bloom[gy + x1].rgb);
+            let c2 = sanitize_radiance(src_bloom[gy + x2].rgb);
+            let b1 = max(max(c1.r, max(c1.g, c1.b)) - 1.65, 0.0);
+            let b2 = max(max(c2.r, max(c2.g, c2.b)) - 1.65, 0.0);
+            let k1 = b1 / max(max(c1.r, max(c1.g, c1.b)), 1e-4);
+            let k2 = b2 / max(max(c2.r, max(c2.g, c2.b)), 1e-4);
+            streak += (c1 * k1 + c2 * k2) * s_wgts[si];
+        }
+        hdr += streak * vec3<f32>(0.88, 0.94, 1.08) * (bi * 0.42);
     }
 
     if (pp.vignette > 0.0005) {
