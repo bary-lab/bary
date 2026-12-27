@@ -1883,6 +1883,34 @@ fn import_node(
         raw_punctual_lights,
         imported_light_nodes,
     );
+    if let Some(gltf_cam) = node.camera()
+        && let gltf::camera::Projection::Perspective(persp) = gltf_cam.projection()
+    {
+        let cam_tf = Transform::from_mat4(node_world).sanitized();
+        let fwd = (cam_tf.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+        let up = (cam_tf.rotation * Vec3::Y).normalize_or(Vec3::Y);
+        let cam = scene.active_camera_mut();
+        if let Some(cname) = gltf_cam.name() {
+            cam.name = cname.to_string();
+        }
+        cam.position = cam_tf.translation;
+        cam.target = cam_tf.translation + fwd * 5.0;
+        cam.up = up;
+        let yfov = persp.yfov();
+        if yfov.is_finite() && yfov > 0.05 {
+            cam.fov_y_deg = yfov.to_degrees().clamp(5.0, 150.0);
+        }
+        let zn = persp.znear();
+        if zn.is_finite() && zn > 0.0 {
+            cam.near = zn.clamp(1e-4, 100.0);
+        }
+        if let Some(zf) = persp.zfar()
+            && zf.is_finite()
+            && zf > cam.near
+        {
+            cam.far = zf;
+        }
+    }
 
     let gpu_instances = read_gpu_instancing_transforms(gltf_doc, node.index(), raw_nodes, buffers);
     let mut this_entity_id: Option<EntityId> = None;
@@ -2182,7 +2210,9 @@ fn import_node(
                 }
             }
         }
-    } else if !imported_light_nodes.contains(&node.index()) || node.children().next().is_some() {
+    } else if (!imported_light_nodes.contains(&node.index()) && node.camera().is_none())
+        || node.children().next().is_some()
+    {
         let eid = scene.alloc_entity_id();
         scene.entities.insert(
             eid,
@@ -2284,6 +2314,21 @@ fn push_gltf_ext_f32(
     push_gltf_ext(exts, map, ext, Value::Object(obj));
 }
 
+#[inline(never)]
+fn json_f32s(vals: &[f32]) -> Value {
+    Value::Array(vals.iter().map(|&v| Value::from(v)).collect())
+}
+
+#[inline(never)]
+fn json_kv(pairs: &[(&str, Value)]) -> Value {
+    let mut m = serde_json::Map::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        m.insert((*k).into(), v.clone());
+    }
+    Value::Object(m)
+}
+
+#[inline(never)]
 pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views = Vec::new();
@@ -2421,31 +2466,31 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             push_gltf_ext_f32(&mut extensions_used, &mut ext_map, "KHR_materials_ior", "ior", mat.ior.clamp(1.0, 4.0));
         }
         if mat.clearcoat > 1e-5 {
-            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_clearcoat", json!({
-                "clearcoatFactor": mat.clearcoat.clamp(0.0, 1.0),
-                "clearcoatRoughnessFactor": mat.clearcoat_roughness.clamp(0.0, 1.0),
-            }));
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_clearcoat", json_kv(&[
+                ("clearcoatFactor", Value::from(mat.clearcoat.clamp(0.0, 1.0))),
+                ("clearcoatRoughnessFactor", Value::from(mat.clearcoat_roughness.clamp(0.0, 1.0))),
+            ]));
         }
         if mat.sheen > 1e-5 {
             let s = mat.sheen.clamp(0.0, 1.0);
-            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_sheen", json!({
-                "sheenColorFactor": gltf_srgb3_to_lin(mat.sheen_tint, s),
-                "sheenRoughnessFactor": mat.sheen_roughness.clamp(0.0, 1.0),
-            }));
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_sheen", json_kv(&[
+                ("sheenColorFactor", json_f32s(&gltf_srgb3_to_lin(mat.sheen_tint, s))),
+                ("sheenRoughnessFactor", Value::from(mat.sheen_roughness.clamp(0.0, 1.0))),
+            ]));
         }
         let abs_min = mat.absorption_color[0].min(mat.absorption_color[1]).min(mat.absorption_color[2]);
         if mat.transmission > 1e-5 && abs_min < 0.995 && mat.absorption_distance < 50.0 {
-            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_volume", json!({
-                "thicknessFactor": 1.0,
-                "attenuationDistance": mat.absorption_distance.clamp(0.001, 1000.0),
-                "attenuationColor": gltf_srgb3_to_lin(mat.absorption_color, 1.0),
-            }));
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_volume", json_kv(&[
+                ("thicknessFactor", Value::from(1.0f32)),
+                ("attenuationDistance", Value::from(mat.absorption_distance.clamp(0.001, 1000.0))),
+                ("attenuationColor", json_f32s(&gltf_srgb3_to_lin(mat.absorption_color, 1.0))),
+            ]));
         }
         if mat.anisotropy > 1e-5 {
             let mut aobj = serde_json::Map::new();
-            aobj.insert("anisotropyStrength".into(), json!(mat.anisotropy.clamp(0.0, 1.0)));
+            aobj.insert("anisotropyStrength".into(), Value::from(mat.anisotropy.clamp(0.0, 1.0)));
             if mat.anisotropy_rotation.abs() > 1e-5 {
-                aobj.insert("anisotropyRotation".into(), json!(mat.anisotropy_rotation));
+                aobj.insert("anisotropyRotation".into(), Value::from(mat.anisotropy_rotation));
             }
             if let Some(tid) = mat.anisotropy_texture
                 && let Some(t_idx) = find_tex(tid)
@@ -2455,11 +2500,11 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_anisotropy", Value::Object(aobj));
         }
         if mat.iridescence > 1e-5 {
-            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_iridescence", json!({
-                "iridescenceFactor": mat.iridescence.clamp(0.0, 1.0),
-                "iridescenceIor": mat.iridescence_ior.clamp(1.0, 2.5),
-                "iridescenceThicknessMaximum": mat.iridescence_thickness_nm.clamp(0.0, 1200.0),
-            }));
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_iridescence", json_kv(&[
+                ("iridescenceFactor", Value::from(mat.iridescence.clamp(0.0, 1.0))),
+                ("iridescenceIor", Value::from(mat.iridescence_ior.clamp(1.0, 2.5))),
+                ("iridescenceThicknessMaximum", Value::from(mat.iridescence_thickness_nm.clamp(0.0, 1200.0))),
+            ]));
         }
         let spec_min = mat.specular_color[0]
             .min(mat.specular_color[1])
@@ -2467,16 +2512,10 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         if (mat.specular_factor - 1.0).abs() > 1e-4 || spec_min < 0.995 {
             let mut sobj = serde_json::Map::new();
             if (mat.specular_factor - 1.0).abs() > 1e-4 {
-                sobj.insert(
-                    "specularFactor".into(),
-                    json!(mat.specular_factor.clamp(0.0, 1.0)),
-                );
+                sobj.insert("specularFactor".into(), Value::from(mat.specular_factor.clamp(0.0, 1.0)));
             }
             if spec_min < 0.995 {
-                sobj.insert(
-                    "specularColorFactor".into(),
-                    json!(gltf_srgb3_to_lin(mat.specular_color, 1.0)),
-                );
+                sobj.insert("specularColorFactor".into(), json_f32s(&gltf_srgb3_to_lin(mat.specular_color, 1.0)));
             }
             push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_specular", Value::Object(sobj));
         }
@@ -2553,36 +2592,72 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             LightKind::Spot => "spot",
             LightKind::RectArea | LightKind::DiskArea => continue,
         };
-        let mut lobj = json!({
-            "name": light.name,
-            "type": ltype,
-            "color": gltf_srgb3_to_lin(light.color, 1.0),
-            "intensity": light.to_khr_punctual_intensity(),
-        });
+        let mut lobj = json_kv(&[
+            ("name", Value::from(light.name.as_str())),
+            ("type", Value::from(ltype)),
+            ("color", json_f32s(&gltf_srgb3_to_lin(light.color, 1.0))),
+            ("intensity", Value::from(light.to_khr_punctual_intensity())),
+        ]);
         if matches!(light.kind, LightKind::Point | LightKind::Spot) && light.range > 0.0 {
-            lobj["range"] = json!(light.range);
+            lobj["range"] = Value::from(light.range);
         }
         if light.kind == LightKind::Spot {
-            lobj["spot"] = json!({
-                "innerConeAngle": light.inner_cone_deg.to_radians().clamp(0.0, 1.55),
-                "outerConeAngle": light.outer_cone_deg.to_radians().clamp(0.01, 1.57),
-            });
+            lobj["spot"] = json_kv(&[
+                ("innerConeAngle", Value::from(light.inner_cone_deg.to_radians().clamp(0.0, 1.55))),
+                ("outerConeAngle", Value::from(light.outer_cone_deg.to_radians().clamp(0.01, 1.57))),
+            ]);
         }
         let l_idx = khr_lights.len();
         khr_lights.push(lobj);
         let dir = light.direction.normalize_or(Vec3::NEG_Y);
         let rot = bary_math::Quat::from_rotation_arc(Vec3::NEG_Z, dir);
         let n_idx = gltf_nodes.len();
-        gltf_nodes.push(json!({
-            "name": light.name,
-            "translation": light.position.to_array(),
-            "rotation": [rot.x, rot.y, rot.z, rot.w],
-            "extensions": { "KHR_lights_punctual": { "light": l_idx } },
-        }));
+        gltf_nodes.push(json_kv(&[
+            ("name", Value::from(light.name.as_str())),
+            ("translation", json_f32s(&light.position.to_array())),
+            ("rotation", json_f32s(&[rot.x, rot.y, rot.z, rot.w])),
+            ("extensions", json_kv(&[("KHR_lights_punctual", json_kv(&[("light", Value::from(l_idx))]))])),
+        ]));
         root_nodes.push(n_idx);
     }
     if !khr_lights.is_empty() {
         extensions_used.insert("KHR_lights_punctual");
+    }
+
+    // 5. Export active camera via standard glTF 2.0 `cameras` (right-handed Y-up, local -Z forward)
+    let mut gltf_cameras: Vec<Value> = Vec::new();
+    if let Some(cam) = scene.cameras.get(&scene.active_camera) {
+        let fwd = (cam.target - cam.position).normalize_or(Vec3::NEG_Z);
+        let mut up = cam.up.normalize_or(Vec3::Y);
+        if fwd.dot(up).abs() > 0.999 {
+            up = if fwd.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        }
+        let right = fwd.cross(up).normalize_or(Vec3::X);
+        let rot = bary_math::Quat::from_mat3(&bary_math::Mat3::from_cols(
+            right,
+            right.cross(fwd).normalize_or(Vec3::Y),
+            -fwd,
+        ))
+        .normalize();
+        let znear = cam.near.max(1e-4);
+        let zfar = cam.far.max(znear + 0.1);
+        gltf_cameras.push(json_kv(&[
+            ("name", Value::from(cam.name.as_str())),
+            ("type", Value::from("perspective")),
+            ("perspective", json_kv(&[
+                ("yfov", Value::from(cam.fov_y_deg.clamp(5.0, 150.0).to_radians())),
+                ("znear", Value::from(znear)),
+                ("zfar", Value::from(zfar)),
+            ])),
+        ]));
+        let c_node = gltf_nodes.len();
+        gltf_nodes.push(json_kv(&[
+            ("name", Value::from(cam.name.as_str())),
+            ("camera", Value::from(0u32)),
+            ("translation", json_f32s(&cam.position.to_array())),
+            ("rotation", json_f32s(&[rot.x, rot.y, rot.z, rot.w])),
+        ]));
+        root_nodes.push(c_node);
     }
 
     align4(&mut bin);
@@ -2601,6 +2676,9 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         "bufferViews": buffer_views,
         "buffers": [{ "byteLength": bin.len() }],
     });
+    if !gltf_cameras.is_empty() {
+        gltf_doc["cameras"] = json!(gltf_cameras);
+    }
     if !gltf_images.is_empty() {
         gltf_doc["images"] = json!(gltf_images);
         gltf_doc["textures"] = json!(gltf_textures);

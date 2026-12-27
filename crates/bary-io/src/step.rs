@@ -117,6 +117,7 @@ fn quad_is_strictly_convex(q: [Vec3; 4], n: Vec3) -> bool {
 
 /// Export all visible meshes in `scene` to an ISO-10303-21 STEP AP214 ASCII string (in mm),
 /// with O(T) coplanar convex-quad merging and AP214 `COLOUR_RGB` / `STYLED_ITEM` PBR colors.
+#[inline(never)]
 pub fn export_step_string(scene: &Scene) -> String {
     let mut sb = StepBuilder::new();
 

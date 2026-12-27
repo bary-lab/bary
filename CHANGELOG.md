@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.15] - 2026-12-28
+
+### Added — Official 15th-Patch Release: Standard glTF 2.0 `cameras` Bidirectional Interop + Cumulative `v2.5.11 → v2.5.15` Milestone
+- **Standard glTF 2.0 `cameras` Export & Import (`crates/bary-io/src/gltf_io.rs`)**:
+  - `export_glb_bytes` now emits standard glTF 2.0 `"cameras"` (`perspective` `yfov`/`znear`/`zfar`) and a right-handed Y-up `-Z`-forward camera node, and `import_gltf_bytes` restores the camera framing (`name`, `position`, look direction, `up`, `fov_y_deg`, `near`, `far`) losslessly when exchanging `.glb` assets with Blender, Three.js, and `bary-web`.
+- **Cumulative `v2.5.11 → v2.5.15` Official Release Highlights** (multi-platform prebuilt binaries for macOS arm64, Linux x86_64, Windows x86_64 + Homebrew & Scoop):
+  - **Complete `KHR_materials_sheen` `sheen_roughness` Pipeline + 0 B GPU Bit-Packing (`v2.5.11`)**: dedicated `sheen_roughness` across `PbrMaterial`, glTF `sheenRoughnessFactor`, `BarySceneIR v1`, Wavefront `.mtl` `Psr`, and GPU `alpha_meta[1]`.
+  - **Full Pixar OpenUSD `.usda` `UsdLux` Aim/ShapingAPI, `Camera` & `UsdPreviewSurface` Parity (`v2.5.12`)**: fixed missing `xformOp:rotateXYZ` on directional/rect/disk/spot lights, added `ShapingAPI` cones + Pass-3 light import + Pass-4 `Camera` round-trip + clearcoat/`opacityThreshold`/`doubleSided`.
+  - **Direct-Lighting & ReSTIR DI `KHR_materials_iridescence` Fix + Full 7-KHR `BarySceneIR v1` Parity (`v2.5.13`)**: fixed Belcour–Barla Airy thin-film interference missing from direct NEE/RIS/Sky-NEE & ReSTIR DI.
+  - **Real-Time Viewport Rasterizer Cinema Parity (`v2.5.14`)**: uniform-control-flow **PCSS Soft Shadows**, **Blender 5.3.1 25-Stop AgX Punchy + IEC sRGB**, Multi-Scatter GGX, `KHR_materials_unlit`, `AlphaMode::Mask`, Charlie sheen & `KHR_materials_specular`.
+  - **Footprint Discipline**: Stripped `bary-lite <= 850 KiB`, `bary = 3.72 MiB` (`<= 3.80 MiB`), **161/161 workspace tests PASS, 0 Clippy warnings**.
+
 ## [2.5.14] - 2026-12-28
 
 ### Added & Fixed — Real-Time Viewport Rasterizer Cinema Parity: Uniform-Control-Flow PCSS, Blender 5.3.1 AgX Punchy & Full KHR PBR

@@ -772,6 +772,35 @@ mod tests {
     }
 
     #[test]
+    fn gltf_camera_perspective_and_aim_roundtrip() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::{Transform, Vec3};
+
+        let mut scene = Scene::new_empty("GlbCamParity");
+        scene.create_primitive_entity("Anchor", PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }, Transform::IDENTITY, None, vec![]);
+        let cam = scene.active_camera_mut();
+        cam.name = "CinemaHeroCam".into();
+        cam.position = Vec3::new(3.5, 2.2, 5.8);
+        cam.target = Vec3::new(-0.2, 0.4, 0.0);
+        cam.fov_y_deg = 34.5;
+        cam.near = 0.04;
+        cam.far = 320.0;
+        let orig_fwd = (cam.target - cam.position).normalize();
+
+        let glb = gltf_io::export_glb_bytes(&scene).expect("export glb with camera");
+        let mut restored = Scene::new_empty("GlbCamRestored");
+        gltf_io::import_gltf_bytes(&mut restored, &glb, None).expect("import glb with camera");
+
+        let rc = restored.active_camera();
+        let rest_fwd = (rc.target - rc.position).normalize();
+        assert_eq!(rc.name, "CinemaHeroCam");
+        assert!((rc.position - Vec3::new(3.5, 2.2, 5.8)).length() < 1e-3);
+        assert!(rest_fwd.dot(orig_fwd) > 0.999, "camera forward drifted: {:?} vs {:?}", rest_fwd, orig_fwd);
+        assert!((rc.fov_y_deg - 34.5).abs() < 0.1);
+        assert!((rc.near - 0.04).abs() < 1e-3 && (rc.far - 320.0).abs() < 0.2);
+    }
+
+    #[test]
     fn gltf_adversarial_45_plus_malformed_glb_and_json_mutations_never_panic() {
         let valid_glb = gltf_io::export_glb_bytes(&Scene::new_studio_default()).unwrap();
         let mut corpus: Vec<(&str, Vec<u8>)> = vec![

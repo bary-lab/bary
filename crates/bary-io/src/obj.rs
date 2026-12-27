@@ -544,6 +544,7 @@ fn push_mtl_f3(out: &mut String, tag: &str, a: f32, b: f32, c: f32) {
 }
 
 /// Export all visible meshes in `scene` to a Wavefront `.obj` file + companion PBR `.mtl` library.
+#[inline(never)]
 pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
     // 1. Collect unique materials used by visible entities (sorted `Vec` scan -> zero HashMap bloat)
     let mut used_mats: Vec<(MaterialId, String)> = Vec::new();

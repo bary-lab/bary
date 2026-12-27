@@ -44,6 +44,7 @@ fn color_to_hex_rgba(c: [f32; 4]) -> String {
 }
 
 /// Build the compressed `.3mf` OPC ZIP archive in memory.
+#[inline(never)]
 pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     let mut xml = String::with_capacity(32 * 1024);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");

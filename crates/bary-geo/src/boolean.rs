@@ -8,7 +8,7 @@
 use crate::mesh::{TriMesh, Vertex};
 use bary_math::{Aabb, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -728,10 +728,10 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                 *undir_edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
             }
         }
-        let mut boundary_edges: HashSet<(u32, u32)> = HashSet::new();
+        let mut boundary_edges: HashMap<(u32, u32), u32> = HashMap::new();
         for (&(a, b), &cnt) in &dir_edges {
             if cnt == 1 && !dir_edges.contains_key(&(b, a)) {
-                boundary_edges.insert((a, b));
+                boundary_edges.insert((a, b), 1);
             }
         }
         if boundary_edges.is_empty() {
@@ -740,7 +740,7 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
 
         // Deterministic sorted list of boundary vertices (zero HashSet / sort_unstable codegen!)
         let mut is_bvert = vec![false; n_verts];
-        for &(a, b) in &boundary_edges {
+        for &(a, b) in boundary_edges.keys() {
             if (a as usize) < n_verts {
                 is_bvert[a as usize] = true;
             }
@@ -763,7 +763,7 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                 let a = tri[edge_i];
                 let b = tri[(edge_i + 1) % 3];
                 let c = tri[(edge_i + 2) % 3];
-                if !boundary_edges.contains(&(a, b)) {
+                if !boundary_edges.contains_key(&(a, b)) {
                     continue;
                 }
                 let pa = DVec3::from_vec3(mesh.vertices[a as usize].pos());
@@ -839,7 +839,7 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                         continue;
                     }
                     let exact_pair =
-                        boundary_edges.contains(&(cand, a)) || boundary_edges.contains(&(b, cand));
+                        boundary_edges.contains_key(&(cand, a)) || boundary_edges.contains_key(&(b, cand));
                     let mid_err = (t - 0.5).abs();
                     if (exact_pair && !best_is_exact)
                         || (exact_pair == best_is_exact && mid_err < best_mid_err)
@@ -935,8 +935,8 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
             if !inc.iter().all(|&ti| tri_norm[ti].dot(ref_n) > 0.99995) {
                 continue;
             }
-            // Collect directed outer boundary edges of the 1-ring fan around `v`
-            let mut next_map: HashMap<u32, u32> = HashMap::with_capacity(inc.len());
+            // Collect directed outer boundary edges of the 1-ring fan around `v` (<= 24 edges)
+            let mut next_map: Vec<(u32, u32)> = Vec::with_capacity(inc.len());
             let mut valid_fan = true;
             for &ti in &inc {
                 let [a, b, c] = tris[ti];
@@ -950,22 +950,23 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
                     valid_fan = false;
                     break;
                 };
-                if next_map.insert(u, w).is_some() {
+                if next_map.iter().any(|&(k, _)| k == u) {
                     valid_fan = false;
                     break;
                 }
+                next_map.push((u, w));
             }
             if !valid_fan || next_map.len() != inc.len() {
                 continue;
             }
             // Trace single closed loop deterministically from the minimum vertex index.
-            let start = *next_map.keys().min().unwrap();
+            let start = next_map.iter().map(|&(k, _)| k).min().unwrap();
             let mut ring = Vec::with_capacity(inc.len());
             let mut curr = start;
             for _ in 0..inc.len() {
                 ring.push(curr);
-                match next_map.get(&curr) {
-                    Some(&nxt) => curr = nxt,
+                match next_map.iter().find(|&&(k, _)| k == curr) {
+                    Some(&(_, nxt)) => curr = nxt,
                     None => {
                         valid_fan = false;
                         break;

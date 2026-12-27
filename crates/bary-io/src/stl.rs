@@ -10,6 +10,7 @@ use std::path::Path;
 type StlTriangle = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
 
 /// Export all visible scene geometry as a compact IEEE-754 little-endian Binary STL byte buffer.
+#[inline(never)]
 pub fn export_stl_bytes(scene: &Scene) -> Vec<u8> {
     let mut tris: Vec<StlTriangle> = Vec::new();
 

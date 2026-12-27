@@ -323,18 +323,15 @@ impl TriMesh {
         if !any_tri {
             return 0;
         }
-        let mut roots = std::collections::HashSet::new();
-        for i in 0..parent.len() {
-            roots.insert(find(&mut parent, i));
-        }
-        roots.len()
+        (0..parent.len()).filter(|&i| find(&mut parent, i) == i).count()
     }
 
     /// Compute the quantized Euler characteristic `V - E + F` over valid non-degenerate triangles.
     pub fn euler_characteristic(&self) -> i64 {
         let quantize = quantize_pos_1e5;
-        let mut verts = std::collections::HashSet::new();
-        let mut edges = std::collections::HashSet::new();
+        type QEdge = ((i64, i64, i64), (i64, i64, i64));
+        let mut verts: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        let mut edges: HashMap<QEdge, usize> = HashMap::new();
         let mut faces = 0i64;
         for tri in self.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -357,11 +354,11 @@ impl TriMesh {
             if q[0] == q[1] || q[1] == q[2] || q[2] == q[0] {
                 continue;
             }
-            verts.insert(q[0]);
-            verts.insert(q[1]);
-            verts.insert(q[2]);
+            verts.insert(q[0], 0);
+            verts.insert(q[1], 0);
+            verts.insert(q[2], 0);
             for (a, b) in [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])] {
-                edges.insert(if a < b { (a, b) } else { (b, a) });
+                edges.insert(if a < b { (a, b) } else { (b, a) }, 0);
             }
             faces += 1;
         }

@@ -385,6 +385,7 @@ fn push_svg_text(svg: &mut String, x: f32, y: f32, attrs: &str, body: &str) {
     let _ = writeln!(svg, "    <text x=\"{x:.1}\" y=\"{y:.1}\"{attrs}>{body}</text>");
 }
 
+#[inline(never)]
 pub fn export_svg_blueprint_string(scene: &Scene) -> String {
     let (tris, bounds, metrics) = collect_world_scene(scene);
     let bores = detect_vertical_bores(&tris);
