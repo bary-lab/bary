@@ -100,6 +100,21 @@ fn luma(v: Vec3) -> f32 {
     v.x * 0.2126 + v.y * 0.7152 + v.z * 0.0722
 }
 
+/// Energy-conserving rational soft-knee firefly compressor matching GPU `pathtrace.wgsl`:
+/// strictly linear below `knee`, smooth roll-off toward `3 * knee` above.
+#[inline(never)]
+fn soft_clamp_fireflies(c: Vec3, knee: f32) -> Vec3 {
+    let clean = c.max(Vec3::ZERO);
+    let lum = luma(clean);
+    if lum > knee {
+        let headroom = knee * 2.0;
+        let ex = lum - knee;
+        clean * ((knee + headroom * (ex / (ex + headroom))) / lum)
+    } else {
+        clean
+    }
+}
+
 #[inline]
 fn pcg_hash(mut x: u32) -> u32 {
     x = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
@@ -113,6 +128,7 @@ fn rand_f32(seed: &mut u32) -> f32 {
     (*seed as f32) * (1.0 / 4_294_967_296.0)
 }
 
+#[inline(never)]
 fn make_onb(n: Vec3) -> (Vec3, Vec3, Vec3) {
     let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
     let t = up.cross(n).normalize_or(Vec3::X);
@@ -129,7 +145,7 @@ fn sample_cosine_hemi(n: Vec3, seed: &mut u32) -> Vec3 {
     (t * (r * phi.cos()) + b * (r * phi.sin()) + nn * (1.0 - r2).max(0.0).sqrt()).normalize_or(nn)
 }
 
-#[inline]
+#[inline(never)]
 fn ggx_lambda(ndotv: f32, alpha: f32) -> f32 {
     let c = ndotv.max(1e-4);
     let tan2 = (1.0 - c * c).max(0.0) / (c * c);
@@ -154,7 +170,7 @@ fn sample_ggx_vndf(n: Vec3, wo: Vec3, alpha: f32, seed: &mut u32) -> Vec3 {
     (t * (alpha * nh.x) + b * (alpha * nh.y) + nn * nh.z.max(1e-4)).normalize_or(nn)
 }
 
-#[inline]
+#[inline(never)]
 fn fresnel_schlick(cos_t: f32, f0: Vec3) -> Vec3 {
     f0 + (Vec3::ONE - f0) * (1.0 - cos_t.clamp(0.0, 1.0)).powi(5)
 }
@@ -1055,7 +1071,7 @@ pub fn render_cpu_pathtrace(
 
                             let wo = -rd;
                             // Direct light NEE (QMC golden-ratio stratified light selection on bounce 0!)
-                            if m.transmission < 0.85 && !lights_ref.is_empty() && diff_b < 3 {
+                            if m.transmission < 0.85 && !lights_ref.is_empty() && diff_b < bounces {
                                 let u_l = if b == 0 {
                                     (cp_l + s as f32 * 0.618_034).fract()
                                 } else {
@@ -1122,8 +1138,7 @@ pub fn render_cpu_pathtrace(
                                             1.0
                                         };
                                         let c = throughput * (1.0 - m.transmission) * f * l_contrib * (vis * ndotl * mis / p_pick);
-                                        let cl = luma(c);
-                                        rad += if cl > 22.0 { c * (22.0 / cl) } else { c };
+                                        rad += soft_clamp_fireflies(c, if b == 0 { 1e9 } else { 32.0 });
                                     }
                                 }
                             }
@@ -1176,7 +1191,7 @@ pub fn render_cpu_pathtrace(
                                 let f0 = Vec3::splat(0.04).lerp(albedo, metallic);
                                 let ndotv = shade_n.dot(wo).max(1e-4);
                                 let fv = fresnel_schlick(ndotv, f0);
-                                let spec_p = luma(fv).max(metallic * 0.85 + 0.12).clamp(0.12, 0.92);
+                                let spec_p = luma(fv).max(metallic * 0.85 + 0.04).clamp(0.04, 0.92);
                                 if rand_f32(&mut seed) < spec_p {
                                     let a = (roughness * roughness).max(0.003);
                                     let hn = sample_ggx_vndf(shade_n, wo, a, &mut seed);
@@ -1189,7 +1204,7 @@ pub fn render_cpu_pathtrace(
                                     let l_o = ggx_lambda(ndotv, a);
                                     let l_i = ggx_lambda(ndotl, a);
                                     let g2_g1 = (1.0 + l_o) / (1.0 + l_o + l_i);
-                                    throughput *= (fh * (g2_g1 / spec_p)).min(Vec3::splat(4.0));
+                                    throughput *= (fh * (g2_g1 / spec_p)).min(Vec3::splat(10.0));
                                     rd = wi;
                                     prev_spec = roughness < 0.14;
                                     let ndoth = shade_n.dot(hn).max(1e-4);
@@ -1198,27 +1213,26 @@ pub fn render_cpu_pathtrace(
                                     prev_pdf = (d / (4.0 * ndotv * (1.0 + l_o)).max(1e-4)) * spec_p;
                                 } else {
                                     diff_b += 1;
-                                    if diff_b > 4 {
+                                    if diff_b > bounces {
                                         break;
                                     }
                                     rd = sample_cosine_hemi(shade_n, &mut seed);
-                                    throughput *= (albedo * (1.0 - metallic) * (Vec3::ONE - fv) / (1.0 - spec_p)).min(Vec3::splat(4.0));
+                                    throughput *= (albedo * (1.0 - metallic) * (Vec3::ONE - fv) / (1.0 - spec_p)).min(Vec3::splat(10.0));
                                     prev_spec = false;
                                     prev_pdf = shade_n.dot(rd).max(1e-4) * INV_PI * (1.0 - spec_p);
                                 }
                                 ro = hit.pos + hit.geom_normal * 0.0015;
                             }
 
-                            if b >= 2 && (diff_b >= 1 || b >= 4) {
-                                let p_rr = throughput.max_element().clamp(0.1, 0.95);
+                            if b >= 2 && (diff_b >= 2 || b >= 4) {
+                                let p_rr = throughput.max_element().clamp(0.08, 0.95);
                                 if rand_f32(&mut seed) > p_rr {
                                     break;
                                 }
                                 throughput /= p_rr;
                             }
                         }
-                        let rl = luma(rad);
-                        sum += if rl > 28.0 { rad * (28.0 / rl) } else { rad.max(Vec3::ZERO) };
+                        sum += soft_clamp_fireflies(rad, 96.0);
                         if s == 7 {
                             half_l = luma(sum) * 0.125;
                         }
@@ -1523,5 +1537,23 @@ mod tests {
             lr > lb * 2.0 && rb > rr * 2.0,
             "expected left red ({lr:.2},{lb:.2}) and right blue ({rr:.2},{rb:.2})"
         );
+    }
+
+    #[test]
+    fn soft_clamp_fireflies_is_linear_below_knee_and_bounded_above() {
+        let knee = 32.0;
+        let under = Vec3::new(10.0, 20.0, 5.0);
+        assert!((soft_clamp_fireflies(under, knee) - under).length() < 1e-5);
+
+        let mid = Vec3::new(64.0, 32.0, 16.0);
+        let mid_c = soft_clamp_fireflies(mid, knee);
+        let mid_l = luma(mid_c);
+        assert!(mid_l > knee && mid_l < knee * 3.0, "expected {knee} < {mid_l} < {}", knee * 3.0);
+        // Preserves exact chromaticity ratio R:G:B
+        assert!((mid_c.x / mid_c.y - 2.0).abs() < 1e-4 && (mid_c.y / mid_c.z - 2.0).abs() < 1e-4);
+
+        let spike = Vec3::new(100_000.0, 100_000.0, 100_000.0);
+        let spike_l = luma(soft_clamp_fireflies(spike, knee));
+        assert!(spike_l > knee * 2.9 && spike_l < knee * 3.001, "asymptotic ceiling violated: {spike_l}");
     }
 }

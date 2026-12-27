@@ -140,7 +140,7 @@ const TWO_PI: f32 = 6.28318530718;
 const INV_PI: f32 = 0.31830988618;
 const INF: f32 = 1e30;
 const MAX_BVH_ITERS: u32 = 2048u;
-const INDIRECT_FIREFLY_CLAMP: f32 = 24.0;
+const INDIRECT_FIREFLY_CLAMP: f32 = 32.0;
 const INVALID_TEX_ID: u32 = 0xFFFFFFFFu;
 
 // ============================================================================
@@ -188,31 +188,41 @@ fn offset_ray(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return p + n * ray_eps(p);
 }
 
-fn clamp_fireflies(c: vec3<f32>, max_luma: f32) -> vec3<f32> {
+/// Energy-conserving rational soft-knee firefly compressor:
+/// - Strictly linear & unbiased for `lum <= knee` (preserves full multi-bounce diffuse/glossy GI!)
+/// - Smoothly rolls off extreme fireflies above `knee` toward asymptotic ceiling `3 * knee`,
+///   avoiding the dark bias of a hard luminance cutoff while preventing single-sample spikes.
+fn clamp_fireflies(c: vec3<f32>, knee: f32) -> vec3<f32> {
     let clean = sanitize_radiance(c);
     let lum = dot(clean, vec3<f32>(0.2126, 0.7152, 0.0722));
     if (!is_finite_f32(lum) || lum <= 0.0) {
         return vec3<f32>(0.0);
     }
-    if (lum > max_luma) {
-        return clean * (max_luma / lum);
+    if (lum > knee) {
+        let headroom = knee * 2.0;
+        let ex = lum - knee;
+        let compressed = knee + headroom * (ex / (ex + headroom));
+        return clean * (compressed / lum);
     }
     return clean;
 }
 
-/// Channel-symmetric firefly clamp for single-wavelength spectral dispersion paths:
+/// Channel-symmetric soft-knee firefly compressor for single-wavelength spectral dispersion paths:
 /// prevents Rec.709 green-heavy luma weights from clipping G 10x harder than B (which caused pink/magenta glass!).
-fn clamp_fireflies_spectral(c: vec3<f32>, max_luma: f32, spectral_channel: i32) -> vec3<f32> {
+fn clamp_fireflies_spectral(c: vec3<f32>, knee: f32, spectral_channel: i32) -> vec3<f32> {
     if (spectral_channel >= 0) {
         let clean = sanitize_radiance(c);
         let peak = max(clean.r, max(clean.g, clean.b));
-        let cap = max_luma * 3.0;
+        let cap = knee * 3.0;
         if (peak > cap) {
-            return clean * (cap / peak);
+            let headroom = cap * 2.0;
+            let ex = peak - cap;
+            let compressed = cap + headroom * (ex / (ex + headroom));
+            return clean * (compressed / peak);
         }
         return clean;
     }
-    return clamp_fireflies(c, max_luma);
+    return clamp_fireflies(c, knee);
 }
 
 // ============================================================================
@@ -2020,7 +2030,10 @@ fn eval_principled_bsdf(
         let chroma_shift = mix(vec3<f32>(1.0), 0.22 + 1.25 * mfp_rel, scatter_w);
         diff_col *= chroma_shift;
     }
-    var diff = (vec3<f32>(1.0) - f_spec) * (1.0 - metallic) * diff_col * INV_PI;
+    let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness) * f90;
+    let ess_d = ggx_ess_approx(ndotv, roughness);
+    let diff_f_atten = mix(f_spec, f_v_rough * ess_d, roughness);
+    var diff = (vec3<f32>(1.0) - diff_f_atten) * (1.0 - metallic) * diff_col * INV_PI;
 
     if (sheen > 0.01) {
         let fres = pow(1.0 - ndotl, 4.0) * pow(1.0 - ndotv, 2.0);
@@ -2041,9 +2054,8 @@ fn eval_principled_bsdf(
         coat_atten = 1.0 - clearcoat * f_cc.x;
     }
 
-    let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness) * f90;
     let f_cc_v = fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
-    let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.12), 0.12, 0.94);
+    let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.04), 0.04, 0.94);
     let cc_prob = select(0.0, clamp(clearcoat * (0.05 + 0.85 * f_cc_v), 0.02, 0.45), clearcoat > 0.01);
     let pdf_spec = ggx_g1_aniso(v_l, aa.x, aa.y) * d_ggx / max(4.0 * ndotv, 1e-4);
     let pdf_diff = ndotl * INV_PI;
@@ -2552,8 +2564,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var glossy_bounces = 0u;
         var glass_passes = 0u;
         var trans_passes = 0u;
-        let max_diffuse_bounces = min(max_bounces, 4u);
-        let max_glossy_bounces = min(max_bounces, 4u);
+        let max_diffuse_bounces = min(max_bounces, 8u);
+        let max_glossy_bounces = min(max_bounces, 8u);
         var has_hit_surface = false;
         var gbuf_recorded = false;
         var accum_ray_t = near_t;
@@ -2859,11 +2871,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     }
                 } else {
-                    // Bounce-scaled unbiased Proxy RIS: M=6 primary/specular, M=3 1st diffuse bounce,
-                    // M=1 exact Walker-Vose CDF on deep 2nd+ diffuse bounces (zero RIS loop overhead!)
+                    // Bounce-scaled unbiased Proxy RIS: M=6 primary/specular, M=4 1st diffuse bounce,
+                    // M=2 on deep 2nd+ diffuse bounces for cleaner multi-light indoor GI!
                     let high_q_ris = is_primary || (bounce <= 2u && prev_was_specular);
                     let m_cands = select(
-                        select(min(n_lights, 3u), 1u, opaque_bounces >= 2u),
+                        select(min(n_lights, 4u), min(n_lights, 2u), opaque_bounces >= 2u),
                         min(n_lights, 6u),
                         high_q_ris,
                     );
@@ -3222,10 +3234,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let f0 = mix(min(vec3<f32>(0.04) * spec_tint, vec3<f32>(1.0)), albedo, metallic);
                 let f90 = mix(spec_tint, vec3<f32>(1.0), metallic);
                 let f_v_rough = fresnel_schlick_roughness(ndotv, f0, roughness) * f90;
+                let ess_d = ggx_ess_approx(ndotv, roughness);
                 let f_cc_v = fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
                 let coat_atten_v = 1.0 - clearcoat * f_cc_v;
                 let cc_prob = select(0.0, clamp(clearcoat * (0.05 + 0.85 * f_cc_v), 0.02, 0.45), clearcoat > 0.01);
-                let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.12), 0.12, 0.94);
+                let spec_prob = clamp(max(luma(f_v_rough), metallic * 0.85 + 0.04), 0.04, 0.94);
                 let u_lobe = rand_f32(&seed);
                 let v_l = transpose(onb) * wo;
 
@@ -3271,7 +3284,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let g_ratio = ggx_g2_aniso(v_l, l_l, aa.x, aa.y) / max(ggx_g1_aniso(v_l, aa.x, aa.y), 1e-4);
                     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
                     let eff_p = (1.0 - cc_prob) * spec_prob;
-                    throughput *= min(sanitize_radiance(coat_atten_v * f_h * g_ratio * ms_comp / max(eff_p, 0.05)), vec3<f32>(5.0));
+                    throughput *= min(sanitize_radiance(coat_atten_v * f_h * g_ratio * ms_comp / max(eff_p, 0.015)), vec3<f32>(12.0));
                     prev_was_specular = roughness < 0.09;
                     prev_bsdf_pdf = ggx_g1_aniso(v_l, aa.x, aa.y) * ggx_d_aniso(h_l, aa.x, aa.y) / max(4.0 * ndotv, 1e-4) * eff_p;
                     rd = wi;
@@ -3349,14 +3362,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         rd = sample_cosine_hemisphere(shade_n, &seed);
                         ro = offset_ray(hit.pos, hit.geom_normal);
                         let diff_col = mix(albedo, mix(albedo, sss_color, 0.35), subsurface);
-                        throughput *= sanitize_radiance(coat_atten_v * diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough) / eff_p);
+                        throughput *= sanitize_radiance(coat_atten_v * diff_col * (1.0 - metallic) * (vec3<f32>(1.0) - f_v_rough * ess_d) / eff_p);
                         prev_bsdf_pdf = max(dot(shade_n, rd), 1e-4) * INV_PI * eff_p;
                     }
                     prev_was_specular = false;
                 }
             }
 
-            let max_tp = select(5.0, 14.0, spectral_channel >= 0);
+            let max_tp = select(12.0, 20.0, spectral_channel >= 0);
             throughput = min(sanitize_radiance(throughput), vec3<f32>(max_tp));
 
             // Glass- & Beer-Lambert-aware Russian Roulette:
@@ -3381,7 +3394,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        radiance = clamp_fireflies_spectral(radiance, 64.0, spectral_channel);
+        radiance = clamp_fireflies_spectral(radiance, 96.0, spectral_channel);
         sample_emit = sanitize_radiance(sample_emit);
         let safe_demod = max(sanitize_radiance(sample_demod_alb), vec3<f32>(0.04));
         let s_rad = sanitize_radiance(radiance);

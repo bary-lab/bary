@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.3] - 2026-12-27
+
+### Improved — Multi-Bounce Diffuse GI Energy Conservation & Soft-Knee Firefly Compression (P0-2)
+- **GPU Path Tracer (`crates/bary-render/src/shaders/pathtrace.wgsl`)**:
+  - **Energy-Conserving Rational Soft-Knee Firefly Compressor**: Replaced the hard `INDIRECT_FIREFLY_CLAMP = 24.0` luminance wall and `64.0` per-sample radiance cap with a strictly linear-below-knee rational soft-knee roll-off (`knee = 32.0` indirect → `96.0` asymptotic ceiling; `knee = 96.0` sample → `288.0` ceiling; matching channel-symmetric soft-knee for spectral dispersion glass). Preserves full luminous multi-bounce indirect lighting while smoothly taming extreme caustic spikes.
+  - **Deep Diffuse & Glossy Bounce Budget**: Raised `max_diffuse_bounces` and `max_glossy_bounces` from hard-capped `min(max_bounces, 4u)` to `min(max_bounces, 8u)`, relying on unbiased Russian Roulette (`opaque_bounces >= 3u`) to terminate dark paths while letting bright enclosed plaster/steel architecture carry full 5–8 bounce GI.
+  - **Unbiased Russian Roulette & Dielectric Energy Balance**: Raised Russian Roulette throughput ceiling (`5.0 → 12.0` non-spectral, `14.0 → 20.0` spectral), lowered matte dielectric specular sampling floor (`0.12 → 0.04` in both `eval_principled_bsdf` and BSDF sampling for lower diffuse GI variance), added GGX directional albedo `E_ss` dielectric diffuse energy recovery, and increased diffuse-bounce Proxy RIS candidates (`3/1 → 4/2`).
+  - **Verified Apple M5 A/B vs Blender 5.3.1 Cycles (256 SPP Unclamped 8-Bounce Enclosed GI Bay)**:
+    - Pure multi-bounce `LeftGI` luminance ratio vs Cycles: **`78.3% → 95.9%`** (`+17.6 pp`).
+    - Overhead truss `UpperGI` ratio vs Cycles: **`83.8% → 96.9%`** (`+13.1 pp`).
+    - Rough brushed-gold sphere under pure GI: **`72.9% → 92.1%`** (`+19.2 pp`).
+    - Direct bounce wall parity: **`98.1% → 99.5%`**.
+    - Full-frame PSNR vs Cycles: **`23.08 dB → 27.28 dB` (`+4.20 dB`, MSE cut `2.63×`)**; pure Left-GI zone PSNR: **`21.52 dB → 25.92 dB` (`+4.40 dB`, MSE cut `2.75×`)**.
+- **CPU Path Tracer Parity (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Added matching `soft_clamp_fireflies` (`32.0` indirect / `96.0` sample), removed hard 3-bounce NEE / 4-bounce diffuse truncations to honor `max_bounces`, lowered matte `spec_p` floor (`0.12 → 0.04`), and kept `bary-lite` locked under **`850 KiB`**.
+
 ## [2.5.2] - 2026-12-27
 
 ### Improved — Resolution-Independent 5-Octave Cinema Fog-Glow Pyramid & Continuous Anamorphic Streaks (P0-1)
