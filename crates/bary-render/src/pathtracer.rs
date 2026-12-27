@@ -202,8 +202,8 @@ struct PostParams {
     vignette: f32,
     chromatic_aberration: f32,
     film_grain: f32,
-    _pad0: f32,
-    _pad1: f32,
+    src_width: u32,
+    src_height: u32,
 }
 
 #[repr(C)]
@@ -318,7 +318,8 @@ struct GpuAccumBuffers {
     atrous_pong: wgpu::Buffer,
     hdr_buf: wgpu::Buffer,
     bloom_a: wgpu::Buffer,
-    bloom_b: wgpu::Buffer,
+    bloom_mips: Vec<(u32, u32, wgpu::Buffer)>,
+    bloom_extra_hidpi: usize,
     output_texture: wgpu::Texture,
     output_view: wgpu::TextureView,
     output_staging: wgpu::Buffer,
@@ -353,9 +354,10 @@ pub struct GpuPathTracer {
 
     post_bgl: wgpu::BindGroupLayout,
     bloom_extract_pipeline: wgpu::ComputePipeline,
-    bloom_blur_pipeline: wgpu::ComputePipeline,
+    bloom_downsample_pipeline: wgpu::ComputePipeline,
+    bloom_upsample_pipeline: wgpu::ComputePipeline,
     tonemap_pipeline: wgpu::ComputePipeline,
-    post_params_bufs: [wgpu::Buffer; 4],
+    post_params_bufs: [wgpu::Buffer; 16],
 
     prev_transforms: HashMap<EntityId, Mat4>,
     prev_camera: Option<Camera>,
@@ -558,12 +560,21 @@ impl GpuPathTracer {
                 compilation_options: Default::default(),
                 cache: None,
             });
-        let bloom_blur_pipeline =
+        let bloom_downsample_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Bloom Blur Pipeline"),
+                label: Some("Bloom Downsample Pipeline"),
                 layout: Some(&post_layout),
                 module: &post_shader,
-                entry_point: Some("cs_bloom_blur"),
+                entry_point: Some("cs_bloom_downsample"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let bloom_upsample_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Bloom Upsample Pipeline"),
+                layout: Some(&post_layout),
+                module: &post_shader,
+                entry_point: Some("cs_bloom_upsample"),
                 compilation_options: Default::default(),
                 cache: None,
             });
@@ -628,7 +639,8 @@ impl GpuPathTracer {
             svgf_params_bufs,
             post_bgl,
             bloom_extract_pipeline,
-            bloom_blur_pipeline,
+            bloom_downsample_pipeline,
+            bloom_upsample_pipeline,
             tonemap_pipeline,
             post_params_bufs,
             prev_transforms: HashMap::new(),
@@ -1208,6 +1220,24 @@ impl GpuPathTracer {
             mapped_at_creation: false,
         });
 
+        let (mip_dims, bloom_extra_hidpi) = bloom_mip_chain(w, h);
+        let bloom_mips = mip_dims
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mw, mh))| {
+                let bytes = ((mw as u64) * (mh as u64) * 16).max(64);
+                let buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(if i == 0 { "Cinema Bloom Mip 0" } else { "Cinema Bloom Mip" }),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (mw, mh, buf)
+            })
+            .collect();
+
         self.accum = Some(GpuAccumBuffers {
             width: w,
             height: h,
@@ -1228,7 +1258,8 @@ impl GpuPathTracer {
             atrous_pong: mk_buf("SVGF Atrous Pong"),
             hdr_buf: mk_buf("Cinema Linear HDR"),
             bloom_a: mk_buf("Cinema Bloom A"),
-            bloom_b: mk_buf("Cinema Bloom B"),
+            bloom_mips,
+            bloom_extra_hidpi,
             output_texture,
             output_view,
             output_staging,
@@ -1952,47 +1983,9 @@ impl GpuPathTracer {
             );
         }
 
-        let tone_mode = match scene.environment.tone_mapper {
-            ToneMapper::AgxPunchy => 0,
-            ToneMapper::AgxBase => 1,
-            ToneMapper::AcesFilmic => 2,
-            ToneMapper::Neutral => 3,
-        };
-        let base_post = PostParams {
-            width: w,
-            height: h,
-            mode: 0,
-            frame_idx: frame_index,
-            exposure: scene.environment.exposure,
-            bloom_intensity: scene.environment.bloom_intensity,
-            bloom_threshold: scene.environment.bloom_threshold,
-            vignette: scene.environment.vignette,
-            chromatic_aberration: scene.environment.chromatic_aberration,
-            film_grain: scene.environment.film_grain,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        };
-        let do_bloom = scene.environment.bloom_intensity > 0.0005;
-        if do_bloom {
-            self.ctx
-                .queue
-                .write_buffer(&self.post_params_bufs[0], 0, bytemuck::bytes_of(&base_post));
-            let blur_h = PostParams { mode: 0, ..base_post };
-            self.ctx
-                .queue
-                .write_buffer(&self.post_params_bufs[1], 0, bytemuck::bytes_of(&blur_h));
-            let blur_v = PostParams { mode: 1, ..base_post };
-            self.ctx
-                .queue
-                .write_buffer(&self.post_params_bufs[2], 0, bytemuck::bytes_of(&blur_v));
+        if !defer_post_for_oidn {
+            self.write_post_params(scene, acc, w, h, frame_index);
         }
-        let tonemap_p = PostParams {
-            mode: tone_mode,
-            ..base_post
-        };
-        self.ctx
-            .queue
-            .write_buffer(&self.post_params_bufs[3], 0, bytemuck::bytes_of(&tonemap_p));
 
         let temp_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("SVGF Temporal BG"),
@@ -2065,56 +2058,10 @@ impl GpuPathTracer {
             cpass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        // Pass 4: Physical HDR Bloom + Blender AgX Punchy / Optical Resolve
+        // Pass 4: 5-Level Resolution-Independent Cinema Fog-Glow Pyramid + Blender AgX Resolve
         // (Deferred when `bary-pro` runs Intel OIDN 2.x on raw linear HDR AOVs before postprocess!)
         if !defer_post_for_oidn {
-            if do_bloom {
-                self.encode_post_pass(
-                    &mut enc,
-                    &self.bloom_extract_pipeline,
-                    &self.post_params_bufs[0],
-                    &acc.hdr_buf,
-                    &acc.bloom_b,
-                    &acc.bloom_a,
-                    &acc.output_view,
-                    wg_x,
-                    wg_y,
-                );
-                self.encode_post_pass(
-                    &mut enc,
-                    &self.bloom_blur_pipeline,
-                    &self.post_params_bufs[1],
-                    &acc.hdr_buf,
-                    &acc.bloom_a,
-                    &acc.bloom_b,
-                    &acc.output_view,
-                    wg_x,
-                    wg_y,
-                );
-                self.encode_post_pass(
-                    &mut enc,
-                    &self.bloom_blur_pipeline,
-                    &self.post_params_bufs[2],
-                    &acc.hdr_buf,
-                    &acc.bloom_b,
-                    &acc.bloom_a,
-                    &acc.output_view,
-                    wg_x,
-                    wg_y,
-                );
-            }
-
-            self.encode_post_pass(
-                &mut enc,
-                &self.tonemap_pipeline,
-                &self.post_params_bufs[3],
-                &acc.hdr_buf,
-                &acc.bloom_a,
-                &acc.bloom_b,
-                &acc.output_view,
-                wg_x,
-                wg_y,
-            );
+            self.encode_bloom_and_tonemap(&mut enc, scene, acc, w, h);
         }
 
         // Piggyback temporal normal-buffer history copy inside the exact same Metal encoder!
@@ -2236,7 +2183,39 @@ impl GpuPathTracer {
             }
         }
         let acc = self.accum.as_ref().unwrap();
+        self.write_post_params(scene, acc, w, h, frame_index);
 
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Cinema Pro PostProcess (5-Mip Bloom + AgX)"),
+            });
+        self.encode_bloom_and_tonemap(&mut enc, scene, acc, w, h);
+        self.ctx.queue.submit(Some(enc.finish()));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "oidn"))]
+    fn run_oidn_and_postprocess(
+        &mut self,
+        _scene: &Scene,
+        _w: u32,
+        _h: u32,
+        _frame_index: u32,
+        _total_samples: u32,
+    ) -> Result<(), RenderError> {
+        Ok(())
+    }
+
+    fn write_post_params(
+        &self,
+        scene: &Scene,
+        acc: &GpuAccumBuffers,
+        w: u32,
+        h: u32,
+        frame_index: u32,
+    ) {
         let tone_mode = match scene.environment.tone_mapper {
             ToneMapper::AgxPunchy => 0,
             ToneMapper::AgxBase => 1,
@@ -2254,22 +2233,65 @@ impl GpuPathTracer {
             vignette: scene.environment.vignette,
             chromatic_aberration: scene.environment.chromatic_aberration,
             film_grain: scene.environment.film_grain,
-            _pad0: 0.0,
-            _pad1: 0.0,
+            src_width: w,
+            src_height: h,
         };
-        let do_bloom = scene.environment.bloom_intensity > 0.0005;
+        let do_bloom = scene.environment.bloom_intensity > 0.0005 && !acc.bloom_mips.is_empty();
         if do_bloom {
             self.ctx
                 .queue
                 .write_buffer(&self.post_params_bufs[0], 0, bytemuck::bytes_of(&base_post));
-            let blur_h = PostParams { mode: 0, ..base_post };
-            self.ctx
-                .queue
-                .write_buffer(&self.post_params_bufs[1], 0, bytemuck::bytes_of(&blur_h));
-            let blur_v = PostParams { mode: 1, ..base_post };
-            self.ctx
-                .queue
-                .write_buffer(&self.post_params_bufs[2], 0, bytemuck::bytes_of(&blur_v));
+            let n = acc.bloom_mips.len().min(7);
+            for k in 0..n {
+                let (sw, sh) = if k == 0 {
+                    (w, h)
+                } else {
+                    (acc.bloom_mips[k - 1].0, acc.bloom_mips[k - 1].1)
+                };
+                let (dw, dh) = (acc.bloom_mips[k].0, acc.bloom_mips[k].1);
+                let dp = PostParams {
+                    width: dw,
+                    height: dh,
+                    mode: u32::from(k == 0),
+                    src_width: sw,
+                    src_height: sh,
+                    ..base_post
+                };
+                self.ctx.queue.write_buffer(
+                    &self.post_params_bufs[1 + k],
+                    0,
+                    bytemuck::bytes_of(&dp),
+                );
+            }
+            for rev in 0..n {
+                let k = n - 1 - rev;
+                let (sw, sh) = (acc.bloom_mips[k].0, acc.bloom_mips[k].1);
+                let (dw, dh) = if k == 0 {
+                    (w, h)
+                } else {
+                    (acc.bloom_mips[k - 1].0, acc.bloom_mips[k - 1].1)
+                };
+                let up_mode = if k < acc.bloom_extra_hidpi {
+                    2
+                } else if k == acc.bloom_extra_hidpi {
+                    1
+                } else {
+                    0
+                };
+                let up = PostParams {
+                    width: dw,
+                    height: dh,
+                    mode: up_mode,
+                    src_width: sw,
+                    src_height: sh,
+                    ..base_post
+                };
+                self.ctx.queue.write_buffer(
+                    &self.post_params_bufs[8 + rev],
+                    0,
+                    bytemuck::bytes_of(&up),
+                );
+            }
         }
         let tonemap_p = PostParams {
             mode: tone_mode,
@@ -2277,76 +2299,78 @@ impl GpuPathTracer {
         };
         self.ctx
             .queue
-            .write_buffer(&self.post_params_bufs[3], 0, bytemuck::bytes_of(&tonemap_p));
+            .write_buffer(&self.post_params_bufs[15], 0, bytemuck::bytes_of(&tonemap_p));
+    }
 
-        let wg_x = w.div_ceil(8);
-        let wg_y = h.div_ceil(8);
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Cinema Pro PostProcess (Bloom + AgX)"),
-            });
+    fn encode_bloom_and_tonemap(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        acc: &GpuAccumBuffers,
+        w: u32,
+        h: u32,
+    ) {
+        let do_bloom = scene.environment.bloom_intensity > 0.0005 && !acc.bloom_mips.is_empty();
         if do_bloom {
+            let n = acc.bloom_mips.len().min(7);
             self.encode_post_pass(
-                &mut enc,
+                enc,
                 &self.bloom_extract_pipeline,
                 &self.post_params_bufs[0],
                 &acc.hdr_buf,
-                &acc.bloom_b,
+                &acc.bloom_mips[0].2,
                 &acc.bloom_a,
                 &acc.output_view,
-                wg_x,
-                wg_y,
+                w.div_ceil(8),
+                h.div_ceil(8),
             );
-            self.encode_post_pass(
-                &mut enc,
-                &self.bloom_blur_pipeline,
-                &self.post_params_bufs[1],
-                &acc.hdr_buf,
-                &acc.bloom_a,
-                &acc.bloom_b,
-                &acc.output_view,
-                wg_x,
-                wg_y,
-            );
-            self.encode_post_pass(
-                &mut enc,
-                &self.bloom_blur_pipeline,
-                &self.post_params_bufs[2],
-                &acc.hdr_buf,
-                &acc.bloom_b,
-                &acc.bloom_a,
-                &acc.output_view,
-                wg_x,
-                wg_y,
-            );
+            for k in 0..n {
+                let src = if k == 0 { &acc.bloom_a } else { &acc.bloom_mips[k - 1].2 };
+                let (dw, dh, ref dst) = acc.bloom_mips[k];
+                self.encode_post_pass(
+                    enc,
+                    &self.bloom_downsample_pipeline,
+                    &self.post_params_bufs[1 + k],
+                    &acc.hdr_buf,
+                    src,
+                    dst,
+                    &acc.output_view,
+                    dw.div_ceil(8),
+                    dh.div_ceil(8),
+                );
+            }
+            for rev in 0..n {
+                let k = n - 1 - rev;
+                let src = &acc.bloom_mips[k].2;
+                let (dw, dh, dst) = if k == 0 {
+                    (w, h, &acc.bloom_a)
+                } else {
+                    (acc.bloom_mips[k - 1].0, acc.bloom_mips[k - 1].1, &acc.bloom_mips[k - 1].2)
+                };
+                self.encode_post_pass(
+                    enc,
+                    &self.bloom_upsample_pipeline,
+                    &self.post_params_bufs[8 + rev],
+                    &acc.hdr_buf,
+                    src,
+                    dst,
+                    &acc.output_view,
+                    dw.div_ceil(8),
+                    dh.div_ceil(8),
+                );
+            }
         }
         self.encode_post_pass(
-            &mut enc,
+            enc,
             &self.tonemap_pipeline,
-            &self.post_params_bufs[3],
+            &self.post_params_bufs[15],
             &acc.hdr_buf,
             &acc.bloom_a,
-            &acc.bloom_b,
+            &acc.bloom_mips[0].2,
             &acc.output_view,
-            wg_x,
-            wg_y,
+            w.div_ceil(8),
+            h.div_ceil(8),
         );
-        self.ctx.queue.submit(Some(enc.finish()));
-        Ok(())
-    }
-
-    #[cfg(not(feature = "oidn"))]
-    fn run_oidn_and_postprocess(
-        &mut self,
-        _scene: &Scene,
-        _w: u32,
-        _h: u32,
-        _frame_index: u32,
-        _total_samples: u32,
-    ) -> Result<(), RenderError> {
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2386,6 +2410,33 @@ impl GpuPathTracer {
 // ============================================================================
 // Helper Builders: TLAS, Materials, Power-Weighted Lights, Radiance HDR Loader
 // ============================================================================
+
+/// Compute resolution-independent Cinema Fog-Glow mipmap pyramid dimensions.
+/// Standard `<= 1080p` uses 5 octaves (`1/2..1/32`); `4K`/`8K` prepend 1–2 anti-aliased
+/// high-DPI octaves so the 5-octave pyramid solves on the exact same normalized grid (`~960x540 -> 60x34`).
+fn bloom_mip_chain(w: u32, h: u32) -> (Vec<(u32, u32)>, usize) {
+    let mut extra_hidpi = 0usize;
+    let mut bh = h;
+    while bh > 1620 && extra_hidpi < 2 {
+        bh = bh.div_ceil(2);
+        extra_hidpi += 1;
+    }
+    let target_levels = (5 + extra_hidpi).min(7);
+    let mut mips = Vec::with_capacity(target_levels);
+    let (mut cw, mut ch) = (w.max(1), h.max(1));
+    for _ in 0..target_levels {
+        let nw = cw.div_ceil(2).max(1);
+        let nh = ch.div_ceil(2).max(1);
+        mips.push((nw, nh));
+        cw = nw;
+        ch = nh;
+        if cw <= 2 && ch <= 2 {
+            break;
+        }
+    }
+    let valid_extra = extra_hidpi.min(mips.len().saturating_sub(1));
+    (mips, valid_extra)
+}
 
 fn camera_basis(camera: &Camera, aspect: f32) -> (Vec3, Vec3, Vec3) {
     let forward = (camera.target - camera.position).normalize_or(Vec3::NEG_Z);
@@ -3852,4 +3903,30 @@ fn hash_camera(c: &Camera) -> u64 {
         h = h.wrapping_mul(1099511628211);
     }
     h
+}
+
+#[cfg(test)]
+mod bloom_tests {
+    use super::*;
+
+    #[test]
+    fn bloom_mip_chain_matches_coarsest_grid_across_1080p_4k_and_8k() {
+        let (m1080, e1080) = bloom_mip_chain(1920, 1080);
+        let (m4k, e4k) = bloom_mip_chain(3840, 2160);
+        let (m8k, e8k) = bloom_mip_chain(7680, 4320);
+        assert_eq!(e1080, 0);
+        assert_eq!(e4k, 1);
+        assert_eq!(e8k, 2);
+        assert_eq!(m1080.len(), 5);
+        assert_eq!(m4k.len(), 6);
+        assert_eq!(m8k.len(), 7);
+        assert_eq!(m1080.last(), Some(&(60, 34)));
+        assert_eq!(m4k.last(), Some(&(60, 34)));
+        assert_eq!(m8k.last(), Some(&(60, 34)));
+        assert_eq!(m4k[0], (1920, 1080));
+        let (mtiny, etiny) = bloom_mip_chain(16, 16);
+        assert_eq!(etiny, 0);
+        assert!(!mtiny.is_empty());
+        assert!(mtiny.iter().all(|&(mw, mh)| mw >= 1 && mh >= 1));
+    }
 }

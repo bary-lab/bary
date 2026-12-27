@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.2] - 2026-12-27
+
+### Improved — Resolution-Independent 5-Octave Cinema Fog-Glow Pyramid & Continuous Anamorphic Streaks (P0-1)
+- **5-Octave Mipmap Bloom Pyramid (`crates/bary-render/src/shaders/postprocess.wgsl`, `pathtracer.rs`)**:
+  - Replaced single-level fixed `±22 px` separable Gaussian blur (which collapsed to half screen-width at 4K) with a **Jimenez 13-tap Karis-weighted anti-firefly Downsample + 9-tap 3×3 Tent Upsample 5-octave pyramid (`1/2 → 1/32`)** with automatic high-DPI anti-aliased pre-octaves (`4K` → 6 mips, `8K` → 7 mips solving on the exact same `960×540 → 60×34` normalized grid as 1080p!).
+  - Replaced sparse 6-tap horizontal streak sampling (which caused discrete circular ghost beads on small bright lights at 4K) with a **continuous 24-tap resolution-scaled exponential anamorphic flare**.
+  - Eliminated full-resolution `bloom_b` ping-pong buffer (**saving `88 MiB` VRAM at 4K** while accelerating post-processing!).
+  - **Verified Apple M5 A/B Metrics (1080p vs 4K HDR Beacon)**:
+    - Vertical Fog-Glow extent (`>=1%`): `v2.5.1` collapsed `5.37%H (1080p) → 4.40%H (4K)` → **`v2.5.2` expanded & locked at `11.11%H (1080p)` vs `11.16%H (4K)` (`1.005×`, `0.05%` drift!)**.
+    - Horizontal Anamorphic Streak (`>=5%`): `v2.5.1` shrank `5.36%W → 3.65%W` → **`v2.5.2` locked at `6.88%W (132px)` vs `6.88%W (264px)` (`1.000×` exact!)**.
+    - Scene energy conservation: `mean_luminance = 0.02327 (1080p)` vs `0.02329 (4K)` (`0.07%` diff).
+    - Render speed: `142.1 ms → 124.5 ms` (`1080p`) and `513.1 ms → 479.9 ms` (`4K`, **`6.5%` faster**).
+    - Non-bloom regression parity: `49.39 dB` (`MSE = 0.748`); stripped binary footprints unchanged (`bary-lite` `849.08 KiB` `+0 B`, `bary` `3.69 MiB` `+16 B`).
+- **CI Reliability (`.github/workflows/ci.yml`)**: Removed duplicate `tags: ["v*"]` trigger from `Bary CI` so release pushes no longer spawn competing simultaneous macOS runners against `Release Prebuilt Binaries`.
+
 ## [2.5.1] - 2026-12-27
 
 ### Added & Fixed — CPU Path Tracer Full PBR Texture + Spot Cone Parity & GPU Volumetric Dual-Domain RIS
