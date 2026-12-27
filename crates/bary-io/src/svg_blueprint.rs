@@ -166,18 +166,20 @@ fn detect_vertical_bores(tris: &[WorldTri]) -> Vec<DetectedBore> {
         if comp.len() < 8 {
             continue;
         }
-        // Gather unique XZ ring points
-        let mut ring_map: HashMap<(i64, i64), (f32, f32)> = HashMap::new();
+        // Gather unique XZ ring points without a separate HashMap monomorphization
+        let mut ring: Vec<((i64, i64), f32, f32)> = Vec::with_capacity(comp.len() * 3);
         for &ti in &comp {
             let t = wall_tris[ti];
             for p in [t.p0, t.p1, t.p2] {
-                ring_map.entry(qxz(p)).or_insert((p.x, p.z));
+                ring.push((qxz(p), p.x, p.z));
             }
         }
-        if ring_map.len() < 6 {
+        ring.sort_unstable_by_key(|r| r.0);
+        ring.dedup_by_key(|r| r.0);
+        if ring.len() < 6 {
             continue;
         }
-        let pts: Vec<(f32, f32)> = ring_map.into_values().collect();
+        let pts: Vec<(f32, f32)> = ring.into_iter().map(|(_, x, z)| (x, z)).collect();
         // Use bounding-box center & circumscribed radius so uneven BSP split vertices along
         // chord midpoints never bias the measured bore center or shrink the true Ø diameter!
         let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);

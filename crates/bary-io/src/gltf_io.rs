@@ -1691,7 +1691,11 @@ fn import_punctual_light(
     let pos = node_world.w_axis.truncate();
     let dir = (Mat3::from_mat4(node_world) * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y);
     let mut light = match ltype {
-        "directional" => Light::directional(LightId(0), lname, dir, color, intensity),
+        "directional" => {
+            let mut l = Light::directional(LightId(0), lname, dir, color, intensity);
+            l.unit = bary_scene::LightUnit::Lux;
+            l
+        }
         "spot" => {
             let spot = ldef.get("spot");
             let inner_rad = spot
@@ -1706,12 +1710,17 @@ fn import_punctual_light(
                 .unwrap_or(std::f64::consts::FRAC_PI_4) as f32;
             let mut l = Light::point(LightId(0), lname, pos, color, intensity, range);
             l.kind = LightKind::Spot;
+            l.unit = bary_scene::LightUnit::Candela;
             l.direction = dir;
             l.inner_cone_deg = inner_rad.to_degrees().clamp(0.0, 89.0);
             l.outer_cone_deg = outer_rad.to_degrees().clamp(l.inner_cone_deg + 0.5, 90.0);
             l
         }
-        _ => Light::point(LightId(0), lname, pos, color, intensity, range),
+        _ => {
+            let mut l = Light::point(LightId(0), lname, pos, color, intensity, range);
+            l.unit = bary_scene::LightUnit::Candela;
+            l
+        }
     };
     light.position = pos;
     let lid = scene.alloc_light_id();
@@ -2512,7 +2521,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             "name": light.name,
             "type": ltype,
             "color": gltf_srgb3_to_lin(light.color, 1.0),
-            "intensity": light.intensity.max(0.0),
+            "intensity": light.to_khr_punctual_intensity(),
         });
         if matches!(light.kind, LightKind::Point | LightKind::Spot) && light.range > 0.0 {
             lobj["range"] = json!(light.range);

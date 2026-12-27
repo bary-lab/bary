@@ -12,7 +12,7 @@ use bary_math::{Quat, Transform, Vec2, Vec3};
 use bary_scene::TextureData;
 use bary_scene::{
     AlphaMode, Camera, CameraId, Entity, EntityId, EnvironmentSettings, Light, LightId, LightKind,
-    MaterialId, PbrMaterial, Scene, SkyModel, TextureId,
+    LightUnit, MaterialId, PbrMaterial, Scene, SkyModel, TextureId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -105,6 +105,8 @@ pub struct BaryLight {
     pub kind: BaryLightKind,
     pub color: [f32; 3],
     pub intensity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub position: [f32; 3],
     pub direction: [f32; 3],
     pub range: f32,
@@ -596,6 +598,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 kind,
                 color: clean_arr3(l.color),
                 intensity: clean_f32(l.intensity),
+                unit: (l.unit != LightUnit::Legacy).then(|| l.unit.as_str().to_string()),
                 position: clean_arr3(l.position.to_array()),
                 direction: clean_arr3(l.direction.normalize_or(Vec3::NEG_Y).to_array()),
                 range: clean_f32(l.range),
@@ -1073,6 +1076,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 direction: dir.normalize_or(Vec3::NEG_Y),
                 color: l.color,
                 intensity: l.intensity.max(0.0),
+                unit: l.unit.as_deref().and_then(LightUnit::from_str_opt).unwrap_or(LightUnit::Legacy),
                 range: l.range.max(0.1),
                 inner_cone_deg: l.inner_cone_deg.unwrap_or(25.0),
                 outer_cone_deg: l.outer_cone_deg.unwrap_or(42.0),

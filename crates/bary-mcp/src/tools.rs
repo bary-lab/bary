@@ -778,12 +778,17 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let spread = opt_f32(&args, "spread_deg");
             let vis = args.get("visible_to_camera").and_then(|v| v.as_bool());
             let target_pt = opt_vec3(&args, "target");
+            let unit_opt = args
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .and_then(bary_scene::LightUnit::from_str_opt);
             if (size.is_some()
                 || inner_cone.is_some()
                 || outer_cone.is_some()
                 || spread.is_some()
                 || vis.is_some()
-                || target_pt.is_some())
+                || target_pt.is_some()
+                || unit_opt.is_some())
                 && let Some(lid) = res.light_id
                 && let Ok(mut eng) = shared.engine.lock()
             {
@@ -793,6 +798,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     if let Some(oc) = outer_cone { l.outer_cone_deg = oc.clamp(l.inner_cone_deg + 0.5, 89.5); }
                     if let Some(sp) = spread { l.spread_deg = sp.clamp(5.0, 180.0); }
                     if let Some(v) = vis { l.visible_to_camera = v; }
+                    if let Some(u) = unit_opt { l.unit = u; }
                     if let Some(tgt) = target_pt {
                         let d = (Vec3::from_array(tgt) - l.position).normalize_or(Vec3::NEG_Y);
                         l.direction = d;
@@ -1883,16 +1889,26 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                         .unwrap_or(true),
                 },
             )?;
-            if let (Some(up_arr), Some(lid)) = (up_override, out_res.light_id) {
-                let up_v = Vec3::from_array(up_arr);
-                if up_v.is_finite() && up_v.length_squared() > 1e-8
-                    && let Ok(mut eng) = shared.engine.lock()
-                {
-                    if let Some(l) = eng.scene_mut().lights.get_mut(&lid) {
-                        l.up = up_v.normalize();
+            let unit_opt = args
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .and_then(bary_scene::LightUnit::from_str_opt);
+            if (up_override.is_some() || unit_opt.is_some())
+                && let Some(lid) = out_res.light_id
+                && let Ok(mut eng) = shared.engine.lock()
+            {
+                if let Some(l) = eng.scene_mut().lights.get_mut(&lid) {
+                    if let Some(up_arr) = up_override {
+                        let up_v = Vec3::from_array(up_arr);
+                        if up_v.is_finite() && up_v.length_squared() > 1e-8 {
+                            l.up = up_v.normalize();
+                        }
                     }
-                    eng.scene_mut().bump_version();
+                    if let Some(u) = unit_opt {
+                        l.unit = u;
+                    }
                 }
+                eng.scene_mut().bump_version();
             }
             Ok(ToolCallOutput::text(out_res))
         }

@@ -705,10 +705,11 @@ fn intersect_cpu_area_lights(
 fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
     let mut out = Vec::new();
     for l in scene.lights.values() {
-        if !l.enabled || l.intensity <= 1e-4 {
+        let eff_int = l.effective_radiometric_intensity();
+        if !l.enabled || eff_int <= 1e-4 {
             continue;
         }
-        let rad = srgb3(l.color) * l.intensity;
+        let rad = srgb3(l.color) * eff_int;
         let dir = l.direction.normalize_or(Vec3::NEG_Y);
         let (u_ax, v_ax, _) = make_onb(dir);
         let lum = luma(rad);

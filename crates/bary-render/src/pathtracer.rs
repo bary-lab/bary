@@ -2905,15 +2905,16 @@ fn pack_pt_lights_and_emissive(
 ) -> (Vec<GpuPtLight>, u32, u32, f32) {
     let mut out = Vec::new();
     for l in scene.lights.values() {
-        if !l.enabled || l.intensity <= 1e-5 {
+        let eff_int = l.effective_radiometric_intensity();
+        if !l.enabled || eff_int <= 1e-5 {
             continue;
         }
         let col_lin = [
-            srgb_to_linear(l.color[0]) * l.intensity,
-            srgb_to_linear(l.color[1]) * l.intensity,
-            srgb_to_linear(l.color[2]) * l.intensity,
+            srgb_to_linear(l.color[0]) * eff_int,
+            srgb_to_linear(l.color[1]) * eff_int,
+            srgb_to_linear(l.color[2]) * eff_int,
         ];
-        let lum = 0.2126 * col_lin[0] + 0.7152 * col_lin[1] + 0.7152 * 0.0 + 0.0722 * col_lin[2];
+        let lum = 0.2126 * col_lin[0] + 0.7152 * col_lin[1] + 0.0722 * col_lin[2];
         let dir = l.direction.normalize_or(Vec3::NEG_Y);
         let up_hint = if dir.dot(l.up.normalize_or(Vec3::Y)).abs() > 0.99 {
             Vec3::Z

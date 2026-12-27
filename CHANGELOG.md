@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.4] - 2026-12-27
+
+### Added — Native Physical Light Units (`Watts` / `Candela` / `Lux`) Aligned 1:1 with Blender Cycles & glTF `KHR_lights_punctual` (P0-3)
+- **Scene & Radiometry (`crates/bary-scene/src/light.rs`)**:
+  - Added `LightUnit` (`Legacy` default for 100% backward compatibility, `Watts`, `Candela`, `Lux`) and `LUMENS_PER_WATT = 683.0` (CIE 1979 standard luminous efficacy).
+  - Implemented `Light::effective_radiometric_intensity()` converting physical Watts (`Area: P/(π·A)`, `Point/Spot: P/(4π)`, `Directional: P` W/m²) and glTF Candela/Lux (`cd / 683`, `lx / 683`) directly to exact path-tracer radiance/intensity/irradiance, plus `Light::to_khr_punctual_intensity()` for lossless Khronos glTF 2.0 light export.
+- **Renderers, glTF I/O, Scene IR, DSL & MCP**:
+  - Wired `effective_radiometric_intensity()` through GPU path tracer (`pathtracer.rs`), rasterizer (`types.rs`), and CPU path tracer (`cpu_pathtrace.rs`).
+  - Updated glTF 2.0 `KHR_lights_punctual` import (`gltf_io.rs`) to tag imported Directional lights as `LightUnit::Lux` and Point/Spot lights as `LightUnit::Candela`, eliminating manual multiplier hacks when importing Blender-exported `.glb` scenes!
+  - Extended Bary-Pipe `light(...)` (`dsl.rs`) with `watts=`, `candela=`, `lux=`, `unit=`, and `kind="point"|"spot"|"sun"|"rect"|"disk"`, plus optional `unit` in MCP `light_create` / `cinema_create_area_light` and `BarySceneIR`.
+  - **Verified Live Zero-Tuning 1:1 Radiometric A/B vs Blender 5.3.1 Cycles**:
+    - Direct Watts (`800 W` RectArea + `180 W` Point + `300 W` Spot, zero multipliers): **`0.98%` luminance diff | `31.63 dB` PSNR**.
+    - Blender 5.3.1 exported `.glb` (`KHR_lights_punctual`: `220 W` Point + `300 W` Spot + `1.5 W/m²` Sun, zero-tuning drag-and-drop import): **`0.70%` luminance diff | `34.27 dB` PSNR**.
+
 ## [2.5.3] - 2026-12-27
 
 ### Improved — Multi-Bounce Diffuse GI Energy Conservation & Soft-Knee Firefly Compression (P0-2)

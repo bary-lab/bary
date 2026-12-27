@@ -1,6 +1,74 @@
 use crate::ids::LightId;
 use bary_math::Vec3;
 use serde::{Deserialize, Serialize};
+use std::f32::consts::PI;
+
+/// CIE 1979 standard luminous efficacy constant (683 lm/W) used by Khronos glTF 2.0
+/// `KHR_lights_punctual` and Blender 5.x Cycles glTF light export/import.
+pub const LUMENS_PER_WATT: f32 = 683.0;
+
+/// Physical photometric / radiometric intensity unit for a [`Light`].
+///
+/// Defaults to [`LightUnit::Legacy`] for 100% backward compatibility with existing Bary scenes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LightUnit {
+    /// Raw Bary radiometric intensity (`W/(sr·m²)` for Area, `W/sr` for Point/Spot, `W/m²` for Directional).
+    #[default]
+    Legacy,
+    /// Blender Cycles physical radiant power in Watts (`W`) for Point / Spot / Area lights,
+    /// and irradiance (`W/m²`) for Directional Sun lights:
+    /// - `RectArea` / `DiskArea`: `radiance = P / (π · area)`
+    /// - `Point` / `Spot`: `radiant_intensity = P / (4π)`
+    /// - `Directional`: `irradiance = P`
+    Watts,
+    /// Photometric luminous intensity in Candela (`cd = lm/sr`), aligned 1:1 with Khronos glTF 2.0
+    /// `KHR_lights_punctual` Point & Spot exports (`cd = W · 683 / (4π)`).
+    Candela,
+    /// Photometric illuminance in Lux (`lx = lm/m²`), aligned 1:1 with Khronos glTF 2.0
+    /// `KHR_lights_punctual` Directional Sun exports (`lx = W/m² · 683`).
+    Lux,
+}
+
+impl LightUnit {
+    /// Zero-allocation case-insensitive unit parser (`watts`/`w`, `candela`/`cd`, `lux`/`lx`, `legacy`).
+    #[inline(never)]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        const TABLE: [(&str, LightUnit); 8] = [
+            ("watts", LightUnit::Watts),
+            ("watt", LightUnit::Watts),
+            ("w", LightUnit::Watts),
+            ("candela", LightUnit::Candela),
+            ("cd", LightUnit::Candela),
+            ("lux", LightUnit::Lux),
+            ("lx", LightUnit::Lux),
+            ("legacy", LightUnit::Legacy),
+        ];
+        let t = s.trim();
+        TABLE.iter().find(|(k, _)| t.eq_ignore_ascii_case(k)).map(|(_, u)| *u)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Watts => "watts",
+            Self::Candela => "candela",
+            Self::Lux => "lux",
+        }
+    }
+}
+
+impl Serialize for LightUnit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LightUnit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Self::from_str_opt(&s).unwrap_or(Self::Legacy))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +102,9 @@ pub struct Light {
     pub direction: Vec3,
     pub color: [f32; 3],
     pub intensity: f32,
+    /// Physical unit of `intensity` (`Legacy` default, or `Watts` / `Candela` / `Lux`).
+    #[serde(default)]
+    pub unit: LightUnit,
     pub range: f32,
     pub inner_cone_deg: f32,
     pub outer_cone_deg: f32,
@@ -69,6 +140,7 @@ impl Light {
             direction: direction.normalize_or(Vec3::NEG_Y),
             color,
             intensity,
+            unit: LightUnit::Legacy,
             range: 100.0,
             inner_cone_deg: 25.0,
             outer_cone_deg: 40.0,
@@ -97,6 +169,7 @@ impl Light {
             direction: Vec3::NEG_Y,
             color,
             intensity,
+            unit: LightUnit::Legacy,
             range,
             inner_cone_deg: 30.0,
             outer_cone_deg: 45.0,
@@ -131,6 +204,7 @@ impl Light {
             direction: dir,
             color,
             intensity,
+            unit: LightUnit::Legacy,
             range: 60.0,
             inner_cone_deg: 60.0,
             outer_cone_deg: 90.0,
@@ -166,6 +240,7 @@ impl Light {
             direction: dir,
             color,
             intensity,
+            unit: LightUnit::Legacy,
             range: 60.0,
             inner_cone_deg: 60.0,
             outer_cone_deg: 90.0,
@@ -175,6 +250,62 @@ impl Light {
             up,
             spread_deg: 180.0,
             visible_to_camera,
+        }
+    }
+
+    /// Surface area in `m²` for `RectArea` / `DiskArea` lights.
+    #[inline]
+    pub fn emitter_area(&self) -> f32 {
+        match self.kind {
+            LightKind::RectArea => self.size[0].max(0.02) * self.size[1].max(0.02),
+            LightKind::DiskArea => {
+                let r = self.size[0].max(0.02) * 0.5;
+                PI * r * r
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Converts `(intensity, unit)` into the exact radiometric quantity expected by both the GPU
+    /// (`pathtrace.wgsl`) and CPU (`cpu_pathtrace.rs`) path tracers:
+    /// - `RectArea` / `DiskArea`: surface radiance `W / (sr · m²)`
+    /// - `Point` / `Spot`: radiant intensity `W / sr`
+    /// - `Directional`: irradiance `W / m²`
+    #[inline]
+    pub fn effective_radiometric_intensity(&self) -> f32 {
+        let v = self.intensity.max(0.0);
+        match self.unit {
+            LightUnit::Legacy => v,
+            LightUnit::Watts => match self.kind {
+                LightKind::Directional => v,
+                LightKind::Point | LightKind::Spot => v / (4.0 * PI),
+                LightKind::RectArea | LightKind::DiskArea => v / (PI * self.emitter_area()),
+            },
+            LightUnit::Candela => match self.kind {
+                LightKind::RectArea | LightKind::DiskArea => v / (LUMENS_PER_WATT * self.emitter_area()),
+                LightKind::Point | LightKind::Spot | LightKind::Directional => v / LUMENS_PER_WATT,
+            },
+            LightUnit::Lux => match self.kind {
+                LightKind::RectArea | LightKind::DiskArea => v / (LUMENS_PER_WATT * PI),
+                LightKind::Directional | LightKind::Point | LightKind::Spot => v / LUMENS_PER_WATT,
+            },
+        }
+    }
+
+    /// Converts punctual lights (`Directional` / `Point` / `Spot`) into Khronos glTF 2.0
+    /// `KHR_lights_punctual` units (`Candela` for Point/Spot, `Lux` for Directional) while
+    /// keeping `Legacy` scenes backward-compatible.
+    #[inline]
+    pub fn to_khr_punctual_intensity(&self) -> f32 {
+        let v = self.intensity.max(0.0);
+        match self.unit {
+            LightUnit::Legacy => v,
+            LightUnit::Watts => match self.kind {
+                LightKind::Directional => v * LUMENS_PER_WATT,
+                LightKind::Point | LightKind::Spot => v * (LUMENS_PER_WATT / (4.0 * PI)),
+                LightKind::RectArea | LightKind::DiskArea => v * (LUMENS_PER_WATT / PI),
+            },
+            LightUnit::Candela | LightUnit::Lux => v,
         }
     }
 }

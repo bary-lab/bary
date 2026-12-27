@@ -12,7 +12,7 @@ pub mod shader_nodes;
 pub use animation::{AnimationState, AnimationTrack, InterpolationMode, Keyframe, TrackTarget};
 pub use camera::Camera;
 pub use ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
-pub use light::{EnvironmentSettings, Light, LightKind, SkyModel, ToneMapper};
+pub use light::{EnvironmentSettings, LUMENS_PER_WATT, Light, LightKind, LightUnit, SkyModel, ToneMapper};
 pub use material::{AlphaMode, PbrMaterial, ProceduralSurface, TextureData};
 pub use rig::{Bone, SkeletonRig, SkinWeights};
 pub use scene::{Entity, MeshAsset, OverlapReport, Scene, SceneError, SceneRaycastHit, SpatialRelation};
@@ -245,5 +245,46 @@ mod tests {
         let sep = mtv + mtv.normalize_or(Vec3::X) * 0.01;
         scene.entities.get_mut(&a).unwrap().transform.translation += sep;
         assert!(scene.check_overlaps(0.005, true).is_empty());
+    }
+
+    #[test]
+    fn physical_light_units_match_blender_cycles_and_gltf_khr_punctual_1_to_1() {
+        use std::f32::consts::PI;
+
+        // 1. Point light: Blender 100W == glTF KHR_lights_punctual 5435.1413 cd == 100/(4*pi) W/sr
+        let mut pt_w = Light::point(LightId(1), "PtW", Vec3::Y, [1.0; 3], 100.0, 50.0);
+        pt_w.unit = LightUnit::Watts;
+        let expected_wsr = 100.0 / (4.0 * PI);
+        assert!((pt_w.effective_radiometric_intensity() - expected_wsr).abs() < 1e-4);
+
+        let exported_cd = pt_w.to_khr_punctual_intensity();
+        assert!((exported_cd - 5_435.141).abs() < 0.01, "expected 5435.14 cd, got {exported_cd}");
+
+        let mut pt_cd = Light::point(LightId(2), "PtCd", Vec3::Y, [1.0; 3], exported_cd, 50.0);
+        pt_cd.unit = LightUnit::Candela;
+        assert!((pt_cd.effective_radiometric_intensity() - pt_w.effective_radiometric_intensity()).abs() < 1e-4);
+
+        // 2. Directional Sun: Blender 5.0 W/m^2 == glTF KHR_lights_punctual 3415.0 lx
+        let mut sun_w = Light::directional(LightId(3), "SunW", Vec3::NEG_Y, [1.0; 3], 5.0);
+        sun_w.unit = LightUnit::Watts;
+        assert!((sun_w.effective_radiometric_intensity() - 5.0).abs() < 1e-5);
+        assert!((sun_w.to_khr_punctual_intensity() - 3415.0).abs() < 1e-3);
+
+        let mut sun_lx = Light::directional(LightId(4), "SunLx", Vec3::NEG_Y, [1.0; 3], 3415.0);
+        sun_lx.unit = LightUnit::Lux;
+        assert!((sun_lx.effective_radiometric_intensity() - 5.0).abs() < 1e-5);
+
+        // 3. Area light: Blender 500W 0.5x0.5m RectArea == 500 / (pi * 0.25) W/(sr*m^2)
+        let mut area_w = Light::rect_area(
+            LightId(5), "Softbox", Vec3::new(0.0, 2.0, 0.0), Vec3::ZERO, [0.5, 0.5], [1.0; 3], 500.0, false,
+        );
+        area_w.unit = LightUnit::Watts;
+        assert!((area_w.effective_radiometric_intensity() - 500.0 / (PI * 0.25)).abs() < 1e-3);
+
+        // 4. Legacy unit stays 100% unchanged
+        let legacy = Light::point(LightId(6), "Legacy", Vec3::Y, [1.0; 3], 42.5, 20.0);
+        assert_eq!(legacy.unit, LightUnit::Legacy);
+        assert!((legacy.effective_radiometric_intensity() - 42.5).abs() < 1e-6);
+        assert!((legacy.to_khr_punctual_intensity() - 42.5).abs() < 1e-6);
     }
 }

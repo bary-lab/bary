@@ -296,7 +296,7 @@ pub fn build_gpu_lights(scene: &Scene) -> Vec<GpuLight> {
         out.push(GpuLight {
             pos_kind: [l.position.x, l.position.y, l.position.z, kind],
             dir_range: [l.direction.x, l.direction.y, l.direction.z, l.range],
-            color_int: [l.color[0], l.color[1], l.color[2], l.intensity],
+            color_int: [l.color[0], l.color[1], l.color[2], l.effective_radiometric_intensity()],
             spot_params: [
                 l.inner_cone_deg.to_radians().cos(),
                 l.outer_cone_deg.to_radians().cos(),

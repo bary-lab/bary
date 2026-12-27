@@ -1648,6 +1648,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     direction: Vec3::from_array(direction).normalize_or(Vec3::NEG_Y),
                     color,
                     intensity: intensity.max(0.0),
+                    unit: bary_scene::LightUnit::Legacy,
                     range: range.max(0.1),
                     inner_cone_deg: 25.0,
                     outer_cone_deg: 42.0,

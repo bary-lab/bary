@@ -1433,31 +1433,65 @@ fn run_creator(
             Ok(None)
         }
         "light" | "softbox" => {
-            let name = stage
-                .str_arg(state, 0, &["name"])
-                .unwrap_or_else(|| state.auto_name("Light"));
+            let name = stage.str_arg(state, 0, &["name"]).unwrap_or_else(|| state.auto_name("Light"));
             let pos = stage.vec3_arg(state, 1, &["pos", "position"], [-2.5, 3.2, 2.5]);
             let target = stage.vec3_arg(state, 2, &["target", "at"], [0.0, 0.5, 0.0]);
             let size = stage.vec2_arg(state, 3, &["size"], [2.4, 2.0]);
             let color = stage.vec3_arg(state, 99, &["color", "col"], [1.0, 0.98, 0.95]);
-            let intensity = stage.num(state, 99, &["intensity", "power", "i"], 12.0);
-            let spread = stage.num(state, 99, &["spread", "spread_deg"], 120.0);
-            let is_disk = stage.bool_arg(state, 99, &["disk", "is_disk"], false);
-            let visible = stage.bool_arg(state, 99, &["visible", "visible_to_camera"], false);
-            exec_cmd(
+            let (mut intensity, mut unit) = (
+                stage.num(state, 99, &["intensity", "power", "i"], 12.0),
+                stage.str_arg(state, 99, &["unit"]).as_deref().and_then(bary_scene::LightUnit::from_str_opt).unwrap_or(bary_scene::LightUnit::Legacy),
+            );
+            for (k, u) in [("watts", bary_scene::LightUnit::Watts), ("candela", bary_scene::LightUnit::Candela), ("lux", bary_scene::LightUnit::Lux)] {
+                if let Some(v) = stage.opt_num(state, 99, &[k]) {
+                    intensity = v;
+                    unit = u;
+                    break;
+                }
+            }
+            let res = exec_cmd(
                 shared,
                 Command::CreateAreaLight {
                     name,
-                    is_disk,
+                    is_disk: stage.bool_arg(state, 99, &["disk", "is_disk"], false),
                     position: pos,
                     target,
                     size,
                     color,
                     intensity,
-                    spread_deg: spread,
-                    visible_to_camera: visible,
+                    spread_deg: stage.num(state, 99, &["spread", "spread_deg"], 120.0),
+                    visible_to_camera: stage.bool_arg(state, 99, &["visible", "visible_to_camera"], false),
                 },
             )?;
+            let kind_str = stage.str_arg(state, 99, &["kind"]);
+            let cone_outer = stage.opt_num(state, 99, &["cone", "outer_cone"]);
+            let cone_inner = stage.opt_num(state, 99, &["inner_cone"]);
+            let dir_opt = stage.kw_val(&["dir"]).map(|_| stage.vec3_arg(state, 99, &["dir"], [0.0, -1.0, 0.0]));
+            if let Some(lid) = res.light_id
+                && (unit != bary_scene::LightUnit::Legacy || kind_str.is_some() || cone_outer.is_some() || dir_opt.is_some())
+                && let Ok(mut eng) = shared.engine.lock()
+                && let Some(l) = eng.scene_mut().lights.get_mut(&lid)
+            {
+                l.unit = unit;
+                if let Some(d) = dir_opt {
+                    l.direction = bary_math::Vec3::from_array(d).normalize_or(bary_math::Vec3::NEG_Y);
+                }
+                if let Some(k) = kind_str.as_deref() {
+                    l.kind = match k.as_bytes().first().map(|b| b.to_ascii_lowercase()) {
+                        Some(b'p') => bary_scene::LightKind::Point,
+                        Some(b's') if k.eq_ignore_ascii_case("sun") => bary_scene::LightKind::Directional,
+                        Some(b's') => bary_scene::LightKind::Spot,
+                        Some(b'd') if k.len() > 4 => bary_scene::LightKind::Directional,
+                        Some(b'd') => bary_scene::LightKind::DiskArea,
+                        _ => l.kind,
+                    };
+                }
+                if let Some(oc) = cone_outer {
+                    l.outer_cone_deg = oc.clamp(1.0, 89.5);
+                    l.inner_cone_deg = cone_inner.unwrap_or(l.outer_cone_deg * 0.75).clamp(0.5, l.outer_cone_deg);
+                }
+                eng.scene_mut().bump_version();
+            }
             Ok(None)
         }
         "frame" => {
