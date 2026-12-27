@@ -2979,4 +2979,69 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn viewport_rasterizer_supports_unlit_and_alpha_mask_with_pcss_agx() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut renderer = BaryRenderer::new(ctx);
+
+        let mut scene = bary_scene::Scene::new_empty("ViewportKhrParity");
+        scene.environment.ambient_intensity = 0.0;
+        scene.environment.sky_zenith = [0.0, 0.0, 0.0];
+        scene.environment.sky_horizon = [0.0, 0.0, 0.0];
+        scene.environment.ground_color = [0.0, 0.0, 0.0];
+        scene.environment.sun_color = [0.0, 0.0, 0.0];
+
+        // 1. Unlit cyan cube in zero-light dark room must render bright cyan
+        let mut unlit_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "UnlitCyan");
+        unlit_mat.base_color = [0.1, 0.95, 0.85, 1.0];
+        unlit_mat.unlit = true;
+        let umid = scene.add_material(unlit_mat);
+        scene.create_primitive_entity(
+            "unlit_cube",
+            bary_geo::PrimitiveSpec::Cube { size: [1.6, 1.6, 1.6] },
+            bary_math::Transform::IDENTITY,
+            Some(umid),
+            vec![],
+        );
+
+        // 2. AlphaMode::Mask plane in front of the cube with alpha < alpha_cutoff must discard cleanly!
+        let mut mask_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "MaskPlane");
+        mask_mat.base_color = [1.0, 0.0, 0.0, 0.2];
+        mask_mat.alpha_mode = bary_scene::AlphaMode::Mask;
+        mask_mat.alpha_cutoff = 0.5;
+        mask_mat.unlit = true;
+        let mmid = scene.add_material(mask_mat);
+        scene.create_primitive_entity(
+            "cutout_blocker",
+            bary_geo::PrimitiveSpec::Cube { size: [3.0, 3.0, 0.1] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, 0.0, 1.5)),
+            Some(mmid),
+            vec![],
+        );
+
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 4.0);
+        scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        let frame = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("viewport render with PCSS + AgX + unlit + alphaMask");
+        let idx = ((32 * 64 + 32) * 4) as usize;
+        let (r, g, b) = (frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]);
+        assert!(
+            g > 180 && b > 160 && r < 90,
+            "viewport rasterizer must discard AlphaMode::Mask blocker and render KHR_materials_unlit cyan cube: rgb=({r},{g},{b})"
+        );
+    }
 }

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.14] - 2026-12-28
+
+### Added & Fixed — Real-Time Viewport Rasterizer Cinema Parity: Uniform-Control-Flow PCSS, Blender 5.3.1 AgX Punchy & Full KHR PBR
+- **Uniform-Control-Flow Contact-Hardening PCSS (`crates/bary-render/src/shaders/pbr.wgsl`)**:
+  - Replaced legacy `sample_shadow_pcf` (which called `textureSampleCompare` after a non-uniform early return) with a strict uniform-control-flow **Fernando (2005) PCSS** kernel (8-tap IGN Vogel blocker search + orthographic contact-hardening penumbra + 12-tap Vogel Disk PCF).
+- **Blender 5.3.1 25-Stop AgX Punchy + IEC 61966-2-1 sRGB (`crates/bary-render/src/shaders/pbr.wgsl`)**:
+  - Upgraded viewport tone mapping from legacy ACES + `pow(1/2.2)` to exact 25-stop AgX Punchy + IEC sRGB matching `postprocess.wgsl` and `bary-web` 1:1.
+- **Full Viewport KHR PBR Parity (`crates/bary-render/src/{types.rs,shaders/pbr.wgsl}`)**:
+  - Expanded `MaterialUniform` (`112 B`, 16-byte aligned) and wired `KHR_materials_unlit`, `AlphaMode::Mask` cutout discard, `normal_scale`, `KHR_materials_specular` (`F0`/`F90`), `KHR_materials_sheen` (Charlie microfiber), clearcoat base attenuation, and Turquin Multi-Scattering GGX energy compensation — with **0 B added to `bary-lite`**.
+
 ## [2.5.13] - 2026-12-28
 
 ### Fixed & Added — Direct-Lighting & ReSTIR DI `KHR_materials_iridescence` Fix + `BarySceneIR v1` Full 7-KHR Material Parity

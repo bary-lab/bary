@@ -197,6 +197,9 @@ pub struct MaterialUniform {
     pub pbr_params: [f32; 4],
     pub emissive: [f32; 4],
     pub extra: [f32; 4],
+    pub khr_flags: [f32; 4],
+    pub spec_params: [f32; 4],
+    pub sheen_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -215,6 +218,16 @@ const _: () = assert!(std::mem::size_of::<MaterialUniform>().is_multiple_of(16))
 
 impl MaterialUniform {
     pub fn from_pbr(mat: &PbrMaterial) -> Self {
+        let srgb_lin = |c: f32| -> f32 {
+            let x = c.clamp(0.0, 1.0);
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        };
+        let alpha_mode = match mat.alpha_mode {
+            bary_scene::AlphaMode::Opaque => 0.0,
+            bary_scene::AlphaMode::Mask => 1.0,
+            bary_scene::AlphaMode::Blend => 2.0,
+        };
+        let sh = mat.sheen.clamp(0.0, 1.0);
         Self {
             base_color: mat.base_color,
             pbr_params: [
@@ -224,9 +237,9 @@ impl MaterialUniform {
                 mat.clearcoat_roughness.clamp(0.04, 1.0),
             ],
             emissive: [
-                mat.emissive[0] * mat.emissive_strength,
-                mat.emissive[1] * mat.emissive_strength,
-                mat.emissive[2] * mat.emissive_strength,
+                srgb_lin(mat.emissive[0]) * mat.emissive_strength.max(0.0),
+                srgb_lin(mat.emissive[1]) * mat.emissive_strength.max(0.0),
+                srgb_lin(mat.emissive[2]) * mat.emissive_strength.max(0.0),
                 mat.transmission,
             ],
             extra: [
@@ -238,6 +251,24 @@ impl MaterialUniform {
                 } else {
                     0.0
                 },
+            ],
+            khr_flags: [
+                if mat.unlit { 1.0 } else { 0.0 },
+                alpha_mode,
+                mat.alpha_cutoff.clamp(0.0, 1.0),
+                mat.normal_scale.clamp(0.0, 10.0),
+            ],
+            spec_params: [
+                srgb_lin(mat.specular_color[0]),
+                srgb_lin(mat.specular_color[1]),
+                srgb_lin(mat.specular_color[2]),
+                mat.specular_factor.clamp(0.0, 1.0),
+            ],
+            sheen_params: [
+                srgb_lin(mat.sheen_tint[0]) * sh,
+                srgb_lin(mat.sheen_tint[1]) * sh,
+                srgb_lin(mat.sheen_tint[2]) * sh,
+                mat.sheen_roughness.clamp(0.07, 1.0),
             ],
         }
     }

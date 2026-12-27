@@ -26,8 +26,11 @@ struct ModelUniform {
 struct MaterialUniform {
     base_color: vec4<f32>,
     pbr_params: vec4<f32>,    // x = metallic, y = roughness, z = clearcoat, w = clearcoat_roughness
-    emissive: vec4<f32>,      // rgb = emissive * strength, w = transmission
+    emissive: vec4<f32>,      // rgb = linear emissive * strength, w = transmission
     extra: vec4<f32>,         // x = ior, y = has_albedo_tex, z = has_normal_tex, w = has_mr_tex
+    khr_flags: vec4<f32>,     // x = unlit, y = alpha_mode (0/1/2), z = alpha_cutoff, w = normal_scale
+    spec_params: vec4<f32>,   // rgb = linear specular_color, w = specular_factor
+    sheen_params: vec4<f32>,  // rgb = linear sheen_color (tint * weight), w = sheen_roughness
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -132,8 +135,49 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+fn fresnel_schlick_f90(cos_theta: f32, f0: vec3<f32>, f90: vec3<f32>) -> vec3<f32> {
+    return f0 + (f90 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+// Turquin (2019) / Kulla-Conty Multi-Scattering GGX energy compensation
+fn ggx_multiscatter_comp(ndotv: f32, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
+    let r = clamp(roughness, 0.04, 1.0);
+    let ess = clamp(1.0 - r * r * 0.44 * (1.0 - 0.5 * clamp(ndotv, 0.0, 1.0)), 0.32, 1.0);
+    let ems = 1.0 - ess;
+    let favg = f0 + (vec3<f32>(1.0) - f0) * (1.0 / 21.0);
+    return vec3<f32>(1.0) + favg * (ems / max(ess, 0.30));
+}
+
+// Estevez & Kulla (SIGGRAPH 2017) Charlie microfiber sheen NDF & directional albedo
+fn charlie_sheen_albedo(mu: f32, alpha: f32) -> f32 {
+    let c = clamp(mu, 0.0, 1.0);
+    let g = pow(1.0 - c, 2.5);
+    return clamp(0.14 + 0.16 * alpha + (0.52 - 0.20 * alpha) * g, 0.0, 0.90);
+}
+
+fn eval_charlie_sheen(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, sheen_col: vec3<f32>, sheen_rough: f32) -> vec3<f32> {
+    let max_c = max(sheen_col.r, max(sheen_col.g, sheen_col.b));
+    if (max_c <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let ndotl = max(dot(n, l), 0.0);
+    let ndotv = max(dot(n, v), 0.001);
+    if (ndotl <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let h = safe_normalize(v + l, n);
+    let ndoth = clamp(dot(n, h), 0.0, 1.0);
+    let r = clamp(sheen_rough, 0.07, 1.0);
+    let alpha = clamp(r * r, 0.05, 1.0);
+    let inv_a = 1.0 / alpha;
+    let sin2h = max(1.0 - ndoth * ndoth, 0.0078125);
+    let d_charlie = (2.0 + inv_a) * pow(sin2h, inv_a * 0.5) / (2.0 * PI);
+    let vis = 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 0.15);
+    return sheen_col * min(d_charlie * vis, 8.0);
 }
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
@@ -150,31 +194,96 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return sanitize_radiance(col);
 }
 
-fn sample_shadow_pcf(shadow_pos: vec4<f32>) -> f32 {
+// Contact-Hardening PCSS (Fernando 2005) in strict uniform control flow:
+// 8-tap IGN Vogel blocker search + variable orthographic penumbra + 12-tap Vogel Disk PCF.
+fn sample_shadow_pcss(shadow_pos: vec4<f32>, frag_xy: vec2<f32>) -> f32 {
     let proj = shadow_pos.xyz / max(abs(shadow_pos.w), 1e-6);
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
-        return 1.0;
-    }
-    let texel = 1.0 / 2048.0;
-    var vis = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let off = vec2<f32>(f32(x), f32(y)) * texel;
-            vis += textureSampleCompare(shadow_map, shadow_sampler, uv + off, proj.z - 0.0012);
+    let in_bounds =
+        step(0.002, uv.x) * step(uv.x, 0.998)
+        * step(0.002, uv.y) * step(uv.y, 0.998)
+        * step(0.0, proj.z) * step(proj.z, 1.0);
+    let clamped_uv = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
+    let depth = clamp(proj.z - 0.0012, 0.0, 1.0);
+
+    let map_dims = vec2<i32>(textureDimensions(shadow_map));
+    let max_coord = max(map_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let texel = 1.0 / max(f32(map_dims.x), 256.0);
+    let noise = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let base_angle = noise * 6.2831853;
+
+    let search_r = texel * 7.5;
+    var blocker_sum = 0.0;
+    var blocker_cnt = 0.0;
+    for (var b = 0; b < 8; b++) {
+        let br = sqrt((f32(b) + 0.5) / 8.0) * search_r;
+        let bt = f32(b) * 2.39996323 + base_angle;
+        let buv = clamp(clamped_uv + vec2<f32>(cos(bt), sin(bt)) * br, vec2<f32>(0.001), vec2<f32>(0.999));
+        let bc = clamp(vec2<i32>(buv * vec2<f32>(map_dims)), vec2<i32>(0, 0), max_coord);
+        let bd = textureLoad(shadow_map, bc, 0);
+        if (bd < depth) {
+            blocker_sum += bd;
+            blocker_cnt += 1.0;
         }
     }
-    return vis / 9.0;
+
+    let avg_blocker = select(depth, blocker_sum / max(blocker_cnt, 1.0), blocker_cnt > 0.5);
+    let penumbra_texels = clamp(0.85 + max(depth - avg_blocker, 0.0) * 130.0, 0.85, 10.5);
+    let radius = texel * penumbra_texels;
+
+    var vis = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let r = sqrt((f32(i) + 0.5) / 12.0) * radius;
+        let theta = f32(i) * 2.39996323 + base_angle + 1.1999816;
+        let off = vec2<f32>(cos(theta), sin(theta)) * r;
+        vis += textureSampleCompare(shadow_map, shadow_sampler, clamp(clamped_uv + off, vec2<f32>(0.001), vec2<f32>(0.999)), depth);
+    }
+    let pcss = select(1.0, vis / 12.0, blocker_cnt > 0.5);
+    return mix(1.0, pcss, in_bounds);
 }
 
-fn aces_tonemap(x_in: vec3<f32>) -> vec3<f32> {
-    let x = sanitize_radiance(x_in);
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+// Blender 5.3.1 calibrated 25-stop AgX Punchy tone mapping + exact IEC 61966-2-1 sRGB EOTF
+fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
+    let tbl = array<f32, 23>(
+        0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555,
+        0.13984, 0.18287, 0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833,
+        0.78577, 0.84625, 0.89479, 0.93620, 0.96856, 0.99790, 1.00000,
+    );
+    let u = clamp(x25_in * 32.0, 0.0, 22.0);
+    let i0 = min(u32(u), 21u);
+    let f = u - f32(i0);
+    return mix(tbl[i0], tbl[i0 + 1u], f);
+}
+
+fn agx_tonemap_punchy(val_in: vec3<f32>) -> vec3<f32> {
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.6285, 0.1105, 0.0885),
+        vec3<f32>(0.2785, 0.7785, 0.1880),
+        vec3<f32>(0.0930, 0.1110, 0.7235),
+    );
+    let agx_outset = mat3x3<f32>(
+        vec3<f32>( 1.6095, -0.1755, -0.1560),
+        vec3<f32>(-0.4510,  1.2025, -0.2915),
+        vec3<f32>(-0.1585, -0.0270,  1.4475),
+    );
+    var v = max(agx_mat * max(sanitize_radiance(val_in), vec3<f32>(1e-6)), vec3<f32>(1e-6));
+    var x25 = clamp((log2(v) + 12.47393) / 25.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let sh_e = 0.3930;
+    let t = clamp((vec3<f32>(sh_e) - x25) / sh_e, vec3<f32>(0.0), vec3<f32>(1.0));
+    x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
+    x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
+    let y = vec3<f32>(agx_curve_1d_scalar(x25.r), agx_curve_1d_scalar(x25.g), agx_curve_1d_scalar(x25.b));
+    let y_lin = pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4));
+    return clamp(sanitize_vec3(agx_outset * y_lin), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn linear_to_srgb_ch(c_in: f32) -> f32 {
+    let c = clamp(sanitize_f32(c_in, 0.0), 0.0, 1.0);
+    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308);
+}
+
+fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb_ch(v.r), linear_to_srgb_ch(v.g), linear_to_srgb_ch(v.b));
 }
 
 @fragment
@@ -188,13 +297,33 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
 
     // Normal mapping if bound (safe Gram-Schmidt tangent frame immune to parallel tangent)
+    let normal_scale = max(sanitize_f32(mat.khr_flags.w, 1.0), 0.0);
     if (mat.extra.z > 0.5) {
         let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.99);
         let fallback_t = safe_normalize(cross(up, n), vec3<f32>(1.0, 0.0, 0.0));
         let t = safe_normalize(in.world_tangent.xyz - n * dot(n, in.world_tangent.xyz), fallback_t);
         let b = safe_normalize(cross(n, t), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
-        let map_n = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - 1.0;
+        var map_n = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - 1.0;
+        map_n.x *= normal_scale;
+        map_n.y *= normal_scale;
         n = safe_normalize(t * map_n.x + b * map_n.y + n * map_n.z, n);
+    }
+
+    var albedo_sample = mat.base_color * in.vert_color;
+    var albedo_alpha = clamp(sanitize_f32(albedo_sample.a, 1.0), 0.0, 1.0);
+    var albedo = pow(max(sanitize_vec3(albedo_sample.rgb), vec3<f32>(0.0)), vec3<f32>(2.2));
+    if (mat.extra.y > 0.5) {
+        let tex_s = textureSample(albedo_tex, mat_sampler, in.uv);
+        albedo *= sanitize_radiance(tex_s.rgb);
+        albedo_alpha *= clamp(sanitize_f32(tex_s.a, 1.0), 0.0, 1.0);
+    }
+
+    // Uniform-control-flow shadow evaluation BEFORE any per-fragment alpha-mask discard
+    let shadow_vis = sample_shadow_pcss(in.shadow_pos, in.clip_pos.xy);
+
+    let alpha_mode = u32(mat.khr_flags.y + 0.5);
+    if (alpha_mode == 1u && albedo_alpha < mat.khr_flags.z) {
+        discard;
     }
 
     // Mode 4: Exact EntityId channel (no lighting / no tonemap)
@@ -214,15 +343,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         return vec4<f32>(d, d, d, 1.0);
     }
 
-    var albedo_sample = mat.base_color * in.vert_color;
-    var albedo = pow(max(sanitize_vec3(albedo_sample.rgb), vec3<f32>(0.0)), vec3<f32>(2.2));
-    if (mat.extra.y > 0.5) {
-        albedo *= sanitize_radiance(textureSample(albedo_tex, mat_sampler, in.uv).rgb);
-    }
-
-    // Mode 5: Unlit
-    if (mode == 5u) {
-        return vec4<f32>(sanitize_radiance(albedo_sample.rgb + mat.emissive.rgb), 1.0);
+    // Mode 5 (Unlit viewport) or KHR_materials_unlit material bypass
+    if (mode == 5u || mat.khr_flags.x > 0.5) {
+        let unlit_hdr = sanitize_radiance(albedo + sanitize_radiance(mat.emissive.rgb));
+        return vec4<f32>(linear_to_srgb(clamp(unlit_hdr, vec3<f32>(0.0), vec3<f32>(1.0))), select(1.0, albedo_alpha, alpha_mode == 2u));
     }
 
     var metallic = clamp(sanitize_f32(mat.pbr_params.x, 0.0), 0.0, 1.0);
@@ -238,10 +362,23 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let r_vec = safe_normalize(reflect(-v, n), n);
 
     let ior = max(sanitize_f32(mat.extra.x, 1.5), 1.01);
-    let f0_dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
-    let f0 = mix(vec3<f32>(f0_dielectric), albedo, metallic);
+    let f0_ior = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    let spec_factor = clamp(sanitize_f32(mat.spec_params.w, 1.0), 0.0, 1.0);
+    let dielectric_f0 = min(vec3<f32>(f0_ior) * max(mat.spec_params.rgb, vec3<f32>(0.0)), vec3<f32>(1.0)) * spec_factor;
+    let f0 = mix(dielectric_f0, albedo, metallic);
+    let f90 = mix(vec3<f32>(spec_factor), vec3<f32>(1.0), metallic);
+    let ms_comp = ggx_multiscatter_comp(ndotv, roughness, f0);
 
-    let shadow_vis = sample_shadow_pcf(in.shadow_pos);
+    let clearcoat = clamp(sanitize_f32(mat.pbr_params.z, 0.0), 0.0, 1.0);
+    let cc_rough = clamp(sanitize_f32(mat.pbr_params.w, 0.1), 0.04, 1.0);
+    let coat_atten = 1.0 - clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
+
+    let sheen_col = max(mat.sheen_params.rgb, vec3<f32>(0.0));
+    let sheen_rough = clamp(sanitize_f32(mat.sheen_params.w, 0.5), 0.07, 1.0);
+    let max_sheen = max(sheen_col.r, max(sheen_col.g, sheen_col.b));
+    let sheen_albedo_v = select(0.0, charlie_sheen_albedo(ndotv, clamp(sheen_rough * sheen_rough, 0.05, 1.0)), max_sheen > 0.001);
+    let sheen_scale = clamp(1.0 - max_sheen * sheen_albedo_v, 0.05, 1.0);
+
     let light_count = u32(cam.sky_zenith.w + 0.5);
     var lo = vec3<f32>(0.0);
 
@@ -286,17 +423,15 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         let h = safe_normalize(v + l_dir, n);
         let ndf = distribution_ggx(n, h, roughness);
         let g = geometry_smith(n, v, l_dir, roughness);
-        let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+        let f = fresnel_schlick_f90(max(dot(h, v), 0.0), f0, f90);
 
-        let spec = (ndf * g * f) / max(4.0 * ndotv * ndotl, 1e-5);
-        let ks = f;
-        let kd = (vec3<f32>(1.0) - ks) * (1.0 - metallic) * (1.0 - mat.emissive.w * 0.85);
-        var contrib = (kd * albedo / PI + spec) * radiance * ndotl * vis;
+        let spec = ((ndf * g * f) / max(4.0 * ndotv * ndotl, 1e-5)) * ms_comp;
+        let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic) * (1.0 - mat.emissive.w * 0.85);
+        let sheen_l = eval_charlie_sheen(n, v, l_dir, sheen_col, sheen_rough);
+        var contrib = ((kd * albedo / PI + spec) * sheen_scale + sheen_l) * coat_atten * radiance * ndotl * vis;
 
-        // Clearcoat specular layer
-        let clearcoat = clamp(sanitize_f32(mat.pbr_params.z, 0.0), 0.0, 1.0);
+        // Clearcoat specular layer (attenuated base above)
         if (clearcoat > 0.01) {
-            let cc_rough = clamp(sanitize_f32(mat.pbr_params.w, 0.1), 0.04, 1.0);
             let cc_d = distribution_ggx(n, h, cc_rough);
             let cc_g = geometry_smith(n, v, l_dir, cc_rough);
             let cc_f = fresnel_schlick(max(dot(h, v), 0.0), vec3<f32>(0.04));
@@ -307,14 +442,16 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         lo += sanitize_radiance(contrib);
     }
 
-    // Procedural Studio / Sky IBL
-    let f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
+    // Procedural Studio / Sky IBL (Multi-Scatter GGX + Sheen + Clearcoat)
+    let f_ibl = fresnel_schlick_f90(ndotv, f0, f90 * vec3<f32>(1.0 - roughness * 0.5));
     let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
     let irradiance = sample_sky_ibl(n, 0.95);
     let prefiltered = sample_sky_ibl(r_vec, roughness);
     let env_diffuse = kd_ibl * albedo * irradiance;
-    let env_spec = prefiltered * (f_ibl * (1.0 - roughness * 0.55) + vec3<f32>(0.02));
-    var ambient = sanitize_radiance((env_diffuse + env_spec) * cam.params.y);
+    let env_spec = prefiltered * f_ibl * ms_comp * (1.0 - roughness * 0.45);
+    let env_sheen = select(vec3<f32>(0.0), sample_sky_ibl(r_vec, sheen_rough) * sheen_col * sheen_albedo_v, max_sheen > 0.001);
+    let env_cc = select(vec3<f32>(0.0), sample_sky_ibl(r_vec, cc_rough) * (clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x), clearcoat > 0.01);
+    var ambient = sanitize_radiance((((env_diffuse + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
 
     // Glass / transmission refraction with exact front/back eta switching & Total Internal Reflection (TIR)
     let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0);
@@ -348,7 +485,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
 
     let exposure = max(sanitize_f32(cam.camera_pos.w, 1.0), 0.0);
-    color = aces_tonemap(color * exposure);
-    color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(sanitize_radiance(color), clamp(sanitize_f32(albedo_sample.a, 1.0), 0.0, 1.0));
+    color = agx_tonemap_punchy(color * exposure);
+    color = linear_to_srgb(color);
+    return vec4<f32>(sanitize_radiance(color), select(1.0, albedo_alpha, alpha_mode == 2u));
 }
