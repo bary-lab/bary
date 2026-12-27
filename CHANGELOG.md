@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.10] - 2026-12-27
+
+### Added — Official 10th-Patch Release: Full KHR PBR `BarySceneIR v1` Parity + Cumulative `v2.5.1 → v2.5.10` Milestone
+- **Cross-Repo `BarySceneIR v1` Full KHR PBR Parity (`crates/bary-io/src/bary_ir.rs`)**:
+  - Extended canonical `BaryMaterial` (`bary.scene.v1`, 100% backward-compatible with `skip_serializing_if`) to round-trip `unlit` (`KHR_materials_unlit`), `sheen` / `sheenColor` / `sheenRoughness` (`KHR_materials_sheen`, with automatic Khronos `sheenColorFactor` ↔ `sheen + sheen_tint` bidirectional mapping for `bary-web v2.4.10`), and `anisotropy` / `anisotropyRotation` (`KHR_materials_anisotropy`) with **0 B added to `bary-lite`** (`849.03 KiB`).
+- **Cumulative `v2.5.1 → v2.5.10` Release Highlights** (multi-platform binaries for macOS arm64, Linux x86_64, Windows x86_64 + Homebrew & Scoop):
+  - **5-Octave Resolution-Independent Cinema Bloom Pyramid** + continuous 24-tap anamorphic streaks (`v2.5.2`)
+  - **Energy-Conserving Soft-Knee Multi-Bounce Diffuse GI** (`+4.20 dB` vs Blender 5.3.1 Cycles, `v2.5.3`)
+  - **Native Physical Light Units (`Watts` / `Candela` / `Lux`, CIE `683 lm/W`)** aligned 1:1 with Blender Cycles & glTF `KHR_lights_punctual` (`v2.5.4`)
+  - **Full ReSTIR DI KHR Material Parity + Complete Scene Fingerprinting** (`v2.5.5`)
+  - **ISO 10303-214 STEP AP214 Valid `FACE`, `-44.5%` Coplanar Quad Merging & PBR `COLOUR_RGB` Export** (`v2.5.6`)
+  - **Full `KHR_materials_unlit` across GPU PT, CPU PT, CPU Preview, glTF & DSL + `macos-15` CI** (`v2.5.7`)
+  - **Full Wavefront `.obj` + PBR `.mtl` Bidirectional Interop & Multi-Material `usemtl` Splitting** (`v2.5.8`)
+  - **Physical Estevez–Kulla Charlie Microfiber Sheen (Direct + Indirect GI) & CPU Multi-Scatter GGX** (`v2.5.9`)
+  - **Zero-Bloat Footprint Discipline**: Stripped `bary-lite` shrunk to **`849.03 KiB`** (`<= 850 KiB`), `bary` **`3.71 MiB`** (`<= 3.80 MiB`), **156/156 tests PASS, 0 Clippy warnings**.
+
 ## [2.5.9] - 2026-12-27
 
 ### Added & Fixed — Physical Charlie Microfiber Sheen (`KHR_materials_sheen` Direct + Indirect GI) & CPU Multi-Scatter GGX Energy Compensation

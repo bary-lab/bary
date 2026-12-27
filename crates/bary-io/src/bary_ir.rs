@@ -150,6 +150,11 @@ fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BaryMaterial {
@@ -166,6 +171,18 @@ pub struct BaryMaterial {
     pub clearcoat: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearcoat_roughness: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unlit: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub sheen: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheen_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheen_roughness: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anisotropy: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anisotropy_rotation: f32,
     pub alpha_mode: BaryAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -631,6 +648,17 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         .values()
         .map(|m| {
             let clearcoat = clean_f32(m.clearcoat);
+            let sheen = clean_f32(m.sheen);
+            let sheen_color = if sheen > 0.0 {
+                Some(clean_arr3([
+                    (m.sheen_tint[0] * sheen).clamp(0.0, 1.0),
+                    (m.sheen_tint[1] * sheen).clamp(0.0, 1.0),
+                    (m.sheen_tint[2] * sheen).clamp(0.0, 1.0),
+                ]))
+            } else {
+                None
+            };
+            let anisotropy = clean_f32(m.anisotropy);
             BaryMaterial {
                 id: fmt_material_id(m.id),
                 name: m.name.clone(),
@@ -646,6 +674,20 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                     Some(clean_f32(m.clearcoat_roughness))
                 } else {
                     None
+                },
+                unlit: m.unlit,
+                sheen,
+                sheen_color,
+                sheen_roughness: if sheen > 0.0 {
+                    Some(clean_f32(m.roughness.clamp(0.25, 1.0)))
+                } else {
+                    None
+                },
+                anisotropy,
+                anisotropy_rotation: if anisotropy > 0.0 {
+                    clean_f32(m.anisotropy_rotation)
+                } else {
+                    0.0
                 },
                 alpha_mode: m.alpha_mode.into(),
                 alpha_cutoff: clean_f32(m.alpha_cutoff),
@@ -1171,6 +1213,25 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 None => Ok(None),
             }
         };
+        let (sheen, sheen_tint) = if let Some(sc) = m.sheen_color {
+            let peak = sc[0].max(sc[1]).max(sc[2]).clamp(0.0, 1.0);
+            if m.sheen > 1e-4 {
+                let s = m.sheen.clamp(0.0, 1.0);
+                let tint = if peak > 1e-4 {
+                    [(sc[0] / s).clamp(0.0, 1.0), (sc[1] / s).clamp(0.0, 1.0), (sc[2] / s).clamp(0.0, 1.0)]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                (s, tint)
+            } else if peak > 1e-4 {
+                // External Khronos/bary-web IR carrying `sheenColor` without scalar `sheen`
+                (peak, [(sc[0] / peak).clamp(0.0, 1.0), (sc[1] / peak).clamp(0.0, 1.0), (sc[2] / peak).clamp(0.0, 1.0)])
+            } else {
+                (0.0, [1.0, 1.0, 1.0])
+            }
+        } else {
+            (m.sheen.clamp(0.0, 1.0), [1.0, 1.0, 1.0])
+        };
         let mut pbr = PbrMaterial {
             id: mid,
             name: m.name.clone(),
@@ -1182,6 +1243,11 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             ior: m.ior.clamp(1.0, 4.0),
             transmission: m.transmission.clamp(0.0, 1.0),
             clearcoat: m.clearcoat.clamp(0.0, 1.0),
+            unlit: m.unlit,
+            sheen,
+            sheen_tint,
+            anisotropy: m.anisotropy.clamp(0.0, 1.0),
+            anisotropy_rotation: m.anisotropy_rotation,
             alpha_mode: m.alpha_mode.into(),
             alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
             double_sided: m.double_sided,
@@ -1346,4 +1412,44 @@ pub fn export_bary_ir_file(scene: &Scene, path: impl AsRef<Path>) -> Result<Bary
 pub fn import_bary_ir_file(path: impl AsRef<Path>) -> Result<Scene, IoError> {
     let data = std::fs::read_to_string(path)?;
     import_bary_ir_json(&data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bary_ir_v1_khr_pbr_unlit_sheen_anisotropy_roundtrip() {
+        let mut scene = Scene::new_empty("KhrIrParity");
+        let mut velvet = PbrMaterial::default_clay(MaterialId(0), "VelvetAniso");
+        velvet.base_color = [0.2, 0.05, 0.25, 1.0];
+        velvet.sheen = 0.8;
+        velvet.sheen_tint = [1.0, 0.75, 0.9];
+        velvet.anisotropy = 0.65;
+        velvet.anisotropy_rotation = 0.4;
+        velvet.clearcoat = 0.5;
+        velvet.clearcoat_roughness = 0.07;
+        scene.add_material(velvet);
+
+        let mut hud = PbrMaterial::default_clay(MaterialId(0), "UnlitHud");
+        hud.base_color = [0.1, 0.95, 0.7, 1.0];
+        hud.unlit = true;
+        scene.add_material(hud);
+
+        let json = export_bary_ir_json(&scene).expect("export ir json");
+        assert!(json.contains("\"unlit\": true"));
+        assert!(json.contains("\"sheenColor\""));
+        assert!(json.contains("\"anisotropy\""));
+
+        let imported = import_bary_ir_json(&json).expect("import ir json");
+        let v = imported.materials.values().find(|m| m.name == "VelvetAniso").unwrap();
+        assert!((v.sheen - 0.8).abs() < 1e-3);
+        assert!((v.sheen_tint[1] - 0.75).abs() < 1e-2);
+        assert!((v.anisotropy - 0.65).abs() < 1e-3);
+        assert!((v.anisotropy_rotation - 0.4).abs() < 1e-3);
+        assert!((v.clearcoat - 0.5).abs() < 1e-3);
+
+        let h = imported.materials.values().find(|m| m.name == "UnlitHud").unwrap();
+        assert!(h.unlit);
+    }
 }

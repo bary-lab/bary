@@ -1,4 +1,4 @@
-# Bary `v2.5.5`
+# Bary `v2.5.10`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
@@ -188,7 +188,7 @@ Bary is built to be **headless 3D infrastructure** (think *FFmpeg / ImageMagick 
 1. **Cinema GPU Compute Path Tracer (`wgpu` WGSL Compute)**:
    - **High-Occupancy Ray Tracing**: Depth-15 16-bin/object-sweep SAH TLAS + **48B Hot/Cold SoA `tri_data`** + **Unified Single-Loop Stack-36 TLAS/BLAS** traversal + `std::thread::scope` parallel BLAS (`4×` faster cold build), **Single-Pass Any-Hit Transparent Shadows**, O(1) Walker-Vose Alias Table, and **Instance-Silhouette Adaptive Sampling**.
    - **glTF 2.0 & Blender 5.3.1 Optical Fidelity**: Linear-display **Blender 5.3.1 OCIO AgX** (`RMSE 0.0118`), `KHR_materials_volume` (Beer-Lambert), `KHR_materials_dispersion`, `KHR_materials_anisotropy`, `KHR_materials_iridescence`, `KHR_materials_specular` + F82-Tint, `KHR_materials_sheen`, `KHR_lights_punctual`, `EXT_mesh_gpu_instancing`, skeletal LBS skinning + `anim_time`, Random-Walk SSS, physical camera `near`/`far` & `shift_x`/`shift_y`, **Unbiased Spatiotemporal ReSTIR DI**, M=8 Equi-Angular fog, and 256×128 Sky CDF MIS.
-   - **Dual Denoiser Architecture**: Zero-dependency **5×5 B3-Spline SVGF + Temporal Reprojection** in `bary` (`3.67 MiB`), and **Apache-2.0 Intel OpenImageDenoise 2.5.1** in `bary-pro` (`53.05 MiB`).
+   - **Dual Denoiser Architecture**: Zero-dependency **5×5 B3-Spline SVGF + Temporal Reprojection** in `bary` (`3.71 MiB`), and **Apache-2.0 Intel OpenImageDenoise 2.5.1** in `bary-pro` (`53.05 MiB`).
 2. **Sub-850 KiB Zero-GPU Pure-Rust CAD + CPU Path Tracer (`bary-lite`, `849 KiB`)**:
    - **Multi-Core `CpuTlas` SAH-BVH2 CPU Path Tracer** with Heitz GGX VNDF, area-light MIS, adaptive sampling, Tent AA, À-Trous denoiser, and Blender 5.3.1 AgX.
    - **Industrial CAD, DFM Critique & Metrology SVG**: Manifold-guarded `f64` CSG (`genus-7` watertight verified), Bishop-frame `tube()`/`pipe()`, concave beveled `extrude2d()`, 5 mechanical generators (`Lathe`, `SplineLoft`, `InvoluteGear`, `HelicalSpring`, `FacetedBlade`), deterministic DFM/3D-print audit (`eval`), **ISO-10303-21 STEP AP214**, STL, 3MF, and **Auto Ø Bore & Bolt-Circle PCD 4-View SVG Blueprints**.

@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Bary v2.5.5 — Headless Pure-Rust 3D, CAD &amp; GPU Path-Tracing Engine</title>
-<meta name="description" content="849 KiB pure-CPU CAD + 3.69 MiB zero-dep GPU Path Tracer + 53 MiB Cinema Pro (OIDN 2.5.1). Faster than Blender 5.3.1 Cycles across 4K enterprise landmarks, 974K-tri cities &amp; commercial product films." />
+<title>Bary v2.5.10 — Headless Pure-Rust 3D, CAD &amp; GPU Path-Tracing Engine</title>
+<meta name="description" content="849 KiB pure-CPU CAD/STEP/OBJ-MTL + 3.71 MiB zero-dep GPU Path Tracer + 53 MiB Cinema Pro (OIDN 2.5.1). Faster than Blender 5.3.1 Cycles across 4K enterprise landmarks, 974K-tri cities &amp; commercial product films." />
 <style>
   :root {
     --bg: #07090d; --surface: #0e121a; --surface2: #151b26; --border: rgba(255,255,255,0.09);
@@ -80,7 +80,7 @@
 <body>
 <nav>
   <div class="wrap nav-in">
-    <div class="brand">◆ Bary <span class="brand-pill">v2.5.5</span></div>
+    <div class="brand">◆ Bary <span class="brand-pill">v2.5.10</span></div>
     <div class="nav-right">
       <div class="nav-links">
         <a href="#showcase" data-i18n="nav_trilogy">4K Trilogy</a>
@@ -102,7 +102,7 @@
   <div class="wrap">
     <div class="eyebrow"><span class="dot"></span> <span data-i18n="eyebrow">Pure-Rust Headless 3D, Parametric CAD &amp; GPU Path Tracer · Zero Python · Zero GUI</span></div>
     <h1><span class="grad" data-i18n="hero_h1_a">849 KiB to Cinema 4K.</span><br/><span data-i18n="hero_h1_b">Faster Than Cycles on Every Track.</span></h1>
-    <p class="sub" data-i18n="hero_sub">From an 849 KiB zero-GPU CPU CAD/STEP binary to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1, 5-level Mipmap Bloom, Soft-Knee Multi-Bounce GI &amp; native Watts/Candela/Lux Blender-parity lighting — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.</p>
+    <p class="sub" data-i18n="hero_sub">From an 849 KiB zero-GPU CPU CAD/STEP/OBJ-MTL binary with multi-scatter GGX to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1, 5-level Mipmap Bloom, Soft-Knee Multi-Bounce GI, Charlie Microfiber Sheen &amp; native Watts/Candela/Lux Blender-parity lighting — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="#install" data-i18n="cta_install">Install in 10 Seconds ↓</a>
       <a class="btn btn-sec" href="https://bary-lab.github.io/bary-web/" target="_blank" data-i18n="cta_webgpu">▶ Launch bary-web WebGPU Demo</a>
@@ -279,11 +279,11 @@ claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp</div>
 <script>
 const I18N = {
   en: {
-    _title: 'Bary v2.5.5 — Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine',
+    _title: 'Bary v2.5.10 — Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine',
     nav_trilogy: '4K Trilogy', nav_sliders: 'Clay ↔ PBR', nav_tiers: '849 KiB Tiers', nav_install: 'Quick Start', nav_webgpu: '▶ Live WebGPU Demo',
     eyebrow: 'Pure-Rust Headless 3D, Parametric CAD & GPU Path Tracer · Zero Python · Zero GUI',
     hero_h1_a: '849 KiB to Cinema 4K.', hero_h1_b: 'Faster Than Cycles on Every Track.',
-    hero_sub: 'From an 849 KiB zero-GPU CPU CAD/STEP binary to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1, 5-level Mipmap Bloom, Soft-Knee Multi-Bounce GI & native Watts/Candela/Lux Blender-parity lighting — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.',
+    hero_sub: 'From an 849 KiB zero-GPU CPU CAD/STEP/OBJ-MTL binary with multi-scatter GGX to a 53 MiB self-contained GPU path tracer with Intel OIDN 2.5.1, 5-level Mipmap Bloom, Soft-Knee Multi-Bounce GI, Charlie Microfiber Sheen & native Watts/Candela/Lux Blender-parity lighting — beating Blender 5.3.1 Cycles across 51/53 open-source scenes and all three 20-second 6-shot 4K-Wide enterprise cinema benchmarks.',
     cta_install: 'Install in 10 Seconds ↓', cta_webgpu: '▶ Launch bary-web WebGPU Demo', cta_github: '★ View on GitHub',
     kpi_1: '<code>bary-lite</code> pure-CPU CAD + CPU PT + ISO STEP + Slim MCP (1,568× smaller than Blender)',
     kpi_2_unit: 'Films', kpi_2: '20s 6-shot 4K-Wide cinema benchmarks faster than Cycles (<code>1.30×</code> / <code>1.38×</code> / <code>2.17×</code>)',
@@ -325,11 +325,11 @@ const I18N = {
     footer_webgpu: 'WebGPU Demo', footer_gallery: 'Full 4K Gallery'
   },
   zh: {
-    _title: 'Bary v2.5.5 — 纯 Rust 无头 3D 建模、参数化 CAD 与 GPU 路径追踪引擎',
+    _title: 'Bary v2.5.10 — 纯 Rust 无头 3D 建模、参数化 CAD 与 GPU 路径追踪引擎',
     nav_trilogy: '4K 三部曲', nav_sliders: '白模 ↔ PBR', nav_tiers: '849 KiB 分级', nav_install: '快速安装', nav_webgpu: '▶ 在线 WebGPU 演示',
     eyebrow: '纯 Rust 无头 3D、参数化 CAD 与 GPU 物理光追引擎 · 零 Python · 零桌面 GUI',
     hero_h1_a: '849 KiB 到影院级 4K。', hero_h1_b: '全赛道速度超越 Cycles。',
-    hero_sub: '从仅 849 KiB 的纯 CPU CAD/STEP 极简二进制，到内置 Intel OIDN 2.5.1、5 级金字塔辉光、软膝多弹射全局光照与原生瓦特/坎德拉/勒克斯物理光照单位的 53 MiB 自包含 GPU 路径追踪引擎——在 51/53 开源实景场景与全部 3 支 20 秒 6 镜头 4K 宽画幅企业级对比样片中，全面超越 Blender 5.3.1 Cycles。',
+    hero_sub: '从仅 849 KiB 的纯 CPU CAD/STEP/OBJ-MTL 极简二进制（支持多散射 GGX），到内置 Intel OIDN 2.5.1、5 级金字塔辉光、软膝多弹射全局光照、Charlie 微纤维绒面与原生瓦特/坎德拉/勒克斯物理光照单位的 53 MiB 自包含 GPU 路径追踪引擎——在 51/53 开源实景场景与全部 3 支 20 秒 6 镜头 4K 宽画幅企业级对比样片中，全面超越 Blender 5.3.1 Cycles。',
     cta_install: '10 秒极速安装 ↓', cta_webgpu: '▶ 打开 bary-web WebGPU 演示', cta_github: '★ 查看 GitHub 仓库',
     kpi_1: '<code>bary-lite</code> 纯 CPU 参数化 CAD + CPU 光追 + ISO STEP + 精简 MCP（仅为 Blender 的 1/1,568）',
     kpi_2_unit: '支大片', kpi_2: '3 支 20 秒 6 镜头 4K 商业对比影片全部快于 Cycles（<code>1.30×</code> / <code>1.38×</code> / <code>2.17×</code>）',
