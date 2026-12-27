@@ -10,7 +10,7 @@ use bary_geo::{
 };
 use bary_math::{Aabb, Mat4, Ray, Transform, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -476,11 +476,12 @@ impl Scene {
     /// Check whether setting `entity`'s parent to `new_parent` would introduce a cycle.
     pub fn would_create_cycle(&self, entity: EntityId, new_parent: EntityId) -> bool {
         let mut cursor = Some(new_parent);
-        let mut visited = HashSet::new();
+        let mut visited: Vec<EntityId> = Vec::new();
         while let Some(cur) = cursor {
-            if cur == entity || !visited.insert(cur) {
+            if cur == entity || visited.contains(&cur) {
                 return true;
             }
+            visited.push(cur);
             cursor = self.entities.get(&cur).and_then(|e| e.parent);
         }
         false
@@ -528,12 +529,13 @@ impl Scene {
     /// Compute full world transform matrix by walking parent chain (cycle-safe even on corrupted graphs).
     pub fn world_matrix(&self, id: EntityId) -> Mat4 {
         let mut chain = Vec::new();
-        let mut visited = HashSet::new();
+        let mut visited: Vec<EntityId> = Vec::new();
         let mut cur = Some(id);
         while let Some(cid) = cur {
-            if !visited.insert(cid) || chain.len() >= 128 {
+            if visited.contains(&cid) || chain.len() >= 128 {
                 break;
             }
+            visited.push(cid);
             if let Some(ent) = self.entities.get(&cid) {
                 chain.push(ent.transform.to_mat4());
                 cur = ent.parent;
@@ -550,12 +552,13 @@ impl Scene {
 
     /// Check effective visibility including ancestor visibility (cycle-safe).
     pub fn is_effectively_visible(&self, id: EntityId) -> bool {
-        let mut visited = HashSet::new();
+        let mut visited: Vec<EntityId> = Vec::new();
         let mut cur = Some(id);
         while let Some(cid) = cur {
-            if !visited.insert(cid) || visited.len() > 128 {
+            if visited.contains(&cid) || visited.len() > 128 {
                 break;
             }
+            visited.push(cid);
             let Some(ent) = self.entities.get(&cid) else {
                 return false;
             };
@@ -803,7 +806,7 @@ impl Scene {
     pub fn evaluate_animation(&mut self, time: f32) {
         self.animation.current_time = time;
         let tracks = self.animation.tracks.clone();
-        let mut dirty_rigs: HashSet<EntityId> = HashSet::new();
+        let mut dirty_rigs: Vec<EntityId> = Vec::new();
 
         for track in &tracks {
             let Some(val) = track.sample(time) else {
@@ -858,7 +861,9 @@ impl Scene {
                         && let Some(ref mut rig) = e.rig
                             && let Some(b) = rig.bones.get_mut(bone_index) {
                                 b.pose_rotation_deg = Vec3::new(val[0], val[1], val[2]);
-                                dirty_rigs.insert(entity_id);
+                                if !dirty_rigs.contains(&entity_id) {
+                                    dirty_rigs.push(entity_id);
+                                }
                             }
                 }
             }

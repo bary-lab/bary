@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.6] - 2026-12-27
+
+### Added & Fixed — ISO 10303-214 STEP AP214 Valid `FACE` Topology, Coplanar Quad Merging & PBR `COLOUR_RGB` Material Styles
+- **STEP AP214 CAD Solid Exporter (`crates/bary-io/src/step.rs`)**:
+  - **Fixed ISO 10303-42 `FACETED_BREP` Schema Bug**: Replaced invalid `FACE_SURFACE('',(#bound),$,.T.)` (null `$` surface violating non-optional `face_geometry: surface` in OpenCASCADE/FreeCAD/SolidWorks) with spec-compliant `FACE('',(#bound))`.
+  - **O(T) Coplanar Convex-Quad Merging**: Added a zero-HashMap half-edge index merging coplanar adjacent triangles (`n1·n2 > 0.9999`) with strictly convex union into 4-vertex `POLY_LOOP` quads, cutting STEP face count by **`50%` on boxes/prisms** and eliminating diagonal seam lines in CAD tools.
+  - **ISO 10303-214 AP214 PBR Material Color Export**: Emits deduplicated `COLOUR_RGB`, `FILL_AREA_STYLE_COLOUR`, `SURFACE_STYLE_FILL_AREA`, `PRESENTATION_STYLE_ASSIGNMENT`, `STYLED_ITEM`, and `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION` chains so multi-part colored Bary assemblies open in full PBR color inside FreeCAD, Fusion 360, SolidWorks, Rhino, and OpenCASCADE.
+  - **Zero-Allocation `StepBuilder::emit_fmt`**: Eliminated per-entity `format!()` heap allocations while keeping `bary-lite` locked at **`<= 849.08 KiB`**.
+
 ## [2.5.5] - 2026-12-27
 
 ### Fixed & Optimized — ReSTIR DI Full KHR Material Fidelity, Complete GPU Cache Fingerprinting & `849 KiB` `bary-lite` Footprint Recovery

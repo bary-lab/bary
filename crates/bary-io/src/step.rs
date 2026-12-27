@@ -1,18 +1,23 @@
 //! Pure-Rust ISO 10303-21 STEP AP214 (`.step` / `.stp`) CAD Solid Exporter.
-//! Exports every visible scene mesh as a valid `MANIFOLD_SOLID_BREP` / `CLOSED_SHELL`
-//! (`FACETED_BREP` planar faces with `POLY_LOOP` & `CARTESIAN_POINT`) in millimeters so
-//! FreeCAD, Fusion 360, SolidWorks, Rhino, and OpenCASCADE open Bary models directly!
+//! Exports every visible scene mesh as a spec-compliant `FACETED_BREP` / `CLOSED_SHELL`
+//! (valid `FACE` + `FACE_OUTER_BOUND` + `POLY_LOOP` + shared `CARTESIAN_POINT` in millimeters)
+//! with automatic O(T) coplanar convex-quad merging and ISO 10303-214 `COLOUR_RGB` / `STYLED_ITEM`
+//! PBR material presentation so FreeCAD, Fusion 360, SolidWorks, Rhino, and OpenCASCADE
+//! open Bary CAD assemblies with clean planar faces and full material colors!
 
 use crate::IoError;
-use bary_scene::Scene;
+use bary_math::Vec3;
+use bary_scene::{MaterialId, Scene};
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 
 struct StepBuilder {
     next_id: usize,
     body: String,
-    point_cache: HashMap<[i64; 3], usize>,
+    /// Maps 1-micron quantized millimeter coords -> `dense_pt_idx` (reuses `HashMap<(i64, i64, i64), usize>`).
+    point_cache: HashMap<(i64, i64, i64), usize>,
+    point_step_ids: Vec<usize>,
 }
 
 impl StepBuilder {
@@ -21,29 +26,51 @@ impl StepBuilder {
             next_id: 1,
             body: String::with_capacity(16 * 1024),
             point_cache: HashMap::new(),
+            point_step_ids: Vec::new(),
         }
+    }
+
+    #[inline(never)]
+    fn emit_fmt(&mut self, args: fmt::Arguments<'_>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let _ = writeln!(self.body, "#{id}={args};");
+        id
     }
 
     fn emit(&mut self, expr: &str) -> usize {
-        let id = self.next_id;
-        self.next_id += 1;
-        let _ = writeln!(self.body, "#{id}={expr};");
-        id
+        self.emit_fmt(format_args!("{expr}"))
     }
 
-    fn point_mm(&mut self, x: f64, y: f64, z: f64) -> usize {
+    fn point_mm(&mut self, x: f64, y: f64, z: f64) -> u32 {
         // Quantize to 0.001 mm (1 micron) for shared-vertex watertight topology
-        let q = [
+        let q = (
             (x * 1000.0).round() as i64,
             (y * 1000.0).round() as i64,
             (z * 1000.0).round() as i64,
-        ];
-        if let Some(&id) = self.point_cache.get(&q) {
-            return id;
+        );
+        if let Some(&idx) = self.point_cache.get(&q) {
+            return idx as u32;
         }
-        let id = self.emit(&format!("CARTESIAN_POINT('',({x:.4},{y:.4},{z:.4}))"));
-        self.point_cache.insert(q, id);
-        id
+        let id = self.emit_fmt(format_args!("CARTESIAN_POINT('',({x:.4},{y:.4},{z:.4}))"));
+        let idx = self.point_step_ids.len();
+        self.point_step_ids.push(id);
+        self.point_cache.insert(q, idx);
+        idx as u32
+    }
+
+    /// Emit an ISO 10303-214 `PRESENTATION_STYLE_ASSIGNMENT` for a PBR RGB color (`0..=1`).
+    fn emit_color_style(&mut self, name: &str, rgb: [f32; 3]) -> usize {
+        let r = rgb[0].clamp(0.0, 1.0);
+        let g = rgb[1].clamp(0.0, 1.0);
+        let b = rgb[2].clamp(0.0, 1.0);
+        let col = self.emit_fmt(format_args!("COLOUR_RGB('{name}',{r:.4},{g:.4},{b:.4})"));
+        let fasc = self.emit_fmt(format_args!("FILL_AREA_STYLE_COLOUR('',#{col})"));
+        let fas = self.emit_fmt(format_args!("FILL_AREA_STYLE('',(#{fasc}))"));
+        let ssfa = self.emit_fmt(format_args!("SURFACE_STYLE_FILL_AREA(#{fas})"));
+        let sss = self.emit_fmt(format_args!("SURFACE_SIDE_STYLE('',(#{ssfa}))"));
+        let ssu = self.emit_fmt(format_args!("SURFACE_STYLE_USAGE(.BOTH.,#{sss})"));
+        self.emit_fmt(format_args!("PRESENTATION_STYLE_ASSIGNMENT((#{ssu}))"))
     }
 }
 
@@ -59,41 +86,74 @@ fn sanitize_step_str(s: &str) -> String {
         .collect()
 }
 
-/// Export all visible meshes in `scene` to an ISO-10303-21 STEP AP214 ASCII string (in mm).
+struct StepTri {
+    v: [u32; 3], // dense point indices into StepBuilder::point_step_ids
+    p: [Vec3; 3],
+    n: Vec3,
+}
+
+fn join_step_refs(buf: &mut String, ids: &[usize]) {
+    buf.clear();
+    for (idx, id) in ids.iter().enumerate() {
+        if idx > 0 {
+            buf.push(',');
+        }
+        let _ = write!(buf, "#{id}");
+    }
+}
+
+#[inline]
+fn quad_is_strictly_convex(q: [Vec3; 4], n: Vec3) -> bool {
+    for k in 0..4 {
+        let a = q[k];
+        let b = q[(k + 1) & 3];
+        let c = q[(k + 2) & 3];
+        if (b - a).cross(c - b).dot(n) <= 1e-10 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Export all visible meshes in `scene` to an ISO-10303-21 STEP AP214 ASCII string (in mm),
+/// with O(T) coplanar convex-quad merging and AP214 `COLOUR_RGB` / `STYLED_ITEM` PBR colors.
 pub fn export_step_string(scene: &Scene) -> String {
     let mut sb = StepBuilder::new();
 
     // Standard AP214 product & geometric representation context (millimeters)
     let app_ctx = sb.emit("APPLICATION_CONTEXT('core data for automotive mechanical design processes')");
-    let _app_proto = sb.emit(&format!(
+    let _ = sb.emit_fmt(format_args!(
         "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{app_ctx})"
     ));
-    let prod_ctx = sb.emit(&format!("PRODUCT_CONTEXT('',#{app_ctx},'mechanical')"));
+    let prod_ctx = sb.emit_fmt(format_args!("PRODUCT_CONTEXT('',#{app_ctx},'mechanical')"));
     let name_clean = sanitize_step_str(&scene.name);
-    let product = sb.emit(&format!(
+    let product = sb.emit_fmt(format_args!(
         "PRODUCT('{name_clean}','{name_clean}','Generated by Bary CAD Engine',(#{prod_ctx}))"
     ));
-    let pdf = sb.emit(&format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
-    let pdc = sb.emit(&format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app_ctx},'design')"));
-    let pd = sb.emit(&format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
-    let pds = sb.emit(&format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+    let pdf = sb.emit_fmt(format_args!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+    let pdc = sb.emit_fmt(format_args!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app_ctx},'design')"));
+    let pd = sb.emit_fmt(format_args!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
+    let pds = sb.emit_fmt(format_args!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
 
     let len_unit = sb.emit("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
     let ang_unit = sb.emit("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
     let sol_unit = sb.emit("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))");
-    let unc = sb.emit(&format!(
+    let unc = sb.emit_fmt(format_args!(
         "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-03),#{len_unit},'distance_accuracy_value','confusion accuracy')"
     ));
-    let geom_ctx = sb.emit(&format!(
+    let geom_ctx = sb.emit_fmt(format_args!(
         "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{len_unit},#{ang_unit},#{sol_unit}))REPRESENTATION_CONTEXT('Bary','3D'))"
     ));
 
     let origin = sb.emit("CARTESIAN_POINT('',(0.,0.,0.))");
     let z_dir = sb.emit("DIRECTION('',(0.,0.,1.))");
     let x_dir = sb.emit("DIRECTION('',(1.,0.,0.))");
-    let axis = sb.emit(&format!("AXIS2_PLACEMENT_3D('',#{origin},#{z_dir},#{x_dir})"));
+    let axis = sb.emit_fmt(format_args!("AXIS2_PLACEMENT_3D('',#{origin},#{z_dir},#{x_dir})"));
 
     let mut brep_items: Vec<usize> = vec![axis];
+    let mut styled_items: Vec<usize> = Vec::new();
+    let mut style_cache: Vec<(Option<MaterialId>, usize)> = Vec::new();
+    let mut ref_buf = String::new();
 
     for &eid in scene.entities.keys() {
         if !scene.is_effectively_visible(eid) {
@@ -112,7 +172,8 @@ pub fn export_step_string(scene: &Scene) -> String {
             continue;
         }
 
-        let mut face_ids = Vec::with_capacity(wm.indices.len() / 3);
+        // 1. Collect deduplicated watertight triangles in CAD millimeter space (Z-up: x, -z, y)
+        let mut tris: Vec<StepTri> = Vec::with_capacity(wm.indices.len() / 3);
         let vlen = wm.vertices.len();
         for tri in wm.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -122,50 +183,150 @@ pub fn export_step_string(scene: &Scene) -> String {
             let p0 = wm.vertices[i0].pos();
             let p1 = wm.vertices[i1].pos();
             let p2 = wm.vertices[i2].pos();
-            if (p1 - p0).cross(p2 - p0).length_squared() < 1e-12 {
+            let raw_n = (p1 - p0).cross(p2 - p0);
+            let n_len2 = raw_n.length_squared();
+            if n_len2 < 1e-12 {
                 continue;
             }
-            // Convert Bary meters (Y-up) -> CAD millimeters (Z-up: x, -z, y)
-            let id0 = sb.point_mm(p0.x as f64 * 1000.0, -p0.z as f64 * 1000.0, p0.y as f64 * 1000.0);
-            let id1 = sb.point_mm(p1.x as f64 * 1000.0, -p1.z as f64 * 1000.0, p1.y as f64 * 1000.0);
-            let id2 = sb.point_mm(p2.x as f64 * 1000.0, -p2.z as f64 * 1000.0, p2.y as f64 * 1000.0);
-            if id0 == id1 || id1 == id2 || id2 == id0 {
+            let v0 = sb.point_mm(p0.x as f64 * 1000.0, -p0.z as f64 * 1000.0, p0.y as f64 * 1000.0);
+            let v1 = sb.point_mm(p1.x as f64 * 1000.0, -p1.z as f64 * 1000.0, p1.y as f64 * 1000.0);
+            let v2 = sb.point_mm(p2.x as f64 * 1000.0, -p2.z as f64 * 1000.0, p2.y as f64 * 1000.0);
+            if v0 == v1 || v1 == v2 || v2 == v0 {
                 continue;
             }
-            let ploop = sb.emit(&format!("POLY_LOOP('',(#{id0},#{id1},#{id2}))"));
-            let bound = sb.emit(&format!("FACE_OUTER_BOUND('',#{ploop},.T.)"));
-            let face = sb.emit(&format!("FACE_SURFACE('',(#{bound}),$,.T.)"));
+            tris.push(StepTri {
+                v: [v0, v1, v2],
+                p: [p0, p1, p2],
+                n: raw_n / n_len2.sqrt(),
+            });
+        }
+
+        if tris.is_empty() {
+            continue;
+        }
+
+        // 2. O(T) zero-HashMap half-edge index (bucketed by directed edge start vertex) for
+        //    coplanar adjacent triangle -> convex quad merging (~45-50% fewer CAD faces on boxes/plates!)
+        let num_pts = sb.point_step_ids.len();
+        let mut head = vec![u32::MAX; num_pts];
+        let mut edges: Vec<(u32, u32, u8, u32)> = Vec::with_capacity(tris.len() * 3); // (end_v, tri_i, edge_k, next)
+        for (ti, t) in tris.iter().enumerate() {
+            for k in 0..3u8 {
+                let u = t.v[k as usize] as usize;
+                let v = t.v[((k + 1) % 3) as usize];
+                let ei = edges.len() as u32;
+                edges.push((v, ti as u32, k, head[u]));
+                head[u] = ei;
+            }
+        }
+
+        let mut merged = vec![false; tris.len()];
+        let mut face_ids = Vec::with_capacity(tris.len());
+        for ti in 0..tris.len() {
+            if merged[ti] {
+                continue;
+            }
+            merged[ti] = true;
+            let t1 = &tris[ti];
+            let mut quad_v: Option<[u32; 4]> = None;
+
+            // Search for an unmerged twin half-edge (v_next -> v_cur) with coplanar normal & convex union
+            'find_pair: for k1 in 0..3usize {
+                let a = t1.v[k1];
+                let b = t1.v[(k1 + 1) % 3];
+                let c1 = t1.v[(k1 + 2) % 3];
+                let mut cur = head[b as usize];
+                while cur != u32::MAX {
+                    let (e_end, tj_u, k2_u, nxt) = edges[cur as usize];
+                    cur = nxt;
+                    let tj = tj_u as usize;
+                    if e_end == a && tj != ti && !merged[tj] {
+                        let t2 = &tris[tj];
+                        if t1.n.dot(t2.n) > 0.9999 {
+                            let k2 = k2_u as usize;
+                            let c2 = t2.v[(k2 + 2) % 3];
+                            if c2 != c1 {
+                                let q_pts = [
+                                    t1.p[k1],
+                                    t2.p[(k2 + 2) % 3],
+                                    t1.p[(k1 + 1) % 3],
+                                    t1.p[(k1 + 2) % 3],
+                                ];
+                                if quad_is_strictly_convex(q_pts, t1.n) {
+                                    merged[tj] = true;
+                                    quad_v = Some([a, c2, b, c1]);
+                                    break 'find_pair;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ploop = if let Some([q0, q1, q2, q3]) = quad_v {
+                let (s0, s1, s2, s3) = (
+                    sb.point_step_ids[q0 as usize],
+                    sb.point_step_ids[q1 as usize],
+                    sb.point_step_ids[q2 as usize],
+                    sb.point_step_ids[q3 as usize],
+                );
+                sb.emit_fmt(format_args!("POLY_LOOP('',(#{s0},#{s1},#{s2},#{s3}))"))
+            } else {
+                let (s0, s1, s2) = (
+                    sb.point_step_ids[t1.v[0] as usize],
+                    sb.point_step_ids[t1.v[1] as usize],
+                    sb.point_step_ids[t1.v[2] as usize],
+                );
+                sb.emit_fmt(format_args!("POLY_LOOP('',(#{s0},#{s1},#{s2}))"))
+            };
+            let bound = sb.emit_fmt(format_args!("FACE_OUTER_BOUND('',#{ploop},.T.)"));
+            let face = sb.emit_fmt(format_args!("FACE('',(#{bound}))"));
             face_ids.push(face);
         }
 
         if !face_ids.is_empty() {
-            let flist: String = face_ids
-                .iter()
-                .map(|id| format!("#{id}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let shell = sb.emit(&format!("CLOSED_SHELL('',({flist}))"));
+            join_step_refs(&mut ref_buf, &face_ids);
+            let shell = sb.emit_fmt(format_args!("CLOSED_SHELL('',({ref_buf}))"));
             let ename = sanitize_step_str(&ent.name);
-            let brep = sb.emit(&format!("FACETED_BREP('{ename}',#{shell})"));
+            let brep = sb.emit_fmt(format_args!("FACETED_BREP('{ename}',#{shell})"));
             brep_items.push(brep);
+
+            // Attach deduplicated ISO 10303-214 AP214 PBR color style (`STYLED_ITEM`)
+            let psa_id = if let Some(&(_, cached)) = style_cache.iter().find(|&&(m, _)| m == ent.material_id) {
+                cached
+            } else {
+                let (mname, rgb) = ent
+                    .material_id
+                    .and_then(|id| scene.materials.get(&id))
+                    .map(|m| (sanitize_step_str(&m.name), [m.base_color[0], m.base_color[1], m.base_color[2]]))
+                    .unwrap_or_else(|| ("DefaultClay".to_string(), [0.72, 0.75, 0.80]));
+                let psa = sb.emit_color_style(&mname, rgb);
+                style_cache.push((ent.material_id, psa));
+                psa
+            };
+            let styled = sb.emit_fmt(format_args!("STYLED_ITEM('',(#{psa_id}),#{brep})"));
+            styled_items.push(styled);
         }
     }
 
-    let items_str: String = brep_items
-        .iter()
-        .map(|id| format!("#{id}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let shape_rep = sb.emit(&format!(
-        "FACETED_BREP_SHAPE_REPRESENTATION('{name_clean}',({items_str}),#{geom_ctx})"
+    join_step_refs(&mut ref_buf, &brep_items);
+    let shape_rep = sb.emit_fmt(format_args!(
+        "FACETED_BREP_SHAPE_REPRESENTATION('{name_clean}',({ref_buf}),#{geom_ctx})"
     ));
-    let _sdr = sb.emit(&format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{shape_rep})"));
+    let _ = sb.emit_fmt(format_args!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{shape_rep})"));
+
+    if !styled_items.is_empty() {
+        join_step_refs(&mut ref_buf, &styled_items);
+        let _ = sb.emit_fmt(format_args!(
+            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({ref_buf}),#{geom_ctx})"
+        ));
+    }
 
     format!(
         "ISO-10303-21;\n\
          HEADER;\n\
          FILE_DESCRIPTION(('Bary Pure-Rust CAD STEP AP214 Export'),'2;1');\n\
-         FILE_NAME('{name_clean}.step','2026-12-26T00:00:00',('Bary'),('Bary Lab'),'bary-io','Bary CAD','');\n\
+         FILE_NAME('{name_clean}.step','2026-12-27T00:00:00',('Bary'),('Bary Lab'),'bary-io','Bary CAD','');\n\
          FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\n\
          ENDSEC;\n\
          DATA;\n\
@@ -180,4 +341,57 @@ pub fn export_step_string(scene: &Scene) -> String {
 pub fn export_step(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
     let content = export_step_string(scene);
     crate::write_file_ensuring_parent(path.as_ref(), content.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bary_geo::PrimitiveSpec;
+    use bary_math::Transform;
+    use bary_scene::{MaterialId, PbrMaterial};
+
+    #[test]
+    fn step_ap214_merges_coplanar_quads_fixes_face_entity_and_exports_pbr_colors() {
+        let mut scene = Scene::new_empty("ColoredCadAssembly");
+        let mut red = PbrMaterial::default_clay(MaterialId(0), "AnodizedRed");
+        red.base_color = [0.85, 0.12, 0.10, 1.0];
+        let red_id = scene.add_material(red);
+
+        let mut blue = PbrMaterial::default_clay(MaterialId(0), "CobaltBlue");
+        blue.base_color = [0.10, 0.35, 0.90, 1.0];
+        let blue_id = scene.add_material(blue);
+
+        // Two cubes: 12 triangles each -> must merge to exact 6 quad POLY_LOOP faces each (12 total!)
+        scene.create_primitive_entity(
+            "housing_base",
+            PrimitiveSpec::Cube { size: [1.0, 0.5, 1.0] },
+            Transform::IDENTITY,
+            Some(red_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "housing_cap",
+            PrimitiveSpec::Cube { size: [0.8, 0.3, 0.8] },
+            Transform::from_translation(Vec3::new(0.0, 0.6, 0.0)),
+            Some(blue_id),
+            vec![],
+        );
+
+        let step = export_step_string(&scene);
+        // 1. Must NEVER emit invalid null-surface `FACE_SURFACE(...,$,...)`
+        assert!(!step.contains("FACE_SURFACE"), "must emit valid FACE instead of null-surface FACE_SURFACE");
+        assert_eq!(step.matches("=FACE(").count(), 12, "two cubes (24 tris) must merge cleanly to exact 12 quad FACEs");
+        // Verify 4-vertex POLY_LOOPs (3 commas inside vertex list)
+        let quad_loops = step
+            .lines()
+            .filter(|l| l.contains("=POLY_LOOP(") && l.matches('#').count() == 5)
+            .count();
+        assert_eq!(quad_loops, 12, "all 12 cube faces must be merged 4-vertex quad POLY_LOOPs");
+
+        // 2. Verify ISO 10303-214 AP214 PBR material colors & styled presentation
+        assert!(step.contains("COLOUR_RGB('AnodizedRed',0.8500,0.1200,0.1000)"));
+        assert!(step.contains("COLOUR_RGB('CobaltBlue',0.1000,0.3500,0.9000)"));
+        assert_eq!(step.matches("=STYLED_ITEM(").count(), 2);
+        assert!(step.contains("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION("));
+    }
 }

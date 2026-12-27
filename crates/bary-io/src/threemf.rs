@@ -4,7 +4,6 @@
 
 use crate::IoError;
 use bary_scene::{MaterialId, Scene};
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -60,11 +59,11 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     xml.push_str("  <resources>\n");
 
     // 1. Pack base materials (id = 1; BTreeMap is already sorted by MaterialId)
-    let mut mat_index_map: HashMap<MaterialId, usize> = HashMap::new();
+    let mut mat_index_map: Vec<(MaterialId, usize)> = Vec::new();
     xml.push_str("    <basematerials id=\"1\">\n");
     xml.push_str("      <base name=\"Default\" displaycolor=\"#CCCCCCFF\"/>\n");
     for (idx, (&mid, m)) in scene.materials.iter().enumerate() {
-        mat_index_map.insert(mid, idx + 1);
+        mat_index_map.push((mid, idx + 1));
         let _ = writeln!(
             xml,
             "      <base name=\"{}\" displaycolor=\"{}\"/>",
@@ -100,7 +99,7 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
 
         let pindex = ent
             .material_id
-            .and_then(|id| mat_index_map.get(&id).copied())
+            .and_then(|id| mat_index_map.iter().find(|e| e.0 == id).map(|e| e.1))
             .unwrap_or(0);
 
         let _ = writeln!(
