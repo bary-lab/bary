@@ -312,12 +312,19 @@ mod tests {
 
     #[test]
     fn bary_web_html_export_is_self_contained_and_under_40kb() {
-        let studio = Scene::new_studio_default();
+        let mut studio = Scene::new_studio_default();
+        studio.name = "Demo </script><img onerror=alert(1)>".into();
         let html = export_scene_to_bary_web_html(&studio, "Bary Studio Showcase").unwrap();
         assert!(html.len() < 40_960, "expected < 40 KB, got {} bytes", html.len());
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains(r#"id="bary-scene-ir""#));
         assert!(html.contains(r#""schema":"bary.scene.v1""#));
+        assert!(html.contains("WebGPU GGX·AgX"));
+        assert!(html.contains("fn agxPunchy("));
+        assert!(html.contains("fn evalPbr("));
+        assert!(html.contains("lights: array<Lgt, 8>"));
+        assert!(html.contains("document.createTextNode(n.name)"));
+        assert!(!html.contains("</script><img"));
         assert!(!html.contains("http://"), "must have zero external HTTP links");
         assert!(!html.contains("https://"), "must have zero external HTTPS links");
     }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.16] - 2026-12-28
+
+### Upgraded & Fixed — Standalone HTML Exporter WebGPU Cinema Upgrade (`Cook-Torrance GGX` + `AgX Punchy` + Multi-Light + XSS Fix)
+- **Real WebGPU Cook-Torrance GGX + Blender 5.3.1 AgX Punchy Viewport (`crates/bary-io/src/web_export.rs`)**:
+  - Upgraded `export_scene_to_bary_web_html` from a flat-Lambert Canvas2D-only viewer to a real **WebGPU Cook-Torrance GGX PBR + Multi-Scatter GGX + Blender 5.3.1 25-Stop AgX Punchy + IEC 61966-2-1 sRGB** renderer (1:1 parity with `bary-web 2.4.16`) with automatic Canvas3D AgX fallback, GPU `line-list` ground grid & wireframe overlay, auto-orbit/pan controls, and zero-rebuild GPU Fresnel selection highlight.
+  - Added **multi-light shading** (directional key + up to 8 local `point`/`spot` lights with Khronos smooth inverse-square distance attenuation & spot cone falloff) and full standalone Khronos material support (`unlit`, `clearcoat`, Charlie `sheen`, `specularFactor`, `ior`, Snell `transmission` alpha-blended pass, `alphaMode: 'mask'`, `doubleSided`).
+  - **Fixed DOM XSS & Tone-Mapping Bugs**: replaced unsafe `d.innerHTML = ... ${n.name}` with safe `document.createTextNode(n.name)`, hardened `<script>` JSON escaping (`\u003c`/`\u003e`/`\u0026`/`\u2028`/`\u2029`), and fixed Canvas3D dumping un-tonemapped linear RGB directly to 8-bit sRGB — staying comfortably `< 40 KB` with **0 B added to `bary-lite`** (`full-io` gated) and live Naga WGSL compilation verification.
+
 ## [2.5.15] - 2026-12-28
 
 ### Added — Official 15th-Patch Release: Standard glTF 2.0 `cameras` Bidirectional Interop + Cumulative `v2.5.11 → v2.5.15` Milestone
