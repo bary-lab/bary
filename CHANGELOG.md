@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.67] - 2026-12-28
+
+### Added — Pure-CPU Path Tracer `AlphaMode::Mask` Cutout, `AlphaMode::Blend` Stochastic Transparency & Shadow Ray Alpha Transmittance (`bary-lite` & `bary`)
+- **Full Alpha Cutout & Blend Parity in Zero-GPU CPU Path Tracer (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Upgraded `sample_tex_rgba` & `eval_cpu_surface` to decode full RGBA textures and interpolate vertex `COLOR_0` alpha (`base_alpha * vtx_alpha * tex_alpha`).
+  - Added exact `AlphaMode::Mask` (`alpha < alpha_cutoff`) pass-through and `AlphaMode::Blend` stochastic transparency on both primary/secondary path rays and direct-light shadow rays (`is_occluded_cpu`), matching GPU `pathtrace.wgsl` and PBR viewport cutout shadows across both `bary-lite` (`849 KiB`) and `bary` (`75/75` `bary-io` tests).
+
 ## [2.5.66] - 2026-12-28
 
 ### Fixed — Pixel-Accurate `AlphaMode::Mask` Cutout Shadows & Clear Glass Shadow Transmittance in Real-Time PBR Viewport (`gpu` only — `0 B` in `bary-lite`)

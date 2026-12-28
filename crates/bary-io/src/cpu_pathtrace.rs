@@ -10,7 +10,7 @@
 
 use bary_geo::{BvhNode, MeshBvh, TriMesh};
 use bary_math::{Aabb, Ray, Vec3};
-use bary_scene::{Camera, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel, TextureData, ToneMapper};
+use bary_scene::{AlphaMode, Camera, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel, TextureData, ToneMapper};
 use std::f32::consts::{PI, TAU};
 
 const INV_PI: f32 = 1.0 / PI;
@@ -38,6 +38,9 @@ struct CpuMat {
     /// `[albedo, mr, emissive, normal]` index into `textures`, or `u16::MAX` if unset.
     tex: [u16; 4],
     normal_scale: f32,
+    alpha_mode: u8,
+    base_alpha: f32,
+    alpha_cutoff: f32,
     unlit: bool,
 }
 
@@ -205,12 +208,12 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     0.5 * (rs * rs + rp * rp)
 }
 
-/// Compact bilinear RGB texture sampler (REPEAT wrap, optional sRGB decode) sharing scene `TextureData` zero-copy.
+/// Compact bilinear RGBA texture sampler (REPEAT wrap, optional sRGB decode on RGB) sharing scene `TextureData` zero-copy.
 #[inline(never)]
-fn sample_tex_rgb(tex: &TextureData, uv: [f32; 2], srgb: bool) -> Vec3 {
+fn sample_tex_rgba(tex: &TextureData, uv: [f32; 2], srgb: bool) -> (Vec3, f32) {
     let (w, h) = (tex.width as usize, tex.height as usize);
     if w == 0 || h == 0 || tex.pixels.len() < w * h * 4 {
-        return Vec3::ONE;
+        return (Vec3::ONE, 1.0);
     }
     let fx = (uv[0] - uv[0].floor()) * w as f32 - 0.5;
     let fy = (uv[1] - uv[1].floor()) * h as f32 - 0.5;
@@ -219,23 +222,25 @@ fn sample_tex_rgb(tex: &TextureData, uv: [f32; 2], srgb: bool) -> Vec3 {
     let y0 = if iy < 0 { h - 1 } else { (iy as usize).min(h - 1) };
     let (tx, ty) = (fx - ix as f32, fy - iy as f32);
     let mut acc = Vec3::ZERO;
+    let mut acc_a = 0.0f32;
     for dy in 0..2usize {
         let py = if dy == 0 { y0 } else if y0 + 1 < h { y0 + 1 } else { 0 };
         let wy = if dy == 0 { 1.0 - ty } else { ty };
         for dx in 0..2usize {
             let px = if dx == 0 { x0 } else if x0 + 1 < w { x0 + 1 } else { 0 };
             let off = (py * w + px) * 4;
-            if let Some(p) = tex.pixels.get(off..off + 3) {
+            if let Some(p) = tex.pixels.get(off..off + 4) {
                 let s = wy * (if dx == 0 { 1.0 - tx } else { tx }) * (1.0 / 255.0);
                 acc += Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) * s;
+                acc_a += p[3] as f32 * s;
             }
         }
     }
-    if srgb { srgb3(acc.to_array()) } else { acc }
+    (if srgb { srgb3(acc.to_array()) } else { acc }, acc_a.clamp(0.0, 1.0))
 }
 
-fn sample_slot(slot: u16, tex_ref: &[&TextureData], uv: [f32; 2], srgb: bool) -> Option<Vec3> {
-    tex_ref.get(slot as usize).map(|t| sample_tex_rgb(t, uv, srgb))
+fn sample_slot(slot: u16, tex_ref: &[&TextureData], uv: [f32; 2], srgb: bool) -> Option<(Vec3, f32)> {
+    tex_ref.get(slot as usize).map(|t| sample_tex_rgba(t, uv, srgb))
 }
 
 #[inline(never)]
@@ -244,16 +249,18 @@ fn eval_cpu_surface(
     insts_ref: &[CpuInstance],
     tex_ref: &[&TextureData],
     hit: &CpuHit,
-) -> (Vec3, f32, f32, Vec3, Vec3) {
+) -> (Vec3, f32, f32, f32, Vec3, Vec3) {
     let inst = &insts_ref[hit.inst_idx as usize];
     let base = hit.tri_idx as usize * 3;
     let wts = [1.0 - hit.bary[0] - hit.bary[1], hit.bary[0], hit.bary[1]];
     let mut vtx_color = Vec3::ZERO;
+    let mut vtx_alpha = 0.0f32;
     let mut tan = Vec3::ZERO;
     let mut sign = 1.0f32;
     for (k, &w) in wts.iter().enumerate() {
         let vtx = &inst.mesh.vertices[inst.mesh.indices[base + k] as usize];
         vtx_color += Vec3::new(vtx.color[0], vtx.color[1], vtx.color[2]) * w;
+        vtx_alpha += vtx.color[3] * w;
         tan += Vec3::new(vtx.tangent[0], vtx.tangent[1], vtx.tangent[2]) * w;
         if k == 0 && vtx.tangent[3] < 0.0 {
             sign = -1.0;
@@ -264,21 +271,23 @@ fn eval_cpu_surface(
     } else {
         m.albedo
     } * vtx_color.clamp(Vec3::ZERO, Vec3::ONE);
-    if let Some(tc) = sample_slot(m.tex[0], tex_ref, hit.uv, true) {
+    let mut alpha = (m.base_alpha * vtx_alpha).clamp(0.0, 1.0);
+    if let Some((tc, ta)) = sample_slot(m.tex[0], tex_ref, hit.uv, true) {
         albedo *= tc;
+        alpha = (alpha * ta).clamp(0.0, 1.0);
     }
     let (mut metallic, mut roughness) = (m.metallic, m.roughness);
-    if let Some(mr) = sample_slot(m.tex[1], tex_ref, hit.uv, false) {
+    if let Some((mr, _)) = sample_slot(m.tex[1], tex_ref, hit.uv, false) {
         roughness = (roughness * mr.y).clamp(0.02, 1.0);
         metallic = (metallic * mr.z).clamp(0.0, 1.0);
     }
     let mut emissive = m.emissive;
-    if let Some(ec) = sample_slot(m.tex[2], tex_ref, hit.uv, true) {
+    if let Some((ec, _)) = sample_slot(m.tex[2], tex_ref, hit.uv, true) {
         emissive *= ec;
     }
     let mut shade_n = hit.normal;
     if m.normal_scale > 1e-4
-        && let Some(ns_raw) = sample_slot(m.tex[3], tex_ref, hit.uv, false)
+        && let Some((ns_raw, _)) = sample_slot(m.tex[3], tex_ref, hit.uv, false)
     {
         let ns = ns_raw * 2.0 - Vec3::ONE;
         let t_proj = (tan - shade_n * shade_n.dot(tan)).normalize_or(make_onb(shade_n).0);
@@ -290,7 +299,7 @@ fn eval_cpu_surface(
             shade_n = mapped;
         }
     }
-    (albedo, metallic, roughness, emissive, shade_n)
+    (albedo, alpha, metallic, roughness, emissive, shade_n)
 }
 
 /// Turquin (2019) / Kulla-Conty multi-scattering GGX energy compensation matching GPU `pathtrace.wgsl`.
@@ -772,7 +781,15 @@ fn trace_cpu_scene(insts: &[CpuInstance], tlas: &CpuTlas, ro: Vec3, rd: Vec3, ma
 }
 
 #[inline(never)]
-fn is_occluded_cpu(insts: &[CpuInstance], tlas: &CpuTlas, mats: &[CpuMat], ro: Vec3, rd: Vec3, max_t: f32) -> f32 {
+fn is_occluded_cpu(
+    insts: &[CpuInstance],
+    tlas: &CpuTlas,
+    mats: &[CpuMat],
+    tex_ref: &[&TextureData],
+    ro: Vec3,
+    rd: Vec3,
+    max_t: f32,
+) -> f32 {
     let ray = Ray::new(ro, rd);
     let mut vis = 1.0f32;
     tlas.traverse(ro, rd, max_t, &mut |ii, noi, inv_d, best_t| {
@@ -781,15 +798,41 @@ fn is_occluded_cpu(insts: &[CpuInstance], tlas: &CpuTlas, mats: &[CpuMat], ro: V
             return false;
         }
         let m = &mats[inst.mat_idx];
-        if inst.bvh.intersect_any(&inst.mesh, &ray, 1e-4, *best_t) {
-            if m.transmission <= 0.3 {
-                vis = 0.0;
-                return true;
+        if m.alpha_mode == 0 {
+            if inst.bvh.intersect_any(&inst.mesh, &ray, 1e-4, *best_t) {
+                if m.transmission <= 0.3 {
+                    vis = 0.0;
+                    return true;
+                }
+                vis *= m.transmission * 0.72;
+                if vis < 0.02 {
+                    vis = 0.0;
+                    return true;
+                }
             }
-            vis *= m.transmission * 0.72;
-            if vis < 0.02 {
-                vis = 0.0;
-                return true;
+        } else if let Some(h) = inst.bvh.intersect_ray(&inst.mesh, &ray, 1e-4, *best_t) {
+            let base = h.triangle_index as usize * 3;
+            let wts = [1.0 - h.barycentrics[0] - h.barycentrics[1], h.barycentrics[0], h.barycentrics[1]];
+            let (mut uv, mut va) = ([0.0f32; 2], 0.0f32);
+            for (k, &w) in wts.iter().enumerate() {
+                let vtx = &inst.mesh.vertices[inst.mesh.indices[base + k] as usize];
+                uv[0] += vtx.uv[0] * w;
+                uv[1] += vtx.uv[1] * w;
+                va += vtx.color[3] * w;
+            }
+            let ta = sample_slot(m.tex[0], tex_ref, uv, false).map_or(1.0, |(_, a)| a);
+            let alpha = (m.base_alpha * va * ta).clamp(0.0, 1.0);
+            if m.alpha_mode == 1 {
+                if alpha >= m.alpha_cutoff {
+                    vis = 0.0;
+                    return true;
+                }
+            } else {
+                vis *= (1.0 - alpha).clamp(0.0, 1.0);
+                if vis < 0.02 {
+                    vis = 0.0;
+                    return true;
+                }
             }
         }
         false
@@ -1034,6 +1077,13 @@ pub fn render_cpu_pathtrace(
                 find_tex(m.normal_texture),
             ],
             normal_scale: m.normal_scale.clamp(0.0, 4.0),
+            alpha_mode: match m.alpha_mode {
+                AlphaMode::Opaque => 0,
+                AlphaMode::Mask => 1,
+                AlphaMode::Blend => 2,
+            },
+            base_alpha: m.base_color[3].clamp(0.0, 1.0),
+            alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
             unlit: m.unlit,
         }
     };
@@ -1236,10 +1286,20 @@ pub fn render_cpu_pathtrace(
                             };
                             hit_any = true;
                             let m = &mats_ref[hit.mat_idx];
-                            let (albedo, metallic, roughness, emissive, shade_n) = eval_cpu_surface(m, insts_ref, tex_ref, &hit);
+                            let (albedo, alpha, metallic, roughness, emissive, shade_n) = eval_cpu_surface(m, insts_ref, tex_ref, &hit);
 
-                            if b == 0 {
-                                prim_t = Some(hit.t);
+                            if (m.alpha_mode == 1 && alpha < m.alpha_cutoff)
+                                || (m.alpha_mode == 2 && rand_f32(&mut seed) > alpha)
+                            {
+                                ro = hit.pos + rd * 0.0015;
+                                if glass_extra < 4 {
+                                    glass_extra += 1;
+                                }
+                                continue;
+                            }
+
+                            if prim_t.is_none() {
+                                prim_t = Some((hit.pos - prim_ro).length());
                                 let is_sharp = m.transmission > 0.4 || (metallic > 0.5 && roughness < 0.08);
                                 let eid_tag = hit.entity_id | if is_sharp { 0x8000_0000 } else { 0 };
                                 sum_alb += if m.transmission > 0.4 { Vec3::ONE } else { albedo.max(Vec3::splat(0.05)) };
@@ -1318,7 +1378,7 @@ pub fn render_cpu_pathtrace(
                                 };
                                 let ndotl = shade_n.dot(wi);
                                 if ndotl > 1e-4 && luma(l_contrib) > 1e-6 {
-                                    let vis = is_occluded_cpu(insts_ref, tlas_ref, mats_ref, hit.pos + hit.geom_normal * 0.0015, wi, dist);
+                                    let vis = is_occluded_cpu(insts_ref, tlas_ref, mats_ref, tex_ref, hit.pos + hit.geom_normal * 0.0015, wi, dist);
                                     if vis > 0.01 {
                                         let f = ggx_eval(m, shade_n, wo, wi, albedo, metallic, roughness);
                                         let mis = if l_pdf > 0.0 {
@@ -1357,7 +1417,7 @@ pub fn render_cpu_pathtrace(
                                         l_rad
                                     } else if let Some(rh) = r_hit {
                                         let rm = &mats_ref[rh.mat_idx];
-                                        let (r_alb, _, _, r_em, r_n) = eval_cpu_surface(rm, insts_ref, tex_ref, &rh);
+                                        let (r_alb, _, _, _, r_em, r_n) = eval_cpu_surface(rm, insts_ref, tex_ref, &rh);
                                         r_em + r_alb * env_ref.eval(r_n) * 0.45
                                     } else {
                                         env_ref.eval(refl_d)
@@ -1879,6 +1939,9 @@ mod tests {
                 proc_scale: 1.0,
                 tex: [u16::MAX; 4],
                 normal_scale: 1.0,
+                alpha_mode: 0,
+                base_alpha: 1.0,
+                alpha_cutoff: 0.5,
                 unlit: false,
             }
         };
@@ -2152,5 +2215,137 @@ mod tests {
             assert!(v.is_finite() && v.min_element() >= 0.0 && v.max_element() <= 1.0);
         }
         assert!((p - a).length() > 0.01 && (p - n).length() > 0.01 && (p - b).length() > 0.01);
+    }
+
+    #[test]
+    fn cpu_pathtracer_alpha_mask_cutout_blend_and_shadow_transparency() {
+        let mut scene = Scene::new_empty("CpuAlphaParity");
+        scene.lights.clear();
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.02;
+        scene.environment.exposure = 1.0;
+
+        // Overhead directional sun casting shadows down onto the floor
+        let sun = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "Sun",
+            Vec3::new(0.0, -1.0, 0.0).normalize(),
+            [1.0, 1.0, 1.0],
+            4.5,
+        );
+        scene.lights.insert(sun.id, sun);
+
+        // Unlit bright cyan backdrop cube at z = -4
+        let mut bg_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "CyanBg");
+        bg_mat.base_color = [0.05, 0.95, 0.90, 1.0];
+        bg_mat.unlit = true;
+        let bg_mid = scene.add_material(bg_mat);
+        scene.create_primitive_entity(
+            "CyanWall",
+            PrimitiveSpec::Cube { size: [10.0, 10.0, 0.5] },
+            Transform::from_translation(Vec3::new(0.0, 0.0, -4.0)),
+            Some(bg_mid),
+            vec![],
+        );
+
+        // 4x4 RGBA texture: left half alpha=0 (cutout hole), right half alpha=255 (solid crimson)
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                let a = if x < 2 { 0u8 } else { 255u8 };
+                pixels.extend_from_slice(&[240, 20, 20, a]);
+            }
+        }
+        let tid = scene.add_texture(TextureData {
+            id: bary_scene::TextureId(0),
+            name: "CutoutTex".into(),
+            width: 4,
+            height: 4,
+            srgb: true,
+            pixels,
+            generation: 1,
+        });
+        let mut mask_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "MaskPlane");
+        mask_mat.base_color = [1.0, 1.0, 1.0, 1.0];
+        mask_mat.alpha_mode = AlphaMode::Mask;
+        mask_mat.alpha_cutoff = 0.5;
+        mask_mat.unlit = true;
+        mask_mat.albedo_texture = Some(tid);
+        let mask_mid = scene.add_material(mask_mat);
+        // Vertical plane in XY facing +Z at z = 0 (rotated +90 deg around X)
+        scene.create_primitive_entity(
+            "CutoutScreen",
+            PrimitiveSpec::Plane { width: 4.0, depth: 4.0, subdivisions_x: 1, subdivisions_z: 1 },
+            Transform::from_euler_deg(Vec3::new(0.0, 0.0, 0.0), Vec3::new(90.0, 0.0, 0.0), Vec3::ONE),
+            Some(mask_mid),
+            vec![],
+        );
+
+        let mut cam = Camera::default_perspective(bary_scene::CameraId(0));
+        cam.position = Vec3::new(0.0, 0.0, 4.0);
+        cam.target = Vec3::ZERO;
+        let img = render_cpu_pathtrace(&scene, &cam, 48, 32, 8, 2, false);
+        let px = |x: usize, y: usize| {
+            let i = (y * 48 + x) * 4;
+            (img[i], img[i + 1], img[i + 2])
+        };
+        // Left side of screen (x=14): cutout hole MUST reveal cyan backdrop behind!
+        let (lr, lg, lb) = px(14, 16);
+        // Right side of screen (x=34): opaque cutout half MUST render crimson!
+        let (rr, rg, rb) = px(34, 16);
+        assert!(
+            lg > 140 && lb > 140 && lr < 80,
+            "CPU AlphaMode::Mask hole must reveal cyan backdrop: rgb=({lr},{lg},{lb})"
+        );
+        assert!(
+            rr > 140 && rg < 60 && rb < 60,
+            "CPU AlphaMode::Mask solid half must render crimson: rgb=({rr},{rg},{rb})"
+        );
+
+        // Shadow transparency check: clear AlphaMode::Mask hole transmits sunlight onto floor below
+        let mut sh_scene = Scene::new_empty("CpuAlphaShadow");
+        sh_scene.lights.clear();
+        sh_scene.environment.sky_model = SkyModel::BlackStudio;
+        sh_scene.environment.ambient_intensity = 0.01;
+        let sun2 = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "Sun2",
+            Vec3::new(0.0, -1.0, 0.0),
+            [1.0, 1.0, 1.0],
+            5.0,
+        );
+        sh_scene.lights.insert(sun2.id, sun2);
+        let mut fl_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Floor");
+        fl_mat.base_color = [0.9, 0.9, 0.9, 1.0];
+        let fl_mid = sh_scene.add_material(fl_mat);
+        sh_scene.create_primitive_entity(
+            "Floor",
+            PrimitiveSpec::Plane { width: 10.0, depth: 10.0, subdivisions_x: 1, subdivisions_z: 1 },
+            Transform::IDENTITY,
+            Some(fl_mid),
+            vec![],
+        );
+        let mut hole_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "TransparentMask");
+        hole_mat.base_color = [1.0, 1.0, 1.0, 0.1];
+        hole_mat.alpha_mode = AlphaMode::Mask;
+        hole_mat.alpha_cutoff = 0.5;
+        let hole_mid = sh_scene.add_material(hole_mat);
+        sh_scene.create_primitive_entity(
+            "HoleRoof",
+            PrimitiveSpec::Plane { width: 4.0, depth: 4.0, subdivisions_x: 1, subdivisions_z: 1 },
+            Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+            Some(hole_mid),
+            vec![],
+        );
+        let mut cam2 = Camera::default_perspective(bary_scene::CameraId(0));
+        cam2.position = Vec3::new(0.0, 1.2, 3.0);
+        cam2.target = Vec3::ZERO;
+        let sh_img = render_cpu_pathtrace(&sh_scene, &cam2, 32, 32, 8, 2, false);
+        let c = (16 * 32 + 16) * 4;
+        assert!(
+            sh_img[c] > 100,
+            "CPU shadow ray must pass through AlphaMode::Mask cutout hole: floor_r={}",
+            sh_img[c]
+        );
     }
 }
