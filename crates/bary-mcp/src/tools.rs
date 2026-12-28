@@ -879,8 +879,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         #[cfg(feature = "full-tools")]
         "camera_update" => {
+            let cam_id = args.get("camera_id").and_then(|v| v.as_u64()).map(CameraId);
+            let ortho_hh = opt_f32(&args, "ortho_half_height");
             let cmd = Command::UpdateCamera {
-                camera_id: args.get("camera_id").and_then(|v| v.as_u64()).map(CameraId),
+                camera_id: cam_id,
                 position: opt_vec3(&args, "position"),
                 target: opt_vec3(&args, "target"),
                 fov_y_deg: opt_f32(&args, "fov_y_deg"),
@@ -893,7 +895,17 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             };
-            Ok(ToolCallOutput::text(exec_one(shared, cmd)?))
+            let out = exec_one(shared, cmd)?;
+            if let Some(hh) = ortho_hh {
+                let mut guard = shared.engine.lock().map_err(|_| "scene lock poisoned".to_string())?;
+                let scene = guard.scene_mut();
+                let cid = cam_id.unwrap_or(scene.active_camera);
+                if let Some(c) = scene.cameras.get_mut(&cid) {
+                    c.ortho_half_height = if hh.is_finite() && hh > 1e-4 { hh } else { 0.0 };
+                    scene.bump_version();
+                }
+            }
+            Ok(ToolCallOutput::text(out))
         }
         #[cfg(feature = "full-tools")]
         "camera_frame_targets" => {

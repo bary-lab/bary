@@ -710,6 +710,10 @@
         "shift_y": {
           "type": "number"
         },
+        "ortho_half_height": {
+          "type": "number",
+          "description": "Orthographic vertical half-height in meters (0 = perspective, >0 = orthographic)"
+        },
         "position": {
           "items": {
             "type": "number"

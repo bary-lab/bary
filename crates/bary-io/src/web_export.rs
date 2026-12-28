@@ -109,6 +109,8 @@ mod tests {
         assert!(html.contains("\"dispersion\""));
         assert!(html.contains("\"animations\""));
         assert!(html.contains("activeCam.shiftX"));
+        assert!(html.contains("id=\"btnProj\""));
+        assert!(html.contains("const ortho="));
         assert!(html.len() < 40_000, "standalone HTML grew past 40 KB: {} B", html.len());
     }
 }

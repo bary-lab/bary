@@ -42,6 +42,7 @@ pre#irView{font:11px/1.4 ui-monospace,monospace;white-space:pre-wrap;word-break:
 <h1>{{TITLE}} <span class="badge">bary.scene.v1</span> <span class="badge" id="modeBadge">Init</span></h1>
 <div class="ctrls">
 <button id="btnAnim" class="on" style="display:none">Pause</button>
+<button id="btnProj">Persp</button>
 <button id="btnOrbit">Auto-Orbit</button>
 <button id="btnWire">Wireframe</button>
 <button id="btnGrid" class="on">Grid</button>
@@ -69,6 +70,7 @@ const mulM=(a,b)=>{const o=new Float32Array(16);for(let c=0;c<4;c++){const b0=b[
 const trsMat=(p,q,s)=>{const ql=M.hypot(q[0],q[1],q[2],q[3])||1,x=q[0]/ql,y=q[1]/ql,z=q[2]/ql,w=q[3]/ql,x2=x+x,y2=y+y,z2=z+z,xx=x*x2,xy=x*y2,xz=x*z2,yy=y*y2,yz=y*z2,zz=z*z2,wx=w*x2,wy=w*y2,wz=w*z2;return new Float32Array([(1-(yy+zz))*s[0],(xy+wz)*s[0],(xz-wy)*s[0],0,(xy-wz)*s[1],(1-(xx+zz))*s[1],(yz+wx)*s[1],0,(xz+wy)*s[2],(yz-wx)*s[2],(1-(xx+yy))*s[2],0,p[0],p[1],p[2],1]);};
 const lookAt=(eye,t,up)=>{const f=vNorm(vSub(t,eye)),s=vNorm(vCross(f,up)),u=vCross(s,f);return new Float32Array([s[0],u[0],-f[0],0,s[1],u[1],-f[1],0,s[2],u[2],-f[2],0,-vDot(s,eye),-vDot(u,eye),vDot(f,eye),1]);};
 const persp=(fov,asp,nr,fr,sx=0,sy=0)=>{const a=M.max(asp,1e-4),f=1/M.tan(fov*PI/360),nf=1/(nr-fr),o=new Float32Array(16);o[0]=f/a;o[5]=f;o[10]=fr*nf;o[11]=-1;o[14]=fr*nr*nf;if(M.abs(sx)>1e-6||M.abs(sy)>1e-6){o[8]+=a>=1?2*sx:2*sx/a;o[9]+=a>=1?2*sy*a:2*sy;}return o;};
+const ortho=(hh,asp,nr,fr,sx=0,sy=0)=>{const a=M.max(asp,1e-4),h=M.max(1e-3,hh),w=h*a,nf=1/(nr-fr),o=new Float32Array(16);o[0]=1/w;o[5]=1/h;o[10]=nf;o[14]=nr*nf;o[15]=1;if(M.abs(sx)>1e-6||M.abs(sy)>1e-6){o[12]-=a>=1?2*sx:2*sx/a;o[13]-=a>=1?2*sy*a:2*sy;}return o;};
 const xfPt=(m,v)=>[m[0]*v[0]+m[4]*v[1]+m[8]*v[2]+m[12],m[1]*v[0]+m[5]*v[1]+m[9]*v[2]+m[13],m[2]*v[0]+m[6]*v[1]+m[10]*v[2]+m[14]];
 const xfDir=(m,v)=>vNorm([m[0]*v[0]+m[4]*v[1]+m[8]*v[2],m[1]*v[0]+m[5]*v[1]+m[9]*v[2],m[2]*v[0]+m[6]*v[1]+m[10]*v[2]]);
 const wmCache=new Map();
@@ -137,9 +139,11 @@ wmCache.clear();
 for(const d of drawables){const wm=worldMat(d.node.id);for(let i=0;i<d.lp.length;i++){d.wp[i]=xfPt(wm,d.lp[i]);d.wn[i]=xfDir(wm,d.ln[i]);}}
 return true;
 };
-const cam={tgt:[...activeCam.target],yaw:0,pitch:.35,dist:8};
-const resetCam=()=>{cam.tgt=[...activeCam.target];const d=vSub(activeCam.position,activeCam.target);cam.dist=M.max(.5,M.hypot(d[0],d[1],d[2])||8);cam.yaw=M.atan2(d[0],d[2]);cam.pitch=M.asin(M.max(-.98,M.min(.98,d[1]/cam.dist)));};
-resetCam();
+const cam={tgt:[...activeCam.target],yaw:0,pitch:.35,dist:8,ortho:activeCam.projection==='orthographic',orthoH:activeCam.orthoHalfHeight||5},btnProj=$('btnProj');
+const syncProj=()=>{if(btnProj){btnProj.textContent=cam.ortho?'Ortho':'Persp';btnProj.classList.toggle('on',cam.ortho);}};
+const resetCam=()=>{cam.tgt=[...activeCam.target];const d=vSub(activeCam.position,activeCam.target);cam.dist=M.max(.5,M.hypot(d[0],d[1],d[2])||8);cam.yaw=M.atan2(d[0],d[2]);cam.pitch=M.asin(M.max(-.98,M.min(.98,d[1]/cam.dist)));cam.ortho=activeCam.projection==='orthographic';cam.orthoH=activeCam.orthoHalfHeight||M.max(1,cam.dist*M.tan((activeCam.fovDeg||45)*PI/360));syncProj();};
+resetCam();if(btnProj)btnProj.onclick=()=>{cam.ortho=!cam.ortho;syncProj();};
+const getProj=asp=>cam.ortho?ortho(cam.orthoH,asp,activeCam.near||.05,activeCam.far||200,activeCam.shiftX||0,activeCam.shiftY||0):persp(activeCam.fovDeg||45,asp,activeCam.near||.05,activeCam.far||200,activeCam.shiftX||0,activeCam.shiftY||0);
 const getEye=()=>{const cp=cos(cam.pitch);return[cam.tgt[0]+cam.dist*cp*sin(cam.yaw),cam.tgt[1]+cam.dist*sin(cam.pitch),cam.tgt[2]+cam.dist*cp*cos(cam.yaw)];};
 const dirL=IR.lights.find(l=>l.kind==='directional')||{direction:[-.45,-.8,-.4],color:[1,.98,.95],intensity:2.6};
 const keyDir=vNorm([-(dirL.direction||[-.4,-.8,-.4])[0],-(dirL.direction||[-.4,-.8,-.4])[1],-(dirL.direction||[-.4,-.8,-.4])[2]]);
@@ -151,9 +155,9 @@ const bg=IR.environment.background||[.06,.08,.11],amb=IR.environment.ambientInte
 const resize=()=>{const dpr=M.min(window.devicePixelRatio||1,2),w=M.max(1,M.floor(cv.clientWidth*dpr)),h=M.max(1,M.floor(cv.clientHeight*dpr));if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}};
 let drag=null;
 cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,pan:e.button===2||e.shiftKey};};
-cv.onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;if(drag.pan){const sc=cam.dist*.002,rx=cos(cam.yaw),rz=-sin(cam.yaw);cam.tgt[0]-=dx*rx*sc;cam.tgt[2]-=dx*rz*sc;cam.tgt[1]+=dy*sc;}else{cam.yaw-=dx*.007;cam.pitch=M.max(-1.48,M.min(1.48,cam.pitch+dy*.007));}};
+cv.onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;if(drag.pan){const sc=(cam.ortho?cam.orthoH*2:cam.dist)*.002,rx=cos(cam.yaw),rz=-sin(cam.yaw);cam.tgt[0]-=dx*rx*sc;cam.tgt[2]-=dx*rz*sc;cam.tgt[1]+=dy*sc;}else{cam.yaw-=dx*.007;cam.pitch=M.max(-1.48,M.min(1.48,cam.pitch+dy*.007));}};
 cv.onpointerup=()=>{drag=null;};cv.oncontextmenu=e=>e.preventDefault();
-cv.onwheel=e=>{e.preventDefault();cam.dist=M.max(.8,M.min(120,cam.dist*(1+e.deltaY*.001)));};cv.ondblclick=resetCam;
+cv.onwheel=e=>{e.preventDefault();const f=1+e.deltaY*.001;if(cam.ortho)cam.orthoH=M.max(.2,M.min(120,cam.orthoH*f));else cam.dist=M.max(.8,M.min(120,cam.dist*f));};cv.ondblclick=resetCam;
 const WGSL=`struct Lgt{posR:vec4f,colIn:vec4f,dirOut:vec4f};
 struct U{vp:mat4x4f,eye:vec4f,ldir:vec4f,lcol:vec4f,env:vec4f,bg:vec4f,lights: array<Lgt, 8>};
 @group(0) @binding(0) var<uniform> u:U;
@@ -228,7 +232,7 @@ const dt=M.min(.05,(now-lastTs)/1000);lastTs=now;if(autoOrbit)cam.yaw+=dt*.45;
 if(stepAnim(dt)){const nv=buildV();if(nv.opV.length)dev.queue.writeBuffer(opM.b,0,new Float32Array(nv.opV));if(nv.trV.length)dev.queue.writeBuffer(trM.b,0,new Float32Array(nv.trV));if(nv.wV.length)dev.queue.writeBuffer(wM.b,0,new Float32Array(nv.wV));}
 resize();
 if(!dT||dT.width!==cv.width||dT.height!==cv.height){dT?.destroy();dT=dev.createTexture({size:[cv.width,cv.height],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT});}
-const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,cv.width/cv.height,activeCam.near||.05,activeCam.far||200,activeCam.shiftX||0,activeCam.shiftY||0),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
+const eye=getEye(),vp=mulM(getProj(cv.width/cv.height),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
 const u=new Float32Array(132);u.set(vp,0);u.set([eye[0],eye[1],eye[2],localLights.length],16);u.set([keyDir[0],keyDir[1],keyDir[2],0],20);u.set([dirL.color[0],dirL.color[1],dirL.color[2],dirL.intensity],24);u.set([amb,exp,0,0],28);u.set([bg[0],bg[1],bg[2],selId?nodeIdxMap[selId]:0],32);
 for(let li=0;li<localLights.length;li++){const lg=localLights[li],o=36+li*12;u.set([lg.pos[0],lg.pos[1],lg.pos[2],lg.range],o);u.set([lg.ci[0],lg.ci[1],lg.ci[2],lg.inCos],o+4);u.set([lg.dir[0],lg.dir[1],lg.dir[2],lg.outCos],o+8);}
 dev.queue.writeBuffer(uB,0,u);
@@ -248,7 +252,7 @@ const bgHex=`rgb(${srgb(bg[0])},${srgb(bg[1])},${srgb(bg[2])})`;let lastTs=perfo
 function frame(now){
 const dt=M.min(.05,(now-lastTs)/1000);lastTs=now;if(autoOrbit)cam.yaw+=dt*.45;stepAnim(dt);
 resize();const W=cv.width,H=cv.height;ctx.fillStyle=bgHex;ctx.fillRect(0,0,W,H);
-const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,W/H,activeCam.near||.05,activeCam.far||200,activeCam.shiftX||0,activeCam.shiftY||0),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
+const eye=getEye(),vp=mulM(getProj(W/H),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
 const proj=p=>{const w=vp[3]*p[0]+vp[7]*p[1]+vp[11]*p[2]+vp[15];if(w<=.05)return null;return[((vp[0]*p[0]+vp[4]*p[1]+vp[8]*p[2]+vp[12])/w*.5+.5)*W,(.5-(vp[1]*p[0]+vp[5]*p[1]+vp[9]*p[2]+vp[13])/w*.5)*H,(vp[2]*p[0]+vp[6]*p[1]+vp[10]*p[2]+vp[14])/w];};
 if(showGrid){ctx.strokeStyle='rgba(255,255,255,.1)';ctx.lineWidth=1;ctx.beginPath();for(let i=-8;i<=8;i++){const a=proj([i,0,-8]),b=proj([i,0,8]),c=proj([-8,0,i]),d=proj([8,0,i]);if(a&&b){ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}if(c&&d){ctx.moveTo(c[0],c[1]);ctx.lineTo(d[0],d[1]);}}ctx.stroke();}
 const tris=[];

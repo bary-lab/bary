@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.30] - 2026-12-28
+
+### Added — Official 30th-Patch Release: Standalone HTML Orthographic View (`Persp/Ortho` Toggle) & MCP `camera_update` `ortho_half_height` (`v2.5.26 → v2.5.30` Milestone)
+- **Standalone HTML Orthographic Projection & Live `Persp/Ortho` Toggle (`crates/bary-io/src/{web_viewer.html,web_export.rs}`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Added exact WebGPU `[0, 1]` `ortho(hh, asp, nr, fr, sx, sy)` projection and an interactive `btnProj` (`Persp` / `Ortho`) toolbar toggle with orthographic wheel-zoom & pan scaling across both WebGPU GGX·AgX and Canvas3D fallback paths, matching `bary-web v2.4.30` 1:1 while keeping `killer_demo_30s` HTML cleanly `< 39 KB` (`< 40 KB` budget)!
+- **MCP `camera_update` `ortho_half_height` Support (`crates/bary-mcp/src/tools.rs`, `schemas/tools_full.json`, `full-tools` gated — 0 B in `bary-lite`)**:
+  - Exposed optional `ortho_half_height` (`0` = perspective, `> 0` = orthographic vertical half-height in meters) on `camera_update` so AI agents can render exact CAD elevations, plans, and isometric path-traced cutaways via MCP.
+- **Cumulative `v2.5.26 → v2.5.30` Official Release Highlights**:
+  - **glTF 2.0 Keyframe `animations` Binary Export & HTML Lens Shift (`v2.5.26`)**: Spec-compliant `STEP`/`LINEAR`/`CUBICSPLINE` glTF animation export preserving animated target nodes alongside static `EXT_mesh_gpu_instancing` compaction, plus off-axis `shiftX`/`shiftY` in standalone HTML.
+  - **Real-Time PBR Viewport `RectArea`/`DiskArea` Softboxes, `emissive_texture` & Binary Diet (`v2.5.27`)**: Frostbite solid-angle + Karis (2013) Representative Point area lights, zero-growth `emissive_tex` PBR sampling, and build-time deflate compression of `web_viewer.html` (`-32 KiB` in `bary`, bringing standard binary to `3.76 MiB`).
+  - **Lossless Studio Area Lights Across `BarySceneIR v1`, glTF `.glb` & Standalone HTML (`v2.5.28`)**: Native `rectArea`/`diskArea` round-trip (1:1 with `bary-web 2.4.28`) + flux-conserving glTF export & recovery + zero-HashMap `bary_ir.rs`.
+  - **CAD Orthographic Camera Across Viewport, GPU Path Tracer, ReSTIR DI, glTF & IR (`v2.5.29`)**: Zero-uniform-growth orthographic primary rays in `pathtrace.wgsl`, glTF `orthographic` round-trip, `BarySceneIR v1` parity with `bary-web 2.4.29`, and `~37 KB` compact HTML viewer.
+  - **Interactive Orthographic HTML Toggle & MCP `ortho_half_height` (`v2.5.30`)**: Full 3-tier verified release (`bary-lite 848.96 KiB`, `bary 3.76 MiB`, `36/36` live Metal GPU tests, visual Metal path-trace verified).
+
 ## [2.5.29] - 2026-12-28
 
 ### Added — CAD / Architectural Orthographic Camera Projection Across Real-Time Viewport, GPU Compute Path Tracer, ReSTIR DI, glTF 2.0 & `BarySceneIR v1`
