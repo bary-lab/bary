@@ -1076,6 +1076,13 @@ impl BaryRenderer {
             .queue
             .write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&gpu_lights));
 
+        let sky_model_id = match scene.environment.sky_model {
+            bary_scene::SkyModel::StudioGradient => 0.0,
+            bary_scene::SkyModel::NishitaPhysical => 1.0,
+            bary_scene::SkyModel::StudioSoftboxDome => 2.0,
+            bary_scene::SkyModel::NightCityGlow => 3.0,
+            bary_scene::SkyModel::BlackStudio => 4.0,
+        };
         let cam_uniform = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -1101,7 +1108,7 @@ impl BaryRenderer {
                 scene.environment.sky_horizon[0],
                 scene.environment.sky_horizon[1],
                 scene.environment.sky_horizon[2],
-                0.0,
+                sky_model_id,
             ],
             ground_color: [
                 scene.environment.ground_color[0],

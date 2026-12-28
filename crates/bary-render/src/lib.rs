@@ -3717,4 +3717,83 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn headless_metal_viewport_sky_models_drive_studio_softbox_and_night_neon_ibl() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        let mut scene = Scene::new_empty("ViewportSkyModelIblTest");
+        scene.lights.clear();
+        scene.environment.sky_zenith = [0.04, 0.04, 0.05];
+        scene.environment.sky_horizon = [0.05, 0.05, 0.06];
+        scene.environment.ground_color = [0.02, 0.02, 0.03];
+        scene.environment.ambient_intensity = 0.85;
+        scene.environment.exposure = 1.0;
+
+        let mut chrome = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "MirrorChrome");
+        chrome.base_color = [0.96, 0.96, 0.98, 1.0];
+        chrome.metallic = 1.0;
+        chrome.roughness = 0.12;
+        let mid = scene.add_material(chrome);
+
+        scene.create_primitive_entity(
+            "Orb",
+            bary_geo::PrimitiveSpec::UvSphere {
+                radius: 0.75,
+                segments: 32,
+                rings: 16,
+            },
+            bary_math::Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.35, 2.2);
+        scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        let req = OffscreenRenderRequest {
+            width: 96,
+            height: 96,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+
+        // 1. BlackStudio: dark reflections with zero analytic lights
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.bump_version();
+        let black_frame = renderer.render_offscreen(&scene, &req).expect("BlackStudio render");
+
+        // 2. StudioSoftboxDome: bright overhead/key/rim studio softboxes reflect strongly on chrome orb
+        scene.environment.sky_model = bary_scene::SkyModel::StudioSoftboxDome;
+        scene.bump_version();
+        let studio_frame = renderer.render_offscreen(&scene, &req).expect("StudioSoftboxDome render");
+
+        // 3. NightCityGlow: cyan/magenta urban neon bands reflect distinctly on chrome orb
+        scene.environment.sky_model = bary_scene::SkyModel::NightCityGlow;
+        scene.bump_version();
+        let night_frame = renderer.render_offscreen(&scene, &req).expect("NightCityGlow render");
+
+        let orb_peak = |rgba: &[u8]| -> u32 {
+            let mut best = 0u32;
+            for y in 24..72 {
+                for x in 24..72 {
+                    let i = (y * 96 + x) * 4;
+                    best = best.max(u32::from(rgba[i]) + u32::from(rgba[i + 1]) + u32::from(rgba[i + 2]));
+                }
+            }
+            best
+        };
+        let black_peak = orb_peak(&black_frame.rgba);
+        let studio_peak = orb_peak(&studio_frame.rgba);
+        let night_peak = orb_peak(&night_frame.rgba);
+        assert!(
+            studio_peak > black_peak + 180,
+            "StudioSoftboxDome must reflect bright studio softbox panels on mirror chrome (studio={studio_peak}, black={black_peak})"
+        );
+        assert!(
+            night_peak > black_peak + 100,
+            "NightCityGlow must reflect vibrant neon bands on mirror chrome (night={night_peak}, black={black_peak})"
+        );
+    }
 }

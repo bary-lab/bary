@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.36] - 2026-12-28
+
+### Added — Real-Time PBR Viewport `SkyModel` Procedural IBL & Skybox Parity (`StudioSoftboxDome`, `NightCityGlow`, `NishitaPhysical`, `BlackStudio`) & Zero-HashMap OpenUSD Diet
+- **Real-Time PBR Viewport `SkyModel` IBL Parity (`crates/bary-render/src/{renderer.rs,shaders/pbr.wgsl,shaders/sky.wgsl}`, `gpu` gated — 0 B in `bary-lite`)**:
+  - Packed `SkyModel` into the free padding float `cam.sky_horizon.w` (**0 extra GPU uniform bytes**!) and synced `sky.wgsl`'s `CameraUniform` with `light_view_proj_near`:
+    - **`StudioSoftboxDome`**: Dark charcoal cyc + 3 roughness-broadened photographic softbox reflection panels (overhead bank, warm key strip, cool rim strip — 1:1 parity with `bary-web 2.4.36` `'studio'` & `pathtrace.wgsl`), illuminating metallic gold/titanium/chrome and sapphire glass in real-time `--preview`.
+    - **`NightCityGlow`**: Midnight zenith + roughness-broadened cyan/magenta/amber urban neon skyline reflection bands (1:1 parity with `bary-web 2.4.36` `'tokyo-night'`).
+    - **`NishitaPhysical` & `BlackStudio`**: Physical Rayleigh/Mie warm horizon scatter and dark controlled studio backdrop parity.
+  - Added live Metal GPU regression test `headless_metal_viewport_sky_models_drive_studio_softbox_and_night_neon_ibl` (`40/40` Metal GPU tests).
+- **Zero-HashMap OpenUSD `.usda` Binary Diet (`crates/bary-io/src/usd.rs`, `full-io` gated)**:
+  - Replaced both `HashMap<MaterialId, String>` and `HashMap<String, MaterialId>` in OpenUSD export/import with sorted `Vec` binary search / scan, reclaiming binary headroom in `bary` with zero behavioral change.
+
 ## [2.5.35] - 2026-12-28
 
 ### Added — Official 35th-Patch Release: `BarySceneIR v1` & Zero-CDN HTML Viewer Per-Vertex `COLOR_0` Parity (`v2.5.31 → v2.5.35` Milestone)

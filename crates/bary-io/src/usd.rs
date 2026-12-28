@@ -11,7 +11,6 @@ use bary_scene::{
     AlphaMode, Entity, EntityId, InterpolationMode, Keyframe, Light, LightKind, MaterialId,
     PbrMaterial, Scene, TrackTarget,
 };
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -121,14 +120,14 @@ pub fn export_usda_string(scene: &Scene) -> String {
     let _ = writeln!(out, "def Xform \"World\"");
     let _ = writeln!(out, "{{");
 
-    // 1. Materials scope (UsdPreviewSurface)
-    let mut mat_paths: HashMap<MaterialId, String> = HashMap::new();
+    // 1. Materials scope (UsdPreviewSurface; `scene.materials` is already sorted by MaterialId -> zero HashMap bloat)
+    let mut mat_paths: Vec<(MaterialId, String)> = Vec::with_capacity(scene.materials.len());
     let _ = writeln!(out, "    def Scope \"Materials\"");
     let _ = writeln!(out, "    {{");
     for (&mid, mat) in &scene.materials {
         let mname = format!("{}_{}", sanitize_usd_ident(&mat.name), mid.0);
         let mpath = format!("/World/Materials/{mname}");
-        mat_paths.insert(mid, mpath);
+        mat_paths.push((mid, mpath));
 
         let _ = writeln!(out, "        def Material \"{mname}\"");
         let _ = writeln!(out, "        {{");
@@ -215,7 +214,7 @@ pub fn export_usda_string(scene: &Scene) -> String {
 
         let _ = writeln!(out, "    def Mesh \"{ename}\" (");
         if let Some(mid) = ent.material_id
-            && mat_paths.contains_key(&mid)
+            && mat_paths.binary_search_by_key(&mid, |&(k, _)| k).is_ok()
         {
             let _ = writeln!(out, "        prepend apiSchemas = [\"MaterialBindingAPI\"]");
         }
@@ -274,8 +273,9 @@ pub fn export_usda_string(scene: &Scene) -> String {
             "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\", \"xformOp:scale\"]"
         );
         if let Some(mid) = ent.material_id
-            && let Some(mpath) = mat_paths.get(&mid)
+            && let Ok(idx) = mat_paths.binary_search_by_key(&mid, |&(k, _)| k)
         {
+            let mpath = &mat_paths[idx].1;
             let _ = writeln!(out, "        rel material:binding = <{mpath}>");
             if scene.materials.get(&mid).is_some_and(|m| m.double_sided) {
                 let _ = writeln!(out, "        uniform bool doubleSided = 1");
@@ -512,7 +512,7 @@ pub fn export_usda(scene: &Scene, path: &Path) -> Result<(), IoError> {
 /// Guaranteed zero panics on empty, non-manifold, or malformed `.usda` inputs.
 pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, IoError> {
     let mut created = Vec::new();
-    let mut mat_by_path: HashMap<String, MaterialId> = HashMap::new();
+    let mut mat_by_path: Vec<(String, MaterialId)> = Vec::new();
     let header_slice = text.split("def ").next().unwrap_or(text);
     let usd_fps = parse_scalar(header_slice, "timeCodesPerSecond")
         .or_else(|| parse_scalar(header_slice, "framesPerSecond"))
@@ -594,8 +594,8 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                 }
             }
             let mid = scene.add_material(mat);
-            mat_by_path.insert(format!("/World/Materials/{mname}"), mid);
-            mat_by_path.insert(mname, mid);
+            mat_by_path.push((format!("/World/Materials/{mname}"), mid));
+            mat_by_path.push((mname, mid));
             cursor = end_idx;
         } else {
             break;
@@ -684,7 +684,7 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                     .sanitized();
 
                     let bound_mat = parse_rel_path(block, "material:binding")
-                        .and_then(|p| mat_by_path.get(&p).copied())
+                        .and_then(|p| mat_by_path.iter().rev().find(|(k, _)| k == &p).map(|&(_, v)| v))
                         .or(default_mat);
                     if let Some(mid) = bound_mat
                         && parse_bool(block, "doubleSided") == Some(true)

@@ -4,7 +4,7 @@ struct CameraUniform {
     camera_pos: vec4<f32>,     // xyz = pos, w = exposure
     params: vec4<f32>,         // x = shading_mode (u32 bits as f32), y = ambient_intensity, z = near, w = far
     sky_zenith: vec4<f32>,     // rgb = zenith, w = light_count
-    sky_horizon: vec4<f32>,    // rgb = horizon, w = pad
+    sky_horizon: vec4<f32>,    // rgb = horizon, w = sky_model (0=StudioGradient, 1=Nishita, 2=SoftboxDome, 3=NightCity, 4=BlackStudio)
     ground_color: vec4<f32>,   // rgb = ground, w = pad
     sun_dir_color: vec4<f32>,  // xyz = sun dir (towards light), w = pad
     light_view_proj: mat4x4<f32>,
@@ -273,14 +273,54 @@ fn eval_charlie_sheen(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, sheen_col: vec3<
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let d = safe_normalize(dir, vec3<f32>(0.0, 1.0, 0.0));
     let y = clamp(d.y, -1.0, 1.0);
-    let sky_t = pow(max(y, 0.0), 0.55);
+    let r = clamp(roughness, 0.04, 1.0);
+    let sky_model = u32(cam.sky_horizon.w + 0.5);
+
+    if (sky_model == 4u) {
+        // BlackStudio: controlled dark backdrop with minimal floor bounce
+        return sanitize_radiance(cam.ground_color.rgb * 0.04);
+    }
+
+    if (sky_model == 2u) {
+        // StudioSoftboxDome: dark charcoal cyc + 3 roughness-broadened studio softbox reflection panels
+        let cyc = mix(max(cam.ground_color.rgb, vec3<f32>(0.03, 0.035, 0.04)), max(cam.sky_horizon.rgb, vec3<f32>(0.08, 0.085, 0.10)), smoothstep(-0.25, 0.55, y));
+        let soft = mix(0.08, 0.42, r);
+        let gain = mix(1.0, 0.42, r * r);
+        let top_bank = smoothstep(0.66 - soft, 0.80, y) * smoothstep(0.58 + soft, 0.40, abs(d.x)) * smoothstep(0.42 + soft, 0.24, abs(d.z));
+        let key_strip = smoothstep(0.50 - soft, 0.68, d.x) * smoothstep(0.52 + soft, 0.22, abs(d.z - 0.30)) * smoothstep(-0.08 - soft * 0.5, 0.12, y) * smoothstep(0.78 + soft * 0.5, 0.54, y);
+        let rim_strip = smoothstep(0.48 - soft, 0.68, -d.x) * smoothstep(0.55 + soft, 0.26, abs(d.z + 0.25)) * smoothstep(-0.04 - soft * 0.5, 0.16, y) * smoothstep(0.74 + soft * 0.5, 0.50, y);
+        var col = cyc;
+        col += vec3<f32>(4.6, 4.45, 4.2) * top_bank * gain;
+        col += vec3<f32>(4.2, 3.75, 3.15) * key_strip * gain;
+        col += vec3<f32>(2.5, 3.1, 4.0) * rim_strip * gain;
+        return sanitize_radiance(col);
+    }
+
+    if (sky_model == 3u) {
+        // NightCityGlow: midnight zenith + cyan/magenta/amber urban neon skyline glow
+        let upper = mix(cam.sky_horizon.rgb, cam.sky_zenith.rgb, pow(max(y, 0.0), 0.55));
+        let lower = mix(cam.sky_horizon.rgb * 0.4, cam.ground_color.rgb, clamp(-y * 2.5, 0.0, 1.0));
+        var col = select(lower, upper, y >= 0.0);
+        let band = exp(-abs(y - 0.05) * mix(9.5, 3.2, r));
+        let gain = mix(1.0, 0.55, r);
+        col += vec3<f32>(0.15, 1.85, 2.65) * smoothstep(-0.15, 0.7, d.x) * band * gain;
+        col += vec3<f32>(2.45, 0.22, 1.55) * smoothstep(-0.15, 0.7, -d.x) * band * gain;
+        col += vec3<f32>(2.2, 1.15, 0.25) * smoothstep(0.1, 0.85, -d.z) * band * gain * 0.7;
+        return sanitize_radiance(col);
+    }
+
+    let sky_t = pow(max(y, 0.0), select(0.55, 0.45, sky_model == 1u));
     let upper = mix(cam.sky_horizon.rgb, cam.sky_zenith.rgb, sky_t);
     let lower = mix(cam.sky_horizon.rgb * 0.55, cam.ground_color.rgb, clamp(-y * 2.0, 0.0, 1.0));
     var col = select(lower, upper, y >= 0.0);
     let sun_dir = safe_normalize(cam.sun_dir_color.xyz, vec3<f32>(0.0, 1.0, 0.0));
     let sun_dot = max(dot(d, sun_dir), 0.0);
-    let spec_pow = mix(128.0, 4.0, roughness * roughness);
-    col += vec3<f32>(1.0, 0.96, 0.90) * pow(sun_dot, spec_pow) * mix(1.4, 0.15, roughness);
+    let spec_pow = mix(128.0, 4.0, r * r);
+    let sun_boost = select(1.0, 1.8, sky_model == 1u);
+    if (sky_model == 1u) {
+        col += vec3<f32>(0.42, 0.24, 0.12) * exp(-abs(y) * 6.0) * pow(sun_dot, 3.0);
+    }
+    col += vec3<f32>(1.0, 0.96, 0.90) * pow(sun_dot, spec_pow) * mix(1.4, 0.15, r) * sun_boost;
     return sanitize_radiance(col);
 }
 
