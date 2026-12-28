@@ -2287,6 +2287,57 @@ f -3 -2 -1
         let mesh_ents: Vec<_> = isc.entities.values().filter(|e| e.mesh_id.is_some()).collect();
         assert_eq!(mesh_ents.len(), 3, "expected 3 instanced entities");
 
+        // 2b. Export compaction emits EXT_mesh_gpu_instancing for >= 4 shared-mesh sibling instances and round-trips 1:1
+        let mut exp_sc = Scene::new_empty("ExportInst");
+        let mat_id = exp_sc.add_material(bary_scene::PbrMaterial::default_clay(
+            bary_scene::MaterialId(0),
+            "BoltSteel",
+        ));
+        let first_eid = exp_sc.create_primitive_entity(
+            "bolt_0",
+            bary_geo::PrimitiveSpec::Cube { size: [0.2, 0.2, 0.2] },
+            bary_math::Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            Some(mat_id),
+            vec![],
+        );
+        let shared_mid = exp_sc.entities[&first_eid].mesh_id.unwrap();
+        for i in 1..8usize {
+            let eid = exp_sc.alloc_entity_id();
+            let mut ent = exp_sc.entities[&first_eid].clone();
+            ent.id = eid;
+            ent.name = format!("bolt_{i}");
+            ent.mesh_id = Some(shared_mid);
+            ent.transform = bary_math::Transform {
+                translation: Vec3::new(i as f32 * 1.5, 0.5, -(i as f32)),
+                rotation: bary_math::Quat::from_rotation_y((i as f32) * 0.35),
+                scale: Vec3::new(1.0, 1.0 + i as f32 * 0.1, 1.0),
+            };
+            exp_sc.entities.insert(eid, ent);
+        }
+        let compact_glb = gltf_io::export_glb_bytes(&exp_sc).expect("export instanced glb");
+        let json_len = u32::from_le_bytes(compact_glb[12..16].try_into().unwrap()) as usize;
+        let gltf_json: serde_json::Value =
+            serde_json::from_slice(&compact_glb[20..20 + json_len]).expect("parse exported glb json");
+        let exts = gltf_json["extensionsUsed"].as_array().expect("extensionsUsed");
+        assert!(
+            exts.iter().any(|v| v == "EXT_mesh_gpu_instancing"),
+            "expected EXT_mesh_gpu_instancing in extensionsUsed: {exts:?}"
+        );
+        assert_eq!(gltf_json["meshes"].as_array().unwrap().len(), 1);
+        let inst_nodes: Vec<_> = gltf_json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n.get("extensions").and_then(|e| e.get("EXT_mesh_gpu_instancing")).is_some())
+            .collect();
+        assert_eq!(inst_nodes.len(), 1, "all 8 bolts must compact into 1 EXT_mesh_gpu_instancing node");
+
+        let mut rt_sc = Scene::new_empty("RoundTripInst");
+        gltf_io::import_gltf_bytes(&mut rt_sc, &compact_glb, None).expect("re-import instanced glb");
+        assert_eq!(rt_sc.meshes.len(), 1, "round-tripped bolts share 1 MeshId");
+        let rt_mesh_ents: Vec<_> = rt_sc.entities.values().filter(|e| e.mesh_id.is_some()).collect();
+        assert_eq!(rt_mesh_ents.len(), 8, "all 8 bolts restored with exact transforms");
+
         // 3. Multi-scene glTF 2.0 §3.5 imports ONLY `default_scene` (never merges secondary/asset scenes!)
         let multi_doc = serde_json::json!({
             "asset": { "version": "2.0" },

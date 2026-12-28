@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.22] - 2026-12-28
+
+### Added — Automatic glTF 2.0 `EXT_mesh_gpu_instancing` Export Compaction (1:1 Interop with `bary-web 2.4.22`)
+- **Zero-HashMap Sibling GPU Instancing Export (`crates/bary-io/src/gltf_io.rs`)**:
+  - Automatically detects repeated leaf sibling entities (`>= 4` instances sharing identical `(MeshId, MaterialId, winding_parity)`, such as `radial()` / `array()` CAD bolt circles, watch indices, or urban building arrays) and compacts them into a single glTF 2.0 node carrying Khronos **`EXT_mesh_gpu_instancing`** (`TRANSLATION` VEC3, `ROTATION` VEC4, `SCALE` VEC3 binary bufferViews with spec-compliant omitted `target`).
+  - Pairs 1:1 with `bary-web 2.4.22` (`EXT_mesh_gpu_instancing` WASM parser) so exported `.glb` assemblies render in a single WebGPU instanced draw call while keeping `bary-lite` cleanly `<= 850.00 KiB`.
+
 ## [2.5.21] - 2026-12-28
 
 ### Added — Full 11/11 Khronos PBR Next Parity: `KHR_materials_dispersion` in Real-Time Viewport Rasterizer & `BarySceneIR v1`

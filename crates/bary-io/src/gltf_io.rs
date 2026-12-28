@@ -2561,27 +2561,19 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         mat_idx_map: &mat_idx_map,
         mesh_cache: Vec::new(),
         children_map: &children_map,
+        used_gpu_instancing: false,
     };
 
-    let mut root_nodes = Vec::new();
     let mut visited_export: Vec<EntityId> = Vec::new();
-    for root_eid in root_entities {
-        if is_entity_exportable(
-            scene,
-            root_eid,
-            &children_map,
-            &mut exportable_yes,
-            &mut exportable_no,
-            &mut Vec::new(),
-        ) && let Some(node_idx) = export_ctx.export_node_recursive(
-            root_eid,
-            Mat4::IDENTITY,
-            &mut exportable_yes,
-            &mut exportable_no,
-            &mut visited_export,
-        ) {
-            root_nodes.push(node_idx);
-        }
+    let mut root_nodes = export_ctx.export_sibling_list(
+        &root_entities,
+        Mat4::IDENTITY,
+        &mut exportable_yes,
+        &mut exportable_no,
+        &mut visited_export,
+    );
+    if export_ctx.used_gpu_instancing && !extensions_used.contains(&"EXT_mesh_gpu_instancing") {
+        extensions_used.push("EXT_mesh_gpu_instancing");
     }
 
     // 4. Export enabled punctual lights (Directional / Point / Spot) via KHR_lights_punctual
@@ -2779,6 +2771,7 @@ struct GlbExportContext<'a> {
     mat_idx_map: &'a [(MaterialId, usize)],
     mesh_cache: Vec<(ExportMeshKey, usize)>,
     children_map: &'a BTreeMap<EntityId, Vec<EntityId>>,
+    used_gpu_instancing: bool,
 }
 
 impl GlbExportContext<'_> {
@@ -2801,12 +2794,15 @@ impl GlbExportContext<'_> {
         minmax: Option<([f32; 3], [f32; 3])>,
     ) -> usize {
         let bv = self.buffer_views.len();
-        self.buffer_views.push(json!({
+        let mut bv_obj = json!({
             "buffer": 0,
             "byteOffset": byte_offset,
             "byteLength": byte_length,
-            "target": target,
-        }));
+        });
+        if target != 0 {
+            bv_obj["target"] = json!(target);
+        }
+        self.buffer_views.push(bv_obj);
         let acc_idx = self.accessors.len();
         let mut acc = json!({
             "bufferView": bv,
@@ -2955,6 +2951,148 @@ impl GlbExportContext<'_> {
         Some(m_idx)
     }
 
+    #[inline(never)]
+    fn export_sibling_list(
+        &mut self,
+        siblings: &[EntityId],
+        parent_reflection: Mat4,
+        exportable_yes: &mut Vec<EntityId>,
+        exportable_no: &mut Vec<EntityId>,
+        visited: &mut Vec<EntityId>,
+    ) -> Vec<usize> {
+        // Group repeated leaf sibling entities (>= 4 sharing the same MeshId + MaterialId + winding parity)
+        // into compact glTF 2.0 `EXT_mesh_gpu_instancing` nodes for single-draw-call rendering.
+        let flip_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let mut buckets: Vec<(ExportMeshKey, Vec<(EntityId, Transform)>)> = Vec::new();
+        let mut non_leaf: Vec<EntityId> = Vec::new();
+
+        for &eid in siblings {
+            if visited.contains(&eid)
+                || !is_entity_exportable(
+                    self.scene,
+                    eid,
+                    self.children_map,
+                    exportable_yes,
+                    exportable_no,
+                    &mut Vec::new(),
+                )
+            {
+                continue;
+            }
+            let has_exportable_child = self.children_map.get(&eid).is_some_and(|ch| {
+                ch.iter().any(|&cid| {
+                    is_entity_exportable(
+                        self.scene,
+                        cid,
+                        self.children_map,
+                        exportable_yes,
+                        exportable_no,
+                        &mut Vec::new(),
+                    )
+                })
+            });
+            let Some(ent) = self.scene.entities.get(&eid) else {
+                continue;
+            };
+            if !has_exportable_child && let Some(mid) = ent.mesh_id {
+                let eff = parent_reflection * ent.transform.to_mat4();
+                let det = eff.determinant();
+                let neg_det = det.is_finite() && det < 0.0;
+                let pos_mat = if neg_det { eff * flip_x } else { eff };
+                let tf = if pos_mat.is_finite() && pos_mat.determinant().abs() > 1e-10 {
+                    Transform::from_mat4(pos_mat).sanitized()
+                } else {
+                    ent.transform.sanitized()
+                };
+                let key = (mid, ent.material_id, neg_det);
+                if let Some((_, list)) = buckets.iter_mut().find(|(k, _)| *k == key) {
+                    list.push((eid, tf));
+                } else {
+                    buckets.push((key, vec![(eid, tf)]));
+                }
+            } else {
+                non_leaf.push(eid);
+            }
+        }
+
+        let mut out_nodes = Vec::new();
+        for ((mid, mat_id, neg_det), instances) in buckets {
+            if instances.len() >= 4
+                && let Some(mesh_idx) = self.pack_mesh(mid, mat_id, neg_det)
+            {
+                let count = instances.len();
+                self.align4();
+                let t_off = self.bin.len();
+                for (_, tf) in &instances {
+                    self.bin.extend_from_slice(bytemuck::bytes_of(&tf.translation.to_array()));
+                }
+                let t_acc = self.push_bv_accessor(t_off, count * 12, 0, 5126, count, "VEC3", None);
+
+                self.align4();
+                let r_off = self.bin.len();
+                for (_, tf) in &instances {
+                    let q = [tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w];
+                    self.bin.extend_from_slice(bytemuck::bytes_of(&q));
+                }
+                let r_acc = self.push_bv_accessor(r_off, count * 16, 0, 5126, count, "VEC4", None);
+
+                self.align4();
+                let s_off = self.bin.len();
+                for (_, tf) in &instances {
+                    self.bin.extend_from_slice(bytemuck::bytes_of(&tf.scale.to_array()));
+                }
+                let s_acc = self.push_bv_accessor(s_off, count * 12, 0, 5126, count, "VEC3", None);
+
+                let first_name = self
+                    .scene
+                    .entities
+                    .get(&instances[0].0)
+                    .map(|e| format!("{}_instanced", e.name))
+                    .unwrap_or_else(|| "InstancedGroup".into());
+                let node_idx = self.gltf_nodes.len();
+                self.gltf_nodes.push(json!({
+                    "name": first_name,
+                    "mesh": mesh_idx,
+                    "extensions": {
+                        "EXT_mesh_gpu_instancing": {
+                            "attributes": {
+                                "TRANSLATION": t_acc,
+                                "ROTATION": r_acc,
+                                "SCALE": s_acc,
+                            }
+                        }
+                    }
+                }));
+                self.used_gpu_instancing = true;
+                out_nodes.push(node_idx);
+            } else {
+                for (eid, _) in instances {
+                    if let Some(ni) = self.export_node_recursive(
+                        eid,
+                        parent_reflection,
+                        exportable_yes,
+                        exportable_no,
+                        visited,
+                    ) {
+                        out_nodes.push(ni);
+                    }
+                }
+            }
+        }
+        for eid in non_leaf {
+            if let Some(ni) = self.export_node_recursive(
+                eid,
+                parent_reflection,
+                exportable_yes,
+                exportable_no,
+                visited,
+            ) {
+                out_nodes.push(ni);
+            }
+        }
+        out_nodes
+    }
+
     fn export_node_recursive(
         &mut self,
         eid: EntityId,
@@ -2993,27 +3131,17 @@ impl GlbExportContext<'_> {
         let node_idx = self.gltf_nodes.len();
         self.gltf_nodes.push(Value::Null);
 
-        let mut child_node_indices = Vec::new();
-        if let Some(children) = self.children_map.get(&eid) {
-            for &cid in children {
-                if is_entity_exportable(
-                    self.scene,
-                    cid,
-                    self.children_map,
-                    exportable_yes,
-                    exportable_no,
-                    &mut Vec::new(),
-                ) && let Some(c_node_idx) = self.export_node_recursive(
-                    cid,
-                    child_reflection,
-                    exportable_yes,
-                    exportable_no,
-                    visited,
-                ) {
-                    child_node_indices.push(c_node_idx);
-                }
-            }
-        }
+        let child_node_indices = if let Some(children) = self.children_map.get(&eid) {
+            self.export_sibling_list(
+                children,
+                child_reflection,
+                exportable_yes,
+                exportable_no,
+                visited,
+            )
+        } else {
+            Vec::new()
+        };
 
         let mut node_obj = json!({
             "name": ent.name,
