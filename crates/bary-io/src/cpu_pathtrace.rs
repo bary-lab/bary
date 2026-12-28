@@ -51,8 +51,19 @@ struct CpuLight {
     hw: f32,
     hh: f32,
     area: f32,
+    cos_half_spread: f32,
     radiance: Vec3,
     power: f32,
+}
+
+#[inline]
+fn area_spread_att(cos_half_spread: f32, ce: f32) -> f32 {
+    if cos_half_spread <= -0.99 {
+        return 1.0;
+    }
+    let edge1 = (cos_half_spread + 0.15).min(0.999);
+    let t = ((ce - cos_half_spread) / (edge1 - cos_half_spread).max(1e-4)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 struct CpuInstance {
@@ -729,9 +740,10 @@ fn intersect_cpu_area_lights(
         if inside {
             best_t = t;
             let ce = -denom;
+            let sp = area_spread_att(l.cos_half_spread, ce);
             let p_l = (l.power / total_power).max(1e-6);
             let pdf_sa = p_l * (t * t) / (l.area * ce).max(1e-6);
-            best = Some((t, l.radiance, pdf_sa));
+            best = Some((t, l.radiance * sp, pdf_sa));
         }
     }
     best
@@ -747,8 +759,17 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
         }
         let rad = srgb3(l.color) * eff_int;
         let dir = l.direction.normalize_or(Vec3::NEG_Y);
-        let (u_ax, v_ax, _) = make_onb(dir);
+        let up_in = l.up.normalize_or(Vec3::Y);
+        let up_hint = if dir.dot(up_in).abs() > 0.99 { Vec3::Z } else { up_in };
+        let u_ax = up_hint.cross(dir).normalize_or(Vec3::X);
+        let v_ax = dir.cross(u_ax).normalize_or(Vec3::Y);
         let lum = luma(rad);
+        let cos_half_spread = match l.kind {
+            LightKind::RectArea | LightKind::DiskArea => {
+                (l.spread_deg.clamp(5.0, 180.0) * 0.5).to_radians().cos()
+            }
+            _ => -1.0,
+        };
         let (kind, hw, hh, area, pwr) = match l.kind {
             LightKind::Directional => (0, 0.0, 0.0, 1.0, lum * 10.0),
             LightKind::Point => (1, 0.06, 0.06, 0.05, lum * 4.0 * PI),
@@ -779,6 +800,7 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
             hw,
             hh,
             area,
+            cos_half_spread,
             radiance: rad,
             power: pwr.max(0.05),
         });
@@ -800,6 +822,7 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
             hw: 0.0,
             hh: 0.0,
             area: 1.0,
+            cos_half_spread: -1.0,
             radiance: sun_rad,
             power: luma(sun_rad) * 12.0,
         });
@@ -827,6 +850,7 @@ fn build_cpu_lights(scene: &Scene, bounds: Aabb) -> Vec<CpuLight> {
                 hw,
                 hh,
                 area: 4.0 * hw * hh,
+                cos_half_spread: -1.0,
                 radiance,
                 power,
             });
@@ -961,15 +985,20 @@ pub fn render_cpu_pathtrace(
     let lights = build_cpu_lights(scene, scene_bounds);
     let total_power: f32 = lights.iter().map(|l| l.power).sum::<f32>().max(1e-5);
 
-    // Camera basis
+    // Camera basis (supports both perspective & CAD orthographic projection + optical lens shift)
     let aspect = w as f32 / h as f32;
     let fwd = (camera.target - camera.position).normalize_or(Vec3::NEG_Z);
     let up_h = if fwd.dot(camera.up.normalize_or(Vec3::Y)).abs() > 0.995 { Vec3::Z } else { camera.up.normalize_or(Vec3::Y) };
     let right = fwd.cross(up_h).normalize_or(Vec3::X);
     let cam_up = right.cross(fwd).normalize_or(Vec3::Y);
-    let tan_half = (camera.fov_y_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan();
-    let right_s = right * tan_half * aspect;
-    let up_s = cam_up * tan_half;
+    let is_ortho = camera.is_orthographic();
+    let half_h = if is_ortho {
+        camera.ortho_half_height
+    } else {
+        (camera.fov_y_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan()
+    };
+    let right_s = right * half_h * aspect;
+    let up_s = cam_up * half_h;
     let cam_pos = camera.position;
     let cam_near = camera.near.max(0.0);
     let (shift_x_ndc, shift_y_ndc) = if aspect >= 1.0 {
@@ -1058,9 +1087,13 @@ pub fn render_cpu_pathtrace(
                         let ndc_x = ((x as f32 + jx) / w as f32) * 2.0 - 1.0 + shift_x_ndc;
                         let ndc_y = 1.0 - ((y as f32 + jy) / h as f32) * 2.0 + shift_y_ndc;
 
-                        let mut rd = (fwd + right_s * ndc_x + up_s * ndc_y).normalize_or(fwd);
-                        let near_t = if cam_near > 0.001 { cam_near / rd.dot(fwd).max(1e-4) } else { 0.0 };
-                        let mut ro = cam_pos + rd * near_t;
+                        let (mut ro, mut rd) = if is_ortho {
+                            (cam_pos + right_s * ndc_x + up_s * ndc_y + fwd * cam_near, fwd)
+                        } else {
+                            let d = (fwd + right_s * ndc_x + up_s * ndc_y).normalize_or(fwd);
+                            let near_t = if cam_near > 0.001 { cam_near / d.dot(fwd).max(1e-4) } else { 0.0 };
+                            (cam_pos + d * near_t, d)
+                        };
                         let mut throughput = Vec3::ONE;
                         let mut rad = Vec3::ZERO;
                         let mut prev_spec = true;
@@ -1170,8 +1203,9 @@ pub fn render_cpu_pathtrace(
                                         let d = d2.sqrt();
                                         let wi = to_l / d;
                                         let ce = (-wi).dot(l.dir).max(0.0);
+                                        let sp = area_spread_att(l.cos_half_spread, ce);
                                         let pdf_sa = p_pick * d2 / (l.area * ce).max(1e-6);
-                                        (wi, (d - 0.004).max(0.001), l.radiance * (l.area * ce / d2), pdf_sa)
+                                        (wi, (d - 0.004).max(0.001), l.radiance * (l.area * ce * sp / d2), pdf_sa)
                                     }
                                 };
                                 let ndotl = shade_n.dot(wi);
@@ -1739,6 +1773,86 @@ mod tests {
         assert!(
             luma(f_velvet) > luma(f_cloth) * 1.5,
             "Charlie sheen velvet must brighten grazing reflection over matte cloth: {f_velvet:?} vs {f_cloth:?}"
+        );
+    }
+
+    #[test]
+    fn cpu_orthographic_camera_and_gridded_rect_area_softbox_parity() {
+        // 1. Orthographic projection keeps identical vertical pixel span at z=0 and z=-6
+        let mut scene = Scene::new_empty("CpuOrthoTest");
+        scene.lights.clear();
+        scene.environment.ambient_intensity = 0.0;
+        let mut unlit_w = PbrMaterial::default_clay(bary_scene::MaterialId(0), "UnlitWhite");
+        unlit_w.base_color = [1.0, 1.0, 1.0, 1.0];
+        unlit_w.unlit = true;
+        let mid = scene.add_material(unlit_w);
+        scene.create_primitive_entity(
+            "near_box",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 0.2] },
+            Transform::from_translation(Vec3::new(-1.0, 0.0, 0.0)),
+            Some(mid),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "far_box",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 0.2] },
+            Transform::from_translation(Vec3::new(1.0, 0.0, -6.0)),
+            Some(mid),
+            vec![],
+        );
+        let mut cam = Camera::default_perspective(bary_scene::CameraId(0));
+        cam.position = Vec3::new(0.0, 0.0, 5.0);
+        cam.target = Vec3::ZERO;
+        cam.ortho_half_height = 2.0;
+        let rgba = render_cpu_pathtrace(&scene, &cam, 64, 64, 4, 1, false);
+        let col_count = |x: usize| -> usize {
+            (0..64).filter(|&y| rgba[(y * 64 + x) * 4] > 140).count()
+        };
+        let near_h = col_count(16);
+        let far_h = col_count(48);
+        assert!(
+            near_h >= 14 && (near_h as i32 - far_h as i32).abs() <= 2,
+            "CPU pathtracer orthographic projection must preserve equal height across depths: near={near_h}, far={far_h}"
+        );
+
+        // 2. Gridded RectArea softbox (spread_deg = 30) illuminates center strongly while darkening wide off-axis angle
+        let mut s2 = Scene::new_empty("CpuGriddedSoftbox");
+        s2.lights.clear();
+        s2.environment.ambient_intensity = 0.0;
+        let mut softbox = bary_scene::Light::rect_area(
+            bary_scene::LightId(1),
+            "GriddedKey",
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::NEG_Y,
+            [0.6, 0.6],
+            [1.0, 1.0, 1.0],
+            80.0,
+            false,
+        );
+        softbox.up = Vec3::Z;
+        softbox.spread_deg = 30.0;
+        s2.lights.insert(softbox.id, softbox);
+        let mut matte = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Floor");
+        matte.base_color = [0.9, 0.9, 0.9, 1.0];
+        matte.roughness = 0.95;
+        let fmid = s2.add_material(matte);
+        s2.create_primitive_entity(
+            "floor",
+            PrimitiveSpec::Cube { size: [12.0, 0.1, 12.0] },
+            Transform::from_translation(Vec3::new(0.0, -0.05, 0.0)),
+            Some(fmid),
+            vec![],
+        );
+        let mut top_cam = Camera::default_perspective(bary_scene::CameraId(0));
+        top_cam.position = Vec3::new(0.0, 8.0, 0.01);
+        top_cam.target = Vec3::ZERO;
+        top_cam.ortho_half_height = 5.0;
+        let srgba = render_cpu_pathtrace(&s2, &top_cam, 48, 48, 8, 1, false);
+        let center_l = u32::from(srgba[(24 * 48 + 24) * 4]);
+        let edge_l = u32::from(srgba[(24 * 48 + 4) * 4]);
+        assert!(
+            center_l > edge_l + 60,
+            "gridded 30-deg RectArea softbox must focus beam at center vs wide edge: center={center_l}, edge={edge_l}"
         );
     }
 }

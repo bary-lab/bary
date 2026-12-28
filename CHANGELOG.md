@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.34] - 2026-12-28
+
+### Added — Zero-GPU CPU Path Tracer Orthographic Camera & Oriented Gridded Studio Softbox Parity (`bary-lite` & `bary`)
+- **Zero-GPU CPU Path Tracer CAD Orthographic Projection (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Added parallel orthographic primary ray generation (`camera.is_orthographic()` / `ortho_half_height`) with optical lens shift (`shift_x`/`shift_y`) and near-plane clipping to `render_cpu_pathtrace`, bringing all three `bary` renderers (Real-Time Metal Viewport, GPU Compute Path Tracer + ReSTIR DI, and zero-GPU `bary-lite` CPU Path Tracer) to 100% 1:1 orthographic parity!
+- **Oriented `RectArea` `up` Basis & Gridded `spread_deg` Softboxes (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Updated `build_cpu_lights`, NEE area-light sampling, and `intersect_cpu_area_lights` to honor `Light.up` softbox roll orientation and smoothstep `spread_deg` gridded beam shaping (1:1 physical parity with `bary`'s GPU path tracer, real-time PBR viewport, and `bary-web`).
+  - Added regression test `cpu_orthographic_camera_and_gridded_rect_area_softbox_parity`.
+
 ## [2.5.33] - 2026-12-28
 
 ### Fixed & Added — Full glTF 2.0 `COLOR_0` Per-Vertex Color Support Across GPU Path Tracer, ReSTIR DI, Viewport Linear Color Space & `.glb` Export
