@@ -1083,6 +1083,12 @@ impl BaryRenderer {
             bary_scene::SkyModel::NightCityGlow => 3.0,
             bary_scene::SkyModel::BlackStudio => 4.0,
         };
+        let tone_mapper_id = match scene.environment.tone_mapper {
+            bary_scene::ToneMapper::AgxPunchy => 0.0,
+            bary_scene::ToneMapper::AgxBase => 1.0,
+            bary_scene::ToneMapper::AcesFilmic => 2.0,
+            bary_scene::ToneMapper::Neutral => 3.0,
+        };
         let cam_uniform = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -1114,7 +1120,7 @@ impl BaryRenderer {
                 scene.environment.ground_color[0],
                 scene.environment.ground_color[1],
                 scene.environment.ground_color[2],
-                0.0,
+                tone_mapper_id,
             ],
             sun_dir_color: [sun_to_light.x, sun_to_light.y, sun_to_light.z, 0.0],
             light_view_proj: light_vp.to_cols_array_2d(),

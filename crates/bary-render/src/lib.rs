@@ -3796,4 +3796,71 @@ mod tests {
             "NightCityGlow must reflect vibrant neon bands on mirror chrome (night={night_peak}, black={black_peak})"
         );
     }
+
+    #[test]
+    fn headless_metal_viewport_honors_all_four_tone_mappers_in_pbr_and_sky() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        let mut scene = Scene::new_empty("ViewportToneMappersTest");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+        scene.environment.sky_zenith = [0.25, 0.45, 0.85];
+        scene.environment.sky_horizon = [0.95, 0.72, 0.50];
+        scene.environment.ambient_intensity = 0.6;
+        scene.environment.exposure = 1.6;
+        let sun = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "Key",
+            bary_math::Vec3::new(-0.3, -0.5, -0.8).normalize(),
+            [1.0, 0.92, 0.80],
+            6.5,
+        );
+        scene.lights.insert(sun.id, sun);
+
+        let mut red = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "HighChromaRed");
+        red.base_color = [0.95, 0.14, 0.08, 1.0];
+        red.roughness = 0.45;
+        let mid = scene.add_material(red);
+        scene.create_primitive_entity(
+            "Hero",
+            bary_geo::PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, -0.45, 0.0)),
+            Some(mid),
+            vec![],
+        );
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.25, 2.4);
+        scene.active_camera_mut().target = bary_math::Vec3::new(0.0, 0.0, 0.0);
+
+        let req = OffscreenRenderRequest {
+            width: 64,
+            height: 64,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+
+        let mut sky_rgbs = Vec::new();
+        let mut pbr_rgbs = Vec::new();
+        for tm in [
+            bary_scene::ToneMapper::AgxPunchy,
+            bary_scene::ToneMapper::AgxBase,
+            bary_scene::ToneMapper::AcesFilmic,
+            bary_scene::ToneMapper::Neutral,
+        ] {
+            scene.environment.tone_mapper = tm;
+            scene.bump_version();
+            let frame = renderer.render_offscreen(&scene, &req).expect("tone mapper render");
+            let sky_i = (6 * 64 + 32) * 4;
+            let pbr_i = (44 * 64 + 32) * 4;
+            sky_rgbs.push([frame.rgba[sky_i], frame.rgba[sky_i + 1], frame.rgba[sky_i + 2]]);
+            pbr_rgbs.push([frame.rgba[pbr_i], frame.rgba[pbr_i + 1], frame.rgba[pbr_i + 2]]);
+        }
+
+        // AgxPunchy vs AgxBase, AcesFilmic, and Neutral must all produce distinct color-managed output
+        assert_ne!(pbr_rgbs[0], pbr_rgbs[1], "AgxPunchy and AgxBase must differ on PBR surface: {pbr_rgbs:?}");
+        assert_ne!(pbr_rgbs[0], pbr_rgbs[2], "AgxPunchy and AcesFilmic must differ on PBR surface: {pbr_rgbs:?}");
+        assert_ne!(pbr_rgbs[2], pbr_rgbs[3], "AcesFilmic and Neutral must differ on PBR surface: {pbr_rgbs:?}");
+        assert_ne!(sky_rgbs[0], sky_rgbs[2], "Sky backdrop must also switch cleanly between AgxPunchy and AcesFilmic: {sky_rgbs:?}");
+    }
 }

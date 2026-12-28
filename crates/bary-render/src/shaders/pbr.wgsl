@@ -5,7 +5,7 @@ struct CameraUniform {
     params: vec4<f32>,         // x = shading_mode (u32 bits as f32), y = ambient_intensity, z = near, w = far
     sky_zenith: vec4<f32>,     // rgb = zenith, w = light_count
     sky_horizon: vec4<f32>,    // rgb = horizon, w = sky_model (0=StudioGradient, 1=Nishita, 2=SoftboxDome, 3=NightCity, 4=BlackStudio)
-    ground_color: vec4<f32>,   // rgb = ground, w = pad
+    ground_color: vec4<f32>,   // rgb = ground, w = tone_mapper (0=AgxPunchy, 1=AgxBase, 2=AcesFilmic, 3=Neutral)
     sun_dir_color: vec4<f32>,  // xyz = sun dir (towards light), w = pad
     light_view_proj: mat4x4<f32>,
     light_view_proj_near: mat4x4<f32>,
@@ -402,7 +402,7 @@ fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
     return mix(tbl[i0], tbl[i0 + 1u], f);
 }
 
-fn agx_tonemap_punchy(val_in: vec3<f32>) -> vec3<f32> {
+fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
     let agx_mat = mat3x3<f32>(
         vec3<f32>(0.6285, 0.1105, 0.0885),
         vec3<f32>(0.2785, 0.7785, 0.1880),
@@ -415,13 +415,29 @@ fn agx_tonemap_punchy(val_in: vec3<f32>) -> vec3<f32> {
     );
     var v = max(agx_mat * max(sanitize_radiance(val_in), vec3<f32>(1e-6)), vec3<f32>(1e-6));
     var x25 = clamp((log2(v) + 12.47393) / 25.0, vec3<f32>(0.0), vec3<f32>(1.0));
-    let sh_e = 0.3930;
-    let t = clamp((vec3<f32>(sh_e) - x25) / sh_e, vec3<f32>(0.0), vec3<f32>(1.0));
-    x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
-    x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
+    if (punchy) {
+        let sh_e = 0.3930;
+        let t = clamp((vec3<f32>(sh_e) - x25) / sh_e, vec3<f32>(0.0), vec3<f32>(1.0));
+        x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
+        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
+    }
     let y = vec3<f32>(agx_curve_1d_scalar(x25.r), agx_curve_1d_scalar(x25.g), agx_curve_1d_scalar(x25.b));
     let y_lin = pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4));
     return clamp(sanitize_vec3(agx_outset * y_lin), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn apply_tone_map(val_in: vec3<f32>, tm_mode: u32) -> vec3<f32> {
+    if (tm_mode == 0u) {
+        return agx_tonemap(val_in, true);
+    }
+    if (tm_mode == 1u) {
+        return agx_tonemap(val_in, false);
+    }
+    let x = sanitize_radiance(val_in);
+    if (tm_mode == 2u) {
+        return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return clamp(x / (x + vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_to_srgb_ch(c_in: f32) -> f32 {
@@ -766,6 +782,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let is_selected = (meta_flags & 1u) != 0u;
     let has_opaque_backdrop = (meta_flags & 2u) != 0u;
     let exposure = max(sanitize_f32(cam.camera_pos.w, 1.0), 0.0);
+    let tm_mode = u32(max(sanitize_f32(cam.ground_color.w, 0.0), 0.0) + 0.5);
 
     var rim_add = vec3<f32>(0.0);
     if (is_selected) {
@@ -797,11 +814,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
                 let d_r = select(safe_normalize(-eta_r * v + (eta_r * cos_i - sqrt(max(0.0, 1.0 - s2_r))) * n, r_iso), r_iso, s2_r >= 1.0);
                 let d_g = select(safe_normalize(-eta_g * v + (eta_g * cos_i - sqrt(max(0.0, 1.0 - s2_g))) * n, r_iso), r_iso, s2_g >= 1.0);
                 let d_b = select(safe_normalize(-eta_b * v + (eta_b * cos_i - sqrt(max(0.0, 1.0 - s2_b))) * n, r_iso), r_iso, s2_b >= 1.0);
-                let sky_lin = agx_tonemap_punchy(vec3<f32>(
+                let sky_lin = apply_tone_map(vec3<f32>(
                     sample_sky_ibl(d_r, refr_rough).r,
                     sample_sky_ibl(d_g, refr_rough).g,
                     sample_sky_ibl(d_b, refr_rough).b
-                ) * cam.params.y * exposure);
+                ) * cam.params.y * exposure, tm_mode);
                 let p_r = project_refracted_uv(in.world_pos, d_r, v, refr_dist);
                 let p_g = project_refracted_uv(in.world_pos, d_g, v, refr_dist);
                 let p_b = project_refracted_uv(in.world_pos, d_b, v, refr_dist);
@@ -823,14 +840,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
                     r_iso,
                     sin2_t >= 1.0
                 );
-                let sky_lin = agx_tonemap_punchy(sample_sky_ibl(refr_dir, refr_rough) * cam.params.y * exposure);
+                let sky_lin = apply_tone_map(sample_sky_ibl(refr_dir, refr_rough) * cam.params.y * exposure, tm_mode);
                 let proj = project_refracted_uv(in.world_pos, refr_dir, v, refr_dist);
                 let bg_lin = sample_opaque_blurred(proj.xy, roughness);
                 refr_bg_lin = mix(sky_lin, bg_lin, proj.z) * albedo * vol_atten;
             }
-            let opaque_lin = agx_tonemap_punchy(sanitize_radiance(lo + ambient + emissive_col + rim_add) * exposure);
+            let opaque_lin = apply_tone_map(sanitize_radiance(lo + ambient + emissive_col + rim_add) * exposure, tm_mode);
             let spec_amb = sanitize_radiance(((env_spec * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
-            let spec_lin = agx_tonemap_punchy(sanitize_radiance(lo_spec + spec_amb + emissive_col + rim_add) * exposure);
+            let spec_lin = apply_tone_map(sanitize_radiance(lo_spec + spec_amb + emissive_col + rim_add) * exposure, tm_mode);
             let f_trans = clamp(vec3<f32>(1.0) - f_ibl, vec3<f32>(0.0), vec3<f32>(1.0));
             let glass_lin = clamp(refr_bg_lin * f_trans + spec_lin, vec3<f32>(0.0), vec3<f32>(1.0));
             let final_lin = clamp(mix(opaque_lin, glass_lin, transmission), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -875,7 +892,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         color = mix(color, vec3<f32>(0.32, 0.35, 0.40) * (0.4 + 0.6 * max(dot(n, normalize(vec3<f32>(0.4, 0.8, 0.5))), 0.0)), 0.55);
     }
 
-    color = agx_tonemap_punchy(color * exposure);
+    color = apply_tone_map(color * exposure, tm_mode);
     color = linear_to_srgb(color);
     return vec4<f32>(sanitize_radiance(color), select(1.0, albedo_alpha, alpha_mode == 2u));
 }

@@ -262,7 +262,7 @@ const SKY_CDF_W: usize = 256;
 const SKY_CDF_H: usize = 128;
 const SKY_CDF_LEN: usize = SKY_CDF_H + SKY_CDF_H * SKY_CDF_W + 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct BlasKey {
     mesh_id: MeshId,
     generation: u64,
@@ -794,20 +794,20 @@ impl GpuPathTracer {
         let max_tex_bytes = self.ctx.device.limits().max_storage_buffer_binding_size as usize;
         let (tex_map, gpu_textures, gpu_texels) = pack_pt_textures(scene, max_tex_bytes);
 
-        // 1. Pack Principled BSDF v2 materials
-        let mut mat_map = HashMap::new();
-        let mut gpu_mats = Vec::new();
+        // 1. Pack Principled BSDF v2 materials (`scene.materials` is already sorted -> zero HashMap bloat)
+        let mut mat_map: Vec<(bary_scene::MaterialId, u32)> = Vec::with_capacity(scene.materials.len());
+        let mut gpu_mats = Vec::with_capacity(scene.materials.len() + 1);
         let default_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Default");
         gpu_mats.push(pack_pt_material(&default_mat, &tex_map));
         for (&mid, m) in &scene.materials {
             let idx = gpu_mats.len() as u32;
-            mat_map.insert(mid, idx);
+            mat_map.push((mid, idx));
             gpu_mats.push(pack_pt_material(m, &tex_map));
         }
 
         // 2. Gather visible instances, build/reuse per-mesh BLASes (parallel across CPU cores!), compute world AABBs
         struct RawInstance {
-            blas_key: BlasKey,
+            blas_idx: usize,
             world: Mat4,
             inv_world: Mat4,
             prev_world: Mat4,
@@ -819,7 +819,7 @@ impl GpuPathTracer {
 
         // Pre-pass: build any uncached BLASes in parallel via std::thread::scope (zero new deps!)
         let mut missing_blas: Vec<(BlasKey, &TriMesh)> = Vec::new();
-        let mut missing_seen: HashMap<BlasKey, ()> = HashMap::new();
+        let mut missing_seen: Vec<BlasKey> = Vec::new();
         let mut missing_tris = 0usize;
         for (&eid, ent) in &scene.entities {
             if !scene.is_effectively_visible(eid) {
@@ -834,7 +834,10 @@ impl GpuPathTracer {
                 continue;
             }
             let key = compute_blas_key(mid, &asset.mesh);
-            if !self.blas_cache.contains_key(&key) && missing_seen.insert(key, ()).is_none() {
+            if !self.blas_cache.contains_key(&key)
+                && let Err(pos) = missing_seen.binary_search(&key)
+            {
+                missing_seen.insert(pos, key);
                 missing_tris += tc;
                 missing_blas.push((key, &asset.mesh));
             }
@@ -885,7 +888,7 @@ impl GpuPathTracer {
         let mut raw_instances: Vec<RawInstance> = Vec::new();
         let mut curr_transforms: HashMap<EntityId, Mat4> = HashMap::new();
         let mut unique_blas_keys: Vec<BlasKey> = Vec::new();
-        let mut unique_blas_set: HashMap<BlasKey, usize> = HashMap::new();
+        let mut unique_blas_index: Vec<(BlasKey, usize)> = Vec::new();
         let mut instanced_tri_count = 0usize;
 
         for (&eid, ent) in &scene.entities {
@@ -915,10 +918,15 @@ impl GpuPathTracer {
             if cached.bvh.is_empty() || cached.local_geom.is_empty() {
                 continue;
             }
-            if let std::collections::hash_map::Entry::Vacant(e) = unique_blas_set.entry(key) {
-                e.insert(unique_blas_keys.len());
-                unique_blas_keys.push(key);
-            }
+            let blas_idx = match unique_blas_index.binary_search_by_key(&key, |&(k, _)| k) {
+                Ok(pos) => unique_blas_index[pos].1,
+                Err(pos) => {
+                    let idx = unique_blas_keys.len();
+                    unique_blas_keys.push(key);
+                    unique_blas_index.insert(pos, (key, idx));
+                    idx
+                }
+            };
 
             let world_aabb = transform_aabb(&cached.local_aabb, world);
             if !world_aabb.is_valid() {
@@ -926,12 +934,12 @@ impl GpuPathTracer {
             }
             let mat_idx = ent
                 .material_id
-                .and_then(|id| mat_map.get(&id).copied())
+                .and_then(|id| mat_map.binary_search_by_key(&id, |&(k, _)| k).ok().map(|i| mat_map[i].1))
                 .unwrap_or(0);
             instanced_tri_count += cached.local_geom.len();
 
             raw_instances.push(RawInstance {
-                blas_key: key,
+                blas_idx,
                 world,
                 inv_world,
                 prev_world,
@@ -966,7 +974,7 @@ impl GpuPathTracer {
             .as_ref()
             .is_some_and(|prev| prev.blas_keys == unique_blas_keys);
 
-        let mut blas_root_offsets: HashMap<BlasKey, u32> = HashMap::with_capacity(unique_blas_keys.len());
+        let mut blas_root_offsets: Vec<u32> = Vec::with_capacity(unique_blas_keys.len());
         let mut all_tri_geom: Vec<GpuTriGeom> = Vec::new();
         let mut all_tri_shade: Vec<GpuTriShade> = Vec::new();
         let mut running_tri_offset: u32 = 0;
@@ -975,7 +983,7 @@ impl GpuPathTracer {
             let cached = &self.blas_cache[&key];
             let node_base = all_nodes.len() as u32;
             let tri_base = running_tri_offset;
-            blas_root_offsets.insert(key, node_base);
+            blas_root_offsets.push(node_base);
 
             for &n in &cached.bvh.nodes {
                 let adjusted_lof = if n.tri_count > 0 {
@@ -1000,7 +1008,7 @@ impl GpuPathTracer {
         let mut gpu_instances: Vec<GpuInstance> = Vec::with_capacity(tlas_order.len().max(1));
         for &raw_idx in &tlas_order {
             let r = &raw_instances[raw_idx as usize];
-            let blas_root = blas_root_offsets[&r.blas_key];
+            let blas_root = blas_root_offsets[r.blas_idx];
             // Pre-pack static instance opacity, alpha_mode & volumetric absorption bits into `meta[3]`
             // so `trace_ray` and `trace_shadow_anyhit` never fetch 256-byte `GpuPtMaterial` on opaque hits!
             let (alpha_mode, is_opaque, has_vol_abs) =
@@ -2974,7 +2982,7 @@ fn mean_texture_linear_rgb(scene: &Scene, tid: TextureId) -> [f32; 3] {
 
 fn pack_pt_lights_and_emissive(
     scene: &Scene,
-    mat_map: &HashMap<bary_scene::MaterialId, u32>,
+    mat_map: &[(bary_scene::MaterialId, u32)],
     gpu_mats: &mut [GpuPtMaterial],
 ) -> (Vec<GpuPtLight>, u32, u32, f32) {
     let mut out = Vec::new();
@@ -3094,8 +3102,8 @@ fn pack_pt_lights_and_emissive(
 
     // Collect Emissive Mesh Triangles into the unified Power-Weighted Light CDF!
     // Per-material all-or-nothing registration preserves exact Veach MIS energy conservation.
-    let mut emissive_by_mat: HashMap<u32, Vec<GpuPtLight>> = HashMap::new();
-    let mut tex_mean_cache: HashMap<TextureId, [f32; 3]> = HashMap::new();
+    let mut emissive_by_mat: Vec<(u32, Vec<GpuPtLight>)> = Vec::new();
+    let mut tex_mean_cache: Vec<(TextureId, [f32; 3])> = Vec::new();
 
     for (&eid, ent) in &scene.entities {
         if !scene.is_effectively_visible(eid) {
@@ -3104,10 +3112,10 @@ fn pack_pt_lights_and_emissive(
         let (Some(mesh_id), Some(mat_id)) = (ent.mesh_id, ent.material_id) else {
             continue;
         };
-        let (Some(asset), Some(mat), Some(&mat_idx)) = (
+        let (Some(asset), Some(mat), Some(mat_idx)) = (
             scene.meshes.get(&mesh_id),
             scene.materials.get(&mat_id),
-            mat_map.get(&mat_id),
+            mat_map.binary_search_by_key(&mat_id, |&(k, _)| k).ok().map(|i| mat_map[i].1),
         ) else {
             continue;
         };
@@ -3120,9 +3128,14 @@ fn pack_pt_lights_and_emissive(
             srgb_to_linear(mat.emissive[2]) * mat.emissive_strength,
         ];
         if let Some(etid) = mat.emissive_texture {
-            let mean = *tex_mean_cache
-                .entry(etid)
-                .or_insert_with(|| mean_texture_linear_rgb(scene, etid));
+            let mean = match tex_mean_cache.binary_search_by_key(&etid, |&(k, _)| k) {
+                Ok(pos) => tex_mean_cache[pos].1,
+                Err(pos) => {
+                    let m = mean_texture_linear_rgb(scene, etid);
+                    tex_mean_cache.insert(pos, (etid, m));
+                    m
+                }
+            };
             emit_rgb[0] *= mean[0];
             emit_rgb[1] *= mean[1];
             emit_rgb[2] *= mean[2];
@@ -3138,7 +3151,13 @@ fn pack_pt_lights_and_emissive(
         }
         let mesh = &asset.mesh;
         let vlen = mesh.vertices.len();
-        let entry = emissive_by_mat.entry(mat_idx).or_default();
+        let entry = match emissive_by_mat.binary_search_by_key(&mat_idx, |&(k, _)| k) {
+            Ok(pos) => &mut emissive_by_mat[pos].1,
+            Err(pos) => {
+                emissive_by_mat.insert(pos, (mat_idx, Vec::new()));
+                &mut emissive_by_mat[pos].1
+            }
+        };
         for tri in mesh.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if i0 >= vlen || i1 >= vlen || i2 >= vlen {
@@ -3285,17 +3304,14 @@ fn hash_scene_textures(scene: &Scene) -> u64 {
 fn pack_pt_textures(
     scene: &Scene,
     max_binding_bytes: usize,
-) -> (HashMap<TextureId, u32>, Vec<GpuPtTexture>, Vec<u32>) {
+) -> (Vec<(TextureId, u32)>, Vec<GpuPtTexture>, Vec<u32>) {
     let mut tex_ids: Vec<TextureId> = Vec::new();
-    let mut seen: HashMap<TextureId, ()> = HashMap::new();
     let mut collect = |tid_opt: Option<TextureId>| {
         if let Some(tid) = tid_opt
-            && !seen.contains_key(&tid)
             && let Some(t) = scene.textures.get(&tid)
             && t.width > 0
             && t.height > 0
         {
-            seen.insert(tid, ());
             tex_ids.push(tid);
         }
     };
@@ -3306,6 +3322,8 @@ fn pack_pt_textures(
         collect(m.emissive_texture);
         collect(m.anisotropy_texture);
     }
+    tex_ids.sort_unstable();
+    tex_ids.dedup();
 
     let max_texels = (max_binding_bytes / 4).saturating_sub(16_384).max(4096);
     // Track per-texture mip shift (0 = native resolution, 1 = 2x2 downsampled, ...)
@@ -3338,7 +3356,7 @@ fn pack_pt_textures(
         shifts[bi] += 1;
     }
 
-    let mut tex_map: HashMap<TextureId, u32> = HashMap::new();
+    let mut tex_map: Vec<(TextureId, u32)> = Vec::with_capacity(tex_ids.len());
     let mut gpu_textures: Vec<GpuPtTexture> = Vec::new();
     let mut gpu_texels: Vec<u32> = Vec::new();
 
@@ -3408,7 +3426,7 @@ fn pack_pt_textures(
             height: dh,
             flags: if tex.srgb { 1u32 } else { 0u32 },
         });
-        tex_map.insert(tid, idx);
+        tex_map.push((tid, idx));
     }
 
     if gpu_textures.is_empty() {
@@ -3420,7 +3438,7 @@ fn pack_pt_textures(
     (tex_map, gpu_textures, gpu_texels)
 }
 
-fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPtMaterial {
+fn pack_pt_material(m: &PbrMaterial, tex_map: &[(TextureId, u32)]) -> GpuPtMaterial {
     let (proc_kind, scale, detail, bump, sec_col, r_var, extra2) = match &m.procedural_surface {
         ProceduralSurface::None => (
             0.0,
@@ -3553,7 +3571,7 @@ fn pack_pt_material(m: &PbrMaterial, tex_map: &HashMap<TextureId, u32>) -> GpuPt
     };
 
     let resolve_tex = |tid: Option<TextureId>| -> u32 {
-        tid.and_then(|id| tex_map.get(&id).copied())
+        tid.and_then(|id| tex_map.binary_search_by_key(&id, |&(k, _)| k).ok().map(|i| tex_map[i].1))
             .unwrap_or(INVALID_TEX_ID)
     };
     let alpha_mode = match m.alpha_mode {

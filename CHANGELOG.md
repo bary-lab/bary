@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.38] - 2026-12-28
+
+### Added & Optimized — Real-Time PBR Viewport & Skybox 4-Mode Tone-Mapper Parity (`AgxPunchy`/`AgxBase`/`AcesFilmic`/`Neutral`) & `pathtracer.rs` SwissTable Diet
+- **Unified 4-Mode Tone Mapping Across `pbr.wgsl` & `sky.wgsl` (`crates/bary-render/src/{renderer.rs,shaders/pbr.wgsl,shaders/sky.wgsl}`, `gpu` gated — 0 B in `bary-lite`)**:
+  - Packed `scene.environment.tone_mapper` into the free padding float `cam.ground_color.w` (**0 extra GPU uniform bytes**!) so the real-time PBR viewport and sky backdrop now honor all 4 color-management modes (`AgxPunchy`, `AgxBase`, `AcesFilmic`, `Neutral`) bit-for-bit with `postprocess.wgsl` and `bary-web`.
+  - Upgraded `sky.wgsl` from legacy hardcoded ACES + `pow(1/2.2)` to exact Blender 5.3.1 AgX / ACES / Neutral + IEC 61966-2-1 sRGB, eliminating color-management seams between sky backdrop and PBR meshes.
+  - Added live Metal GPU regression test `headless_metal_viewport_honors_all_four_tone_mappers_in_pbr_and_sky` (`41/41` Metal GPU tests).
+- **`pathtracer.rs` Zero-Overhead SwissTable `HashMap` Diet (`crates/bary-render/src/pathtracer.rs`)**:
+  - Eliminated 8 single-pass `HashMap` monomorphizations (`mat_map`, `tex_map`, `seen`, `missing_seen`, `unique_blas_set`, `blas_root_offsets`, `emissive_by_mat`, `tex_mean_cache`) in favor of sorted `Vec` binary search and O(1) BLAS array indexing, reclaiming substantial binary headroom in `bary`.
+
 ## [2.5.37] - 2026-12-28
 
 ### Added — Pixar OpenUSD `.usda` Production Interop: `primvars:displayColor`/`displayOpacity` (`COLOR_0`), Orthographic Camera, Lens Shift & Gridded Softboxes (`full-io` gated — 0 B in `bary-lite`)
