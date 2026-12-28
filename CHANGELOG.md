@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.64] - 2026-12-28
+
+### Added — Analytical Exponential Height Fog & Nishita Physical Auto-Sun in Zero-CDN `< 40 KB` Standalone HTML Exporter (`full-io` gated — `0 B` in `bary-lite`)
+- **Standalone HTML Viewer Atmosphere Parity (`crates/bary-io/src/web_viewer.html`, `web_export.rs`)**:
+  - Added closed-form analytical exponential height fog (`fogDensity`, `fogHeightFalloff`, `fogColor`) across both the embedded WebGPU WGSL shader (`u.fog`) and the Canvas2D fallback path.
+  - Synthesized physical Nishita directional sun direction & golden-hour air-mass transmittance when exporting `nishita_physical` / `sunElevationDeg` / `sunAzimuthDeg` scenes with zero explicit directional lights (1:1 parity with `bary-web 2.4.64`), while compacting template CSS/JS to keep standalone showcase exports strictly `< 40 KB` (`73/73` `bary-io` tests, `0 B` in `bary-lite`).
+
 ## [2.5.63] - 2026-12-28
 
 ### Fixed — Unit-Aware Physical Light Audit, HDRI/Nishita Dome Autofix Preservation & Orthographic `Camera::frame_aabb`

@@ -111,6 +111,8 @@ mod tests {
         assert!(html.contains("activeCam.shiftX"));
         assert!(html.contains("id=\"btnProj\""));
         assert!(html.contains("const ortho="));
+        assert!(html.contains("fog:vec4f"));
+        assert!(html.contains("nishSun"));
         assert!(html.len() < 40_000, "standalone HTML grew past 40 KB: {} B", html.len());
     }
 }
