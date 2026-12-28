@@ -126,6 +126,16 @@ pub struct BaryEnvironment {
     pub bloom_threshold: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vignette: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chromatic_aberration: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_grain: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_rotation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_elevation_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_azimuth_deg: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1080,6 +1090,19 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
             bloom_intensity: Some(clean_f32(scene.environment.bloom_intensity.max(0.0))),
             bloom_threshold: Some(clean_f32(scene.environment.bloom_threshold.max(0.0))),
             vignette: Some(clean_f32(scene.environment.vignette.clamp(0.0, 1.0))),
+            chromatic_aberration: (scene.environment.chromatic_aberration > 1e-6)
+                .then(|| clean_f32(scene.environment.chromatic_aberration.clamp(0.0, 0.05))),
+            film_grain: (scene.environment.film_grain > 1e-6)
+                .then(|| clean_f32(scene.environment.film_grain.clamp(0.0, 1.0))),
+            background_rotation: None,
+            sun_elevation_deg: (scene.environment.sky_model == SkyModel::NishitaPhysical
+                || (scene.environment.sun_elevation_deg - 32.0).abs() > 1e-3
+                || (scene.environment.sun_azimuth_deg - 38.0).abs() > 1e-3)
+                .then(|| clean_f32(scene.environment.sun_elevation_deg.clamp(-15.0, 90.0))),
+            sun_azimuth_deg: (scene.environment.sky_model == SkyModel::NishitaPhysical
+                || (scene.environment.sun_elevation_deg - 32.0).abs() > 1e-3
+                || (scene.environment.sun_azimuth_deg - 38.0).abs() > 1e-3)
+                .then(|| clean_f32(scene.environment.sun_azimuth_deg.clamp(-360.0, 360.0))),
         },
         cameras,
         lights,
@@ -1340,6 +1363,22 @@ fn reconstruct_geometry(geom: &BaryGeometry) -> Result<(Option<PrimitiveSpec>, O
     }
 }
 
+#[inline(never)]
+fn check_env_range(
+    val: Option<f32>,
+    lo: f32,
+    hi: f32,
+    field: &str,
+) -> Result<Option<f32>, IoError> {
+    match val {
+        Some(v) if v.is_finite() && (lo..=hi).contains(&v) => Ok(Some(v)),
+        Some(_) => Err(IoError::InvalidSceneIr(format!(
+            "environment.{field} out of range [{lo}, {hi}]"
+        ))),
+        None => Ok(None),
+    }
+}
+
 /// Import a `BarySceneIR v1` structure into a full native `Scene`, validating schema,
 /// finite transforms, and acyclic parent hierarchy.
 pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
@@ -1384,53 +1423,58 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             fc[2].clamp(0.0, 1.0),
         ];
     }
-    if let Some(fd) = ir.environment.fog_density {
-        if !fd.is_finite() || fd < 0.0 {
-            return Err(IoError::InvalidSceneIr(
-                "environment.fogDensity must be finite and >= 0".into(),
-            ));
-        }
+    if let Some(fd) = check_env_range(ir.environment.fog_density, 0.0, f32::MAX, "fogDensity")? {
         scene.environment.fog_density = fd.clamp(0.0, 10.0);
     }
-    if let Some(fh) = ir.environment.fog_height_falloff {
-        if !fh.is_finite() || fh < 0.0 {
-            return Err(IoError::InvalidSceneIr(
-                "environment.fogHeightFalloff must be finite and >= 0".into(),
-            ));
-        }
+    if let Some(fh) =
+        check_env_range(ir.environment.fog_height_falloff, 0.0, f32::MAX, "fogHeightFalloff")?
+    {
         scene.environment.fog_height_falloff = fh.clamp(0.0, 20.0);
     }
-    if let Some(fa) = ir.environment.fog_anisotropy {
-        if !fa.is_finite() || !(-0.95..=0.95).contains(&fa) {
-            return Err(IoError::InvalidSceneIr(
-                "environment.fogAnisotropy must be finite in [-0.95, 0.95]".into(),
-            ));
-        }
+    if let Some(fa) = check_env_range(ir.environment.fog_anisotropy, -0.95, 0.95, "fogAnisotropy")? {
         scene.environment.fog_anisotropy = fa.clamp(-0.9, 0.9);
     }
-    if let Some(bi) = ir.environment.bloom_intensity {
-        if !bi.is_finite() || bi < 0.0 {
-            return Err(IoError::InvalidSceneIr(
-                "environment.bloomIntensity must be finite and >= 0".into(),
-            ));
-        }
+    if let Some(bi) =
+        check_env_range(ir.environment.bloom_intensity, 0.0, f32::MAX, "bloomIntensity")?
+    {
         scene.environment.bloom_intensity = bi.clamp(0.0, 5.0);
     }
-    if let Some(bt) = ir.environment.bloom_threshold {
-        if !bt.is_finite() || bt < 0.0 {
-            return Err(IoError::InvalidSceneIr(
-                "environment.bloomThreshold must be finite and >= 0".into(),
-            ));
-        }
+    if let Some(bt) =
+        check_env_range(ir.environment.bloom_threshold, 0.0, f32::MAX, "bloomThreshold")?
+    {
         scene.environment.bloom_threshold = bt.clamp(0.0, 100.0);
     }
-    if let Some(vig) = ir.environment.vignette {
-        if !vig.is_finite() || !(0.0..=1.0).contains(&vig) {
-            return Err(IoError::InvalidSceneIr(
-                "environment.vignette must be finite in [0, 1]".into(),
-            ));
-        }
+    if let Some(vig) = check_env_range(ir.environment.vignette, 0.0, 1.0, "vignette")? {
         scene.environment.vignette = vig;
+    }
+    if let Some(ca) =
+        check_env_range(ir.environment.chromatic_aberration, 0.0, 0.05, "chromaticAberration")?
+    {
+        scene.environment.chromatic_aberration = ca;
+    }
+    if let Some(fg) = check_env_range(ir.environment.film_grain, 0.0, 1.0, "filmGrain")? {
+        scene.environment.film_grain = fg;
+    }
+    let _ = check_env_range(
+        ir.environment.background_rotation,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        "backgroundRotation",
+    )?;
+    let sun_el = check_env_range(ir.environment.sun_elevation_deg, -15.0, 90.0, "sunElevationDeg")?;
+    let sun_az = check_env_range(ir.environment.sun_azimuth_deg, -360.0, 360.0, "sunAzimuthDeg")?;
+    if sun_el.is_some() || sun_az.is_some() {
+        if let Some(el) = sun_el {
+            scene.environment.sun_elevation_deg = el;
+        }
+        if let Some(az) = sun_az {
+            scene.environment.sun_azimuth_deg = az;
+        }
+        let el = scene.environment.sun_elevation_deg.to_radians();
+        let az = scene.environment.sun_azimuth_deg.to_radians();
+        scene.environment.sun_direction =
+            Vec3::new(el.cos() * az.cos(), -el.sin(), -el.cos() * az.sin())
+                .normalize_or(Vec3::NEG_Y);
     }
 
     // 2. Cameras
@@ -2347,5 +2391,56 @@ mod tests {
         assert!((opt_restored.environment.vignette - 0.16).abs() < 1e-4);
         let bad_vig = opt_json.replace("0.16", "1.8");
         assert!(import_bary_ir_json(&bad_vig).is_err());
+    }
+
+    #[test]
+    fn bary_ir_v1_preserves_cinema_optics_and_nishita_sun() {
+        let mut scene = Scene::new_empty("CinemaSunIR");
+        scene.environment.sky_model = SkyModel::NishitaPhysical;
+        scene.environment.chromatic_aberration = 0.012;
+        scene.environment.film_grain = 0.08;
+        scene.environment.sun_elevation_deg = 14.5;
+        scene.environment.sun_azimuth_deg = 128.0;
+
+        let json = export_bary_ir_json(&scene).expect("export cinema optics & Nishita sun IR");
+        assert!(json.contains("\"chromaticAberration\""));
+        assert!(json.contains("\"filmGrain\""));
+        assert!(json.contains("\"sunElevationDeg\""));
+        assert!(json.contains("\"sunAzimuthDeg\""));
+
+        let restored = import_bary_ir_json(&json).expect("import cinema optics & Nishita sun IR");
+        assert_eq!(restored.environment.sky_model, SkyModel::NishitaPhysical);
+        assert!((restored.environment.chromatic_aberration - 0.012).abs() < 1e-5);
+        assert!((restored.environment.film_grain - 0.08).abs() < 1e-5);
+        assert!((restored.environment.sun_elevation_deg - 14.5).abs() < 1e-4);
+        assert!((restored.environment.sun_azimuth_deg - 128.0).abs() < 1e-4);
+        // Sun travel direction points downward (-Y) for positive elevation
+        assert!(restored.environment.sun_direction.y < -0.2);
+
+        // Cross-engine backgroundRotation (authored by bary-web) validates & imports cleanly
+        let mut ir = export_scene_to_bary_ir(&scene);
+        ir.environment.background_rotation = Some(1.25);
+        assert!(import_bary_ir_to_scene(&ir).is_ok());
+
+        // Reject out-of-range optics & sun angles
+        let mut bad_ca = ir.clone();
+        bad_ca.environment.chromatic_aberration = Some(0.2);
+        assert!(import_bary_ir_to_scene(&bad_ca).is_err());
+
+        let mut bad_grain = ir.clone();
+        bad_grain.environment.film_grain = Some(1.5);
+        assert!(import_bary_ir_to_scene(&bad_grain).is_err());
+
+        let mut bad_rot = ir.clone();
+        bad_rot.environment.background_rotation = Some(f32::NAN);
+        assert!(import_bary_ir_to_scene(&bad_rot).is_err());
+
+        let mut bad_el = ir.clone();
+        bad_el.environment.sun_elevation_deg = Some(95.0);
+        assert!(import_bary_ir_to_scene(&bad_el).is_err());
+
+        let mut bad_az = ir;
+        bad_az.environment.sun_azimuth_deg = Some(400.0);
+        assert!(import_bary_ir_to_scene(&bad_az).is_err());
     }
 }

@@ -1,4 +1,4 @@
-# Bary `v2.5.50`
+# Bary `v2.5.55`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
@@ -9,7 +9,7 @@
 
 > **零 Python · 零桌面 GUI 包袱 · 告别 1.3 GiB 庞大运行时。** 按场景选择精准档位：
 > - **`bary-lite`（`849 KiB`）** — 纯 CPU 多核路径追踪 + 参数化 CAD / `f64` CSG + DFM 3D 打印质检 + ISO STEP AP214 / STL / 3MF / 自动孔径 PCD 蓝图 + Slim MCP。
-> - **`bary`（`3.79 MiB`）** — 零依赖 `wgpu` Metal/Vulkan/DX12 计算着色器路径追踪与实时 PBR 视口（ReSTIR DI、5×5 SVGF、视口 HDRI 天空盒/IBL + 12 模式程序化微表面 + 天空/玻璃解析高度雾 + ORM 环境光遮蔽 + 焦点聚光阴影、glTF 2.0 骨骼蒙皮/形态键/ORM、`EXT_mesh_gpu_instancing` 与全量 11/11 Khronos PBR Next 光学扩展、AgX、OpenUSD `UsdUVTexture`/`DomeLight`/`timeSamples`、`BarySceneIR v1`、6-AOV EXR/NPY）+ 5 工具精简 / 78 工具全量 MCP。
+> - **`bary`（`3.79 MiB`）** — 零依赖 `wgpu` Metal/Vulkan/DX12 计算着色器路径追踪与实时 PBR 视口（ReSTIR DI、5×5 SVGF、视口 HDRI 天空盒/IBL + Nishita 物理大气天空与自动太阳 + 12 模式程序化微表面 + 天空/玻璃解析高度雾 + ORM 环境光遮蔽 + 焦点聚光阴影、glTF 2.0 骨骼蒙皮/形态键/ORM/`KHR_materials_pbrSpecularGlossiness`、`EXT_mesh_gpu_instancing` 与全量 11/11 Khronos PBR Next 光学扩展、OBJ/MTL 4 通道 PBR 贴图、AgX、OpenUSD `PointInstancer`/`UsdUVTexture`/`DomeLight`/`timeSamples`、`BarySceneIR v1`、6-AOV EXR/NPY）+ 5 工具精简 / 78 工具全量 MCP。
 > - **`bary-pro`（`53 MiB`）** — 自包含打包 Apache-2.0 **Intel OpenImageDenoise 2.5.1**；在 **53 套成熟开源资产对比（51/53 更快，中位提速 `4.38×`，最高 `14.91×`）**、**10/10 渲染动画** 及 **3/3 企业级 4K 20 秒六镜头电影级大片（快 `1.30×–2.17×`）** 中全面快于 Blender 5.3.1 Cycles。
 >
 > **访问 [▶ 官方 4K 交互展示站（含白模↔PBR 拖拽对比）](https://bary-lab.github.io/bary/) · 在 `bary` 中无头创作 → 在 [`bary-web`](https://github.com/bary-lab/bary-web) 浏览器交付（[▶ 在线 WebGPU 演示](https://bary-lab.github.io/bary-web/)）。**

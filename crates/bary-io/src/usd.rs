@@ -196,6 +196,45 @@ fn write_usd_mesh_geom(out: &mut String, indent: &str, mesh: &TriMesh) {
     }
 }
 
+#[inline(never)]
+fn usd_f(out: &mut String, prefix: &str, v: f32) {
+    let _ = writeln!(out, "{prefix}{:.4}", finite_or(v, 0.0));
+}
+
+#[inline(never)]
+fn usd_v3(out: &mut String, prefix: &str, v: [f32; 3]) {
+    let _ = writeln!(
+        out,
+        "{prefix}({:.4}, {:.4}, {:.4})",
+        finite_or(v[0], 0.0),
+        finite_or(v[1], 0.0),
+        finite_or(v[2], 0.0),
+    );
+}
+
+#[inline(never)]
+fn usd_xform(out: &mut String, pos: Vec3, rot: Vec3, scale: Option<Vec3>) {
+    let _ = writeln!(
+        out,
+        "        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})\n        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
+        finite_or(pos.x, 0.0),
+        finite_or(pos.y, 0.0),
+        finite_or(pos.z, 0.0),
+        finite_or(rot.x, 0.0),
+        finite_or(rot.y, 0.0),
+        finite_or(rot.z, 0.0),
+    );
+    if let Some(s) = scale {
+        let _ = writeln!(
+            out,
+            "        float3 xformOp:scale = ({:.5}, {:.5}, {:.5})",
+            finite_or(s.x, 1.0),
+            finite_or(s.y, 1.0),
+            finite_or(s.z, 1.0),
+        );
+    }
+}
+
 /// Export the visible `Scene` into Pixar OpenUSD ASCII (`.usda`) text,
 /// including `timeSamples` keyframe animation curves when `scene.animation.tracks` is populated.
 pub fn export_usda_string(scene: &Scene) -> String {
@@ -211,27 +250,19 @@ pub fn export_usda_string(scene: &Scene) -> String {
         .max(0.0);
     let end_tc = (max_t * fps).round().max(0.0);
 
-    let _ = writeln!(out, "#usda 1.0");
-    let _ = writeln!(out, "(");
-    let _ = writeln!(out, "    defaultPrim = \"World\"");
-    let _ = writeln!(out, "    metersPerUnit = 1");
-    let _ = writeln!(out, "    upAxis = \"Y\"");
+    out.push_str("#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n");
     if has_anim {
-        let _ = writeln!(out, "    startTimeCode = 0");
-        let _ = writeln!(out, "    endTimeCode = {:.4}", end_tc);
-        let _ = writeln!(out, "    framesPerSecond = {:.4}", fps);
-        let _ = writeln!(out, "    timeCodesPerSecond = {:.4}", fps);
+        out.push_str("    startTimeCode = 0\n");
+        usd_f(&mut out, "    endTimeCode = ", end_tc);
+        usd_f(&mut out, "    framesPerSecond = ", fps);
+        usd_f(&mut out, "    timeCodesPerSecond = ", fps);
     }
-    let _ = writeln!(out, "    doc = \"Exported by Bary Studio OpenUSD Engine\"");
-    let _ = writeln!(out, ")\n");
-
-    let _ = writeln!(out, "def Xform \"World\"");
-    let _ = writeln!(out, "{{");
+    out.push_str(
+        "    doc = \"Exported by Bary Studio OpenUSD Engine\"\n)\n\ndef Xform \"World\"\n{\n    def Scope \"Materials\"\n    {\n",
+    );
 
     // 1. Materials scope (UsdPreviewSurface; `scene.materials` is already sorted by MaterialId -> zero HashMap bloat)
     let mut mat_paths: Vec<(MaterialId, String)> = Vec::with_capacity(scene.materials.len());
-    let _ = writeln!(out, "    def Scope \"Materials\"");
-    let _ = writeln!(out, "    {{");
     for (&mid, mat) in &scene.materials {
         let mname = format!("{}_{}", sanitize_usd_ident(&mat.name), mid.0);
         let mpath = format!("/World/Materials/{mname}");
@@ -239,70 +270,60 @@ pub fn export_usda_string(scene: &Scene) -> String {
 
         let _ = writeln!(
             out,
-            "        def Material \"{mname}\"\n        {{\n            token outputs:surface.connect = </World/Materials/{mname}/PreviewSurface.outputs:surface>\n            def Shader \"PreviewSurface\"\n            {{\n                uniform token info:id = \"UsdPreviewSurface\"\n                color3f inputs:diffuseColor = ({:.4}, {:.4}, {:.4})\n                float inputs:metallic = {:.4}\n                float inputs:roughness = {:.4}\n                float inputs:ior = {:.4}\n                float inputs:opacity = {:.4}",
-            finite_or(mat.base_color[0], 0.8),
-            finite_or(mat.base_color[1], 0.8),
-            finite_or(mat.base_color[2], 0.8),
-            finite_or(mat.metallic, 0.0).clamp(0.0, 1.0),
-            finite_or(mat.roughness, 0.5).clamp(0.02, 1.0),
-            finite_or(mat.ior, 1.5).clamp(1.0, 4.0),
-            if mat.transmission > 1e-4 {
-                (1.0 - finite_or(mat.transmission, 0.0).clamp(0.0, 1.0) * 0.85).clamp(0.05, 1.0)
-            } else {
-                finite_or(mat.base_color[3], 1.0).clamp(0.0, 1.0)
-            },
+            "        def Material \"{mname}\"\n        {{\n            token outputs:surface.connect = </World/Materials/{mname}/PreviewSurface.outputs:surface>\n            def Shader \"PreviewSurface\"\n            {{\n                uniform token info:id = \"UsdPreviewSurface\""
         );
+        usd_v3(
+            &mut out,
+            "                color3f inputs:diffuseColor = ",
+            [
+                finite_or(mat.base_color[0], 0.8),
+                finite_or(mat.base_color[1], 0.8),
+                finite_or(mat.base_color[2], 0.8),
+            ],
+        );
+        usd_f(&mut out, "                float inputs:metallic = ", finite_or(mat.metallic, 0.0).clamp(0.0, 1.0));
+        usd_f(&mut out, "                float inputs:roughness = ", finite_or(mat.roughness, 0.5).clamp(0.02, 1.0));
+        usd_f(&mut out, "                float inputs:ior = ", finite_or(mat.ior, 1.5).clamp(1.0, 4.0));
+        let opacity = if mat.transmission > 1e-4 {
+            (1.0 - finite_or(mat.transmission, 0.0).clamp(0.0, 1.0) * 0.85).clamp(0.05, 1.0)
+        } else {
+            finite_or(mat.base_color[3], 1.0).clamp(0.0, 1.0)
+        };
+        usd_f(&mut out, "                float inputs:opacity = ", opacity);
         if mat.alpha_mode == AlphaMode::Mask {
-            let _ = writeln!(
-                out,
-                "                float inputs:opacityThreshold = {:.4}",
-                finite_or(mat.alpha_cutoff, 0.5).clamp(0.001, 1.0)
-            );
+            usd_f(&mut out, "                float inputs:opacityThreshold = ", finite_or(mat.alpha_cutoff, 0.5).clamp(0.001, 1.0));
         }
         if mat.clearcoat > 1e-4 {
-            let _ = writeln!(
-                out,
-                "                float inputs:clearcoat = {:.4}",
-                finite_or(mat.clearcoat, 0.0).clamp(0.0, 1.0)
-            );
-            let _ = writeln!(
-                out,
-                "                float inputs:clearcoatRoughness = {:.4}",
-                finite_or(mat.clearcoat_roughness, 0.1).clamp(0.01, 1.0)
-            );
+            usd_f(&mut out, "                float inputs:clearcoat = ", finite_or(mat.clearcoat, 0.0).clamp(0.0, 1.0));
+            usd_f(&mut out, "                float inputs:clearcoatRoughness = ", finite_or(mat.clearcoat_roughness, 0.1).clamp(0.01, 1.0));
         }
-        let _ = writeln!(
-            out,
-            "                color3f inputs:emissiveColor = ({:.4}, {:.4}, {:.4})",
-            finite_or(mat.emissive[0] * mat.emissive_strength, 0.0).max(0.0),
-            finite_or(mat.emissive[1] * mat.emissive_strength, 0.0).max(0.0),
-            finite_or(mat.emissive[2] * mat.emissive_strength, 0.0).max(0.0),
+        usd_v3(
+            &mut out,
+            "                color3f inputs:emissiveColor = ",
+            [
+                finite_or(mat.emissive[0] * mat.emissive_strength, 0.0).max(0.0),
+                finite_or(mat.emissive[1] * mat.emissive_strength, 0.0).max(0.0),
+                finite_or(mat.emissive[2] * mat.emissive_strength, 0.0).max(0.0),
+            ],
         );
         let alb_tex = mat.albedo_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
         let nrm_tex = mat.normal_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
         let mr_tex = mat.metallic_roughness_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
         let em_tex = mat.emissive_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
-        if alb_tex.is_some() {
-            let _ = writeln!(out, "                color3f inputs:diffuseColor.connect = </World/Materials/{mname}/DiffuseTex.outputs:rgb>");
-        }
-        if nrm_tex.is_some() {
-            let _ = writeln!(out, "                normal3f inputs:normal.connect = </World/Materials/{mname}/NormalTex.outputs:rgb>");
-        }
-        if mr_tex.is_some() {
-            let _ = writeln!(
-                out,
-                "                float inputs:roughness.connect = </World/Materials/{mname}/MetalRoughTex.outputs:g>\n                float inputs:metallic.connect = </World/Materials/{mname}/MetalRoughTex.outputs:b>"
-            );
-        }
-        if em_tex.is_some() {
-            let _ = writeln!(out, "                color3f inputs:emissiveColor.connect = </World/Materials/{mname}/EmissiveTex.outputs:rgb>");
+        for (present, decl, dst) in [
+            (alb_tex.is_some(), "color3f inputs:diffuseColor", "DiffuseTex.outputs:rgb"),
+            (nrm_tex.is_some(), "normal3f inputs:normal", "NormalTex.outputs:rgb"),
+            (mr_tex.is_some(), "float inputs:roughness", "MetalRoughTex.outputs:g"),
+            (mr_tex.is_some(), "float inputs:metallic", "MetalRoughTex.outputs:b"),
+            (em_tex.is_some(), "color3f inputs:emissiveColor", "EmissiveTex.outputs:rgb"),
+        ] {
+            if present {
+                let _ = writeln!(out, "                {decl}.connect = </World/Materials/{mname}/{dst}>");
+            }
         }
         out.push_str("                token outputs:surface\n            }\n");
         if alb_tex.is_some() || nrm_tex.is_some() || mr_tex.is_some() || em_tex.is_some() {
-            let _ = writeln!(
-                out,
-                "            def Shader \"PrimvarSt\"\n            {{\n                uniform token info:id = \"UsdPrimvarReader_float2\"\n                string inputs:varname = \"st\"\n                float2 outputs:result\n            }}"
-            );
+            out.push_str("            def Shader \"PrimvarSt\"\n            {\n                uniform token info:id = \"UsdPrimvarReader_float2\"\n                string inputs:varname = \"st\"\n                float2 outputs:result\n            }\n");
             for (sname, slot, cs, is_nrm, is_mr) in [
                 ("DiffuseTex", alb_tex, "sRGB", false, false),
                 ("NormalTex", nrm_tex, "raw", true, false),
@@ -318,17 +339,17 @@ pub fn export_usda_string(scene: &Scene) -> String {
                     if is_nrm {
                         out.push_str("                float4 inputs:scale = (2, 2, 2, 1)\n                float4 inputs:bias = (-1, -1, -1, 0)\n");
                     }
-                    if is_mr {
-                        out.push_str("                float outputs:g\n                float outputs:b\n            }\n");
+                    out.push_str(if is_mr {
+                        "                float outputs:g\n                float outputs:b\n            }\n"
                     } else {
-                        out.push_str("                float3 outputs:rgb\n            }\n");
-                    }
+                        "                float3 outputs:rgb\n            }\n"
+                    });
                 }
             }
         }
         out.push_str("        }\n");
     }
-    let _ = writeln!(out, "    }}\n");
+    out.push_str("    }\n\n");
 
     // 2. Meshes & UsdGeomPointInstancer deduplication for shared static `(mesh_id, material_id)` groups
     let is_entity_animated = |eid: EntityId| -> bool {
@@ -469,19 +490,8 @@ pub fn export_usda_string(scene: &Scene) -> String {
         {
             out.push_str("        prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
         }
-        let _ = writeln!(
-            out,
-            "    )\n    {{\n        double3 xformOp:translate = ({:.6}, {:.6}, {:.6})\n        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})\n        float3 xformOp:scale = ({:.6}, {:.6}, {:.6})",
-            finite_or(world_tf.translation.x, 0.0),
-            finite_or(world_tf.translation.y, 0.0),
-            finite_or(world_tf.translation.z, 0.0),
-            finite_or(rot.x, 0.0),
-            finite_or(rot.y, 0.0),
-            finite_or(rot.z, 0.0),
-            finite_or(world_tf.scale.x, 1.0),
-            finite_or(world_tf.scale.y, 1.0),
-            finite_or(world_tf.scale.z, 1.0),
-        );
+        out.push_str("    )\n    {\n");
+        usd_xform(&mut out, world_tf.translation, rot, Some(world_tf.scale));
         // Optional Pixar OpenUSD `timeSamples` keyframe tracks for translation, rotation, and scale
         for (usd_attr, target) in [
             ("double3 xformOp:translate.timeSamples", TrackTarget::EntityTranslation { entity_id: eid }),
@@ -541,64 +551,51 @@ pub fn export_usda_string(scene: &Scene) -> String {
         } else {
             let _ = writeln!(out, "    def {usd_type} \"{lname}\"");
         }
-        let _ = writeln!(
-            out,
-            "    {{\n        color3f inputs:color = ({:.4}, {:.4}, {:.4})\n        float inputs:intensity = {:.4}",
-            finite_or(light.color[0], 1.0),
-            finite_or(light.color[1], 1.0),
-            finite_or(light.color[2], 1.0),
-            finite_or(light.intensity, 1.0).max(0.0),
+        out.push_str("    {\n");
+        usd_v3(
+            &mut out,
+            "        color3f inputs:color = ",
+            [
+                finite_or(light.color[0], 1.0),
+                finite_or(light.color[1], 1.0),
+                finite_or(light.color[2], 1.0),
+            ],
         );
+        usd_f(&mut out, "        float inputs:intensity = ", finite_or(light.intensity, 1.0).max(0.0));
         match light.kind {
             LightKind::RectArea => {
-                let _ = writeln!(
-                    out,
-                    "        float inputs:width = {:.4}",
-                    finite_or(light.size[0], 1.0).max(0.01)
-                );
-                let _ = writeln!(
-                    out,
-                    "        float inputs:height = {:.4}",
-                    finite_or(light.size[1], 1.0).max(0.01)
-                );
+                usd_f(&mut out, "        float inputs:width = ", finite_or(light.size[0], 1.0).max(0.01));
+                usd_f(&mut out, "        float inputs:height = ", finite_or(light.size[1], 1.0).max(0.01));
                 if is_gridded_area {
-                    let _ = writeln!(
-                        out,
-                        "        float inputs:shaping:cone:angle = {:.4}",
-                        (finite_or(light.spread_deg, 180.0).clamp(5.0, 180.0) * 0.5)
+                    usd_f(
+                        &mut out,
+                        "        float inputs:shaping:cone:angle = ",
+                        finite_or(light.spread_deg, 180.0).clamp(5.0, 180.0) * 0.5,
                     );
                 }
             }
             LightKind::DiskArea => {
-                let _ = writeln!(
-                    out,
-                    "        float inputs:radius = {:.4}",
-                    (finite_or(light.size[0], 1.0) * 0.5).max(0.01)
-                );
+                usd_f(&mut out, "        float inputs:radius = ", (finite_or(light.size[0], 1.0) * 0.5).max(0.01));
                 if is_gridded_area {
-                    let _ = writeln!(
-                        out,
-                        "        float inputs:shaping:cone:angle = {:.4}",
-                        (finite_or(light.spread_deg, 180.0).clamp(5.0, 180.0) * 0.5)
+                    usd_f(
+                        &mut out,
+                        "        float inputs:shaping:cone:angle = ",
+                        finite_or(light.spread_deg, 180.0).clamp(5.0, 180.0) * 0.5,
                     );
                 }
             }
             LightKind::Point | LightKind::Spot => {
-                let _ = writeln!(
-                    out,
-                    "        float inputs:radius = {:.4}",
-                    finite_or(light.size[0], 0.1).max(0.01)
-                );
+                usd_f(&mut out, "        float inputs:radius = ", finite_or(light.size[0], 0.1).max(0.01));
                 if is_spot {
                     let outer = finite_or(light.outer_cone_deg, 45.0).clamp(1.0, 89.0);
                     let inner = finite_or(light.inner_cone_deg, 25.0).clamp(0.0, outer);
                     let softness = (1.0 - inner / outer.max(1e-3)).clamp(0.0, 1.0);
-                    let _ = writeln!(out, "        float inputs:shaping:cone:angle = {:.4}", outer);
-                    let _ = writeln!(out, "        float inputs:shaping:cone:softness = {:.4}", softness);
+                    usd_f(&mut out, "        float inputs:shaping:cone:angle = ", outer);
+                    usd_f(&mut out, "        float inputs:shaping:cone:softness = ", softness);
                 }
             }
             LightKind::Directional => {
-                let _ = writeln!(out, "        float inputs:angle = 0.5300");
+                out.push_str("        float inputs:angle = 0.5300\n");
             }
         }
         let rot_q = look_dir_quat(light.direction, light.up);
@@ -608,16 +605,8 @@ pub fn export_usda_string(scene: &Scene) -> String {
             scale: Vec3::ONE,
         }
         .euler_deg();
-        let _ = writeln!(
-            out,
-            "        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})\n        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})\n        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]\n    }}\n",
-            finite_or(light.position.x, 0.0),
-            finite_or(light.position.y, 0.0),
-            finite_or(light.position.z, 0.0),
-            finite_or(rot.x, 0.0),
-            finite_or(rot.y, 0.0),
-            finite_or(rot.z, 0.0),
-        );
+        usd_xform(&mut out, light.position, rot, None);
+        out.push_str("        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]\n    }\n\n");
     }
 
     // 3b. UsdLux DomeLight for equirectangular HDRI environment panoramas (Pixar OpenUSD / Blender / Solaris)
@@ -657,40 +646,26 @@ pub fn export_usda_string(scene: &Scene) -> String {
         let far = finite_or(cam.far, 500.0).max(near + 0.1);
         let _ = writeln!(
             out,
-            "    def Camera \"{cname}\"\n    {{\n        token projection = \"{}\"\n        float focalLength = {:.4}\n        float horizontalAperture = {:.4}\n        float verticalAperture = {:.4}",
+            "    def Camera \"{cname}\"\n    {{\n        token projection = \"{}\"",
             if is_ortho { "orthographic" } else { "perspective" },
-            focal_len,
-            horiz_ap,
-            vert_ap,
         );
+        usd_f(&mut out, "        float focalLength = ", focal_len);
+        usd_f(&mut out, "        float horizontalAperture = ", horiz_ap);
+        usd_f(&mut out, "        float verticalAperture = ", vert_ap);
         let sx = finite_or(cam.shift_x, 0.0).clamp(-2.0, 2.0);
         let sy = finite_or(cam.shift_y, 0.0).clamp(-2.0, 2.0);
         if sx.abs() > 1e-6 {
-            let _ = writeln!(out, "        float horizontalApertureOffset = {:.5}", sx * horiz_ap);
+            usd_f(&mut out, "        float horizontalApertureOffset = ", sx * horiz_ap);
         }
         if sy.abs() > 1e-6 {
-            let _ = writeln!(out, "        float verticalApertureOffset = {:.5}", sy * vert_ap);
+            usd_f(&mut out, "        float verticalApertureOffset = ", sy * vert_ap);
         }
-        let _ = writeln!(
-            out,
-            "        float2 clippingRange = ({:.5}, {:.4})\n        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})\n        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
-            near,
-            far,
-            finite_or(cam.position.x, 0.0),
-            finite_or(cam.position.y, 0.0),
-            finite_or(cam.position.z, 0.0),
-            finite_or(rot.x, 0.0),
-            finite_or(rot.y, 0.0),
-            finite_or(rot.z, 0.0),
-        );
-        let _ = writeln!(
-            out,
-            "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]"
-        );
-        let _ = writeln!(out, "    }}\n");
+        let _ = writeln!(out, "        float2 clippingRange = ({:.5}, {:.4})", near, far);
+        usd_xform(&mut out, cam.position, rot, None);
+        out.push_str("        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]\n    }\n\n");
     }
 
-    let _ = writeln!(out, "}}");
+    out.push_str("}\n");
     out
 }
 

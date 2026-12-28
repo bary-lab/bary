@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.55] - 2026-12-28
+
+### Added — Official 55th-Patch Release: `BarySceneIR v1` Cinema Optics, HDRI Yaw & Nishita Sun Parity (`v2.5.51 → v2.5.55` Milestone)
+- **`BarySceneIR v1` Cinema Optics & Physical Sun Interop (`crates/bary-io/src/bary_ir.rs`)**:
+  - Added validated optional `chromaticAberration` (`[0, 0.05]`), `filmGrain` (`[0, 1]`), `backgroundRotation` (finite radians passthrough), `sunElevationDeg` (`[-15, 90]`), and `sunAzimuthDeg` (`[-360, 360]`) on `BaryEnvironment` with lossless bidirectional sync into `scene.environment` and automatic spherical `sun_direction` alignment (1:1 cross-repo parity with `bary-web v2.4.55`, `68/68` `bary-io` tests).
+- **Cumulative `v2.5.51 → v2.5.55` Official 55th-Patch Release Highlights**:
+  - **OpenUSD `UsdGeomPointInstancer` Deduplicated Round-Trip (`v2.5.51`)**: Auto-groups shared `(mesh_id, material_id)` instances under `def Scope "Prototypes"` + `def PointInstancer` and imports multi-prototype instancers sharing a single `MeshId`.
+  - **Real-Time PBR Viewport Multiple-Scattering Nishita Sky & Auto-Sun (`v2.5.52`)**: Unified `eval_nishita_sky_core()` across path tracer and real-time PBR viewport, auto-injected Nishita directional sun into 2-cascade CSM shadows, and packed all 9 WGSL shaders into one solid LZ77 archive (`all_shaders.pack.z`).
+  - **Khronos `KHR_materials_pbrSpecularGlossiness` Conversion (`v2.5.53`)**: Full analytical quadratic Metallic-Roughness conversion plus per-pixel `diffuseTexture` + `specularGlossinessTexture` synthesis and `KHR_texture_transform` support.
+  - **Wavefront OBJ/MTL 4-Channel PBR Texture Round-Trip (`v2.5.54`)**: Full `map_Kd`, `map_Bump -bm`, `map_Kn`, `map_Pr`, `map_Pm`, and `map_Ke` import/export with packed ORM synthesis.
+  - **GitHub Actions Cloud Release Pipeline**: Migrated to `macos-latest` + `workflow_dispatch` tag support for native 3-OS (`macos-arm64`, `linux-x86_64`, `windows-x86_64`) 10-asset releases.
+
 ## [2.5.54] - 2026-12-28
 
 ### Added — Wavefront OBJ/MTL Full 4-Channel PBR Texture Round-Trip (`map_Kd`, `map_Bump -bm`, `map_Pr`, `map_Pm`, `map_Ke`, `full-io` gated — 0 B in `bary-lite`)

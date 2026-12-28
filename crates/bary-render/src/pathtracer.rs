@@ -412,6 +412,57 @@ fn create_uniform_buf(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     })
 }
 
+#[inline(never)]
+fn create_storage_init(device: &wgpu::Device, contents: &[u8], label: &'static str) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: crate::dbg_label(label),
+        contents,
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+#[inline(never)]
+fn bind_bufs(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    bufs: &[&wgpu::Buffer],
+    label: &'static str,
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = bufs
+        .iter()
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: b.as_entire_binding(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: crate::dbg_label(label),
+        layout,
+        entries: &entries,
+    })
+}
+
+#[inline(never)]
+fn dispatch_compute(
+    enc: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bgs: &[&wgpu::BindGroup],
+    wg_x: u32,
+    wg_y: u32,
+    label: &'static str,
+) {
+    let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: crate::dbg_label(label),
+        timestamp_writes: None,
+    });
+    cpass.set_pipeline(pipeline);
+    for (i, bg) in bgs.iter().enumerate() {
+        cpass.set_bind_group(i as u32, *bg, &[]);
+    }
+    cpass.dispatch_workgroups(wg_x, wg_y, 1);
+}
+
 impl GpuPathTracer {
     pub fn new(ctx: GpuContext) -> Self {
         let device = &ctx.device;
@@ -1018,22 +1069,13 @@ impl GpuPathTracer {
             .take(analytic_count)
             .any(|l| l.pos_kind[3] >= 2.5 && l.pos_kind[3] < 4.5);
 
-        let bvh_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: crate::dbg_label("PT Two-Level TLAS+BLAS Nodes"),
-                contents: bytemuck::cast_slice(&all_nodes),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let inst_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: crate::dbg_label("PT Instances"),
-                contents: bytemuck::cast_slice(&gpu_instances),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let dev = &self.ctx.device;
+        let bvh_buf = create_storage_init(
+            dev,
+            bytemuck::cast_slice(&all_nodes),
+            "PT Two-Level TLAS+BLAS Nodes",
+        );
+        let inst_buf = create_storage_init(dev, bytemuck::cast_slice(&gpu_instances), "PT Instances");
         let tri_buf = if reuse_tri_buf {
             self.scene_accel.take().unwrap().tri_buf
         } else {
@@ -1047,55 +1089,24 @@ impl GpuPathTracer {
             let mut packed = Vec::with_capacity(geom_bytes.len() + shade_bytes.len());
             packed.extend_from_slice(geom_bytes);
             packed.extend_from_slice(shade_bytes);
-            self.ctx
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: crate::dbg_label("PT Shared BLAS Hot/Cold SoA Triangles"),
-                    contents: &packed,
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
+            create_storage_init(dev, &packed, "PT Shared BLAS Hot/Cold SoA Triangles")
         };
-        let mat_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: crate::dbg_label("PT Materials"),
-                contents: bytemuck::cast_slice(&gpu_mats),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let light_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: crate::dbg_label("PT Analytic + Emissive Mesh Lights"),
-                contents: bytemuck::cast_slice(&gpu_lights),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let tex_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: crate::dbg_label("PT 2D Texture Metadata"),
-                contents: bytemuck::cast_slice(&gpu_textures),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let texel_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: crate::dbg_label("PT 2D Texture Texels"),
-                contents: bytemuck::cast_slice(&gpu_texels),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let mat_buf = create_storage_init(dev, bytemuck::cast_slice(&gpu_mats), "PT Materials");
+        let light_buf = create_storage_init(
+            dev,
+            bytemuck::cast_slice(&gpu_lights),
+            "PT Analytic + Emissive Mesh Lights",
+        );
+        let tex_buf =
+            create_storage_init(dev, bytemuck::cast_slice(&gpu_textures), "PT 2D Texture Metadata");
+        let texel_buf =
+            create_storage_init(dev, bytemuck::cast_slice(&gpu_texels), "PT 2D Texture Texels");
         let sky_cdf_data = build_sky_cdf(scene, &self.hdri);
-        let sky_cdf_buf = self
-            .ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: crate::dbg_label("PT 64x32 Sky/HDRI Importance Sampling CDF"),
-                contents: bytemuck::cast_slice(&sky_cdf_data),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let sky_cdf_buf = create_storage_init(
+            dev,
+            bytemuck::cast_slice(&sky_cdf_data),
+            "PT 64x32 Sky/HDRI Importance Sampling CDF",
+        );
 
         self.scene_accel = Some(GpuSceneAccel {
             scene_version: scene.version,
@@ -1696,33 +1707,36 @@ impl GpuPathTracer {
             .queue
             .write_buffer(&self.pt_params_buf, 0, bytemuck::bytes_of(&params));
 
-        let pt_scene_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: crate::dbg_label("PT Scene BG"),
-            layout: &self.pt_scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.pt_params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: accel.bvh_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: accel.inst_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: accel.tri_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: accel.mat_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: accel.light_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.hdri.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: accel.tex_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: accel.texel_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: accel.sky_cdf_buf.as_entire_binding() },
+        let dev = &self.ctx.device;
+        let pt_scene_bg = bind_bufs(
+            dev,
+            &self.pt_scene_bgl,
+            &[
+                &self.pt_params_buf,
+                &accel.bvh_buf,
+                &accel.inst_buf,
+                &accel.tri_buf,
+                &accel.mat_buf,
+                &accel.light_buf,
+                &self.hdri.buf,
+                &accel.tex_buf,
+                &accel.texel_buf,
+                &accel.sky_cdf_buf,
             ],
-        });
-        let pt_fb_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: crate::dbg_label("PT FB BG"),
-            layout: &self.pt_fb_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: acc.accum_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: acc.gbuf_albedo.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: acc.gbuf_normal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: acc.gbuf_motion.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: acc.gbuf_emission.as_entire_binding() },
+            "PT Scene BG",
+        );
+        let pt_fb_bg = bind_bufs(
+            dev,
+            &self.pt_fb_bgl,
+            &[
+                &acc.accum_buf,
+                &acc.gbuf_albedo,
+                &acc.gbuf_normal,
+                &acc.gbuf_motion,
+                &acc.gbuf_emission,
             ],
-        });
+            "PT FB BG",
+        );
 
         let wg_x = w.div_ceil(8);
         let wg_y = h.div_ceil(8);
@@ -1772,101 +1786,86 @@ impl GpuPathTracer {
             }
         }
 
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: crate::dbg_label("PT Trace + ReSTIR DI Encoder"),
-            });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: crate::dbg_label("Cinema PathTrace Pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.pt_pipeline);
-            cpass.set_bind_group(0, &pt_scene_bg, &[]);
-            cpass.set_bind_group(1, &pt_fb_bg, &[]);
-            cpass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: crate::dbg_label("PT Trace + ReSTIR DI Encoder"),
+        });
+        dispatch_compute(
+            &mut encoder,
+            &self.pt_pipeline,
+            &[&pt_scene_bg, &pt_fb_bg],
+            wg_x,
+            wg_y,
+            "Cinema PathTrace Pass",
+        );
         // Unbiased Spatiotemporal ReSTIR DI (Initial M=16 RIS + Visibility + Temporal + 2-Pass Pairwise MIS Spatial)
-        let restir_fb_bg = if restir_subpasses > 0 {
-            Some(self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: crate::dbg_label("ReSTIR FB BG"),
-                layout: &self.restir_fb_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: acc.accum_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: acc.gbuf_albedo.as_entire_binding() },
-                ],
-            }))
-        } else {
-            None
-        };
+        let restir_fb_bg = (restir_subpasses > 0).then(|| {
+            bind_bufs(
+                dev,
+                &self.restir_fb_bgl,
+                &[&acc.accum_buf, &acc.gbuf_albedo],
+                "ReSTIR FB BG",
+            )
+        });
         for sp_i in 0..restir_subpasses as usize {
             let r_fb_bg = restir_fb_bg.as_ref().unwrap();
             let base_slot = sp_i * 3;
-            let init_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: crate::dbg_label("ReSTIR Init BG"),
-                layout: &self.restir_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: acc.res_pong.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: acc.res_prev.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: acc.res_ping.as_entire_binding() },
+            let init_bg = bind_bufs(
+                dev,
+                &self.restir_bgl,
+                &[
+                    &self.restir_params_bufs[base_slot],
+                    &acc.res_pong,
+                    &acc.res_prev,
+                    &acc.res_ping,
                 ],
-            });
-            let sp1_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: crate::dbg_label("ReSTIR Spatial 1 BG"),
-                layout: &self.restir_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot + 1].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: acc.res_ping.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: acc.res_prev.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: acc.res_pong.as_entire_binding() },
+                "ReSTIR Init BG",
+            );
+            let sp1_bg = bind_bufs(
+                dev,
+                &self.restir_bgl,
+                &[
+                    &self.restir_params_bufs[base_slot + 1],
+                    &acc.res_ping,
+                    &acc.res_prev,
+                    &acc.res_pong,
                 ],
-            });
-            let sp2_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: crate::dbg_label("ReSTIR Spatial 2 Shade BG"),
-                layout: &self.restir_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot + 2].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: acc.res_pong.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: acc.res_prev.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: acc.res_ping.as_entire_binding() },
+                "ReSTIR Spatial 1 BG",
+            );
+            let sp2_bg = bind_bufs(
+                dev,
+                &self.restir_bgl,
+                &[
+                    &self.restir_params_bufs[base_slot + 2],
+                    &acc.res_pong,
+                    &acc.res_prev,
+                    &acc.res_ping,
                 ],
-            });
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: crate::dbg_label("ReSTIR DI Init"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.restir_init_pipeline);
-                cpass.set_bind_group(0, &pt_scene_bg, &[]);
-                cpass.set_bind_group(1, r_fb_bg, &[]);
-                cpass.set_bind_group(2, &init_bg, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: crate::dbg_label("ReSTIR DI Spatial 1"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.restir_spatial_pipeline);
-                cpass.set_bind_group(0, &pt_scene_bg, &[]);
-                cpass.set_bind_group(1, r_fb_bg, &[]);
-                cpass.set_bind_group(2, &sp1_bg, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: crate::dbg_label("ReSTIR DI Spatial 2 + Shade"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.restir_spatial_pipeline);
-                cpass.set_bind_group(0, &pt_scene_bg, &[]);
-                cpass.set_bind_group(1, r_fb_bg, &[]);
-                cpass.set_bind_group(2, &sp2_bg, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
+                "ReSTIR Spatial 2 Shade BG",
+            );
+            dispatch_compute(
+                &mut encoder,
+                &self.restir_init_pipeline,
+                &[&pt_scene_bg, r_fb_bg, &init_bg],
+                wg_x,
+                wg_y,
+                "ReSTIR DI Init",
+            );
+            dispatch_compute(
+                &mut encoder,
+                &self.restir_spatial_pipeline,
+                &[&pt_scene_bg, r_fb_bg, &sp1_bg],
+                wg_x,
+                wg_y,
+                "ReSTIR DI Spatial 1",
+            );
+            dispatch_compute(
+                &mut encoder,
+                &self.restir_spatial_pipeline,
+                &[&pt_scene_bg, r_fb_bg, &sp2_bg],
+                wg_x,
+                wg_y,
+                "ReSTIR DI Spatial 2 + Shade",
+            );
         }
         // Save final ReSTIR reservoirs for next video frame's temporal reuse
         if run_resolve && use_temporal && restir_subpasses > 0 {
@@ -1951,23 +1950,24 @@ impl GpuPathTracer {
             self.write_post_params(scene, acc, w, h, frame_index);
         }
 
-        let temp_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: crate::dbg_label("SVGF Temporal BG"),
-            layout: &self.svgf_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_bufs[0].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: acc.accum_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: prev_irrad.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: prev_mom.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: acc.prev_gbuf_normal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: acc.gbuf_albedo.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: acc.gbuf_normal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: acc.gbuf_motion.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: acc.gbuf_emission.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: curr_irrad.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: curr_mom.as_entire_binding() },
+        let temp_bg = bind_bufs(
+            &self.ctx.device,
+            &self.svgf_bgl,
+            &[
+                &self.svgf_params_bufs[0],
+                &acc.accum_buf,
+                prev_irrad,
+                prev_mom,
+                &acc.prev_gbuf_normal,
+                &acc.gbuf_albedo,
+                &acc.gbuf_normal,
+                &acc.gbuf_motion,
+                &acc.gbuf_emission,
+                curr_irrad,
+                curr_mom,
             ],
-        });
+            "SVGF Temporal BG",
+        );
 
         let mut enc = self
             .ctx
@@ -1977,15 +1977,14 @@ impl GpuPathTracer {
             });
 
         // Pass 2: SVGF Temporal Reprojection + Moments/Variance
-        {
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: crate::dbg_label("SVGF Temporal"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.svgf_temporal_pipeline);
-            cpass.set_bind_group(0, &temp_bg, &[]);
-            cpass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
+        dispatch_compute(
+            &mut enc,
+            &self.svgf_temporal_pipeline,
+            &[&temp_bg],
+            wg_x,
+            wg_y,
+            "SVGF Temporal",
+        );
 
         // Pass 3: 5-Pass À-Trous Wavelet Denoiser (or 1-pass raw remod when denoise=false)
         for i in 0..steps.len() {
@@ -1996,30 +1995,32 @@ impl GpuPathTracer {
             } else {
                 (&acc.atrous_pong, &acc.atrous_ping)
             };
-            let atrous_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: crate::dbg_label("SVGF Atrous BG"),
-                layout: &self.svgf_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_bufs[1 + i].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: src_b.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: curr_mom.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: prev_mom.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: acc.prev_gbuf_normal.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: acc.gbuf_albedo.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: acc.gbuf_normal.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: acc.gbuf_motion.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: acc.gbuf_emission.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: dst_b.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: acc.hdr_buf.as_entire_binding() },
+            let atrous_bg = bind_bufs(
+                &self.ctx.device,
+                &self.svgf_bgl,
+                &[
+                    &self.svgf_params_bufs[1 + i],
+                    src_b,
+                    curr_mom,
+                    prev_mom,
+                    &acc.prev_gbuf_normal,
+                    &acc.gbuf_albedo,
+                    &acc.gbuf_normal,
+                    &acc.gbuf_motion,
+                    &acc.gbuf_emission,
+                    dst_b,
+                    &acc.hdr_buf,
                 ],
-            });
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: crate::dbg_label("SVGF Atrous"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.svgf_atrous_pipeline);
-            cpass.set_bind_group(0, &atrous_bg, &[]);
-            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                "SVGF Atrous BG",
+            );
+            dispatch_compute(
+                &mut enc,
+                &self.svgf_atrous_pipeline,
+                &[&atrous_bg],
+                wg_x,
+                wg_y,
+                "SVGF Atrous",
+            );
         }
 
         // Pass 4: 5-Level Resolution-Independent Cinema Fog-Glow Pyramid + Blender AgX Resolve

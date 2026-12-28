@@ -541,6 +541,20 @@ fn classify_aabb_in_frustum(vp: Mat4, b: &Aabb) -> FrustumStatus {
     }
 }
 
+#[inline(never)]
+fn j_obj(pairs: &[(&str, Value)]) -> Value {
+    let mut m = serde_json::Map::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        m.insert((*k).into(), v.clone());
+    }
+    Value::Object(m)
+}
+
+#[inline(never)]
+fn j_f3(v: [f32; 3]) -> Value {
+    Value::Array(vec![Value::from(v[0]), Value::from(v[1]), Value::from(v[2])])
+}
+
 pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
     let mut issues: Vec<AuditIssue> = Vec::new();
     let mut score: i32 = 100;
@@ -558,12 +572,12 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 "transform_non_finite",
                 Some(ent.id.0),
                 format!("'{}' (#{}) has non-finite transform values or zero-length quaternion", ent.name, ent.id),
-                Some(json!({
-                    "translation_finite": t.translation.is_finite(),
-                    "rotation_finite": t.rotation.is_finite(),
-                    "rotation_len_sq": t.rotation.length_squared(),
-                    "scale_finite": t.scale.is_finite(),
-                })),
+                Some(j_obj(&[
+                    ("translation_finite", Value::Bool(t.translation.is_finite())),
+                    ("rotation_finite", Value::Bool(t.rotation.is_finite())),
+                    ("rotation_len_sq", Value::from(t.rotation.length_squared())),
+                    ("scale_finite", Value::Bool(t.scale.is_finite())),
+                ])),
                 format!("Run ai_autofix_scene or reset transform on entity {} to finite values", ent.id),
             );
             continue;
@@ -577,7 +591,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 "transform_degenerate_scale",
                 Some(ent.id.0),
                 format!("'{}' (#{}) has zero or near-zero scale {:?}", ent.name, ent.id, t.scale.to_array()),
-                Some(json!({ "scale": t.scale.to_array() })),
+                Some(j_obj(&[("scale", j_f3(t.scale.to_array()))])),
                 format!("Normalize scale on entity {} away from zero (e.g. via ai_autofix_scene)", ent.id),
             );
         }
@@ -593,7 +607,10 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                     "'{}' (#{}) has negative-determinant scale (det={:.4}, scale={:?})",
                     ent.name, ent.id, world_det, t.scale.to_array()
                 ),
-                Some(json!({ "determinant": world_det, "scale": t.scale.to_array() })),
+                Some(j_obj(&[
+                    ("determinant", Value::from(world_det)),
+                    ("scale", j_f3(t.scale.to_array())),
+                ])),
                 format!("Use positive scale on entity {} or mirror geometry cleanly via mesh_mirror", ent.id),
             );
         }
@@ -635,14 +652,14 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
             entity_id: Some(ov.entity_a.0),
             mtv: Some(ov.mtv),
             drop_delta: None,
-            metrics: Some(json!({
-                "other_entity_id": ov.entity_b.0,
-                "other_entity_name": ov.name_b,
-                "overlap_size": ov.overlap_size,
-                "overlap_volume": ov.overlap_volume,
-                "penetration_depth": ov.penetration_depth,
-                "piercing_triangle_pairs": tri_pairs,
-            })),
+            metrics: Some(j_obj(&[
+                ("other_entity_id", Value::from(ov.entity_b.0)),
+                ("other_entity_name", Value::from(ov.name_b.as_str())),
+                ("overlap_size", j_f3(ov.overlap_size)),
+                ("overlap_volume", Value::from(ov.overlap_volume)),
+                ("penetration_depth", Value::from(ov.penetration_depth)),
+                ("piercing_triangle_pairs", Value::from(tri_pairs)),
+            ])),
             suggestion: format!(
                 "Translate entity {} by MTV {:?} or run ai_autofix_scene to separate cleanly",
                 ov.entity_a, ov.mtv
@@ -689,11 +706,11 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 entity_id: Some(eid.0),
                 mtv: None,
                 drop_delta: Some(-gap),
-                metrics: Some(json!({
-                    "height_above_support": gap,
-                    "support_y": support_y,
-                    "aabb_min_y": b.min.y,
-                })),
+                metrics: Some(j_obj(&[
+                    ("height_above_support", Value::from(gap)),
+                    ("support_y", Value::from(support_y)),
+                    ("aabb_min_y", Value::from(b.min.y)),
+                ])),
                 suggestion: format!(
                     "Drop entity {} by {:.4}m along Y (spatial_place_relative align_ground or ai_autofix_scene)",
                     eid, -gap
@@ -712,15 +729,15 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
             && let Some(asset) = scene.meshes.get(&mid)
         {
                 let stats = asset.mesh.topology_stats();
-                topology_per_entity.push(json!({
-                    "entity_id": ent.id.0,
-                    "name": ent.name,
-                    "vertex_count": stats.vertex_count,
-                    "triangle_count": stats.triangle_count,
-                    "boundary_edges": stats.boundary_edges,
-                    "non_manifold_edges": stats.non_manifold_edges,
-                    "degenerate_triangles": stats.degenerate_triangles,
-                }));
+                topology_per_entity.push(j_obj(&[
+                    ("entity_id", Value::from(ent.id.0)),
+                    ("name", Value::from(ent.name.as_str())),
+                    ("vertex_count", Value::from(stats.vertex_count)),
+                    ("triangle_count", Value::from(stats.triangle_count)),
+                    ("boundary_edges", Value::from(stats.boundary_edges)),
+                    ("non_manifold_edges", Value::from(stats.non_manifold_edges)),
+                    ("degenerate_triangles", Value::from(stats.degenerate_triangles)),
+                ]));
                 if stats.non_manifold_edges > 0 {
                     score -= 10;
                     push_issue(
@@ -729,11 +746,11 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                         "topology_non_manifold",
                         Some(ent.id.0),
                         format!("'{}' (#{}) has {} non-manifold edges", ent.name, ent.id, stats.non_manifold_edges),
-                        Some(json!({
-                            "non_manifold_edges": stats.non_manifold_edges,
-                            "boundary_edges": stats.boundary_edges,
-                            "triangle_count": stats.triangle_count,
-                        })),
+                        Some(j_obj(&[
+                            ("non_manifold_edges", Value::from(stats.non_manifold_edges)),
+                            ("boundary_edges", Value::from(stats.boundary_edges)),
+                            ("triangle_count", Value::from(stats.triangle_count)),
+                        ])),
                         "Rebuild or clean mesh topology before subdivision or 3D printing".into(),
                     );
                 }
@@ -748,10 +765,10 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                             "'{}' (#{}) has {} degenerate zero-area triangles",
                             ent.name, ent.id, stats.degenerate_triangles
                         ),
-                        Some(json!({
-                            "degenerate_triangles": stats.degenerate_triangles,
-                            "triangle_count": stats.triangle_count,
-                        })),
+                        Some(j_obj(&[
+                            ("degenerate_triangles", Value::from(stats.degenerate_triangles)),
+                            ("triangle_count", Value::from(stats.triangle_count)),
+                        ])),
                         "Run ai_autofix_scene to strip zero-area triangles and recompute normals".into(),
                     );
                 }
@@ -772,7 +789,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                         "performance",
                         Some(ent.id.0),
                         format!("'{}' (#{}) is very dense ({} triangles)", ent.name, ent.id, stats.triangle_count),
-                        Some(json!({ "triangle_count": stats.triangle_count })),
+                        Some(j_obj(&[("triangle_count", Value::from(stats.triangle_count))])),
                         "Consider keeping realtime assets under 250k triangles or enabling LOD".into(),
                     );
                 }
@@ -795,7 +812,10 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                     "camera_out_of_view",
                     Some(eid.0),
                     format!("'{name}' (#{eid}) lies completely outside the active camera frustum"),
-                    Some(json!({ "aabb_min": b.min.to_array(), "aabb_max": b.max.to_array() })),
+                    Some(j_obj(&[
+                        ("aabb_min", j_f3(b.min.to_array())),
+                        ("aabb_max", j_f3(b.max.to_array())),
+                    ])),
                     "Call camera_frame_targets or ai_autofix_scene to frame visible hero entities".into(),
                 );
             }
@@ -807,7 +827,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                     "camera_near_clip",
                     Some(eid.0),
                     format!("'{name}' (#{eid}) intersects the active camera near clipping plane"),
-                    Some(json!({ "camera_near": scene.active_camera().near })),
+                    Some(j_obj(&[("camera_near", Value::from(scene.active_camera().near))])),
                     "Pull active camera back or call camera_frame_targets".into(),
                 );
             }
@@ -834,7 +854,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
             "lighting",
             None,
             "Scene has zero enabled lights".into(),
-            Some(json!({ "active_lights": 0 })),
+            Some(j_obj(&[("active_lights", Value::from(0u32))])),
             "Add a directional key light via light_create or run ai_autofix_scene".into(),
         );
     } else if scene.environment.exposure < 0.2
@@ -850,11 +870,11 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 "Scene lighting/exposure is severely dark (exposure={:.2}, total_intensity={:.2})",
                 scene.environment.exposure, total_light_intensity
             ),
-            Some(json!({
-                "exposure": scene.environment.exposure,
-                "total_light_intensity": total_light_intensity,
-                "ambient_intensity": scene.environment.ambient_intensity,
-            })),
+            Some(j_obj(&[
+                ("exposure", Value::from(scene.environment.exposure)),
+                ("total_light_intensity", Value::from(total_light_intensity)),
+                ("ambient_intensity", Value::from(scene.environment.ambient_intensity)),
+            ])),
             "Raise environment exposure or light intensity".into(),
         );
     } else if scene.environment.exposure > 4.0 || total_light_intensity > 500.0 {
@@ -868,10 +888,10 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 "Scene lighting/exposure is severely overexposed (exposure={:.2}, total_intensity={:.2})",
                 scene.environment.exposure, total_light_intensity
             ),
-            Some(json!({
-                "exposure": scene.environment.exposure,
-                "total_light_intensity": total_light_intensity,
-            })),
+            Some(j_obj(&[
+                ("exposure", Value::from(scene.environment.exposure)),
+                ("total_light_intensity", Value::from(total_light_intensity)),
+            ])),
             "Lower environment exposure or light intensity".into(),
         );
     }
@@ -885,7 +905,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 "exposure",
                 None,
                 format!("Rendered viewport is severely underexposed (mean luminance={lum:.3})"),
-                Some(json!({ "mean_luminance": lum })),
+                Some(j_obj(&[("mean_luminance", Value::from(lum))])),
                 "Increase light intensity or environment exposure".into(),
             );
         } else if lum > 0.88 {
@@ -896,27 +916,28 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
                 "exposure",
                 None,
                 format!("Rendered viewport is overexposed/clipped (mean luminance={lum:.3})"),
-                Some(json!({ "mean_luminance": lum })),
+                Some(j_obj(&[("mean_luminance", Value::from(lum))])),
                 "Lower environment exposure or directional light intensity".into(),
             );
         }
     }
 
     let clamped = score.clamp(0, 100);
-    json!({
-        "quality_score": clamped,
-        "passed": clamped >= 80 && !has_error,
-        "entity_count": scene.entities.len(),
-        "total_triangles": scene.total_triangles(),
-        "active_lights": active_lights.len(),
-        "mean_luminance": exposure_lum,
-        "broadphase_overlaps": broadphase_overlaps,
-        "assembly_exempt_overlaps": assembly_contacts,
-        "narrowphase_eliminated": narrowphase_eliminated,
-        "issue_count": issues.len(),
-        "issues": issues,
-        "topology_per_entity": topology_per_entity,
-    })
+    let issues_val = serde_json::to_value(&issues).unwrap_or(Value::Array(Vec::new()));
+    j_obj(&[
+        ("quality_score", Value::from(clamped)),
+        ("passed", Value::Bool(clamped >= 80 && !has_error)),
+        ("entity_count", Value::from(scene.entities.len())),
+        ("total_triangles", Value::from(scene.total_triangles())),
+        ("active_lights", Value::from(active_lights.len())),
+        ("mean_luminance", exposure_lum.map(Value::from).unwrap_or(Value::Null)),
+        ("broadphase_overlaps", Value::from(broadphase_overlaps)),
+        ("assembly_exempt_overlaps", Value::from(assembly_contacts)),
+        ("narrowphase_eliminated", Value::from(narrowphase_eliminated)),
+        ("issue_count", Value::from(issues.len())),
+        ("issues", issues_val),
+        ("topology_per_entity", Value::Array(topology_per_entity)),
+    ])
 }
 
 pub fn run_scene_audit(shared: &SharedEngine, check_render_exposure: bool) -> Result<Value, String> {

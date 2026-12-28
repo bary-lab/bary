@@ -1,4 +1,4 @@
-# Bary `v2.5.50`
+# Bary `v2.5.55`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
@@ -9,7 +9,7 @@
 
 > **Zero Python. Zero GUI bloat. Zero 1.3 GiB runtime.** Pick the exact native binary for your environment:
 > - **`bary-lite` (`849 KiB`)** — Pure-CPU multi-core path tracer + parametric CAD / `f64` CSG + DFM 3D-print audit + ISO STEP AP214 / STL / 3MF / auto-PCD SVG blueprints + Slim MCP.
-> - **`bary` (`3.79 MiB`)** — Zero-dependency `wgpu` Metal/Vulkan/DX12 compute path tracer + real-time PBR viewport (ReSTIR DI, 5×5 SVGF, viewport HDRI skybox/IBL + 12-mode procedural micro-surfaces + sky/glass height fog + ORM AO + focus spot shadows, glTF 2.0 skinning/morphs/ORM, `EXT_mesh_gpu_instancing` & full 11/11 Khronos PBR Next optics, AgX, OpenUSD `UsdUVTexture`/`DomeLight`/`timeSamples`, `BarySceneIR v1`, 6-AOV EXR/NPY) + Slim 5-tool / Full 78-tool MCP.
+> - **`bary` (`3.79 MiB`)** — Zero-dependency `wgpu` Metal/Vulkan/DX12 compute path tracer + real-time PBR viewport (ReSTIR DI, 5×5 SVGF, viewport HDRI skybox/IBL + Nishita physical sky & auto-sun + 12-mode procedural micro-surfaces + sky/glass height fog + ORM AO + focus spot shadows, glTF 2.0 skinning/morphs/ORM/`KHR_materials_pbrSpecularGlossiness`, `EXT_mesh_gpu_instancing` & full 11/11 Khronos PBR Next optics, OBJ/MTL 4-channel PBR textures, AgX, OpenUSD `PointInstancer`/`UsdUVTexture`/`DomeLight`/`timeSamples`, `BarySceneIR v1`, 6-AOV EXR/NPY) + Slim 5-tool / Full 78-tool MCP.
 > - **`bary-pro` (`53 MiB`)** — Self-contained bundle adding Apache-2.0 **Intel OpenImageDenoise 2.5.1**; beats Blender 5.3.1 Cycles in render speed on **51/53 open-source scenes** (median `4.38×`, up to `14.91×`, including 8.73M-tri scenes), **10/10 animations**, and **3/3 Enterprise 4K 20-Second 6-Shot Cinema Tracks (`1.30×–2.17×` faster)**.
 >
 > **Explore the interactive [▶ 4K Showcase & Clay↔PBR Sliders](https://bary-lab.github.io/bary/) · Author headlessly in `bary` → ship to the browser in [`bary-web`](https://github.com/bary-lab/bary-web) ([▶ Live WebGPU Demo](https://bary-lab.github.io/bary-web/)).**
