@@ -4806,4 +4806,147 @@ mod tests {
         assert!(pt_sky1.2 > pt_sky1.0 + 80, "pathtracer sky at rot=PI must flip to cobalt: {pt_sky1:?}");
         assert!(pt_sph1.0 > pt_sph1.2 + 60, "pathtracer chrome at rot=PI must flip to crimson: {pt_sph1:?}");
     }
+
+    #[test]
+    fn headless_metal_viewport_alpha_mask_cutout_and_clear_glass_shadows() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let mut vp = BaryRenderer::new(ctx);
+
+        let mut scene = Scene::new_empty("ViewportCutoutAndGlassShadows");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.02;
+        scene.environment.exposure = 1.0;
+        scene.environment.vignette = 0.0;
+        scene.environment.film_grain = 0.0;
+
+        // Overhead directional sun casting crisp shadows straight down (-Y) onto the white floor
+        let sun = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "OverheadSun",
+            bary_math::Vec3::new(0.0, -1.0, 0.02).normalize(),
+            [1.0, 1.0, 1.0],
+            4.5,
+        );
+        scene.lights.insert(sun.id, sun);
+
+        // Matte white floor at y = 0
+        let mut floor_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Floor");
+        floor_mat.base_color = [0.92, 0.92, 0.92, 1.0];
+        floor_mat.roughness = 0.95;
+        let floor_mid = scene.add_material(floor_mat);
+        scene.create_primitive_entity(
+            "floor",
+            bary_geo::PrimitiveSpec::Plane {
+                width: 14.0,
+                depth: 14.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            },
+            bary_math::Transform::IDENTITY,
+            Some(floor_mid),
+            vec![],
+        );
+
+        // 1. AlphaMode::Mask blocker at x = -2.2, y = 2.0 with a 4x4 texture: left half alpha=0 (cutout hole), right half alpha=255 (solid)
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                let a = if x < 2 { 0u8 } else { 255u8 };
+                pixels.extend_from_slice(&[240, 240, 240, a]);
+            }
+        }
+        let tid = scene.add_texture(bary_scene::TextureData {
+            id: bary_scene::TextureId(0),
+            name: "HalfCutout".into(),
+            width: 4,
+            height: 4,
+            srgb: true,
+            pixels,
+            generation: 1,
+        });
+        let mut mask_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Cutout");
+        mask_mat.base_color = [1.0, 1.0, 1.0, 1.0];
+        mask_mat.alpha_mode = bary_scene::AlphaMode::Mask;
+        mask_mat.alpha_cutoff = 0.5;
+        mask_mat.double_sided = true;
+        mask_mat.albedo_texture = Some(tid);
+        let mask_mid = scene.add_material(mask_mat);
+        scene.create_primitive_entity(
+            "mask_caster",
+            bary_geo::PrimitiveSpec::Plane {
+                width: 3.0,
+                depth: 3.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(-2.2, 2.5, 0.0)),
+            Some(mask_mid),
+            vec![],
+        );
+
+        // 2. Clear transmissive crystal glass slab at x = +2.2, y = 2.5 — must NOT cast an opaque black shadow!
+        let mut glass_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "ClearGlass");
+        glass_mat.base_color = [0.99, 0.99, 0.99, 1.0];
+        glass_mat.metallic = 0.0;
+        glass_mat.roughness = 0.04;
+        glass_mat.ior = 1.52;
+        glass_mat.transmission = 0.96;
+        let glass_mid = scene.add_material(glass_mat);
+        scene.create_primitive_entity(
+            "glass_caster",
+            bary_geo::PrimitiveSpec::Cube { size: [2.6, 0.15, 2.6] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(2.2, 2.5, 0.0)),
+            Some(glass_mid),
+            vec![],
+        );
+
+        // Camera below the y=2.5 casters looking straight down at the floor at y=0 (x in [-4, +4])
+        let cam = scene.active_camera_mut();
+        cam.position = bary_math::Vec3::new(0.0, 2.1, 4.8);
+        cam.target = bary_math::Vec3::new(0.0, 0.0, 0.0);
+        cam.fov_y_deg = 55.0;
+
+        let frame = vp
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 128,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("viewport cutout & glass shadow render");
+
+        let luma_at = |x: usize, y: usize| -> f32 {
+            let i = (y * frame.width as usize + x) * 4;
+            (0.2126 * frame.rgba[i] as f32
+                + 0.7152 * frame.rgba[i + 1] as f32
+                + 0.0722 * frame.rgba[i + 2] as f32)
+                / 255.0
+        };
+
+        // Floor center row (y = 32):
+        // - x = 22: under left transparent half of AlphaMode::Mask plane (should be LIT!)
+        // - x = 44: under right opaque half of AlphaMode::Mask plane (should be IN SHADOW!)
+        // - x = 64: unobstructed center floor (LIT reference)
+        // - x = 96: under clear transmissive glass slab (should stay LIT, not solid black!)
+        let lit_hole = luma_at(22, 34);
+        let masked_shadow = luma_at(46, 34);
+        let center_lit = luma_at(64, 34);
+        let under_glass = luma_at(96, 34);
+
+        assert!(
+            lit_hole > masked_shadow + 0.25 && lit_hole > 0.45,
+            "AlphaMode::Mask cutout hole must transmit direct sunlight while opaque half casts shadow: hole={lit_hole:.3}, shadow={masked_shadow:.3}, center={center_lit:.3}"
+        );
+        assert!(
+            under_glass > 0.45 && (under_glass - center_lit).abs() < 0.2,
+            "clear transmissive glass must NOT cast solid black opaque shadow in PBR viewport: under_glass={under_glass:.3}, center={center_lit:.3}"
+        );
+    }
 }

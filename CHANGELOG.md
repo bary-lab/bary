@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.66] - 2026-12-28
+
+### Fixed — Pixel-Accurate `AlphaMode::Mask` Cutout Shadows & Clear Glass Shadow Transmittance in Real-Time PBR Viewport (`gpu` only — `0 B` in `bary-lite`)
+- **Two-Tier Viewport Shadow Pass (`crates/bary-render/src/shaders/shadow.wgsl`, `renderer.rs`, `lib.rs`)**:
+  - Added a dedicated `shadow_mask_pipeline` (`vs_mask` / `fs_mask`) reusing `shadow.wgsl` and `material_bgl` for `AlphaMode::Mask` cutout geometry (sampling `albedo_tex.a * base_color.a * vert_color.a` against `alpha_cutoff`) across both the 2-cascade directional shadow atlas and perspective spot shadow map, while keeping opaque geometry on the fast depth-only `shadow_pipeline` for hardware early-Z speed.
+  - Stopped highly transmissive dielectric glass (`transmission > 0.45`) and faint `AlphaMode::Blend` surfaces (`alpha < 0.35`) from writing solid-black opaque blockers into viewport depth shadow maps, bringing `--preview` shadows into parity with the GPU path tracer (`52/52` live Metal GPU tests, `0 B` in `bary-lite`).
+
 ## [2.5.65] - 2026-12-28
 
 ### Fixed & Added — Official 65th-Patch Release: Strict `BarySceneIR v1` Physical Light Unit Validation & Standalone HTML Radiometric Parity (`v2.5.61 → v2.5.65` Milestone)

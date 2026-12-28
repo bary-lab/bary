@@ -518,6 +518,7 @@ pub struct BaryRenderer {
     _shadow_cam_bgl: wgpu::BindGroupLayout,
 
     shadow_pipeline: wgpu::RenderPipeline,
+    shadow_mask_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     pbr_pipeline: wgpu::RenderPipeline,
     pbr_double_sided_pipeline: wgpu::RenderPipeline,
@@ -972,12 +973,23 @@ impl BaryRenderer {
             ],
         };
 
-        // 1. Shadow pipeline
+        // 1. Shadow pipelines (fast depth-only opaque + pixel-accurate AlphaMode::Mask cutout)
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: crate::dbg_label("Bary Studio Shadow Layout"),
             bind_group_layouts: &[Some(&shadow_cam_bgl), Some(&model_bgl)],
             immediate_size: 0,
         });
+        let shadow_depth = wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        };
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: crate::dbg_label("Bary Studio Shadow Pipeline"),
             layout: Some(&shadow_layout),
@@ -992,19 +1004,39 @@ impl BaryRenderer {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                },
-            }),
+            depth_stencil: Some(shadow_depth.clone()),
             multisample: wgpu::MultisampleState::default(),
             fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow_mask_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: crate::dbg_label("Bary Studio Shadow Mask Layout"),
+            bind_group_layouts: &[Some(&shadow_cam_bgl), Some(&model_bgl), Some(&material_bgl)],
+            immediate_size: 0,
+        });
+        let shadow_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: crate::dbg_label("Bary Studio Shadow Mask Pipeline"),
+            layout: Some(&shadow_mask_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: Some("vs_mask"),
+                compilation_options: Default::default(),
+                buffers: &[Some(mesh_vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(shadow_depth),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_shader,
+                entry_point: Some("fs_mask"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
             multiview_mask: None,
             cache: None,
         });
@@ -1134,6 +1166,7 @@ impl BaryRenderer {
             material_bgl,
             _shadow_cam_bgl: shadow_cam_bgl,
             shadow_pipeline,
+            shadow_mask_pipeline,
             sky_pipeline,
             pbr_pipeline,
             pbr_double_sided_pipeline,
@@ -1504,6 +1537,8 @@ impl BaryRenderer {
             entity_id: EntityId,
             mesh_id: MeshId,
             double_sided: bool,
+            alpha_masked: bool,
+            casts_shadow: bool,
             cam_dist_sq: f32,
             model_bg: wgpu::BindGroup,
             mat_bg: wgpu::BindGroup,
@@ -1673,10 +1708,16 @@ impl BaryRenderer {
                 ));
             }
 
+            let alpha_masked = mat.alpha_mode == AlphaMode::Mask;
+            let casts_shadow = !(is_transmissive && mat.transmission > 0.45)
+                && !(mat.alpha_mode == AlphaMode::Blend && mat.base_color[3] < 0.35);
+
             let item = DrawItem {
                 entity_id: eid,
                 mesh_id,
                 double_sided,
+                alpha_masked,
+                casts_shadow,
                 cam_dist_sq: world_center.distance_squared(camera.position),
                 model_bg,
                 mat_bg,
@@ -1774,7 +1815,10 @@ impl BaryRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            spass.set_pipeline(&self.shadow_pipeline);
+            let has_masked_shadow = opaque_items
+                .iter()
+                .chain(trans_items.iter())
+                .any(|it| it.casts_shadow && it.alpha_masked);
             let cascades = [
                 (0u32, &self.shadow_near_cam_bg),
                 (SHADOW_MAP_SIZE, &self.shadow_cam_bg),
@@ -1789,13 +1833,33 @@ impl BaryRenderer {
                     1.0,
                 );
                 spass.set_scissor_rect(vx, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+                spass.set_pipeline(&self.shadow_pipeline);
                 spass.set_bind_group(0, bg, &[]);
                 for item in opaque_items.iter().chain(trans_items.iter()) {
+                    if !item.casts_shadow || item.alpha_masked {
+                        continue;
+                    }
                     if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
                         spass.set_bind_group(1, &item.model_bg, &[]);
                         spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
                         spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                         spass.draw_indexed(0..gm.index_count, 0, 0..1);
+                    }
+                }
+                if has_masked_shadow {
+                    spass.set_pipeline(&self.shadow_mask_pipeline);
+                    spass.set_bind_group(0, bg, &[]);
+                    for item in opaque_items.iter().chain(trans_items.iter()) {
+                        if !item.casts_shadow || !item.alpha_masked {
+                            continue;
+                        }
+                        if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
+                            spass.set_bind_group(1, &item.model_bg, &[]);
+                            spass.set_bind_group(2, &item.mat_bg, &[]);
+                            spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                            spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                            spass.draw_indexed(0..gm.index_count, 0, 0..1);
+                        }
                     }
                 }
             }
@@ -1820,14 +1884,37 @@ impl BaryRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            let has_masked_shadow = opaque_items
+                .iter()
+                .chain(trans_items.iter())
+                .any(|it| it.casts_shadow && it.alpha_masked);
             spass.set_pipeline(&self.shadow_pipeline);
             spass.set_bind_group(0, &self.spot_shadow_cam_bg, &[]);
             for item in opaque_items.iter().chain(trans_items.iter()) {
+                if !item.casts_shadow || item.alpha_masked {
+                    continue;
+                }
                 if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
                     spass.set_bind_group(1, &item.model_bg, &[]);
                     spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
                     spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     spass.draw_indexed(0..gm.index_count, 0, 0..1);
+                }
+            }
+            if has_masked_shadow {
+                spass.set_pipeline(&self.shadow_mask_pipeline);
+                spass.set_bind_group(0, &self.spot_shadow_cam_bg, &[]);
+                for item in opaque_items.iter().chain(trans_items.iter()) {
+                    if !item.casts_shadow || !item.alpha_masked {
+                        continue;
+                    }
+                    if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
+                        spass.set_bind_group(1, &item.model_bg, &[]);
+                        spass.set_bind_group(2, &item.mat_bg, &[]);
+                        spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                        spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        spass.draw_indexed(0..gm.index_count, 0, 0..1);
+                    }
                 }
             }
         }
