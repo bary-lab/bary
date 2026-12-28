@@ -12,7 +12,10 @@ pub mod shader_nodes;
 pub use animation::{AnimationState, AnimationTrack, InterpolationMode, Keyframe, TrackTarget};
 pub use camera::Camera;
 pub use ids::{CameraId, EntityId, LightId, MaterialId, MeshId, TextureId};
-pub use light::{EnvironmentSettings, LUMENS_PER_WATT, Light, LightKind, LightUnit, SkyModel, ToneMapper};
+pub use light::{
+    EnvironmentSettings, LUMENS_PER_WATT, Light, LightKind, LightUnit, SkyModel, ToneMapper,
+    decode_radiance_hdr,
+};
 pub use material::{AlphaMode, PbrMaterial, ProceduralSurface, TextureData};
 pub use rig::{Bone, SkeletonRig, SkinWeights};
 pub use scene::{Entity, MeshAsset, OverlapReport, Scene, SceneError, SceneRaycastHit, SpatialRelation};

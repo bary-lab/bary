@@ -3524,103 +3524,10 @@ fn readback_vec4_buffer(
     Ok(out)
 }
 
-/// Pure-Rust Radiance `.hdr` (RGBE) Panorama Loader (supports both RLE and uncompressed scanlines).
+/// Pure-Rust Radiance `.hdr` (RGBE) Panorama Loader (shared hardened decoder from `bary_scene`).
 pub(crate) fn load_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<[f32; 4]>), String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut pos = 0usize;
-    // Skip header lines until empty line
-    while pos < data.len() {
-        let line_end = data[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|p| pos + p)
-            .unwrap_or(data.len());
-        let line = std::str::from_utf8(&data[pos..line_end]).unwrap_or("").trim();
-        pos = (line_end + 1).min(data.len());
-        if line.is_empty() {
-            break;
-        }
-    }
-    // Parse resolution line `-Y H +X W`
-    let res_end = data[pos..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map(|p| pos + p)
-        .unwrap_or(data.len());
-    let res_line = std::str::from_utf8(&data[pos..res_end]).unwrap_or("").trim();
-    pos = (res_end + 1).min(data.len());
-    let parts: Vec<&str> = res_line.split_whitespace().collect();
-    if parts.len() < 4 {
-        return Err("invalid HDR resolution header".into());
-    }
-    let h: usize = parts[1].parse().map_err(|_| "bad HDR height")?;
-    let w: usize = parts[3].parse().map_err(|_| "bad HDR width")?;
-    let mut out = vec![[0.0f32; 4]; w * h];
-    let mut scanline = vec![[0u8; 4]; w];
-
-    for y in 0..h {
-        if pos + 4 > data.len() {
-            break;
-        }
-        if data[pos] == 2 && data[pos + 1] == 2 && (data[pos + 2] & 0x80) == 0 {
-            // New-style RLE scanline
-            let sw = ((data[pos + 2] as usize) << 8) | (data[pos + 3] as usize);
-            if sw != w {
-                return Err("HDR scanline width mismatch".into());
-            }
-            pos += 4;
-            for ch in [0usize, 1, 2, 3] {
-                let mut x = 0;
-                while x < w && pos < data.len() {
-                    let code = data[pos];
-                    pos += 1;
-                    if code > 128 {
-                        let count = (code - 128) as usize;
-                        let val = *data.get(pos).unwrap_or(&0);
-                        pos += 1;
-                        for _ in 0..count {
-                            if x < w {
-                                scanline[x][ch] = val;
-                                x += 1;
-                            }
-                        }
-                    } else {
-                        let count = code as usize;
-                        for _ in 0..count {
-                            if x < w && pos < data.len() {
-                                scanline[x][ch] = data[pos];
-                                pos += 1;
-                                x += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for pixel in scanline.iter_mut().take(w) {
-                if pos + 4 <= data.len() {
-                    *pixel = [data[pos], data[pos + 1], data[pos + 2], data[pos + 3]];
-                    pos += 4;
-                }
-            }
-        }
-        for x in 0..w {
-            let [r, g, b, e] = scanline[x];
-            let rgb = if e == 0 {
-                [0.0, 0.0, 0.0, 1.0]
-            } else {
-                let f = 2.0f32.powi((e as i32) - 128 - 8);
-                [
-                    (r as f32 + 0.5) * f,
-                    (g as f32 + 0.5) * f,
-                    (b as f32 + 0.5) * f,
-                    1.0,
-                ]
-            };
-            out[y * w + x] = rgb;
-        }
-    }
-    Ok((w as u32, h as u32, out))
+    bary_scene::decode_radiance_hdr(&data).map_err(|e| e.to_string())
 }
 
 #[inline]

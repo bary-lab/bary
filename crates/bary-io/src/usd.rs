@@ -614,11 +614,19 @@ pub fn export_usda_string(scene: &Scene) -> String {
         && !hdri_path.trim().is_empty()
     {
         let clean_path = hdri_path.trim().replace('@', "");
+        let rot_y_deg = finite_or(scene.environment.background_rotation, 0.0).to_degrees();
         let _ = writeln!(
             out,
-            "    def DomeLight \"EnvironmentDome\"\n    {{\n        asset inputs:texture:file = @{clean_path}@\n        token inputs:texture:format = \"latlong\"\n        float inputs:intensity = {:.4}\n        color3f inputs:color = (1.0000, 1.0000, 1.0000)\n    }}\n",
+            "    def DomeLight \"EnvironmentDome\"\n    {{\n        asset inputs:texture:file = @{clean_path}@\n        token inputs:texture:format = \"latlong\"\n        float inputs:intensity = {:.4}\n        color3f inputs:color = (1.0000, 1.0000, 1.0000)",
             finite_or(scene.environment.ambient_intensity, 1.0).max(0.0),
         );
+        if rot_y_deg.abs() > 1e-3 {
+            let _ = writeln!(
+                out,
+                "        float xformOp:rotateY = {rot_y_deg:.4}\n        uniform token[] xformOpOrder = [\"xformOp:rotateY\"]"
+            );
+        }
+        out.push_str("    }\n\n");
     }
 
     // 4. Active Camera (OpenUSD right-handed Y-up, local -Z forward, perspective or orthographic + aperture offset)
@@ -1259,6 +1267,12 @@ fn import_usda_inner(
                 scene.environment.sky_horizon = c;
                 scene.environment.sky_zenith = [c[0] * 0.65, c[1] * 0.65, c[2] * 0.65];
             }
+            if let Some(rot_y) = parse_scalar(block, "xformOp:rotateY")
+                .or_else(|| parse_tuple3(block, "xformOp:rotateXYZ").map(|r| r[1]))
+                && rot_y.is_finite()
+            {
+                scene.environment.background_rotation = rot_y.to_radians();
+            }
     }
 
     // Pass 4: Parse primary `def Camera "<name>"` block into active camera
@@ -1743,16 +1757,19 @@ mod tests {
         scene.lights.clear();
         scene.environment.hdri_path = Some("studio_4k.hdr".into());
         scene.environment.ambient_intensity = 1.75;
+        scene.environment.background_rotation = std::f32::consts::FRAC_PI_3; // 60 deg
 
         let usda = export_usda_string(&scene);
         assert!(usda.contains("def DomeLight \"EnvironmentDome\""));
         assert!(usda.contains("asset inputs:texture:file = @studio_4k.hdr@"));
         assert!(usda.contains("token inputs:texture:format = \"latlong\""));
+        assert!(usda.contains("xformOp:rotateY"));
 
         let mut restored = Scene::new_empty("UsdDomeRestored");
         import_usda_str(&mut restored, &usda).expect("import DomeLight usda");
         assert_eq!(restored.environment.hdri_path.as_deref(), Some("studio_4k.hdr"));
         assert!((restored.environment.ambient_intensity - 1.75).abs() < 1e-3);
+        assert!((restored.environment.background_rotation - std::f32::consts::FRAC_PI_3).abs() < 1e-3);
 
         // Verify UsdLux `inputs:exposure` EV scaling (2^exposure) on both DomeLight and RectLight
         let solaris_usda = r#"#usda 1.0

@@ -441,3 +441,104 @@ impl Default for EnvironmentSettings {
         }
     }
 }
+
+/// Hardened pure-Rust Radiance `.hdr` (RGBE, RLE & uncompressed) equirectangular panorama decoder.
+/// Shared across `bary-render` (GPU path tracer + PBR viewport) and `bary-io` (`bary-lite` CPU path tracer)
+/// with dimension caps (`<= 16384x8192`) and strict bounds checks against truncated/malformed inputs.
+#[inline(never)]
+pub fn decode_radiance_hdr(data: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>), &'static str> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let line_end = data[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| pos + p)
+            .unwrap_or(data.len());
+        let line = std::str::from_utf8(&data[pos..line_end]).unwrap_or("").trim();
+        pos = (line_end + 1).min(data.len());
+        if line.is_empty() {
+            break;
+        }
+    }
+    let res_end = data[pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|p| pos + p)
+        .unwrap_or(data.len());
+    let res_line = std::str::from_utf8(&data[pos..res_end]).unwrap_or("").trim();
+    pos = (res_end + 1).min(data.len());
+    let mut parts = res_line.split_whitespace();
+    let (_y_tag, h_s, _x_tag, w_s) = (
+        parts.next().ok_or("invalid HDR resolution header")?,
+        parts.next().ok_or("invalid HDR resolution header")?,
+        parts.next().ok_or("invalid HDR resolution header")?,
+        parts.next().ok_or("invalid HDR resolution header")?,
+    );
+    let h: usize = h_s.parse().map_err(|_| "bad HDR height")?;
+    let w: usize = w_s.parse().map_err(|_| "bad HDR width")?;
+    if w == 0 || h == 0 || w > 16_384 || h > 8_192 || w.saturating_mul(h) > 67_108_864 {
+        return Err("HDR dimensions out of supported range");
+    }
+    let mut out = vec![[0.0f32; 4]; w * h];
+    let mut scanline = vec![[0u8; 4]; w];
+
+    for y in 0..h {
+        if pos + 4 > data.len() {
+            break;
+        }
+        if data[pos] == 2 && data[pos + 1] == 2 && (data[pos + 2] & 0x80) == 0 {
+            let sw = ((data[pos + 2] as usize) << 8) | (data[pos + 3] as usize);
+            if sw != w {
+                return Err("HDR scanline width mismatch");
+            }
+            pos += 4;
+            for ch in [0usize, 1, 2, 3] {
+                let mut x = 0;
+                while x < w && pos < data.len() {
+                    let code = data[pos];
+                    pos += 1;
+                    if code > 128 {
+                        let count = (code - 128) as usize;
+                        let val = *data.get(pos).unwrap_or(&0);
+                        pos = (pos + 1).min(data.len());
+                        for _ in 0..count {
+                            if x < w {
+                                scanline[x][ch] = val;
+                                x += 1;
+                            }
+                        }
+                    } else {
+                        let count = code as usize;
+                        for _ in 0..count {
+                            if x >= w || pos >= data.len() {
+                                break;
+                            }
+                            scanline[x][ch] = data[pos];
+                            pos += 1;
+                            x += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            for pixel in scanline.iter_mut().take(w) {
+                if pos + 4 <= data.len() {
+                    *pixel = [data[pos], data[pos + 1], data[pos + 2], data[pos + 3]];
+                    pos += 4;
+                } else {
+                    *pixel = [0, 0, 0, 0];
+                }
+            }
+        }
+        for x in 0..w {
+            let [r, g, b, e] = scanline[x];
+            out[y * w + x] = if e == 0 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                let f = 2.0f32.powi((e as i32) - 128 - 8);
+                [(r as f32 + 0.5) * f, (g as f32 + 0.5) * f, (b as f32 + 0.5) * f, 1.0]
+            };
+        }
+    }
+    Ok((w as u32, h as u32, out))
+}

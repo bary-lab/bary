@@ -427,6 +427,8 @@ struct CpuEnv {
     hor: Vec3,
     gnd: Vec3,
     sun: Vec3,
+    bg_rot: f32,
+    hdri: Option<(usize, usize, Vec<[f32; 4]>)>,
 }
 
 impl CpuEnv {
@@ -434,6 +436,13 @@ impl CpuEnv {
         let env = &scene.environment;
         let elev = env.sun_elevation_deg.to_radians();
         let azim = env.sun_azimuth_deg.to_radians();
+        let hdri = env
+            .hdri_path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| bary_scene::decode_radiance_hdr(&bytes).ok())
+            .filter(|&(w, h, _)| w >= 2 && h >= 2)
+            .map(|(w, h, px)| (w as usize, h as usize, px));
         Self {
             model: env.sky_model,
             amb: env.ambient_intensity.max(0.25),
@@ -442,11 +451,33 @@ impl CpuEnv {
             gnd: srgb3(env.ground_color),
             // Exact Blender/GPU azimuth convention: (-cos(e)*cos(a), sin(e), +cos(e)*sin(a))
             sun: Vec3::new(-elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize_or(Vec3::Y),
+            bg_rot: if env.background_rotation.is_finite() { env.background_rotation } else { 0.0 },
+            hdri,
         }
     }
 
     fn eval(&self, dir: Vec3) -> Vec3 {
         let y = dir.y.clamp(-1.0, 1.0);
+        if let Some((hw, hh, ref px)) = self.hdri {
+            let phi = dir.z.atan2(dir.x) + self.bg_rot;
+            let u = (phi / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+            let v = (y.acos() * std::f32::consts::FRAC_1_PI).clamp(0.0, 1.0);
+            let fx = u * hw as f32 - 0.5;
+            let fy = (v * hh as f32 - 0.5).clamp(0.0, (hh - 1) as f32);
+            let x0 = (fx.floor() as isize).rem_euclid(hw as isize) as usize;
+            let x1 = (x0 + 1) % hw;
+            let y0 = (fy.floor() as usize).min(hh - 1);
+            let y1 = (y0 + 1).min(hh - 1);
+            let tx = fx - fx.floor();
+            let ty = fy - fy.floor();
+            let load = |ix: usize, iy: usize| {
+                let c = px[iy * hw + ix];
+                Vec3::new(c[0].max(0.0), c[1].max(0.0), c[2].max(0.0))
+            };
+            let top = load(x0, y0).lerp(load(x1, y0), tx);
+            let bot = load(x0, y1).lerp(load(x1, y1), tx);
+            return top.lerp(bot, ty) * self.amb.max(0.1);
+        }
         match self.model {
             SkyModel::BlackStudio => self.gnd * 0.04,
             SkyModel::StudioSoftboxDome => {
@@ -1906,5 +1937,73 @@ mod tests {
             bokeh_w > sharp_w + 4,
             "CPU thin-lens DoF must widen out-of-focus stripe: sharp_w={sharp_w}, bokeh_w={bokeh_w}"
         );
+    }
+
+    #[test]
+    fn cpu_pathtracer_loads_radiance_hdri_and_rotates_yaw_safely() {
+        // Hardened decoder must reject malformed / oversized / truncated inputs cleanly without panicking
+        assert!(bary_scene::decode_radiance_hdr(b"").is_err());
+        assert!(bary_scene::decode_radiance_hdr(b"#?RADIANCE\n\n-Y 999999 +X 999999\n").is_err());
+        let trunc_rle = b"#?RADIANCE\n\n-Y 2 +X 4\n\x02\x02\x00\x04\x04\x10";
+        assert!(bary_scene::decode_radiance_hdr(trunc_rle).is_ok());
+
+        // Synthesize 16x8 split crimson (left u<0.5, -Z) / cobalt (right u>=0.5, +Z) Radiance .hdr
+        let hdr_path = std::env::temp_dir().join(format!("bary_cpu_hdri_{}.hdr", std::process::id()));
+        let (w, h) = (16usize, 8usize);
+        let mut bytes = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n").into_bytes();
+        let rgbe = |r: f32, g: f32, b: f32| -> [u8; 4] {
+            let m = r.max(g).max(b);
+            let e = m.log2().floor() as i32 + 1;
+            let s = 256.0 / 2.0f32.powi(e);
+            [(r * s) as u8, (g * s) as u8, (b * s) as u8, (e + 128) as u8]
+        };
+        let red = rgbe(2.4, 0.02, 0.02);
+        let blue = rgbe(0.02, 0.04, 2.6);
+        for _ in 0..h {
+            for x in 0..w {
+                bytes.extend_from_slice(if x < w / 2 { &red } else { &blue });
+            }
+        }
+        std::fs::write(&hdr_path, &bytes).expect("write cpu test hdr");
+
+        let mut scene = Scene::new_empty("CpuHdriYaw");
+        scene.lights.clear();
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.0;
+        scene.environment.hdri_path = Some(hdr_path.to_string_lossy().into_owned());
+
+        let mut chrome = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Chrome");
+        chrome.base_color = [0.98, 0.98, 0.98, 1.0];
+        chrome.metallic = 1.0;
+        chrome.roughness = 0.05;
+        let mid = scene.add_material(chrome);
+        scene.create_primitive_entity(
+            "Sphere",
+            PrimitiveSpec::UvSphere { radius: 0.85, segments: 24, rings: 12 },
+            Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+
+        let mut cam = Camera::default_perspective(bary_scene::CameraId(0));
+        cam.position = Vec3::new(0.0, 0.0, 3.2);
+        cam.target = Vec3::ZERO;
+
+        scene.environment.background_rotation = 0.0;
+        let img0 = render_cpu_pathtrace(&scene, &cam, 48, 48, 8, 2, false);
+        scene.environment.background_rotation = std::f32::consts::PI;
+        let img1 = render_cpu_pathtrace(&scene, &cam, 48, 48, 8, 2, false);
+        let _ = std::fs::remove_file(&hdr_path);
+
+        let px = |buf: &[u8], x: usize, y: usize| (buf[(y * 48 + x) * 4], buf[(y * 48 + x) * 4 + 2]);
+        let (sky0_r, sky0_b) = px(&img0, 4, 24);
+        let (sph0_r, sph0_b) = px(&img0, 24, 24);
+        let (sky1_r, sky1_b) = px(&img1, 4, 24);
+        let (sph1_r, sph1_b) = px(&img1, 24, 24);
+        assert!(sky0_r > sky0_b + 80, "CPU sky at rot=0 must be crimson: r={sky0_r}, b={sky0_b}");
+        assert!(sph0_b > sph0_r + 60, "CPU chrome at rot=0 must reflect cobalt: r={sph0_r}, b={sph0_b}");
+        assert!(sky1_b > sky1_r + 80, "CPU sky at rot=PI must flip to cobalt: r={sky1_r}, b={sky1_b}");
+        assert!(sph1_r > sph1_b + 60, "CPU chrome at rot=PI must flip to crimson: r={sph1_r}, b={sph1_b}");
     }
 }

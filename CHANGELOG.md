@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.61] - 2026-12-28
+
+### Added & Hardened — Shared Bounds-Checked Radiance `.hdr` Decoder, Pure-CPU HDRI Equirectangular IBL + Yaw (`bary-lite` & `bary`) & OpenUSD `DomeLight` `xformOp:rotateY`
+- **Hardened Shared Radiance `.hdr` Decoder (`crates/bary-scene/src/light.rs`, `crates/bary-render/src/pathtracer.rs`)**:
+  - Hoisted the pure-Rust RLE & uncompressed RGBE `.hdr` decoder into `bary_scene::decode_radiance_hdr`, adding strict dimension caps (`<= 16384×8192`) and truncated-RLE bounds guards to eliminate OOM/panic risks on malformed inputs while removing duplicated decoder code from `bary-render`.
+- **Pure-CPU Path Tracer Radiance `.hdr` Skybox & IBL + Yaw Parity (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Enabled `bary-lite` (`849 KiB`) and headless CPU path tracing to sample real equirectangular `.hdr` panoramas with bilinear interpolation and `background_rotation` yaw matching GPU `pathtrace.wgsl` / `sky.wgsl` / `pbr.wgsl` 1:1 (`72/72` `bary-io` tests).
+- **Pixar OpenUSD `UsdLux DomeLight` Yaw Round-Trip (`crates/bary-io/src/usd.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Exported `float xformOp:rotateY` + `xformOpOrder` on `DomeLight` when `background_rotation != 0` and imported `xformOp:rotateY` / `xformOp:rotateXYZ` back into `scene.environment.background_rotation`.
+
 ## [2.5.60] - 2026-12-28
 
 ### Added — Official 60th-Patch Release: `BarySceneIR v1` Camera Thin-Lens DoF Parity (`v2.5.56 → v2.5.60` Milestone)
