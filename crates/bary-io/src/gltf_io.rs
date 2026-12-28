@@ -598,7 +598,8 @@ pub fn import_gltf_bytes_at_time(
                 .filter(|t| t.is_finite() && *t >= 0.0)
         })
         .unwrap_or(0.0);
-    let (node_local_mats, node_world_mats) = evaluate_gltf_pose(&gltf_doc, &buffers, anim_time);
+    let (node_local_mats, node_world_mats, node_morph_weights) =
+        evaluate_gltf_pose(&gltf_doc, &buffers, anim_time);
     let mut visited_nodes = vec![false; node_local_mats.len()];
 
     // Mesh cache keyed by `(gltf_mesh_idx, prim_idx, uv_transform_bits, neg_bake, skin_node_key)`
@@ -625,6 +626,7 @@ pub fn import_gltf_bytes_at_time(
                 &buffers,
                 &node_local_mats,
                 &node_world_mats,
+                &node_morph_weights,
                 raw_nodes,
                 raw_punctual_lights,
                 &mut imported_light_nodes,
@@ -1401,18 +1403,19 @@ fn read_accessor_mat4(
     Ok(out)
 }
 
-/// Evaluate glTF `animations[0]` at `anim_time` (seconds) and compute world matrices for all nodes.
+/// Evaluate glTF `animations[0]` at `anim_time` (seconds) and compute world matrices & morph weights for all nodes.
 fn evaluate_gltf_pose(
     gltf_doc: &gltf::Gltf,
     buffers: &[Vec<u8>],
     anim_time: f32,
-) -> (Vec<Mat4>, Vec<Mat4>) {
+) -> (Vec<Mat4>, Vec<Mat4>, Vec<Vec<f32>>) {
     let node_count = gltf_doc.nodes().len();
     let mut local_mats = vec![Mat4::IDENTITY; node_count];
     let mut trs_t = vec![Vec3::ZERO; node_count];
     let mut trs_r = vec![Quat::IDENTITY; node_count];
     let mut trs_s = vec![Vec3::ONE; node_count];
     let mut animated = vec![false; node_count];
+    let mut morph_weights: Vec<Vec<f32>> = vec![Vec::new(); node_count];
 
     for node in gltf_doc.nodes() {
         let idx = node.index();
@@ -1427,6 +1430,9 @@ fn evaluate_gltf_pose(
             Quat::IDENTITY
         };
         trs_s[idx] = Vec3::from_array(s);
+        if let Some(w) = node.weights().or_else(|| node.mesh().and_then(|m| m.weights())) {
+            morph_weights[idx] = w.to_vec();
+        }
     }
 
     if let Some(anim) = gltf_doc.animations().next() {
@@ -1570,7 +1576,68 @@ fn evaluate_gltf_pose(
                         animated[nidx] = true;
                     }
                 }
-                gltf::animation::Property::MorphTargetWeights => {}
+                gltf::animation::Property::MorphTargetWeights => {
+                    let Ok(vals) = read_accessor_scalars_f32(&out_acc, buffers) else {
+                        continue;
+                    };
+                    let stride_mult = if is_cubic { 3 } else { 1 };
+                    let denom = times.len().saturating_mul(stride_mult);
+                    if denom == 0 || vals.len() < denom {
+                        continue;
+                    }
+                    let k = vals.len() / denom;
+                    if k == 0 {
+                        continue;
+                    }
+                    let mut w_out = vec![0.0f32; k];
+                    if is_cubic {
+                        let base0 = (k0 * 3 + 1) * k;
+                        let out0 = (k0 * 3 + 2) * k;
+                        let in1 = (k1 * 3) * k;
+                        let base1 = (k1 * 3 + 1) * k;
+                        if base1 + k > vals.len() || out0 + k > vals.len() {
+                            continue;
+                        }
+                        let s = alpha;
+                        let s2 = s * s;
+                        let s3 = s2 * s;
+                        for (j, slot) in w_out.iter_mut().enumerate() {
+                            let v0 = vals[base0 + j];
+                            let v = if k0 == k1 {
+                                v0
+                            } else {
+                                let b0 = vals[out0 + j] * dt;
+                                let v1 = vals[base1 + j];
+                                let a1 = vals[in1 + j] * dt;
+                                v0 * (2.0 * s3 - 3.0 * s2 + 1.0)
+                                    + b0 * (s3 - 2.0 * s2 + s)
+                                    + v1 * (-2.0 * s3 + 3.0 * s2)
+                                    + a1 * (s3 - s2)
+                            };
+                            if v.is_finite() {
+                                *slot = v;
+                            }
+                        }
+                    } else {
+                        let b0 = k0 * k;
+                        let b1 = k1 * k;
+                        if b1 + k > vals.len() {
+                            continue;
+                        }
+                        for (j, slot) in w_out.iter_mut().enumerate() {
+                            let v0 = vals[b0 + j];
+                            let v = if is_step || k0 == k1 {
+                                v0
+                            } else {
+                                v0 + (vals[b1 + j] - v0) * alpha
+                            };
+                            if v.is_finite() {
+                                *slot = v;
+                            }
+                        }
+                    }
+                    morph_weights[nidx] = w_out;
+                }
             }
         }
     }
@@ -1612,7 +1679,7 @@ fn evaluate_gltf_pose(
         }
     }
 
-    (local_mats, world_mats)
+    (local_mats, world_mats, morph_weights)
 }
 
 /// Compute exact glTF 2.0 §3.7.3.2 joint skinning matrices in mesh-node local space:
@@ -1645,7 +1712,20 @@ fn compute_skin_joint_matrices(
         .collect()
 }
 
-type MeshCacheKey = (usize, usize, [u32; 6], bool, Option<usize>);
+type MeshCacheKey = (usize, usize, [u32; 6], bool, Option<usize>, u64);
+
+fn hash_morph_weights(weights: &[f32]) -> u64 {
+    if !weights.iter().any(|&w| w.is_finite() && w.abs() > 1e-7) {
+        return 0;
+    }
+    let mut h: u64 = 14695981039346656037;
+    for &w in weights {
+        let bits = if w.is_finite() && w.abs() > 1e-7 { w.to_bits() as u64 } else { 0 };
+        h ^= bits;
+        h = h.wrapping_mul(1099511628211);
+    }
+    if h == 0 { 1 } else { h }
+}
 
 /// Import a `KHR_lights_punctual` light referenced by a glTF node (glTF lights shine along local `-Z`).
 fn import_punctual_light(
@@ -1877,6 +1957,7 @@ fn import_node(
     buffers: &[Vec<u8>],
     node_local_mats: &[Mat4],
     node_world_mats: &[Mat4],
+    node_morph_weights: &[Vec<f32>],
     raw_nodes: Option<&Vec<Value>>,
     raw_punctual_lights: Option<&Vec<Value>>,
     imported_light_nodes: &mut [bool],
@@ -2002,6 +2083,13 @@ fn import_node(
             compute_skin_joint_matrices(&skin, mesh_w, node_world_mats, buffers)
         });
         let skin_cache_key = skin_joints.as_ref().map(|_| node.index());
+        let active_morph_weights: &[f32] = node_morph_weights
+            .get(node.index())
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+            .or_else(|| mesh.weights())
+            .unwrap_or(&[]);
+        let morph_cache_hash = hash_morph_weights(active_morph_weights);
         let primitives: Vec<_> = mesh.primitives().collect();
         for (pidx, prim) in primitives.iter().enumerate() {
             let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
@@ -2012,7 +2100,14 @@ fn import_node(
                 .and_then(|idx| mat_uv_transforms.get(idx).copied().flatten())
                 .unwrap_or_default();
             let neg_bake = mesh_bake_mat.is_some();
-            let cache_key = (gltf_mesh_idx, pidx, uv_tf.bits_key(), neg_bake, skin_cache_key);
+            let cache_key = (
+                gltf_mesh_idx,
+                pidx,
+                uv_tf.bits_key(),
+                neg_bake,
+                skin_cache_key,
+                morph_cache_hash,
+            );
 
             let name = if primitives.len() == 1 {
                 node_name.clone()
@@ -2059,6 +2154,59 @@ fn import_node(
                     } else {
                         (vec![[0.0, 1.0, 0.0]; positions.len()], false)
                     };
+
+                // Apply exact glTF 2.0 §3.7.2.1 Morph Target vertex deltas BEFORE skinning
+                if morph_cache_hash != 0 {
+                    let mut morphed_normals = false;
+                    for (t_idx, target) in prim.morph_targets().enumerate() {
+                        let w = active_morph_weights.get(t_idx).copied().unwrap_or(0.0);
+                        if !w.is_finite() || w.abs() <= 1e-7 {
+                            continue;
+                        }
+                        if let Some(dp_acc) = target.positions()
+                            && let Ok(dps) = read_accessor_vecn::<3>(
+                                &dp_acc,
+                                buffers,
+                                gltf::accessor::Dimensions::Vec3,
+                            )
+                        {
+                            let n_v = positions.len().min(dps.len());
+                            for i in 0..n_v {
+                                let dp = dps[i];
+                                if dp[0].is_finite() && dp[1].is_finite() && dp[2].is_finite() {
+                                    positions[i][0] += w * dp[0];
+                                    positions[i][1] += w * dp[1];
+                                    positions[i][2] += w * dp[2];
+                                }
+                            }
+                        }
+                        if had_valid_normals
+                            && let Some(dn_acc) = target.normals()
+                            && let Ok(dns) = read_accessor_vecn::<3>(
+                                &dn_acc,
+                                buffers,
+                                gltf::accessor::Dimensions::Vec3,
+                            )
+                        {
+                            let n_v = normals.len().min(dns.len());
+                            for i in 0..n_v {
+                                let dn = dns[i];
+                                if dn[0].is_finite() && dn[1].is_finite() && dn[2].is_finite() {
+                                    normals[i][0] += w * dn[0];
+                                    normals[i][1] += w * dn[1];
+                                    normals[i][2] += w * dn[2];
+                                }
+                            }
+                            morphed_normals = true;
+                        }
+                    }
+                    if morphed_normals {
+                        for n in &mut normals {
+                            let v = Vec3::from_array(*n).normalize_or(Vec3::Y);
+                            *n = v.to_array();
+                        }
+                    }
+                }
 
                 // Apply exact glTF 2.0 Linear Blend Skinning (JOINTS_0 / WEIGHTS_0) if skinned
                 if let Some(ref jmats) = skin_joints
@@ -2328,6 +2476,7 @@ fn import_node(
             buffers,
             node_local_mats,
             node_world_mats,
+            node_morph_weights,
             raw_nodes,
             raw_punctual_lights,
             imported_light_nodes,
@@ -3751,5 +3900,148 @@ mod anim_export_tests {
                 .iter()
                 .any(|v| v.color[2] > 0.95 && (v.color[3] - 0.5).abs() < 0.02)
         );
+    }
+
+    #[test]
+    fn glb_morph_targets_static_node_override_sparse_and_animated_weights() {
+        // Build a valid GLB with:
+        // - 1 triangle mesh (3 verts) with POSITION + NORMAL
+        // - 2 morph targets:
+        //   Target 0: dense POSITION (+0,+2,0) & NORMAL (+1,0,0) deltas on all 3 verts
+        //   Target 1: sparse POSITION delta (+0,0,+4) on vertex 2 only (no base bufferView!)
+        // - mesh.weights = [0.5, 0.0]
+        // - Node 0 ("AnimatedMorph") inherits mesh.weights and has LINEAR animation [0,0] -> [1,0.5] over 0..1s
+        // - Node 1 ("OverrideMorph") overrides node.weights = [0.0, 1.0] (must NOT collide in mesh cache!)
+        let mut bin: Vec<u8> = Vec::new();
+        let push_f32s = |buf: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+            let off = buf.len();
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, buf.len() - off)
+        };
+        let push_u16s = |buf: &mut Vec<u8>, vals: &[u16]| -> (usize, usize) {
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+            let off = buf.len();
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, buf.len() - off)
+        };
+
+        let (pos_off, pos_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let (nrm_off, nrm_len) = push_f32s(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let (idx_off, idx_len) = push_u16s(&mut bin, &[0, 1, 2]);
+        let (t0p_off, t0p_len) = push_f32s(&mut bin, &[0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0]);
+        let (t0n_off, t0n_len) = push_f32s(&mut bin, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let (sp_idx_off, sp_idx_len) = push_u16s(&mut bin, &[2]);
+        let (sp_val_off, sp_val_len) = push_f32s(&mut bin, &[0.0, 0.0, 4.0]);
+        let (time_off, time_len) = push_f32s(&mut bin, &[0.0, 1.0]);
+        let (w_off, w_len) = push_f32s(&mut bin, &[0.0, 0.0, 1.0, 0.5]);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let gltf_json = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "AnimatedMorph", "mesh": 0 },
+                { "name": "OverrideMorph", "mesh": 0, "weights": [0.0, 1.0], "translation": [5.0, 0.0, 0.0] }
+            ],
+            "meshes": [{
+                "name": "MorphTri",
+                "weights": [0.5, 0.0],
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1 },
+                    "indices": 2,
+                    "targets": [
+                        { "POSITION": 3, "NORMAL": 4 },
+                        { "POSITION": 5 }
+                    ]
+                }]
+            }],
+            "animations": [{
+                "name": "MorphPulse",
+                "samplers": [{ "input": 6, "output": 7, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "weights" } }]
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_len },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
+                { "buffer": 0, "byteOffset": t0p_off, "byteLength": t0p_len },
+                { "buffer": 0, "byteOffset": t0n_off, "byteLength": t0n_len },
+                { "buffer": 0, "byteOffset": sp_idx_off, "byteLength": sp_idx_len },
+                { "buffer": 0, "byteOffset": sp_val_off, "byteLength": sp_val_len },
+                { "buffer": 0, "byteOffset": time_off, "byteLength": time_len },
+                { "buffer": 0, "byteOffset": w_off, "byteLength": w_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3" },
+                {
+                    "componentType": 5126, "count": 3, "type": "VEC3",
+                    "sparse": {
+                        "count": 1,
+                        "indices": { "bufferView": 5, "componentType": 5123 },
+                        "values": { "bufferView": 6 }
+                    }
+                },
+                { "bufferView": 7, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [1.0] },
+                { "bufferView": 8, "componentType": 5126, "count": 4, "type": "SCALAR" }
+            ]
+        });
+
+        let mut json_bytes = serde_json::to_vec(&gltf_json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        // Evaluate at t = 0.5 s -> AnimatedMorph weights = [0.5, 0.25]; OverrideMorph weights = [0.0, 1.0]
+        let mut scene = Scene::new_empty("MorphEvalHalf");
+        import_gltf_bytes_at_time(&mut scene, &glb, None, Some(0.5)).expect("import morphed glb");
+
+        let anim_ent = scene.entities.values().find(|e| e.name == "AnimatedMorph").unwrap();
+        let over_ent = scene.entities.values().find(|e| e.name == "OverrideMorph").unwrap();
+        assert_ne!(
+            anim_ent.mesh_id, over_ent.mesh_id,
+            "nodes with distinct morph weights must isolate cached MeshIds"
+        );
+
+        let anim_mesh = &scene.meshes[&anim_ent.mesh_id.unwrap()].mesh;
+        // Vertex 2 base=(0,1,0) + 0.5*(0,2,0) + 0.25*(0,0,4) = (0, 2.0, 1.0)
+        let v2 = anim_mesh.vertices[2];
+        assert!((v2.position[1] - 2.0).abs() < 1e-4, "expected y=2.0, got {:?}", v2.position);
+        assert!((v2.position[2] - 1.0).abs() < 1e-4, "expected z=1.0, got {:?}", v2.position);
+        // Normal base=(0,0,1) + 0.5*(1,0,0) normalized -> (0.4472, 0, 0.8944)
+        assert!((v2.normal[0] - 0.4472).abs() < 1e-3 && (v2.normal[2] - 0.8944).abs() < 1e-3);
+
+        let over_mesh = &scene.meshes[&over_ent.mesh_id.unwrap()].mesh;
+        // Vertex 2 base=(0,1,0) + 0.0*(0,2,0) + 1.0*(0,0,4) = (0, 1.0, 4.0)
+        let ov2 = over_mesh.vertices[2];
+        assert!((ov2.position[1] - 1.0).abs() < 1e-4, "override y must stay 1.0, got {:?}", ov2.position);
+        assert!((ov2.position[2] - 4.0).abs() < 1e-4, "override z must be 4.0, got {:?}", ov2.position);
     }
 }

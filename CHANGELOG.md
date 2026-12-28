@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.42] - 2026-12-28
+
+### Added — Full Khronos glTF 2.0 Morph Targets (`POSITION` / `NORMAL` Deltas, Sparse Targets & Animated `weights` Channels, `full-io` gated — 0 B in `bary-lite`)
+- **glTF 2.0 Morph Targets & Animated Blendshapes (`crates/bary-io/src/gltf_io.rs`)**:
+  - Implemented `gltf::animation::Property::MorphTargetWeights` evaluation inside `evaluate_gltf_pose` across all 3 glTF 2.0 interpolation modes (`STEP`, `LINEAR`, and `CUBICSPLINE` Hermite tangents) at `anim_time`, with `node.weights()` overriding `mesh.weights()` per glTF 2.0 §3.7.2.1.
+  - Applied weighted morph target `POSITION` and `NORMAL` deltas (supporting both dense buffers and `accessor.sparse` facial/blendshape targets without base `bufferView`s) strictly BEFORE Linear Blend Skinning (`JOINTS_0`/`WEIGHTS_0`) and re-normalized morphed normals cleanly.
+  - Keyed `imported_mesh_cache` with a 64-bit FNV-1a morph-weight fingerprint so multiple nodes sharing a `gltf::Mesh` with different `node.weights` or animated weights remain cleanly isolated while identical-weight clones still share GPU geometry.
+  - Added regression test `glb_morph_targets_static_node_override_sparse_and_animated_weights` (`60/60` `bary-io` tests).
+
 ## [2.5.41] - 2026-12-28
 
 ### Added, Fixed & Optimized — Real-Time PBR Viewport Equirectangular HDRI Skybox + Mipmapped IBL, Orthographic Sky Fix & Zero-HashMap PathTracer Caches (`gpu` gated — 0 B in `bary-lite`)

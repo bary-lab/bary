@@ -385,6 +385,33 @@ pub struct GpuPathTracer {
     last_denoiser_label: &'static str,
 }
 
+#[inline(never)]
+fn create_compute_pipe(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &'static str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: crate::dbg_label(entry),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+#[inline(never)]
+fn create_uniform_buf(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 impl GpuPathTracer {
     pub fn new(ctx: GpuContext) -> Self {
         let device = &ctx.device;
@@ -442,14 +469,7 @@ impl GpuPathTracer {
             bind_group_layouts: &[Some(&pt_scene_bgl), Some(&pt_fb_bgl)],
             immediate_size: 0,
         });
-        let pt_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: crate::dbg_label("PT Compute Pipeline"),
-            layout: Some(&pt_layout),
-            module: &pt_shader,
-            entry_point: Some("cs_pathtrace"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pt_pipeline = create_compute_pipe(device, &pt_layout, &pt_shader, "cs_pathtrace");
 
         // ReSTIR DI BGL & Pipelines (only binds accum_buf + gbuf_albedo on Group 1 -> 9+2+3 = 14 <= 16 storage buffers!)
         let restir_fb_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -471,31 +491,11 @@ impl GpuPathTracer {
             immediate_size: 0,
         });
         let restir_init_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: crate::dbg_label("ReSTIR DI Init Pipeline"),
-                layout: Some(&restir_layout),
-                module: &pt_shader,
-                entry_point: Some("cs_restir_init"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            create_compute_pipe(device, &restir_layout, &pt_shader, "cs_restir_init");
         let restir_spatial_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: crate::dbg_label("ReSTIR DI Spatial Pipeline"),
-                layout: Some(&restir_layout),
-                module: &pt_shader,
-                entry_point: Some("cs_restir_spatial"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let restir_params_bufs = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: crate::dbg_label("RestirParams Slot"),
-                size: std::mem::size_of::<RestirParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+            create_compute_pipe(device, &restir_layout, &pt_shader, "cs_restir_spatial");
+        let restir_params_bufs =
+            std::array::from_fn(|_| create_uniform_buf(device, std::mem::size_of::<RestirParams>() as u64));
 
         // SVGF Denoiser BGL & Pipelines
         let svgf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -520,23 +520,9 @@ impl GpuPathTracer {
             immediate_size: 0,
         });
         let svgf_temporal_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: crate::dbg_label("SVGF Temporal Pipeline"),
-                layout: Some(&svgf_layout),
-                module: &svgf_shader,
-                entry_point: Some("cs_svgf_temporal"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            create_compute_pipe(device, &svgf_layout, &svgf_shader, "cs_svgf_temporal");
         let svgf_atrous_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: crate::dbg_label("SVGF Atrous Pipeline"),
-                layout: Some(&svgf_layout),
-                module: &svgf_shader,
-                entry_point: Some("cs_svgf_atrous"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            create_compute_pipe(device, &svgf_layout, &svgf_shader, "cs_svgf_atrous");
 
         // Post-Processing BGL & Pipelines (Bloom Extract, Blur, AgX Tonemap Resolve)
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -564,67 +550,19 @@ impl GpuPathTracer {
             immediate_size: 0,
         });
         let bloom_extract_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: crate::dbg_label("Bloom Extract Pipeline"),
-                layout: Some(&post_layout),
-                module: &post_shader,
-                entry_point: Some("cs_bloom_extract"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            create_compute_pipe(device, &post_layout, &post_shader, "cs_bloom_extract");
         let bloom_downsample_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: crate::dbg_label("Bloom Downsample Pipeline"),
-                layout: Some(&post_layout),
-                module: &post_shader,
-                entry_point: Some("cs_bloom_downsample"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            create_compute_pipe(device, &post_layout, &post_shader, "cs_bloom_downsample");
         let bloom_upsample_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: crate::dbg_label("Bloom Upsample Pipeline"),
-                layout: Some(&post_layout),
-                module: &post_shader,
-                entry_point: Some("cs_bloom_upsample"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let tonemap_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: crate::dbg_label("AgX Tonemap Resolve Pipeline"),
-            layout: Some(&post_layout),
-            module: &post_shader,
-            entry_point: Some("cs_tonemap_resolve"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+            create_compute_pipe(device, &post_layout, &post_shader, "cs_bloom_upsample");
+        let tonemap_pipeline =
+            create_compute_pipe(device, &post_layout, &post_shader, "cs_tonemap_resolve");
 
-        let pt_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: crate::dbg_label("PtParams"),
-            size: std::mem::size_of::<PtParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let svgf_params_bufs = std::array::from_fn(|i| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(if i == 0 {
-                    "SvgfParams Temporal"
-                } else {
-                    "SvgfParams Atrous"
-                }),
-                size: std::mem::size_of::<SvgpParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let post_params_bufs = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: crate::dbg_label("PostParams Slot"),
-                size: std::mem::size_of::<PostParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+        let pt_params_buf = create_uniform_buf(device, std::mem::size_of::<PtParams>() as u64);
+        let svgf_params_bufs =
+            std::array::from_fn(|_| create_uniform_buf(device, std::mem::size_of::<SvgpParams>() as u64));
+        let post_params_bufs =
+            std::array::from_fn(|_| create_uniform_buf(device, std::mem::size_of::<PostParams>() as u64));
 
         // 1-texel dummy HDRI buffer until a `.hdr` file is configured
         let dummy_hdri = [0.0f32; 4];
