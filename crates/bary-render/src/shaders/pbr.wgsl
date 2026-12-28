@@ -22,7 +22,7 @@ struct GpuLight {
 struct ModelUniform {
     model: mat4x4<f32>,
     normal_mat: mat4x4<f32>,
-    entity_meta: vec4<f32>,   // rgb = entity_id_color, w = selected (0 or 1)
+    entity_meta: vec4<f32>,   // rgb = entity_id_color, w = bit0: selected, bit1: has_opaque_backdrop
 };
 
 struct MaterialUniform {
@@ -42,6 +42,8 @@ struct MaterialUniform {
 @group(0) @binding(1) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
+@group(0) @binding(4) var opaque_scene_tex: texture_2d<f32>;
+@group(0) @binding(5) var opaque_sampler: sampler;
 
 @group(1) @binding(0) var<uniform> model: ModelUniform;
 
@@ -371,6 +373,44 @@ fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(linear_to_srgb_ch(v.r), linear_to_srgb_ch(v.g), linear_to_srgb_ch(v.b));
 }
 
+fn srgb_to_linear_ch(c_in: f32) -> f32 {
+    let c = clamp(sanitize_f32(c_in, 0.0), 0.0, 1.0);
+    return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+
+fn srgb_to_linear(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_linear_ch(v.r), srgb_to_linear_ch(v.g), srgb_to_linear_ch(v.b));
+}
+
+fn project_refracted_uv(world_pos: vec3<f32>, refr_dir: vec3<f32>, v: vec3<f32>, refr_dist: f32) -> vec3<f32> {
+    let refr_pt = world_pos + (refr_dir + v) * refr_dist;
+    let clip = cam.view_proj * vec4<f32>(refr_pt, 1.0);
+    if (clip.w <= 1e-4) {
+        return vec3<f32>(0.5, 0.5, 0.0);
+    }
+    let ndc = clip.xy / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let edge_dist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let fade = smoothstep(0.0, 0.06, edge_dist);
+    return vec3<f32>(clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), fade);
+}
+
+fn sample_opaque_blurred(uv: vec2<f32>, roughness: f32) -> vec3<f32> {
+    let blur_r = roughness * roughness * 0.018;
+    let c0 = srgb_to_linear(textureSampleLevel(opaque_scene_tex, opaque_sampler, uv, 0.0).rgb);
+    if (blur_r <= 0.0004) {
+        return c0;
+    }
+    let dims = vec2<f32>(max(textureDimensions(opaque_scene_tex), vec2<u32>(1u)));
+    let ox = blur_r * (dims.y / dims.x);
+    let oy = blur_r;
+    let c1 = srgb_to_linear(textureSampleLevel(opaque_scene_tex, opaque_sampler, clamp(uv + vec2<f32>( ox,  oy), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb);
+    let c2 = srgb_to_linear(textureSampleLevel(opaque_scene_tex, opaque_sampler, clamp(uv + vec2<f32>(-ox,  oy), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb);
+    let c3 = srgb_to_linear(textureSampleLevel(opaque_scene_tex, opaque_sampler, clamp(uv + vec2<f32>( ox, -oy), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb);
+    let c4 = srgb_to_linear(textureSampleLevel(opaque_scene_tex, opaque_sampler, clamp(uv + vec2<f32>(-ox, -oy), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb);
+    return c0 * 0.28 + (c1 + c2 + c3 + c4) * 0.18;
+}
+
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let mode = u32(cam.params.x + 0.5);
@@ -656,8 +696,20 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let env_cc = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, cc_rough) * (clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x), clearcoat > 0.01);
     var ambient = sanitize_radiance((((env_diffuse + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
 
-    // Glass / transmission refraction with exact front/back eta switching, TIR, chromatic dispersion & Beer-Lambert absorption
-    let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0);
+    // Glass / transmission refraction with screen-space opaque backdrop, front/back eta switching,
+    // TIR, 3-channel RGB chromatic dispersion, roughness blur & Beer-Lambert volume absorption
+    let meta_flags = u32(max(sanitize_f32(model.entity_meta.w, 0.0), 0.0) + 0.5);
+    let is_selected = (meta_flags & 1u) != 0u;
+    let has_opaque_backdrop = (meta_flags & 2u) != 0u;
+    let exposure = max(sanitize_f32(cam.camera_pos.w, 1.0), 0.0);
+    let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0) * (1.0 - metallic);
+
+    var rim_add = vec3<f32>(0.0);
+    if (is_selected) {
+        let rim = pow(1.0 - ndotv, 2.5);
+        rim_add = vec3<f32>(1.0, 0.56, 0.12) * rim * 0.65;
+    }
+
     if (transmission > 0.01) {
         let cos_i = clamp(dot(n, v), 0.0, 1.0);
         let disp = clamp(sanitize_f32(mat.irid_params.w, 0.0), 0.0, 0.20);
@@ -667,6 +719,62 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             let safe_abs = clamp(mat.volume_params.rgb, vec3<f32>(1e-4), vec3<f32>(1.0));
             vol_atten = exp(log(safe_abs) * min(mat.volume_params.w / max(ndotv, 0.35), 24.0));
         }
+
+        if (has_opaque_backdrop && mode == 0u) {
+            let cam_dist = length(cam.camera_pos.xyz - in.world_pos);
+            let refr_dist = clamp(cam_dist * select(0.12, 0.16, mat.volume_params.w > 1e-5), 0.08, 1.8);
+            var refr_bg_lin: vec3<f32>;
+            if (disp > 1e-4) {
+                let eta_r = select(max(ior - disp, 1.01), 1.0 / max(ior - disp, 1.01), front_facing);
+                let eta_g = select(ior, 1.0 / ior, front_facing);
+                let eta_b = select(ior + disp, 1.0 / (ior + disp), front_facing);
+                let s2_r = eta_r * eta_r * max(0.0, 1.0 - cos_i * cos_i);
+                let s2_g = eta_g * eta_g * max(0.0, 1.0 - cos_i * cos_i);
+                let s2_b = eta_b * eta_b * max(0.0, 1.0 - cos_i * cos_i);
+                let d_r = select(safe_normalize(-eta_r * v + (eta_r * cos_i - sqrt(max(0.0, 1.0 - s2_r))) * n, r_iso), r_iso, s2_r >= 1.0);
+                let d_g = select(safe_normalize(-eta_g * v + (eta_g * cos_i - sqrt(max(0.0, 1.0 - s2_g))) * n, r_iso), r_iso, s2_g >= 1.0);
+                let d_b = select(safe_normalize(-eta_b * v + (eta_b * cos_i - sqrt(max(0.0, 1.0 - s2_b))) * n, r_iso), r_iso, s2_b >= 1.0);
+                let sky_lin = agx_tonemap_punchy(vec3<f32>(
+                    sample_sky_ibl(d_r, refr_rough).r,
+                    sample_sky_ibl(d_g, refr_rough).g,
+                    sample_sky_ibl(d_b, refr_rough).b
+                ) * cam.params.y * exposure);
+                let p_r = project_refracted_uv(in.world_pos, d_r, v, refr_dist);
+                let p_g = project_refracted_uv(in.world_pos, d_g, v, refr_dist);
+                let p_b = project_refracted_uv(in.world_pos, d_b, v, refr_dist);
+                let bg_lin = vec3<f32>(
+                    sample_opaque_blurred(p_r.xy, roughness).r,
+                    sample_opaque_blurred(p_g.xy, roughness).g,
+                    sample_opaque_blurred(p_b.xy, roughness).b
+                );
+                refr_bg_lin = vec3<f32>(
+                    mix(sky_lin.r, bg_lin.r, p_r.z),
+                    mix(sky_lin.g, bg_lin.g, p_g.z),
+                    mix(sky_lin.b, bg_lin.b, p_b.z)
+                ) * albedo * vol_atten;
+            } else {
+                let eta = select(ior, 1.0 / ior, front_facing);
+                let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
+                let refr_dir = select(
+                    safe_normalize(-eta * v + (eta * cos_i - sqrt(max(0.0, 1.0 - sin2_t))) * n, r_iso),
+                    r_iso,
+                    sin2_t >= 1.0
+                );
+                let sky_lin = agx_tonemap_punchy(sample_sky_ibl(refr_dir, refr_rough) * cam.params.y * exposure);
+                let proj = project_refracted_uv(in.world_pos, refr_dir, v, refr_dist);
+                let bg_lin = sample_opaque_blurred(proj.xy, roughness);
+                refr_bg_lin = mix(sky_lin, bg_lin, proj.z) * albedo * vol_atten;
+            }
+            let opaque_lin = agx_tonemap_punchy(sanitize_radiance(lo + ambient + emissive_col + rim_add) * exposure);
+            let spec_amb = sanitize_radiance(((env_spec * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
+            let spec_lin = agx_tonemap_punchy(sanitize_radiance(lo + spec_amb + emissive_col + rim_add) * exposure);
+            let f_trans = clamp(vec3<f32>(1.0) - f_ibl, vec3<f32>(0.0), vec3<f32>(1.0));
+            let glass_lin = clamp(refr_bg_lin * f_trans + spec_lin, vec3<f32>(0.0), vec3<f32>(1.0));
+            let final_lin = clamp(mix(opaque_lin, glass_lin, transmission), vec3<f32>(0.0), vec3<f32>(1.0));
+            let out_a = select(1.0, albedo_alpha, alpha_mode == 2u && albedo_alpha < 0.99);
+            return vec4<f32>(sanitize_radiance(linear_to_srgb(final_lin)), out_a);
+        }
+
         var refr_sky: vec3<f32>;
         if (disp > 1e-4) {
             let eta_r = select(max(ior - disp, 1.01), 1.0 / max(ior - disp, 1.01), front_facing);
@@ -697,20 +805,13 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         ambient = mix(ambient, refr_col * 0.9 + env_spec * 1.4, transmission * 0.8);
     }
 
-    var color = sanitize_radiance(lo + ambient + emissive_col);
-
-    // Subtle orange selection Fresnel rim (Blender-inspired selection feedback)
-    if (model.entity_meta.w > 0.5) {
-        let rim = pow(1.0 - ndotv, 2.5);
-        color += vec3<f32>(1.0, 0.56, 0.12) * rim * 0.65;
-    }
+    var color = sanitize_radiance(lo + ambient + emissive_col + rim_add);
 
     // Mode 1: Wireframe overlay mode uses clean neutral shading base
     if (mode == 1u) {
         color = mix(color, vec3<f32>(0.32, 0.35, 0.40) * (0.4 + 0.6 * max(dot(n, normalize(vec3<f32>(0.4, 0.8, 0.5))), 0.0)), 0.55);
     }
 
-    let exposure = max(sanitize_f32(cam.camera_pos.w, 1.0), 0.0);
     color = agx_tonemap_punchy(color * exposure);
     color = linear_to_srgb(color);
     return vec4<f32>(sanitize_radiance(color), select(1.0, albedo_alpha, alpha_mode == 2u));

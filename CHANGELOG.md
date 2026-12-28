@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.31] - 2026-12-28
+
+### Fixed & Upgraded — Real-Time PBR Viewport Back-to-Front Transparent Sorting & Screen-Space Opaque Background Transmission Refraction (`gpu` gated — 0 B in `bary-lite`)
+- **Fixed Transparent Depth-Write Occlusion & Arbitrary Draw-Order Bug (`crates/bary-render/src/renderer.rs`)**:
+  - Partitioned real-time PBR viewport draws into an opaque depth-writing pass (`depth_write_enabled: true`) followed by a deterministic back-to-front sorted transparent/transmissive pass (`pbr_blend_pipeline` / `pbr_blend_double_sided_pipeline` with `depth_write_enabled: false`), eliminating opaque geometry erasure behind translucent planes and guaranteeing order-independent compositing across entity `HashMap` iteration orders.
+- **Real-Time Viewport Screen-Space Opaque Background Transmission Refraction (`crates/bary-render/src/{renderer.rs,shaders/pbr.wgsl}`)**:
+  - Upgraded `KHR_materials_transmission` in `bary`'s real-time PBR viewport from sky-only IBL to **true screen-space opaque scene refraction** (1:1 parity with `bary-web 2.4.31`): lazily allocates an `Rgba8Unorm` opaque backdrop copy (`opaque_backdrop`, **0 extra VRAM & 0 texture copies** on opaque-only frames), resolves the 4× MSAA opaque scene + infinite grid between passes, and samples refracted opaque geometry in `pbr.wgsl` via `project_refracted_uv` (`world_pos + (refr_dir + v) * refr_dist`), 3-channel RGB chromatic dispersion, 5-tap roughness-scaled frosted-glass blur, Beer-Lambert volume absorption, and single-tonemap linear display compositing without double-tonemapping.
+  - Added live Metal GPU regression test `headless_metal_viewport_refracts_opaque_backdrop_and_sorts_transparent_back_to_front` in `crates/bary-render/src/lib.rs`.
+
 ## [2.5.30] - 2026-12-28
 
 ### Added — Official 30th-Patch Release: Standalone HTML Orthographic View (`Persp/Ortho` Toggle) & MCP `camera_update` `ortho_half_height` (`v2.5.26 → v2.5.30` Milestone)

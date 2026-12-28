@@ -6,7 +6,7 @@ use crate::types::{
 };
 use bary_geo::Vertex;
 use bary_math::{Mat4, Vec3};
-use bary_scene::{Camera, EntityId, MeshId, PbrMaterial, Scene, TextureData, TextureId};
+use bary_scene::{AlphaMode, Camera, EntityId, MeshId, PbrMaterial, Scene, TextureData, TextureId};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -291,10 +291,18 @@ impl Default for ViewportDrawOptions {
     }
 }
 
+struct OpaqueBackdropCache {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    _view: wgpu::TextureView,
+    camera_bg: wgpu::BindGroup,
+}
+
 /// Native `wgpu` PBR Realtime & Offscreen Renderer.
 pub struct BaryRenderer {
     pub ctx: GpuContext,
-    _camera_bgl: wgpu::BindGroupLayout,
+    camera_bgl: wgpu::BindGroupLayout,
     model_bgl: wgpu::BindGroupLayout,
     material_bgl: wgpu::BindGroupLayout,
     _shadow_cam_bgl: wgpu::BindGroupLayout,
@@ -303,6 +311,8 @@ pub struct BaryRenderer {
     sky_pipeline: wgpu::RenderPipeline,
     pbr_pipeline: wgpu::RenderPipeline,
     pbr_double_sided_pipeline: wgpu::RenderPipeline,
+    pbr_blend_pipeline: wgpu::RenderPipeline,
+    pbr_blend_double_sided_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     gizmo_pipeline: wgpu::RenderPipeline,
@@ -314,8 +324,9 @@ pub struct BaryRenderer {
     light_capacity: usize,
     _shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
-    _shadow_sampler: wgpu::Sampler,
+    shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
+    opaque_sampler: wgpu::Sampler,
     camera_bg: wgpu::BindGroup,
 
     white_texture: GpuTexture,
@@ -324,6 +335,7 @@ pub struct BaryRenderer {
     mesh_cache: HashMap<MeshId, GpuMesh>,
     texture_cache: HashMap<TextureId, GpuTexture>,
     offscreen_target: Option<ViewportTarget>,
+    opaque_backdrop: Option<OpaqueBackdropCache>,
 }
 
 impl BaryRenderer {
@@ -369,6 +381,22 @@ impl BaryRenderer {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -526,6 +554,26 @@ impl BaryRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let opaque_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Bary Studio Opaque Backdrop Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        // Default 1x1 textures
+        let white_texture = upload_texture(
+            device,
+            queue,
+            &TextureData::solid_color(TextureId(0), "White1x1", [255, 255, 255, 255], true),
+        );
+        let flat_normal_texture = upload_texture(
+            device,
+            queue,
+            &TextureData::solid_color(TextureId(0), "FlatNormal1x1", [128, 128, 255, 255], false),
+        );
 
         let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Bary Studio Camera BG"),
@@ -547,20 +595,16 @@ impl BaryRenderer {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&white_texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&opaque_sampler),
+                },
             ],
         });
-
-        // Default 1x1 textures
-        let white_texture = upload_texture(
-            device,
-            queue,
-            &TextureData::solid_color(TextureId(0), "White1x1", [255, 255, 255, 255], true),
-        );
-        let flat_normal_texture = upload_texture(
-            device,
-            queue,
-            &TextureData::solid_color(TextureId(0), "FlatNormal1x1", [128, 128, 255, 255], false),
-        );
 
         // Compile deflate-compressed WGSL shaders
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -727,13 +771,13 @@ impl BaryRenderer {
             cache: None,
         });
 
-        // 3. PBR pipelines (culled & double-sided)
+        // 3. PBR pipelines (opaque depth-write + transparent/transmissive depth-test-only, culled & double-sided)
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Bary Studio PBR Layout"),
             bind_group_layouts: &[Some(&camera_bgl), Some(&model_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
-        let build_pbr_pipeline = |cull_mode: Option<wgpu::Face>, label: &str| {
+        let build_pbr_pipeline = |cull_mode: Option<wgpu::Face>, depth_write: bool, label: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pbr_layout),
@@ -751,7 +795,7 @@ impl BaryRenderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -775,9 +819,20 @@ impl BaryRenderer {
                 cache: None,
             })
         };
-        let pbr_pipeline = build_pbr_pipeline(Some(wgpu::Face::Back), "Bary Studio PBR Pipeline");
+        let pbr_pipeline =
+            build_pbr_pipeline(Some(wgpu::Face::Back), true, "Bary Studio PBR Pipeline");
         let pbr_double_sided_pipeline =
-            build_pbr_pipeline(None, "Bary Studio PBR Double-Sided Pipeline");
+            build_pbr_pipeline(None, true, "Bary Studio PBR Double-Sided Pipeline");
+        let pbr_blend_pipeline = build_pbr_pipeline(
+            Some(wgpu::Face::Back),
+            false,
+            "Bary Studio PBR Transparent Pipeline",
+        );
+        let pbr_blend_double_sided_pipeline = build_pbr_pipeline(
+            None,
+            false,
+            "Bary Studio PBR Transparent Double-Sided Pipeline",
+        );
 
         // 4. Infinite grid pipeline
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -864,7 +919,7 @@ impl BaryRenderer {
 
         Self {
             ctx,
-            _camera_bgl: camera_bgl,
+            camera_bgl,
             model_bgl,
             material_bgl,
             _shadow_cam_bgl: shadow_cam_bgl,
@@ -872,6 +927,8 @@ impl BaryRenderer {
             sky_pipeline,
             pbr_pipeline,
             pbr_double_sided_pipeline,
+            pbr_blend_pipeline,
+            pbr_blend_double_sided_pipeline,
             grid_pipeline,
             line_pipeline,
             gizmo_pipeline,
@@ -882,14 +939,16 @@ impl BaryRenderer {
             light_capacity,
             _shadow_texture: shadow_texture,
             shadow_view,
-            _shadow_sampler: shadow_sampler,
+            shadow_sampler,
             linear_sampler,
+            opaque_sampler,
             camera_bg,
             white_texture,
             flat_normal_texture,
             mesh_cache: HashMap::new(),
             texture_cache: HashMap::new(),
             offscreen_target: None,
+            opaque_backdrop: None,
         }
     }
 
@@ -1045,17 +1104,22 @@ impl BaryRenderer {
             .queue
             .write_buffer(&self.shadow_cam_buffer, 0, bytemuck::bytes_of(&shadow_u));
 
-        // Build per-entity draw list (model & material bind groups)
+        // Partition per-entity draw list into opaque (depth-write) and back-to-front sorted
+        // transparent/transmissive passes (depth-test-only + lazy screen-space refraction backdrop).
         struct DrawItem {
+            entity_id: EntityId,
             mesh_id: MeshId,
             double_sided: bool,
+            cam_dist_sq: f32,
             model_bg: wgpu::BindGroup,
             mat_bg: wgpu::BindGroup,
             tris: usize,
         }
 
         let default_mat = PbrMaterial::default_clay(bary_scene::MaterialId(0), "Fallback");
-        let mut items = Vec::with_capacity(scene.entities.len());
+        let mut opaque_items = Vec::with_capacity(scene.entities.len());
+        let mut trans_items = Vec::new();
+        let mut has_transmissive_pbr = false;
         let mut wire_lines: Vec<LineVertex> = Vec::new();
         let mut gizmo_lines: Vec<LineVertex> = Vec::new();
 
@@ -1067,6 +1131,19 @@ impl BaryRenderer {
             let Some(gpu_mesh) = self.mesh_cache.get(&mesh_id) else {
                 continue;
             };
+            let mat = ent
+                .material_id
+                .and_then(|mid| scene.materials.get(&mid))
+                .unwrap_or(&default_mat);
+            let is_transmissive = options.shading == ShadingMode::Pbr
+                && mat.transmission > 0.01
+                && mat.metallic < 0.99;
+            let is_transparent_pass = options.shading == ShadingMode::Pbr
+                && (mat.alpha_mode == AlphaMode::Blend || is_transmissive);
+            if is_transmissive {
+                has_transmissive_pbr = true;
+            }
+
             let world_mat = scene.world_matrix(eid);
             let normal_mat = if world_mat.determinant().abs() > 1e-8 {
                 world_mat.inverse().transpose()
@@ -1075,16 +1152,12 @@ impl BaryRenderer {
             };
             let id_rgb = entity_id_to_rgb(eid);
             let is_selected = options.selected_entity == Some(eid);
+            let meta_flags = u32::from(is_selected) | if is_transmissive { 2u32 } else { 0u32 };
 
             let model_u = ModelUniform {
                 model: world_mat.to_cols_array_2d(),
                 normal_mat: normal_mat.to_cols_array_2d(),
-                entity_meta: [
-                    id_rgb[0],
-                    id_rgb[1],
-                    id_rgb[2],
-                    if is_selected { 1.0 } else { 0.0 },
-                ],
+                entity_meta: [id_rgb[0], id_rgb[1], id_rgb[2], meta_flags as f32],
             };
             let model_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("ModelUniform"),
@@ -1100,10 +1173,6 @@ impl BaryRenderer {
                 }],
             });
 
-            let mat = ent
-                .material_id
-                .and_then(|mid| scene.materials.get(&mid))
-                .unwrap_or(&default_mat);
             let mat_u = MaterialUniform::from_pbr(mat);
             let mat_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("MaterialUniform"),
@@ -1176,6 +1245,11 @@ impl BaryRenderer {
                         wire_lines.extend(build_mesh_wireframe_lines(&asset.mesh, world_mat, col));
                     }
 
+            let world_center = scene
+                .world_aabb(eid)
+                .map(|a| a.center())
+                .unwrap_or_else(|| world_mat.transform_point3(Vec3::ZERO));
+
             if is_selected {
                 if let Some(aabb) = scene.world_aabb(eid) {
                     wire_lines.extend(build_aabb_wireframe(aabb, [1.0, 0.62, 0.16, 0.85]));
@@ -1189,13 +1263,89 @@ impl BaryRenderer {
                 ));
             }
 
-            items.push(DrawItem {
+            let item = DrawItem {
+                entity_id: eid,
                 mesh_id,
                 double_sided,
+                cam_dist_sq: world_center.distance_squared(camera.position),
                 model_bg,
                 mat_bg,
                 tris: (gpu_mesh.index_count / 3) as usize,
-            });
+            };
+            if is_transparent_pass {
+                trans_items.push(item);
+            } else {
+                opaque_items.push(item);
+            }
+        }
+
+        // Strict deterministic back-to-front sort for transparent & transmissive drawables
+        trans_items.sort_by(|a, b| {
+            b.cam_dist_sq
+                .total_cmp(&a.cam_dist_sq)
+                .then_with(|| a.entity_id.0.cmp(&b.entity_id.0))
+        });
+
+        // Lazily allocate/resize the opaque backdrop copy texture ONLY when transmissive PBR meshes are visible
+        if has_transmissive_pbr {
+            let needs_alloc = self
+                .opaque_backdrop
+                .as_ref()
+                .is_none_or(|b| b.width != target.width || b.height != target.height);
+            if needs_alloc {
+                let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Bary Studio Opaque Backdrop"),
+                    size: wgpu::Extent3d {
+                        width: target.width,
+                        height: target.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: VIEWPORT_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Bary Studio Transparent Camera BG"),
+                    layout: &self.camera_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.camera_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.light_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(&self.opaque_sampler),
+                        },
+                    ],
+                });
+                self.opaque_backdrop = Some(OpaqueBackdropCache {
+                    width: target.width,
+                    height: target.height,
+                    texture,
+                    _view: view,
+                    camera_bg: bg,
+                });
+            }
         }
 
         wire_lines.extend_from_slice(&options.extra_overlay_lines);
@@ -1245,7 +1395,7 @@ impl BaryRenderer {
             });
             spass.set_pipeline(&self.shadow_pipeline);
             spass.set_bind_group(0, &self.shadow_cam_bg, &[]);
-            for item in &items {
+            for item in opaque_items.iter().chain(trans_items.iter()) {
                 if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
                     spass.set_bind_group(1, &item.model_bg, &[]);
                     spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
@@ -1255,7 +1405,7 @@ impl BaryRenderer {
             }
         }
 
-        // Pass 2: Main 4x MSAA Color + Depth Pass
+        // Pass 2a: Main 4x MSAA Opaque + Sky + Grid Pass
         let mut draw_calls = 0u32;
         let mut total_tris = 0usize;
         {
@@ -1272,7 +1422,11 @@ impl BaryRenderer {
                             b: 0.11,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Discard,
+                        store: if has_transmissive_pbr {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1294,8 +1448,8 @@ impl BaryRenderer {
             rpass.draw(0..3, 0..1);
             draw_calls += 1;
 
-            // Scene meshes
-            for item in &items {
+            // Opaque & alpha-mask meshes (depthWrite = true)
+            for item in &opaque_items {
                 if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
                     if item.double_sided {
                         rpass.set_pipeline(&self.pbr_double_sided_pipeline);
@@ -1313,7 +1467,7 @@ impl BaryRenderer {
                 }
             }
 
-            // Infinite ground grid (skip for pure segmentation/depth channels)
+            // Infinite ground grid (drawn before transparent glass so grid refracts cleanly)
             if options.show_grid
                 && scene.environment.show_grid
                 && !matches!(options.shading, ShadingMode::EntityId | ShadingMode::Depth)
@@ -1324,21 +1478,115 @@ impl BaryRenderer {
                 draw_calls += 1;
             }
 
-            // Wireframe / AABB overlays
+            // Non-transmissive frames keep everything in a single pass with zero texture copy
+            if !has_transmissive_pbr {
+                for item in &trans_items {
+                    if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                        if item.double_sided {
+                            rpass.set_pipeline(&self.pbr_blend_double_sided_pipeline);
+                        } else {
+                            rpass.set_pipeline(&self.pbr_blend_pipeline);
+                        }
+                        rpass.set_bind_group(0, &self.camera_bg, &[]);
+                        rpass.set_bind_group(1, &item.model_bg, &[]);
+                        rpass.set_bind_group(2, &item.mat_bg, &[]);
+                        rpass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..gm.index_count, 0, 0..1);
+                        draw_calls += 1;
+                        total_tris += item.tris;
+                    }
+                }
+
+                // Wireframe / AABB overlays
+                if let Some(ref vb) = wire_vb {
+                    rpass.set_pipeline(&self.line_pipeline);
+                    rpass.set_bind_group(0, &self.camera_bg, &[]);
+                    rpass.set_vertex_buffer(0, vb.slice(..));
+                    rpass.draw(0..wire_lines.len() as u32, 0..1);
+                    draw_calls += 1;
+                }
+
+                // 3D Transform Gizmo (always crisp on top)
+                if let Some(ref vb) = gizmo_vb {
+                    rpass.set_pipeline(&self.gizmo_pipeline);
+                    rpass.set_bind_group(0, &self.camera_bg, &[]);
+                    rpass.set_vertex_buffer(0, vb.slice(..));
+                    rpass.draw(0..gizmo_lines.len() as u32, 0..1);
+                    draw_calls += 1;
+                }
+            }
+        }
+
+        // Pass 2b: Resolved Opaque Backdrop Copy + Screen-Space Refractive Transparent Pass
+        if has_transmissive_pbr
+            && let Some(ref backdrop) = self.opaque_backdrop
+        {
+            encoder.copy_texture_to_texture(
+                target.color_texture.as_image_copy(),
+                backdrop.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: target.width,
+                    height: target.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            let mut tpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Bary Studio Transparent Refraction Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.msaa_view,
+                    depth_slice: None,
+                    resolve_target: Some(&target.color_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            for item in &trans_items {
+                if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                    if item.double_sided {
+                        tpass.set_pipeline(&self.pbr_blend_double_sided_pipeline);
+                    } else {
+                        tpass.set_pipeline(&self.pbr_blend_pipeline);
+                    }
+                    tpass.set_bind_group(0, &backdrop.camera_bg, &[]);
+                    tpass.set_bind_group(1, &item.model_bg, &[]);
+                    tpass.set_bind_group(2, &item.mat_bg, &[]);
+                    tpass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                    tpass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    tpass.draw_indexed(0..gm.index_count, 0, 0..1);
+                    draw_calls += 1;
+                    total_tris += item.tris;
+                }
+            }
+
             if let Some(ref vb) = wire_vb {
-                rpass.set_pipeline(&self.line_pipeline);
-                rpass.set_bind_group(0, &self.camera_bg, &[]);
-                rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.draw(0..wire_lines.len() as u32, 0..1);
+                tpass.set_pipeline(&self.line_pipeline);
+                tpass.set_bind_group(0, &self.camera_bg, &[]);
+                tpass.set_vertex_buffer(0, vb.slice(..));
+                tpass.draw(0..wire_lines.len() as u32, 0..1);
                 draw_calls += 1;
             }
 
-            // 3D Transform Gizmo (always crisp on top)
             if let Some(ref vb) = gizmo_vb {
-                rpass.set_pipeline(&self.gizmo_pipeline);
-                rpass.set_bind_group(0, &self.camera_bg, &[]);
-                rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.draw(0..gizmo_lines.len() as u32, 0..1);
+                tpass.set_pipeline(&self.gizmo_pipeline);
+                tpass.set_bind_group(0, &self.camera_bg, &[]);
+                tpass.set_vertex_buffer(0, vb.slice(..));
+                tpass.draw(0..gizmo_lines.len() as u32, 0..1);
                 draw_calls += 1;
             }
         }

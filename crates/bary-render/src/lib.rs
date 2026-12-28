@@ -3400,4 +3400,133 @@ mod tests {
             "ortho pathtracer must preserve identical height across depths: near={pt_near}, far={pt_far}"
         );
     }
+
+    #[test]
+    fn headless_metal_viewport_refracts_opaque_backdrop_and_sorts_transparent_back_to_front() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        // 1. Screen-space opaque background refraction through curved glass sphere
+        let mut scene = Scene::new_empty("ScreenSpaceRefractionViewport");
+        scene.environment.ambient_intensity = 0.35;
+        scene.environment.sky_zenith = [0.05, 0.08, 0.14];
+        scene.environment.sky_horizon = [0.05, 0.08, 0.14];
+        scene.environment.ground_color = [0.04, 0.05, 0.08];
+
+        // Insert glass FIRST to also prove opaque backdrop ALWAYS renders before transmissive glass!
+        let mut glass = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "CrystalLens");
+        glass.base_color = [1.0, 1.0, 1.0, 1.0];
+        glass.roughness = 0.04;
+        glass.ior = 1.52;
+        glass.transmission = 0.96;
+        let gid = scene.add_material(glass);
+        scene.create_primitive_entity(
+            "lens_sphere",
+            bary_geo::PrimitiveSpec::UvSphere {
+                radius: 0.9,
+                segments: 24,
+                rings: 16,
+            },
+            bary_math::Transform::IDENTITY,
+            Some(gid),
+            vec![],
+        );
+
+        let mut red_wall = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "RedBackdrop");
+        red_wall.base_color = [1.0, 0.02, 0.02, 1.0];
+        red_wall.unlit = true;
+        let rid = scene.add_material(red_wall);
+        scene.create_primitive_entity(
+            "red_backdrop",
+            bary_geo::PrimitiveSpec::Cube {
+                size: [4.5, 4.5, 0.2],
+            },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, 0.0, -2.0)),
+            Some(rid),
+            vec![],
+        );
+
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.6);
+        scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        let refr_frame = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 96,
+                    height: 96,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("screen-space refraction viewport render");
+        let c_idx = (48 * 96 + 48) * 4;
+        let (r, g, b) = (
+            refr_frame.rgba[c_idx],
+            refr_frame.rgba[c_idx + 1],
+            refr_frame.rgba[c_idx + 2],
+        );
+        assert!(
+            r > 150 && r > g.saturating_add(80) && r > b.saturating_add(80),
+            "transmissive glass must refract opaque red backdrop behind it instead of dark blue sky: rgb=({r},{g},{b})"
+        );
+
+        // 2. Alpha-blended pane in front of opaque green cube must NOT erase the opaque cube via depth-write
+        let mut blend_scene = Scene::new_empty("AlphaBlendOrdering");
+        blend_scene.lights.clear();
+        let mut blue_pane = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "BlueGlassPane");
+        blue_pane.base_color = [0.0, 0.1, 1.0, 0.5];
+        blue_pane.unlit = true;
+        blue_pane.alpha_mode = bary_scene::AlphaMode::Blend;
+        let bid = blend_scene.add_material(blue_pane);
+        blend_scene.create_primitive_entity(
+            "front_blue_pane",
+            bary_geo::PrimitiveSpec::Cube {
+                size: [2.5, 2.5, 0.05],
+            },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, 0.0, 0.8)),
+            Some(bid),
+            vec![],
+        );
+
+        let mut green_bg = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "GreenCube");
+        green_bg.base_color = [0.0, 1.0, 0.05, 1.0];
+        green_bg.unlit = true;
+        let gn_id = blend_scene.add_material(green_bg);
+        blend_scene.create_primitive_entity(
+            "rear_green_cube",
+            bary_geo::PrimitiveSpec::Cube {
+                size: [3.0, 3.0, 0.2],
+            },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, 0.0, -1.5)),
+            Some(gn_id),
+            vec![],
+        );
+        blend_scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 4.0);
+        blend_scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        let blend_frame = renderer
+            .render_offscreen(
+                &blend_scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("back-to-front alpha blend viewport render");
+        let b_idx = (32 * 64 + 32) * 4;
+        let (br, bg, bb) = (
+            blend_frame.rgba[b_idx],
+            blend_frame.rgba[b_idx + 1],
+            blend_frame.rgba[b_idx + 2],
+        );
+        assert!(
+            bg > 100 && bb > 100 && br < 40,
+            "50% blue blend pane must composite over opaque green cube without depth-write occlusion: rgb=({br},{bg},{bb})"
+        );
+    }
 }
