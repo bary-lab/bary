@@ -8,6 +8,7 @@ struct CameraUniform {
     ground_color: vec4<f32>,   // rgb = ground, w = pad
     sun_dir_color: vec4<f32>,  // xyz = sun dir (towards light), w = pad
     light_view_proj: mat4x4<f32>,
+    light_view_proj_near: mat4x4<f32>,
 };
 
 struct GpuLight {
@@ -70,6 +71,7 @@ struct VertexOutput {
     @location(3) uv: vec2<f32>,
     @location(4) vert_color: vec4<f32>,
     @location(5) shadow_pos: vec4<f32>,
+    @location(6) shadow_pos_near: vec4<f32>,
 };
 
 const PI: f32 = 3.14159265359;
@@ -114,7 +116,8 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.world_tangent = vec4<f32>(wt, select(1.0, in.tangent.w, is_finite_f32(in.tangent.w)));
     out.uv = in.uv;
     out.vert_color = in.color;
-    out.shadow_pos = cam.light_view_proj * vec4<f32>(world_p.xyz + out.world_normal * 0.015, 1.0);
+    out.shadow_pos = cam.light_view_proj * vec4<f32>(world_p.xyz + out.world_normal * 0.012, 1.0);
+    out.shadow_pos_near = cam.light_view_proj_near * vec4<f32>(world_p.xyz + out.world_normal * 0.0035, 1.0);
     return out;
 }
 
@@ -281,23 +284,38 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return sanitize_radiance(col);
 }
 
-// Contact-Hardening PCSS (Fernando 2005) in strict uniform control flow:
-// 8-tap IGN Vogel blocker search + variable orthographic penumbra + 12-tap Vogel Disk PCF.
-fn sample_shadow_pcss(shadow_pos: vec4<f32>, frag_xy: vec2<f32>) -> f32 {
-    let proj = shadow_pos.xyz / max(abs(shadow_pos.w), 1e-6);
-    let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
-    let in_bounds =
-        step(0.002, uv.x) * step(uv.x, 0.998)
-        * step(0.002, uv.y) * step(uv.y, 0.998)
-        * step(0.0, proj.z) * step(proj.z, 1.0);
-    let clamped_uv = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
-    let depth = clamp(proj.z - 0.0012, 0.0, 1.0);
+// 2-Cascade Contact-Hardening PCSS (Fernando 2005) over 4096x2048 side-by-side shadow atlas:
+// IGN-dithered Cascade 0 (near hero, left half) -> Cascade 1 (far world, right half) transition,
+// 8-tap Vogel blocker search + variable penumbra + 12-tap Vogel Disk PCF in strict uniform control flow.
+fn sample_shadow_pcss(shadow_pos_near: vec4<f32>, shadow_pos: vec4<f32>, frag_xy: vec2<f32>) -> f32 {
+    let noise = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let base_angle = noise * 6.2831853;
+
+    let p0 = shadow_pos_near.xyz / max(abs(shadow_pos_near.w), 1e-6);
+    let uv0 = vec2<f32>(p0.x * 0.5 + 0.5, -p0.y * 0.5 + 0.5);
+    let near_edge = min(min(uv0.x, 1.0 - uv0.x), min(uv0.y, 1.0 - uv0.y));
+    let use_near = near_edge > (0.03 + noise * 0.10) && p0.z >= 0.0 && p0.z <= 1.0;
+
+    let p1 = shadow_pos.xyz / max(abs(shadow_pos.w), 1e-6);
+    let uv1 = vec2<f32>(p1.x * 0.5 + 0.5, -p1.y * 0.5 + 0.5);
+    let far_in =
+        step(0.002, uv1.x) * step(uv1.x, 0.998)
+        * step(0.002, uv1.y) * step(uv1.y, 0.998)
+        * step(0.0, p1.z) * step(p1.z, 1.0);
+
+    let in_bounds = select(far_in, 1.0, use_near);
+    let u_min = select(0.5005, 0.0005, use_near);
+    let u_max = select(0.9995, 0.4995, use_near);
+    let active_u = select(0.5 + uv1.x * 0.5, uv0.x * 0.5, use_near);
+    let active_v = select(uv1.y, uv0.y, use_near);
+    let active_z = select(p1.z, p0.z, use_near);
+    let clamped_uv = vec2<f32>(clamp(active_u, u_min, u_max), clamp(active_v, 0.001, 0.999));
+    let depth = clamp(active_z - select(0.0012, 0.0006, use_near), 0.0, 1.0);
 
     let map_dims = vec2<i32>(textureDimensions(shadow_map));
     let max_coord = max(map_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
-    let texel = 1.0 / max(f32(map_dims.x), 256.0);
-    let noise = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
-    let base_angle = noise * 6.2831853;
+    let texel = 1.0 / max(f32(map_dims.y), 256.0);
+    let atlas_scale = vec2<f32>(0.5, 1.0);
 
     let search_r = texel * 7.5;
     var blocker_sum = 0.0;
@@ -305,7 +323,8 @@ fn sample_shadow_pcss(shadow_pos: vec4<f32>, frag_xy: vec2<f32>) -> f32 {
     for (var b = 0; b < 8; b++) {
         let br = sqrt((f32(b) + 0.5) / 8.0) * search_r;
         let bt = f32(b) * 2.39996323 + base_angle;
-        let buv = clamp(clamped_uv + vec2<f32>(cos(bt), sin(bt)) * br, vec2<f32>(0.001), vec2<f32>(0.999));
+        let boff = vec2<f32>(cos(bt), sin(bt)) * br * atlas_scale;
+        let buv = vec2<f32>(clamp(clamped_uv.x + boff.x, u_min, u_max), clamp(clamped_uv.y + boff.y, 0.001, 0.999));
         let bc = clamp(vec2<i32>(buv * vec2<f32>(map_dims)), vec2<i32>(0, 0), max_coord);
         let bd = textureLoad(shadow_map, bc, 0);
         if (bd < depth) {
@@ -322,8 +341,9 @@ fn sample_shadow_pcss(shadow_pos: vec4<f32>, frag_xy: vec2<f32>) -> f32 {
     for (var i = 0; i < 12; i++) {
         let r = sqrt((f32(i) + 0.5) / 12.0) * radius;
         let theta = f32(i) * 2.39996323 + base_angle + 1.1999816;
-        let off = vec2<f32>(cos(theta), sin(theta)) * r;
-        vis += textureSampleCompare(shadow_map, shadow_sampler, clamp(clamped_uv + off, vec2<f32>(0.001), vec2<f32>(0.999)), depth);
+        let off = vec2<f32>(cos(theta), sin(theta)) * r * atlas_scale;
+        let suv = vec2<f32>(clamp(clamped_uv.x + off.x, u_min, u_max), clamp(clamped_uv.y + off.y, 0.001, 0.999));
+        vis += textureSampleCompare(shadow_map, shadow_sampler, suv, depth);
     }
     let pcss = select(1.0, vis / 12.0, blocker_cnt > 0.5);
     return mix(1.0, pcss, in_bounds);
@@ -445,8 +465,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         albedo_alpha *= clamp(sanitize_f32(tex_s.a, 1.0), 0.0, 1.0);
     }
 
-    // Uniform-control-flow shadow evaluation BEFORE any per-fragment alpha-mask discard
-    let shadow_vis = sample_shadow_pcss(in.shadow_pos, in.clip_pos.xy);
+    // Uniform-control-flow 2-Cascade CSM shadow evaluation BEFORE any per-fragment alpha-mask discard
+    let shadow_vis = sample_shadow_pcss(in.shadow_pos_near, in.shadow_pos, in.clip_pos.xy);
 
     let alpha_mode = u32(mat.khr_flags.y + 0.5);
     if (alpha_mode == 1u && albedo_alpha < mat.khr_flags.z) {

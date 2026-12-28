@@ -165,6 +165,7 @@ pub struct CameraUniform {
     pub ground_color: [f32; 4],
     pub sun_dir_color: [f32; 4],
     pub light_view_proj: [[f32; 4]; 4],
+    pub light_view_proj_near: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -321,8 +322,16 @@ impl MaterialUniform {
     }
 }
 
-/// Compute tight orthographic light view-projection matrix for the primary shadow-casting directional light.
-pub fn compute_shadow_matrix(scene: &Scene) -> (Mat4, Vec3) {
+/// Near-cascade frustum extent ratio relative to the far directional shadow extent (`3.57×` sharper hero shadows).
+pub const SHADOW_NEAR_CASCADE_RATIO: f32 = 0.28;
+
+/// Compute tight 2-cascade orthographic directional shadow matrices (Near Hero + Far World)
+/// with texel-snapping stabilization and full macro-to-city scale adaptation (`0.25 m`..`250 m`).
+pub fn compute_shadow_cascades(
+    scene: &Scene,
+    focus: Vec3,
+    shadow_map_size: u32,
+) -> (Mat4, Mat4, Vec3, f32, f32) {
     let sun_dir = scene
         .lights
         .values()
@@ -337,21 +346,54 @@ pub fn compute_shadow_matrix(scene: &Scene) -> (Mat4, Vec3) {
         Vec3::ZERO
     };
     let radius = if bounds.is_valid() {
-        bounds.half_extents().length().clamp(6.0, 45.0)
+        bounds.half_extents().length().clamp(0.25, 250.0)
     } else {
         12.0
     };
 
-    let light_pos = center - sun_dir * (radius * 2.0);
     let up = if sun_dir.y.abs() > 0.95 {
         Vec3::Z
     } else {
         Vec3::Y
     };
-    let view = bary_math::look_at_rh(light_pos, center, up);
-    let extent = radius * 1.15;
-    let proj = bary_math::orthographic_rh(-extent, extent, -extent, extent, 0.5, radius * 4.5);
-    (proj * view, -sun_dir)
+    let map_f = shadow_map_size.max(64) as f32;
+
+    // Cascade 1 (Far World): encloses full scene bounds
+    let far_extent = (radius * 1.15).max(0.35);
+    let far_dist = (radius * 2.2).max(2.0);
+    let far_pos = center - sun_dir * far_dist;
+    let far_view = bary_math::look_at_rh(far_pos, center, up);
+    let far_proj =
+        bary_math::orthographic_rh(-far_extent, far_extent, -far_extent, far_extent, 0.05, far_dist * 2.4);
+    let far_vp = far_proj * far_view;
+    let far_texel = (far_extent * 2.0) / map_f;
+
+    // Cascade 0 (Near Hero): texel-snapped 0.28x tight frustum centered on camera target
+    let near_extent = (far_extent * SHADOW_NEAR_CASCADE_RATIO).max(0.15);
+    let near_focus = if focus.is_finite() { focus } else { center };
+    let near_pos = near_focus - sun_dir * far_dist;
+    let near_view = bary_math::look_at_rh(near_pos, near_focus, up);
+    let near_texel = (near_extent * 2.0) / map_f;
+    let ls = near_view.transform_point3(near_focus);
+    let ox = ls.x - (ls.x / near_texel).floor() * near_texel;
+    let oy = ls.y - (ls.y / near_texel).floor() * near_texel;
+    let near_proj = bary_math::orthographic_rh(
+        -near_extent + ox,
+        near_extent + ox,
+        -near_extent + oy,
+        near_extent + oy,
+        0.05,
+        far_dist * 2.4,
+    );
+    let near_vp = near_proj * near_view;
+
+    (near_vp, far_vp, -sun_dir, near_texel, far_texel)
+}
+
+/// Compute tight orthographic light view-projection matrix for the primary shadow-casting directional light.
+pub fn compute_shadow_matrix(scene: &Scene) -> (Mat4, Vec3) {
+    let (_, far_vp, sun_to_light, _, _) = compute_shadow_cascades(scene, Vec3::ZERO, 2048);
+    (far_vp, sun_to_light)
 }
 
 /// Deterministic unique RGB color encoding an `EntityId` for EntityId AOV segmentation.

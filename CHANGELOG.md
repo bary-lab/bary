@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.32] - 2026-12-28
+
+### Added — Real-Time PBR Viewport 2-Cascade Directional Shadow Atlas (`4096×2048` CSM) & Macro-to-City Adaptive Shadow Bounds (`gpu` gated — 0 B in `bary-lite`)
+- **2-Cascade Directional Shadow Maps (`crates/bary-render/src/{types.rs,renderer.rs,shaders/pbr.wgsl}`)**:
+  - Upgraded `bary`'s real-time PBR viewport shadow map to a **2-Cascade `4096×2048` side-by-side `Depth32Float` atlas** rendered in a single GPU pass via `set_viewport` / `set_scissor_rect` (1:1 parity with `bary-web 2.4.32`):
+    - **Cascade 0 (Near Hero)**: Texel-snapped `0.28×` tight frustum centered on `camera.target` (**3.57× higher shadow texel density** around the hero subject with `0.0035 m` near normal offset eliminating Peter Panning).
+    - **Cascade 1 (Far World)**: Full scene-bounds shadow cascade with IGN-dithered Cascade 0 → 1 boundary transition and strict half-atlas UV clamping (`[0.0005, 0.4995]` vs `[0.5005, 0.9995]`) preventing mid-atlas seam bleed.
+  - **Fixed Macro & Megascale Shadow Clamping Bug (`compute_shadow_cascades`)**: Replaced the hardcoded `[6.0, 45.0] m` scene-radius clamp with adaptive `[0.25, 250.0] m` bounds so macro product shots (e.g., `0.05 m` mechanical watch dials) gain **>24× shadow resolution** while large architectural/city scenes no longer clip distant shadows beyond `45 m`.
+  - Added live Metal GPU regression test `headless_metal_viewport_2cascade_csm_casts_crisp_macro_and_far_shadows` in `crates/bary-render/src/lib.rs`.
+- **Zero-`BTreeMap` glTF Export Tree Diet (`crates/bary-io/src/gltf_io.rs`)**:
+  - Replaced `BTreeMap<EntityId, Vec<EntityId>>` in glTF hierarchy export with a sorted `Vec` binary-search table, reclaiming multi-KiB Mach-O `__TEXT` headroom across both `bary-lite` and `bary` with zero functional change.
+
 ## [2.5.31] - 2026-12-28
 
 ### Fixed & Upgraded — Real-Time PBR Viewport Back-to-Front Transparent Sorting & Screen-Space Opaque Background Transmission Refraction (`gpu` gated — 0 B in `bary-lite`)

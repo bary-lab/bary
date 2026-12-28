@@ -2,7 +2,7 @@ use crate::gizmo::{build_aabb_wireframe, build_gizmo_lines, build_mesh_wireframe
 use crate::types::{
     CameraUniform, GizmoAxis, GizmoMode, GpuLight, LineVertex, MaterialUniform, ModelUniform,
     OffscreenRenderRequest, RenderFrameOutput, RenderStats, ShadingMode, ShadowUniform,
-    build_gpu_lights, compute_shadow_matrix, entity_id_to_rgb,
+    build_gpu_lights, compute_shadow_cascades, entity_id_to_rgb,
 };
 use bary_geo::Vertex;
 use bary_math::{Mat4, Vec3};
@@ -320,6 +320,8 @@ pub struct BaryRenderer {
     camera_buffer: wgpu::Buffer,
     shadow_cam_buffer: wgpu::Buffer,
     shadow_cam_bg: wgpu::BindGroup,
+    shadow_near_cam_buffer: wgpu::Buffer,
+    shadow_near_cam_bg: wgpu::BindGroup,
     light_buffer: wgpu::Buffer,
     light_capacity: usize,
     _shadow_texture: wgpu::Texture,
@@ -500,17 +502,31 @@ impl BaryRenderer {
             mapped_at_creation: false,
         });
         let shadow_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bary Studio Shadow Uniform"),
+            label: Some("Bary Studio Shadow Uniform (Far)"),
             size: std::mem::size_of::<ShadowUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Bary Studio Shadow Cam BG"),
+            label: Some("Bary Studio Shadow Cam BG (Far)"),
             layout: &shadow_cam_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: shadow_cam_buffer.as_entire_binding(),
+            }],
+        });
+        let shadow_near_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Bary Studio Shadow Uniform (Near)"),
+            size: std::mem::size_of::<ShadowUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_near_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Bary Studio Shadow Cam BG (Near)"),
+            layout: &shadow_cam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_near_cam_buffer.as_entire_binding(),
             }],
         });
 
@@ -523,9 +539,9 @@ impl BaryRenderer {
         });
 
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio Shadow Map"),
+            label: Some("Bary Studio 2-Cascade Shadow Atlas"),
             size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
+                width: SHADOW_MAP_SIZE * 2,
                 height: SHADOW_MAP_SIZE,
                 depth_or_array_layers: 1,
             },
@@ -935,6 +951,8 @@ impl BaryRenderer {
             camera_buffer,
             shadow_cam_buffer,
             shadow_cam_bg,
+            shadow_near_cam_buffer,
+            shadow_near_cam_bg,
             light_buffer,
             light_capacity,
             _shadow_texture: shadow_texture,
@@ -1049,7 +1067,8 @@ impl BaryRenderer {
         let aspect = target.width as f32 / target.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
         let inv_view_proj = view_proj.inverse();
-        let (light_vp, sun_to_light) = compute_shadow_matrix(scene);
+        let (light_vp_near, light_vp, sun_to_light, _, _) =
+            compute_shadow_cascades(scene, camera.target, SHADOW_MAP_SIZE);
 
         let gpu_lights = build_gpu_lights(scene);
         let active_light_count = scene.lights.len().min(self.light_capacity) as f32;
@@ -1092,6 +1111,7 @@ impl BaryRenderer {
             ],
             sun_dir_color: [sun_to_light.x, sun_to_light.y, sun_to_light.z, 0.0],
             light_view_proj: light_vp.to_cols_array_2d(),
+            light_view_proj_near: light_vp_near.to_cols_array_2d(),
         };
         self.ctx
             .queue
@@ -1103,6 +1123,12 @@ impl BaryRenderer {
         self.ctx
             .queue
             .write_buffer(&self.shadow_cam_buffer, 0, bytemuck::bytes_of(&shadow_u));
+        let shadow_near_u = ShadowUniform {
+            light_view_proj: light_vp_near.to_cols_array_2d(),
+        };
+        self.ctx
+            .queue
+            .write_buffer(&self.shadow_near_cam_buffer, 0, bytemuck::bytes_of(&shadow_near_u));
 
         // Partition per-entity draw list into opaque (depth-write) and back-to-front sorted
         // transparent/transmissive passes (depth-test-only + lazy screen-space refraction backdrop).
@@ -1376,10 +1402,10 @@ impl BaryRenderer {
                 label: Some("Bary Studio Frame Encoder"),
             });
 
-        // Pass 1: Directional Shadow Map
+        // Pass 1: 2-Cascade Directional Shadow Atlas (left 2048x2048 = Near Hero, right 2048x2048 = Far World)
         if options.shading == ShadingMode::Pbr {
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Bary Studio Shadow Pass"),
+                label: Some("Bary Studio 2-Cascade Shadow Pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.shadow_view,
@@ -1394,13 +1420,28 @@ impl BaryRenderer {
                 multiview_mask: None,
             });
             spass.set_pipeline(&self.shadow_pipeline);
-            spass.set_bind_group(0, &self.shadow_cam_bg, &[]);
-            for item in opaque_items.iter().chain(trans_items.iter()) {
-                if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
-                    spass.set_bind_group(1, &item.model_bg, &[]);
-                    spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
-                    spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    spass.draw_indexed(0..gm.index_count, 0, 0..1);
+            let cascades = [
+                (0u32, &self.shadow_near_cam_bg),
+                (SHADOW_MAP_SIZE, &self.shadow_cam_bg),
+            ];
+            for (vx, bg) in cascades {
+                spass.set_viewport(
+                    vx as f32,
+                    0.0,
+                    SHADOW_MAP_SIZE as f32,
+                    SHADOW_MAP_SIZE as f32,
+                    0.0,
+                    1.0,
+                );
+                spass.set_scissor_rect(vx, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+                spass.set_bind_group(0, bg, &[]);
+                for item in opaque_items.iter().chain(trans_items.iter()) {
+                    if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                        spass.set_bind_group(1, &item.model_bg, &[]);
+                        spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                        spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        spass.draw_indexed(0..gm.index_count, 0, 0..1);
+                    }
                 }
             }
         }

@@ -3529,4 +3529,82 @@ mod tests {
             "50% blue blend pane must composite over opaque green cube without depth-write occlusion: rgb=({br},{bg},{bb})"
         );
     }
+
+    #[test]
+    fn headless_metal_viewport_2cascade_csm_casts_crisp_macro_and_far_shadows() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        // 1. Macro-scale scene (radius ~0.4 m): verify adaptive bounds + 3.57x sharper near cascade
+        let mut macro_scene = Scene::new_empty("MacroCsm");
+        macro_scene.lights.clear();
+        macro_scene.environment.ambient_intensity = 0.05;
+        let mut sun = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "Sun",
+            bary_math::Vec3::new(0.45, -1.0, 0.0),
+            [1.0, 1.0, 1.0],
+            4.0,
+        );
+        sun.cast_shadows = true;
+        macro_scene.lights.insert(sun.id, sun);
+
+        let mut matte = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "MatteWhite");
+        matte.base_color = [0.92, 0.92, 0.92, 1.0];
+        matte.roughness = 0.9;
+        let mid = macro_scene.add_material(matte);
+
+        macro_scene.create_primitive_entity(
+            "floor",
+            bary_geo::PrimitiveSpec::Cube {
+                size: [1.6, 0.04, 1.6],
+            },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, -0.02, 0.0)),
+            Some(mid),
+            vec![],
+        );
+        macro_scene.create_primitive_entity(
+            "macro_pillar",
+            bary_geo::PrimitiveSpec::Cube {
+                size: [0.16, 0.50, 0.16],
+            },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(-0.25, 0.25, 0.0)),
+            Some(mid),
+            vec![],
+        );
+
+        let (_, _, _, near_texel, far_texel) =
+            crate::types::compute_shadow_cascades(&macro_scene, bary_math::Vec3::ZERO, 2048);
+        assert!(
+            far_texel < 0.002 && (far_texel / near_texel) > 3.2,
+            "2-cascade CSM must adapt tightly to macro scenes and sharpen near cascade: near={near_texel}, far={far_texel}"
+        );
+
+        // Top-down camera looking straight at floor: pillar at x=-0.25 casts shadow to +X (around x=-0.05..+0.02),
+        // while floor at x=+0.45 is sunlit!
+        macro_scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 1.6, 0.001);
+        macro_scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+        let frame = renderer
+            .render_offscreen(
+                &macro_scene,
+                &OffscreenRenderRequest {
+                    width: 96,
+                    height: 96,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("macro 2-cascade CSM viewport render");
+        let lum = |x: usize, y: usize| -> u32 {
+            let i = (y * 96 + x) * 4;
+            u32::from(frame.rgba[i]) + u32::from(frame.rgba[i + 1]) + u32::from(frame.rgba[i + 2])
+        };
+        let shadowed = (42..54).map(|x| lum(x, 48)).min().unwrap_or(999);
+        let sunlit = lum(72, 48);
+        assert!(
+            sunlit > shadowed + 120,
+            "macro pillar must cast a crisp near-cascade shadow onto floor: shadowed={shadowed}, sunlit={sunlit}"
+        );
+    }
 }

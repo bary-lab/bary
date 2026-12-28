@@ -30,7 +30,6 @@ use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, Text
 use serde_json::{Value, json};
 #[cfg(feature = "full-io")]
 use std::collections::BTreeSet;
-use std::collections::BTreeMap;
 use std::path::Path;
 
 #[cfg(feature = "full-io")]
@@ -2608,14 +2607,17 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         mat_idx_map.push((mid, idx));
     }
 
-    // 3. Build parent-child export tree (preserving group parents with visible mesh descendants)
-    let mut children_map: BTreeMap<EntityId, Vec<EntityId>> = BTreeMap::new();
+    // 3. Build parent-child export tree (sorted Vec + binary search -> zero BTreeMap monomorphization bloat)
+    let mut children_map: Vec<(EntityId, Vec<EntityId>)> = Vec::new();
     let mut root_entities: Vec<EntityId> = Vec::new();
     for (&eid, ent) in &scene.entities {
         if let Some(pid) = ent.parent
             && scene.entities.contains_key(&pid)
         {
-            children_map.entry(pid).or_default().push(eid);
+            match children_map.binary_search_by_key(&pid, |&(k, _)| k) {
+                Ok(i) => children_map[i].1.push(eid),
+                Err(i) => children_map.insert(i, (pid, vec![eid])),
+            }
         } else {
             root_entities.push(eid);
         }
@@ -2882,10 +2884,17 @@ fn entity_has_valid_mesh(scene: &Scene, eid: EntityId) -> bool {
         .is_some_and(|a| !a.mesh.vertices.is_empty() && a.mesh.indices.len() >= 3)
 }
 
+fn children_of(children_map: &[(EntityId, Vec<EntityId>)], pid: EntityId) -> &[EntityId] {
+    match children_map.binary_search_by_key(&pid, |&(k, _)| k) {
+        Ok(i) => &children_map[i].1,
+        Err(_) => &[],
+    }
+}
+
 fn is_entity_exportable(
     scene: &Scene,
     eid: EntityId,
-    children_map: &BTreeMap<EntityId, Vec<EntityId>>,
+    children_map: &[(EntityId, Vec<EntityId>)],
     memo_yes: &mut Vec<EntityId>,
     memo_no: &mut Vec<EntityId>,
     visiting: &mut Vec<EntityId>,
@@ -2904,12 +2913,10 @@ fn is_entity_exportable(
         false
     } else if entity_has_valid_mesh(scene, eid) {
         true
-    } else if let Some(children) = children_map.get(&eid) {
-        children
+    } else {
+        children_of(children_map, eid)
             .iter()
             .any(|&cid| is_entity_exportable(scene, cid, children_map, memo_yes, memo_no, visiting))
-    } else {
-        false
     };
     visiting.pop();
     if result {
@@ -2931,7 +2938,7 @@ struct GlbExportContext<'a> {
     gltf_nodes: &'a mut Vec<Value>,
     mat_idx_map: &'a [(MaterialId, usize)],
     mesh_cache: Vec<(ExportMeshKey, usize)>,
-    children_map: &'a BTreeMap<EntityId, Vec<EntityId>>,
+    children_map: &'a [(EntityId, Vec<EntityId>)],
     used_gpu_instancing: bool,
     #[cfg(feature = "full-io")]
     animated_entities: Vec<EntityId>,
@@ -3144,17 +3151,15 @@ impl GlbExportContext<'_> {
             {
                 continue;
             }
-            let has_exportable_child = self.children_map.get(&eid).is_some_and(|ch| {
-                ch.iter().any(|&cid| {
-                    is_entity_exportable(
-                        self.scene,
-                        cid,
-                        self.children_map,
-                        exportable_yes,
-                        exportable_no,
-                        &mut Vec::new(),
-                    )
-                })
+            let has_exportable_child = children_of(self.children_map, eid).iter().any(|&cid| {
+                is_entity_exportable(
+                    self.scene,
+                    cid,
+                    self.children_map,
+                    exportable_yes,
+                    exportable_no,
+                    &mut Vec::new(),
+                )
             });
             let Some(ent) = self.scene.entities.get(&eid) else {
                 continue;
@@ -3300,7 +3305,8 @@ impl GlbExportContext<'_> {
         let node_idx = self.gltf_nodes.len();
         self.gltf_nodes.push(Value::Null);
 
-        let child_node_indices = if let Some(children) = self.children_map.get(&eid) {
+        let children = children_of(self.children_map, eid);
+        let child_node_indices = if !children.is_empty() {
             self.export_sibling_list(
                 children,
                 child_reflection,
