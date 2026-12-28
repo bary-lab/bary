@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.27] - 2026-12-28
+
+### Upgraded & Optimized — Real-Time PBR Viewport `RectArea` / `DiskArea` Studio Softboxes, `emissive_texture` Parity & Build-Time HTML Template Compression
+- **Real-Time PBR Viewport Physical Area Lights (`crates/bary-render/src/{types.rs,shaders/pbr.wgsl}`)**:
+  - Replaced the placeholder omnidirectional point-light fallback for `LightKind::RectArea` (`kind = 3`) & `LightKind::DiskArea` (`kind = 4`) with full oriented studio softboxes matching `bary`'s GPU path tracer: emitter orthonormal `(U, V, N)` basis, strict front-side emission (zero back-bleed behind softboxes), gridded softbox `spread_deg` beam shaping, Frostbite bounded solid-angle diffuse irradiance, and Karis (2013) Representative Point specular highlights with energy-conserving roughness normalization.
+- **Real-Time PBR Viewport `emissive_texture` Support (`crates/bary-render/src/{types.rs,renderer.rs,shaders/pbr.wgsl}`)**:
+  - Added `emissive_tex` binding (`@group(2) @binding(5)`) and zero-growth `has_emissive_tex` uniform packing (`aniso_params.w`) so glTF 2.0 / PBR textured self-illumination (cockpit instruments, watch lume dials, neon signage) renders accurately in both PBR and Unlit real-time viewport modes.
+- **Standard Binary Footprint Diet (`crates/bary-io/{build.rs,src/web_viewer.html,src/web_export.rs}`)**:
+  - Raw-deflated the embedded standalone HTML/WebGPU viewer template at build time via `miniz_oxide` (`full-io` gated — `0 B` impact on `bary-lite`), cutting `~25 KiB` of static ASCII from `bary` & `bary-pro` with zero functional change.
+
 ## [2.5.26] - 2026-12-28
 
 ### Added — glTF 2.0 Keyframe `animations` Binary Export (`STEP` / `LINEAR` / `CUBICSPLINE`) & Standalone HTML Optical Lens Shift (`shiftX` / `shiftY`)

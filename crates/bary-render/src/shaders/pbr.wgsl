@@ -11,10 +11,12 @@ struct CameraUniform {
 };
 
 struct GpuLight {
-    pos_kind: vec4<f32>,      // xyz = pos, w = kind (0=dir, 1=point, 2=spot)
+    pos_kind: vec4<f32>,      // xyz = pos, w = kind (0=dir, 1=point, 2=spot, 3=rect_area, 4=disk_area)
     dir_range: vec4<f32>,     // xyz = dir (light travels toward), w = range
-    color_int: vec4<f32>,     // rgb = color, w = intensity
-    spot_params: vec4<f32>,   // x = cos_inner, y = cos_outer, z = cast_shadows, w = enabled
+    color_int: vec4<f32>,     // rgb = color, w = effective radiometric intensity
+    spot_params: vec4<f32>,   // punctual: x=cos_inner, y=cos_outer; area: x=cos_half_spread, y=area; z=cast_shadows, w=enabled
+    area_u: vec4<f32>,        // xyz = normalized emitter tangent U, w = half_width / radius
+    area_v: vec4<f32>,        // xyz = normalized emitter bitangent V, w = half_height / radius
 };
 
 struct ModelUniform {
@@ -31,8 +33,8 @@ struct MaterialUniform {
     khr_flags: vec4<f32>,     // x = unlit, y = alpha_mode (0/1/2), z = alpha_cutoff, w = normal_scale
     spec_params: vec4<f32>,   // rgb = linear specular_color, w = specular_factor
     sheen_params: vec4<f32>,  // rgb = linear sheen_color (tint * weight), w = sheen_roughness
-    irid_params: vec4<f32>,   // x = iridescence, y = iridescence_ior, z = thickness_nm, w = pad
-    aniso_params: vec4<f32>,  // x = anisotropy, y = cos(rot), z = sin(rot), w = rot_rad
+    irid_params: vec4<f32>,   // x = iridescence, y = iridescence_ior, z = thickness_nm, w = dispersion
+    aniso_params: vec4<f32>,  // x = anisotropy, y = cos(rot), z = sin(rot), w = has_emissive_tex
     volume_params: vec4<f32>, // rgb = linear absorption_color, w = optical_depth
 };
 
@@ -48,6 +50,7 @@ struct MaterialUniform {
 @group(2) @binding(2) var normal_tex: texture_2d<f32>;
 @group(2) @binding(3) var mr_tex: texture_2d<f32>;
 @group(2) @binding(4) var mat_sampler: sampler;
+@group(2) @binding(5) var emissive_tex: texture_2d<f32>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -427,9 +430,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         return vec4<f32>(d, d, d, 1.0);
     }
 
+    var emissive_col = sanitize_radiance(mat.emissive.rgb);
+    if (mat.aniso_params.w > 0.5) {
+        emissive_col *= sanitize_radiance(textureSample(emissive_tex, mat_sampler, in.uv).rgb);
+    }
+
     // Mode 5 (Unlit viewport) or KHR_materials_unlit material bypass
     if (mode == 5u || mat.khr_flags.x > 0.5) {
-        let unlit_hdr = sanitize_radiance(albedo + sanitize_radiance(mat.emissive.rgb));
+        let unlit_hdr = sanitize_radiance(albedo + emissive_col);
         return vec4<f32>(linear_to_srgb(clamp(unlit_hdr, vec3<f32>(0.0), vec3<f32>(1.0))), select(1.0, albedo_alpha, alpha_mode == 2u));
     }
 
@@ -481,18 +489,104 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         }
         let kind = u32(light.pos_kind.w + 0.5);
         var l_dir = vec3<f32>(0.0, 1.0, 0.0);
+        var l_spec = vec3<f32>(0.0, 1.0, 0.0);
         var radiance = sanitize_radiance(light.color_int.rgb * light.color_int.w);
         var vis = 1.0;
+        var spec_rough = roughness;
+        var spec_norm = 1.0;
 
         if (kind == 0u) {
             l_dir = safe_normalize(-light.dir_range.xyz, vec3<f32>(0.0, 1.0, 0.0));
+            l_spec = l_dir;
             if (light.spot_params.z > 0.5) {
                 vis = shadow_vis;
             }
+        } else if (kind == 3u || kind == 4u) {
+            // Physical RectArea (3) & DiskArea (4): oriented emitter front-side check,
+            // Frostbite bounded solid-angle irradiance + Karis (2013) Representative Point specular.
+            let l_pos = light.pos_kind.xyz;
+            let l_n = safe_normalize(light.dir_range.xyz, vec3<f32>(0.0, -1.0, 0.0));
+            let rel = in.world_pos - l_pos;
+            let plane_d = dot(rel, l_n);
+            if (plane_d <= 0.001) {
+                continue;
+            }
+            let u_ax = light.area_u.xyz;
+            let v_ax = light.area_v.xyz;
+            let hw = max(light.area_u.w, 0.01);
+            let hh = max(light.area_v.w, 0.01);
+            let area = max(light.spot_params.y, 1e-4);
+
+            // Closest point on emitter for diffuse solid-angle direction
+            var du = dot(rel, u_ax);
+            var dv = dot(rel, v_ax);
+            if (kind == 3u) {
+                du = clamp(du, -hw, hw);
+                dv = clamp(dv, -hh, hh);
+            } else {
+                let rad_len = length(vec2<f32>(du, dv));
+                if (rad_len > hw) {
+                    let s = hw / rad_len;
+                    du *= s;
+                    dv *= s;
+                }
+            }
+            let p_diff = l_pos + u_ax * du + v_ax * dv;
+            let to_diff = p_diff - in.world_pos;
+            let dist_d = max(length(to_diff), 0.05);
+            l_dir = to_diff / dist_d;
+
+            let cos_emit = max(dot(-l_dir, l_n), 0.0);
+            if (cos_emit <= 1e-4) {
+                continue;
+            }
+            let range = max(light.dir_range.w, 0.1);
+            let r_att = clamp(1.0 - pow(dist_d / range, 4.0), 0.0, 1.0);
+            let cos_half_spread = light.spot_params.x;
+            let spread_att = select(
+                1.0,
+                smoothstep(cos_half_spread, min(cos_half_spread + 0.15, 0.999), cos_emit),
+                cos_half_spread > -0.99,
+            );
+            let solid_angle = (area * cos_emit) / (dist_d * dist_d + area * 0.31830989);
+            radiance *= solid_angle * (r_att * r_att) * spread_att;
+
+            // Karis (2013) Representative Point intersection of reflection ray with emitter plane
+            let r_dot_ln = dot(r_iso, l_n);
+            var hit_p = l_pos + r_iso * dist_d;
+            if (r_dot_ln < -1e-4) {
+                let t_hit = max(dot(l_pos - in.world_pos, l_n) / r_dot_ln, 0.0);
+                hit_p = in.world_pos + r_iso * t_hit;
+            }
+            let rel_s = hit_p - l_pos;
+            var su = dot(rel_s, u_ax);
+            var sv = dot(rel_s, v_ax);
+            if (kind == 3u) {
+                su = clamp(su, -hw, hw);
+                sv = clamp(sv, -hh, hh);
+            } else {
+                let sl = length(vec2<f32>(su, sv));
+                if (sl > hw) {
+                    let s = hw / sl;
+                    su *= s;
+                    sv *= s;
+                }
+            }
+            let p_spec = l_pos + u_ax * su + v_ax * sv;
+            let to_spec = p_spec - in.world_pos;
+            let dist_s = max(length(to_spec), 0.05);
+            l_spec = to_spec / dist_s;
+            let eq_r = sqrt(area * 0.31830989);
+            let a_orig = max(roughness * roughness, 0.0016);
+            let a_prime = clamp(a_orig + eq_r / (2.0 * dist_s), 0.0016, 1.0);
+            spec_rough = sqrt(a_prime);
+            let ratio = a_orig / a_prime;
+            spec_norm = ratio * ratio;
         } else {
             let to_light = light.pos_kind.xyz - in.world_pos;
             let dist = length(to_light);
             l_dir = to_light / max(dist, 1e-4);
+            l_spec = l_dir;
             let range = max(light.dir_range.w, 0.1);
             let atten = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
             let smooth_atten = (atten * atten) / (dist * dist + 1.0);
@@ -508,39 +602,44 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         }
 
         let ndotl = max(dot(n, l_dir), 0.0);
-        if (ndotl <= 0.0) {
+        let ndotl_s = max(dot(n, l_spec), 0.0);
+        if (ndotl <= 0.0 && ndotl_s <= 0.0) {
             continue;
         }
 
-        let h = safe_normalize(v + l_dir, n);
+        let h = safe_normalize(v + l_spec, n);
         let vdoth = max(dot(h, v), 0.0);
         let f_base = fresnel_schlick_f90(vdoth, f0, f90);
         let f = select(f_base, mix(f_base, eval_iridescence(1.0, irid_ior, vdoth, irid_thick, f0), irid_fac), irid_fac > 0.001);
 
-        var spec: vec3<f32>;
-        if (anisotropy > 0.001) {
-            let a_iso = max(roughness * roughness, 0.0016);
-            let at = max(mix(a_iso, 1.0, anisotropy * anisotropy), 0.0016);
-            let ab = a_iso;
-            let d_aniso = distribution_ggx_aniso(max(dot(n, h), 0.0), dot(a_t, h), dot(a_b, h), at, ab);
-            let vis_aniso = visibility_ggx_aniso(ndotv, ndotl, dot(a_t, v), dot(a_b, v), dot(a_t, l_dir), dot(a_b, l_dir), at, ab);
-            spec = (d_aniso * vis_aniso * f) * ms_comp;
-        } else {
-            let ndf = distribution_ggx(n, h, roughness);
-            let g = geometry_smith(n, v, l_dir, roughness);
-            spec = ((ndf * g * f) / max(4.0 * ndotv * ndotl, 1e-5)) * ms_comp;
+        var spec = vec3<f32>(0.0);
+        if (ndotl_s > 0.0) {
+            if (anisotropy > 0.001) {
+                let a_iso = max(spec_rough * spec_rough, 0.0016);
+                let at = max(mix(a_iso, 1.0, anisotropy * anisotropy), 0.0016);
+                let ab = a_iso;
+                let d_aniso = distribution_ggx_aniso(max(dot(n, h), 0.0), dot(a_t, h), dot(a_b, h), at, ab);
+                let vis_aniso = visibility_ggx_aniso(ndotv, ndotl_s, dot(a_t, v), dot(a_b, v), dot(a_t, l_spec), dot(a_b, l_spec), at, ab);
+                spec = (d_aniso * vis_aniso * f) * ms_comp * spec_norm;
+            } else {
+                let ndf = distribution_ggx(n, h, spec_rough);
+                let g = geometry_smith(n, v, l_spec, spec_rough);
+                spec = ((ndf * g * f) / max(4.0 * ndotv * ndotl_s, 1e-5)) * ms_comp * spec_norm;
+            }
         }
         let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic) * (1.0 - mat.emissive.w * 0.85);
         let sheen_l = eval_charlie_sheen(n, v, l_dir, sheen_col, sheen_rough);
-        var contrib = ((kd * albedo / PI + spec) * sheen_scale + sheen_l) * coat_atten * radiance * ndotl * vis;
+        let diff_term = (kd * albedo / PI * sheen_scale + sheen_l) * ndotl;
+        let spec_term = (spec * sheen_scale) * ndotl_s;
+        var contrib = (diff_term + spec_term) * coat_atten * radiance * vis;
 
         // Clearcoat specular layer (attenuated base above)
-        if (clearcoat > 0.01) {
+        if (clearcoat > 0.01 && ndotl_s > 0.0) {
             let cc_d = distribution_ggx(n, h, cc_rough);
-            let cc_g = geometry_smith(n, v, l_dir, cc_rough);
+            let cc_g = geometry_smith(n, v, l_spec, cc_rough);
             let cc_f = fresnel_schlick(max(dot(h, v), 0.0), vec3<f32>(0.04));
-            let cc_spec = (cc_d * cc_g * cc_f) / max(4.0 * ndotv * ndotl, 1e-5);
-            contrib += cc_spec * clearcoat * radiance * ndotl * vis;
+            let cc_spec = (cc_d * cc_g * cc_f) / max(4.0 * ndotv * ndotl_s, 1e-5);
+            contrib += cc_spec * spec_norm * clearcoat * radiance * ndotl_s * vis;
         }
 
         lo += sanitize_radiance(contrib);
@@ -598,7 +697,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         ambient = mix(ambient, refr_col * 0.9 + env_spec * 1.4, transmission * 0.8);
     }
 
-    var color = sanitize_radiance(lo + ambient + sanitize_radiance(mat.emissive.rgb));
+    var color = sanitize_radiance(lo + ambient + emissive_col);
 
     // Subtle orange selection Fresnel rim (Blender-inspired selection feedback)
     if (model.entity_meta.w > 0.5) {

@@ -176,10 +176,18 @@ pub struct ShadowUniform {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuLight {
+    /// `xyz` = world position, `w` = kind (`0=dir, 1=point, 2=spot, 3=rect_area, 4=disk_area`).
     pub pos_kind: [f32; 4],
+    /// `xyz` = normalized travel direction, `w` = attenuation range.
     pub dir_range: [f32; 4],
+    /// `rgb` = light color, `w` = `effective_radiometric_intensity()`.
     pub color_int: [f32; 4],
+    /// Punctual: `x=cos_inner, y=cos_outer`; Area: `x=cos(half_spread), y=emitter_area`; `z=cast_shadows, w=enabled`.
     pub spot_params: [f32; 4],
+    /// Area light normalized tangent right axis (`xyz`) and half-width / radius (`w`).
+    pub area_u: [f32; 4],
+    /// Area light normalized bitangent up axis (`xyz`) and half-height / radius (`w`).
+    pub area_v: [f32; 4],
 }
 
 #[repr(C)]
@@ -290,7 +298,12 @@ impl MaterialUniform {
                     0.0
                 };
                 let (s, c) = rot.sin_cos();
-                [mat.anisotropy.clamp(0.0, 1.0), c, s, rot]
+                [
+                    mat.anisotropy.clamp(0.0, 1.0),
+                    c,
+                    s,
+                    if mat.emissive_texture.is_some() { 1.0 } else { 0.0 },
+                ]
             },
             volume_params: {
                 let ar = srgb_lin(mat.absorption_color[0]);
@@ -353,21 +366,61 @@ pub fn entity_id_to_rgb(id: EntityId) -> [f32; 3] {
 pub fn build_gpu_lights(scene: &Scene) -> Vec<GpuLight> {
     let mut out = Vec::new();
     for l in scene.lights.values().take(64) {
-        let kind = match l.kind {
-            LightKind::Directional => 0.0,
-            LightKind::Point | LightKind::RectArea | LightKind::DiskArea => 1.0,
-            LightKind::Spot => 2.0,
+        let dir = l.direction.normalize_or(Vec3::NEG_Y);
+        let up_hint = if dir.dot(l.up.normalize_or(Vec3::Y)).abs() > 0.99 {
+            Vec3::Z
+        } else {
+            l.up.normalize_or(Vec3::Y)
+        };
+        let u_axis = up_hint.cross(dir).normalize_or(Vec3::X);
+        let v_axis = dir.cross(u_axis).normalize_or(Vec3::Y);
+
+        let (kind, sp_x, sp_y, hw, hh) = match l.kind {
+            LightKind::Directional => (
+                0.0,
+                l.inner_cone_deg.to_radians().cos(),
+                l.outer_cone_deg.to_radians().cos(),
+                0.0,
+                0.0,
+            ),
+            LightKind::Point => (
+                1.0,
+                l.inner_cone_deg.to_radians().cos(),
+                l.outer_cone_deg.to_radians().cos(),
+                0.0,
+                0.0,
+            ),
+            LightKind::Spot => (
+                2.0,
+                l.inner_cone_deg.to_radians().cos(),
+                l.outer_cone_deg.to_radians().cos(),
+                0.0,
+                0.0,
+            ),
+            LightKind::RectArea => {
+                let w = l.size[0].max(0.02);
+                let h = l.size[1].max(0.02);
+                let cos_half = (l.spread_deg.clamp(5.0, 180.0) * 0.5).to_radians().cos();
+                (3.0, cos_half, w * h, w * 0.5, h * 0.5)
+            }
+            LightKind::DiskArea => {
+                let r = l.size[0].max(0.02) * 0.5;
+                let cos_half = (l.spread_deg.clamp(5.0, 180.0) * 0.5).to_radians().cos();
+                (4.0, cos_half, std::f32::consts::PI * r * r, r, r)
+            }
         };
         out.push(GpuLight {
             pos_kind: [l.position.x, l.position.y, l.position.z, kind],
-            dir_range: [l.direction.x, l.direction.y, l.direction.z, l.range],
+            dir_range: [dir.x, dir.y, dir.z, l.range],
             color_int: [l.color[0], l.color[1], l.color[2], l.effective_radiometric_intensity()],
             spot_params: [
-                l.inner_cone_deg.to_radians().cos(),
-                l.outer_cone_deg.to_radians().cos(),
+                sp_x,
+                sp_y,
                 if l.cast_shadows { 1.0 } else { 0.0 },
                 if l.enabled { 1.0 } else { 0.0 },
             ],
+            area_u: [u_axis.x, u_axis.y, u_axis.z, hw],
+            area_v: [v_axis.x, v_axis.y, v_axis.z, hh],
         });
     }
     if out.is_empty() {
@@ -377,6 +430,8 @@ pub fn build_gpu_lights(scene: &Scene) -> Vec<GpuLight> {
             dir_range: [0.0, -1.0, 0.0, 10.0],
             color_int: [1.0, 1.0, 1.0, 0.0],
             spot_params: [0.9, 0.8, 0.0, 0.0],
+            area_u: [1.0, 0.0, 0.0, 0.0],
+            area_v: [0.0, 0.0, 1.0, 0.0],
         });
     }
     out

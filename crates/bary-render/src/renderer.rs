@@ -437,6 +437,16 @@ impl BaryRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1115,6 +1125,11 @@ impl BaryRenderer {
                 .and_then(|t| self.texture_cache.get(&t))
                 .map(|g| &g.view)
                 .unwrap_or(&self.white_texture.view);
+            let emissive_view = mat
+                .emissive_texture
+                .and_then(|t| self.texture_cache.get(&t))
+                .map(|g| &g.view)
+                .unwrap_or(&self.white_texture.view);
 
             let mat_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("MaterialBG"),
@@ -1139,6 +1154,10 @@ impl BaryRenderer {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(emissive_view),
                     },
                 ],
             });

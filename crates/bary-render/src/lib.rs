@@ -3154,4 +3154,165 @@ mod tests {
             .expect("viewport render with KHR_materials_dispersion");
         assert_eq!(disp_frame.rgba.len(), 64 * 64 * 4);
     }
+
+    #[test]
+    fn headless_metal_viewport_renders_emissive_texture_and_oriented_area_lights() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        // 1. Verify emissive_texture modulates linear emissive radiance in real-time PBR viewport
+        let mut scene = Scene::new_empty("EmissiveTexViewport");
+        scene.lights.clear();
+        scene.environment.ambient_intensity = 0.0;
+        scene.environment.exposure = 1.0;
+
+        let em_tex = bary_scene::TextureData::solid_color(
+            bary_scene::TextureId(0),
+            "CyanEmissive",
+            [0, 255, 255, 255],
+            true,
+        );
+        let em_tid = scene.add_texture(em_tex);
+
+        let mut em_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "LumePanel");
+        em_mat.base_color = [0.0, 0.0, 0.0, 1.0];
+        em_mat.emissive = [1.0, 1.0, 1.0];
+        em_mat.emissive_strength = 1.0;
+        em_mat.emissive_texture = Some(em_tid);
+        let em_u = crate::types::MaterialUniform::from_pbr(&em_mat);
+        assert!((em_u.aniso_params[3] - 1.0).abs() < 1e-5, "has_emissive_tex flag must be set");
+
+        let mid = scene.add_material(em_mat);
+        scene.create_primitive_entity(
+            "emissive_cube",
+            bary_geo::PrimitiveSpec::Cube { size: [2.4, 2.4, 0.2] },
+            bary_math::Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 2.4);
+        scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        let em_frame = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("emissive texture viewport render");
+        let cidx = ((32 * 64 + 32) * 4) as usize;
+        let (er, eg, eb) = (em_frame.rgba[cidx], em_frame.rgba[cidx + 1], em_frame.rgba[cidx + 2]);
+        assert!(
+            eg > er.saturating_add(70) && eb > er.saturating_add(70) && eg > 120,
+            "cyan emissive_texture must modulate white emissive to saturated cyan: rgb=({er},{eg},{eb})"
+        );
+
+        // 2. Verify oriented RectArea & DiskArea lights illuminate front-facing surfaces and NEVER bleed backward
+        let mut area_scene = Scene::new_empty("AreaLightViewport");
+        area_scene.lights.clear();
+        area_scene.environment.ambient_intensity = 0.0;
+        area_scene.environment.exposure = 1.0;
+
+        let mut matte = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "MattePanel");
+        matte.base_color = [0.85, 0.85, 0.85, 1.0];
+        matte.roughness = 0.35;
+        let matte_id = area_scene.add_material(matte);
+        area_scene.create_primitive_entity(
+            "target_wall",
+            bary_geo::PrimitiveSpec::Cube { size: [3.2, 3.2, 0.2] },
+            bary_math::Transform::IDENTITY,
+            Some(matte_id),
+            vec![],
+        );
+        area_scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.0);
+        area_scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        // RectArea softbox facing the wall (+Z -> 0)
+        let lid = bary_scene::LightId(1);
+        let front_rect = bary_scene::Light::rect_area(
+            lid,
+            "FrontSoftbox",
+            bary_math::Vec3::new(0.0, 0.0, 1.8),
+            bary_math::Vec3::ZERO,
+            [1.6, 1.2],
+            [1.0, 0.96, 0.90],
+            8.0,
+            false,
+        );
+        area_scene.lights.insert(lid, front_rect);
+        let gpu_lights = crate::types::build_gpu_lights(&area_scene);
+        assert_eq!(gpu_lights[0].pos_kind[3], 3.0, "RectArea must encode kind=3");
+
+        let front_frame = renderer
+            .render_offscreen(
+                &area_scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("front RectArea render");
+        let front_luma = front_frame.rgba[cidx] as u32 + front_frame.rgba[cidx + 1] as u32 + front_frame.rgba[cidx + 2] as u32;
+
+        // Flip RectArea to face AWAY from the wall (+Z direction) -> must emit ZERO back-bleed!
+        if let Some(l) = area_scene.lights.get_mut(&lid) {
+            l.direction = bary_math::Vec3::Z;
+        }
+        let back_frame = renderer
+            .render_offscreen(
+                &area_scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("back-facing RectArea render");
+        let back_luma = back_frame.rgba[cidx] as u32 + back_frame.rgba[cidx + 1] as u32 + back_frame.rgba[cidx + 2] as u32;
+        assert!(
+            front_luma > 300 && back_luma < 15,
+            "oriented RectArea must brightly illuminate front side and emit zero back-bleed (front={front_luma}, back={back_luma})"
+        );
+
+        // Verify DiskArea softbox illuminates cleanly too
+        area_scene.lights.clear();
+        let disk_id = bary_scene::LightId(2);
+        let disk = bary_scene::Light::disk_area(
+            disk_id,
+            "BeautyDish",
+            bary_math::Vec3::new(0.0, 0.0, 1.8),
+            bary_math::Vec3::ZERO,
+            1.4,
+            [1.0, 0.92, 0.80],
+            8.0,
+            false,
+        );
+        area_scene.lights.insert(disk_id, disk);
+        let disk_lights = crate::types::build_gpu_lights(&area_scene);
+        assert_eq!(disk_lights[0].pos_kind[3], 4.0, "DiskArea must encode kind=4");
+        let disk_frame = renderer
+            .render_offscreen(
+                &area_scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("DiskArea viewport render");
+        let disk_luma = disk_frame.rgba[cidx] as u32 + disk_frame.rgba[cidx + 1] as u32 + disk_frame.rgba[cidx + 2] as u32;
+        assert!(disk_luma > 250, "DiskArea beauty dish must brightly illuminate wall: luma={disk_luma}");
+    }
 }
