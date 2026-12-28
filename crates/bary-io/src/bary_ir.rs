@@ -112,6 +112,10 @@ pub struct BaryEnvironment {
     pub hdri_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone_mapping: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog_density: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1062,6 +1066,10 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
             exposure: clean_f32(scene.environment.exposure),
             hdri_preset: sky_model_to_preset(&scene.environment),
             tone_mapping: tone_mapper_to_ir(scene.environment.tone_mapper),
+            fog_color: (scene.environment.fog_density > 1e-6)
+                .then(|| clean_arr3(scene.environment.fog_albedo)),
+            fog_density: (scene.environment.fog_density > 1e-6)
+                .then(|| clean_f32(scene.environment.fog_density)),
         },
         cameras,
         lights,
@@ -1354,6 +1362,26 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
     scene.environment.exposure = ir.environment.exposure.clamp(0.05, 10.0);
     apply_hdri_preset(&mut scene.environment, ir.environment.hdri_preset.as_deref());
     apply_tone_mapping(&mut scene.environment, ir.environment.tone_mapping.as_deref());
+    if let Some(fc) = ir.environment.fog_color {
+        if !Vec3::from_array(fc).is_finite() {
+            return Err(IoError::InvalidSceneIr(
+                "environment.fogColor contains non-finite values".into(),
+            ));
+        }
+        scene.environment.fog_albedo = [
+            fc[0].clamp(0.0, 1.0),
+            fc[1].clamp(0.0, 1.0),
+            fc[2].clamp(0.0, 1.0),
+        ];
+    }
+    if let Some(fd) = ir.environment.fog_density {
+        if !fd.is_finite() || fd < 0.0 {
+            return Err(IoError::InvalidSceneIr(
+                "environment.fogDensity must be finite and >= 0".into(),
+            ));
+        }
+        scene.environment.fog_density = fd.clamp(0.0, 10.0);
+    }
 
     // 2. Cameras
     let mut active_cam: Option<CameraId> = None;
@@ -2215,5 +2243,30 @@ mod tests {
         assert!(html.contains("id=\"btnTm\""));
         assert!(html.contains("fn toneMap("));
         assert!(html.contains("\"toneMapping\":\"aces\""));
+    }
+
+    #[test]
+    fn bary_ir_v1_preserves_atmospheric_fog() {
+        let mut scene = Scene::new_empty("FogIR");
+        scene.environment.fog_albedo = [0.22, 0.58, 0.78];
+        scene.environment.fog_density = 0.045;
+
+        let json = export_bary_ir_json(&scene).expect("export fog IR");
+        assert!(json.contains("\"fogColor\""));
+        assert!(json.contains("\"fogDensity\""));
+
+        let restored = import_bary_ir_json(&json).expect("import fog IR");
+        assert!((restored.environment.fog_density - 0.045).abs() < 1e-5);
+        assert!((restored.environment.fog_albedo[0] - 0.22).abs() < 1e-4);
+        assert!((restored.environment.fog_albedo[2] - 0.78).abs() < 1e-4);
+
+        // Zero-density scene cleanly omits optional fog fields
+        let clear = Scene::new_empty("ClearIR");
+        let clear_json = export_bary_ir_json(&clear).expect("export clear IR");
+        assert!(!clear_json.contains("\"fogDensity\""));
+
+        // Negative fogDensity is rejected cleanly
+        let bad = json.replace("0.045", "-0.1");
+        assert!(import_bary_ir_json(&bad).is_err());
     }
 }

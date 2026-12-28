@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.45] - 2026-12-28
+
+### Added — Official 45th-Patch Release: `BarySceneIR v1` Atmospheric Fog Parity (`v2.5.41 → v2.5.45` Milestone)
+- **`BarySceneIR v1` Atmospheric Fog Interop (`crates/bary-io/src/bary_ir.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Added optional `environment.fogColor` and `environment.fogDensity` with strict finite/non-negative validation and lossless bidirectional round-trip into `scene.environment.{fog_albedo, fog_density}` for 1:1 cross-repo parity with `bary-web v2.4.45` (`62/62` `bary-io` tests).
+- **Cumulative `v2.5.41 → v2.5.45` Official Release Highlights**:
+  - **Real-Time PBR Viewport Equirectangular HDRI Skybox & Mipmapped IBL (`v2.5.41`)**: Shared `load_radiance_hdr` + pure-Rust `f32 -> f16` (`Rgba16Float`) wrap-around mipmap pyramid (`0 B` `CameraUniform` growth), fixed orthographic sky rays & `KHR_materials_iridescence` nanometer threshold, eliminated `HashMap` from `bary-render`, `BTreeSet` from `gltf_io`, and added debug-only `wgpu` labels.
+  - **Full Khronos glTF 2.0 Morph Targets (`v2.5.42`)**: `POSITION`/`NORMAL` morph deltas (dense + sparse targets), `node.weights` override, `STEP`/`LINEAR`/`CUBICSPLINE` animated `weights` channels evaluated before skinning, and morph-weight cache isolation.
+  - **Real-Time Viewport Analytical Height Fog, `KHR_materials_anisotropy` Texture & Exact IEC sRGB EOTF (`v2.5.43`)**: Closed-form height-fog transmittance with Henyey-Greenstein sun scattering, `@binding(6) aniso_tex`, and exact `srgb_to_linear()` base color (`44/44` live Metal GPU tests).
+  - **Pixar OpenUSD `UsdLuxDomeLight` HDRI & `inputs:exposure` EV Scaling (`v2.5.44`)**: Bidirectional `DomeLight` (`@env.hdr@`, `latlong`, relative path resolution) and `2^exposure` light energy scaling across all `UsdLux` lights.
+  - **End-to-End `BarySceneIR v1` Atmospheric Fog Parity (`v2.5.45`)**: Verified across all 3 binaries (`bary-lite <= 850 KiB`, `bary <= 3.80 MiB`, `bary-pro` with OIDN 2.5.1), `killer_demo_30s` (`< 40 KB` HTML), `44/44` live Metal GPU tests, and live Metal visual inspection.
+
 ## [2.5.44] - 2026-12-28
 
 ### Added & Fixed — Pixar OpenUSD `UsdLuxDomeLight` (`.hdr` HDRI Round-Trip) & `UsdLux` `inputs:exposure` EV Scaling (`full-io` gated — 0 B in `bary-lite`)
