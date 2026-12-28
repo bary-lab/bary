@@ -1147,16 +1147,17 @@ impl GpuPathTracer {
         }
         let pixels = (w as u64) * (h as u64);
         let byte_size = pixels * 16;
-        let mk_buf = |label: &str| {
+        let mk_storage = |label: &'static str, size: u64| {
             self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: byte_size,
+                label: crate::dbg_label(label),
+                size,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         };
+        let mk_buf = |label: &'static str| mk_storage(label, byte_size);
         let output_texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: crate::dbg_label("Bary Studio Cinema Output"),
             size: wgpu::Extent3d {
@@ -1176,16 +1177,7 @@ impl GpuPathTracer {
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let res_byte_size = pixels * (std::mem::size_of::<GpuReservoir>() as u64);
-        let mk_res_buf = |label: &str| {
-            self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: res_byte_size,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
+        let mk_res_buf = |label: &'static str| mk_storage(label, res_byte_size);
 
         let unpadded_bpr = w * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1210,14 +1202,10 @@ impl GpuPathTracer {
             .enumerate()
             .map(|(i, (mw, mh))| {
                 let bytes = ((mw as u64) * (mh as u64) * 16).max(64);
-                let buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(if i == 0 { "Cinema Bloom Mip 0" } else { "Cinema Bloom Mip" }),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_SRC
-                        | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let buf = mk_storage(
+                    if i == 0 { "Cinema Bloom Mip 0" } else { "Cinema Bloom Mip" },
+                    bytes,
+                );
                 (mw, mh, buf)
             })
             .collect();

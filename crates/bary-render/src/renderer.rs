@@ -1088,9 +1088,9 @@ impl BaryRenderer {
             bind_group_layouts: &[Some(&camera_bgl), Some(&model_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
-        let build_pbr_pipeline = |cull_mode: Option<wgpu::Face>, depth_write: bool, label: &str| {
+        let build_pbr_pipeline = |cull_mode: Option<wgpu::Face>, depth_write: bool, label: &'static str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
+                label: crate::dbg_label(label),
                 layout: Some(&pbr_layout),
                 vertex: wgpu::VertexState {
                     module: &pbr_shader,
@@ -1183,9 +1183,9 @@ impl BaryRenderer {
         });
 
         // 5. Depth-tested wireframe/AABB line pipeline & Always-on-top Gizmo pipeline
-        let build_line_pipeline = |depth_cmp: wgpu::CompareFunction, label: &str| {
+        let build_line_pipeline = |depth_cmp: wgpu::CompareFunction, label: &'static str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
+                label: crate::dbg_label(label),
                 layout: Some(&cam_only_layout),
                 vertex: wgpu::VertexState {
                     module: &gizmo_shader,

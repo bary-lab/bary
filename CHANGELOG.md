@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.44] - 2026-12-28
+
+### Added & Fixed — Pixar OpenUSD `UsdLuxDomeLight` (`.hdr` HDRI Round-Trip) & `UsdLux` `inputs:exposure` EV Scaling (`full-io` gated — 0 B in `bary-lite`)
+- **OpenUSD `UsdLuxDomeLight` Environment Round-Trip (`crates/bary-io/src/usd.rs`)**:
+  - Exported `def DomeLight "EnvironmentDome"` with `asset inputs:texture:file = @<hdri>@`, `token inputs:texture:format = "latlong"`, and `inputs:intensity` whenever `scene.environment.hdri_path` is set, and imported both textured HDRI and untextured color/intensity `DomeLight` blocks (automatically resolving relative `@env.hdr@` paths against the `.usda` file's parent directory in `import_usda`).
+- **Pixar OpenUSD `UsdLuxLightAPI` `inputs:exposure` EV Scaling (`crates/bary-io/src/usd.rs`)**:
+  - Applied exact `intensity * 2^exposure` scaling across `DomeLight`, `DistantLight`, `SphereLight`, `RectLight`, and `DiskLight` during `.usda` import, fixing dark imports from Blender/Houdini Solaris USD scenes that encode light energy via `inputs:exposure`.
+  - Added regression test `usda_domelight_hdri_and_usdlux_exposure_roundtrip` (`61/61` `bary-io` tests).
+
 ## [2.5.43] - 2026-12-28
 
 ### Added & Fixed — Real-Time PBR Viewport Analytical Height Fog, `KHR_materials_anisotropy` Texture & Exact IEC sRGB EOTF (`gpu` gated — 0 B in `bary-lite`)

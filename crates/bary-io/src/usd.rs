@@ -129,43 +129,21 @@ pub fn export_usda_string(scene: &Scene) -> String {
         let mpath = format!("/World/Materials/{mname}");
         mat_paths.push((mid, mpath));
 
-        let _ = writeln!(out, "        def Material \"{mname}\"");
-        let _ = writeln!(out, "        {{");
         let _ = writeln!(
             out,
-            "            token outputs:surface.connect = </World/Materials/{mname}/PreviewSurface.outputs:surface>"
-        );
-        let _ = writeln!(out, "            def Shader \"PreviewSurface\"");
-        let _ = writeln!(out, "            {{");
-        let _ = writeln!(out, "                uniform token info:id = \"UsdPreviewSurface\"");
-        let _ = writeln!(
-            out,
-            "                color3f inputs:diffuseColor = ({:.4}, {:.4}, {:.4})",
+            "        def Material \"{mname}\"\n        {{\n            token outputs:surface.connect = </World/Materials/{mname}/PreviewSurface.outputs:surface>\n            def Shader \"PreviewSurface\"\n            {{\n                uniform token info:id = \"UsdPreviewSurface\"\n                color3f inputs:diffuseColor = ({:.4}, {:.4}, {:.4})\n                float inputs:metallic = {:.4}\n                float inputs:roughness = {:.4}\n                float inputs:ior = {:.4}\n                float inputs:opacity = {:.4}",
             finite_or(mat.base_color[0], 0.8),
             finite_or(mat.base_color[1], 0.8),
             finite_or(mat.base_color[2], 0.8),
+            finite_or(mat.metallic, 0.0).clamp(0.0, 1.0),
+            finite_or(mat.roughness, 0.5).clamp(0.02, 1.0),
+            finite_or(mat.ior, 1.5).clamp(1.0, 4.0),
+            if mat.transmission > 1e-4 {
+                (1.0 - finite_or(mat.transmission, 0.0).clamp(0.0, 1.0) * 0.85).clamp(0.05, 1.0)
+            } else {
+                finite_or(mat.base_color[3], 1.0).clamp(0.0, 1.0)
+            },
         );
-        let _ = writeln!(
-            out,
-            "                float inputs:metallic = {:.4}",
-            finite_or(mat.metallic, 0.0).clamp(0.0, 1.0)
-        );
-        let _ = writeln!(
-            out,
-            "                float inputs:roughness = {:.4}",
-            finite_or(mat.roughness, 0.5).clamp(0.02, 1.0)
-        );
-        let _ = writeln!(
-            out,
-            "                float inputs:ior = {:.4}",
-            finite_or(mat.ior, 1.5).clamp(1.0, 4.0)
-        );
-        let opacity = if mat.transmission > 1e-4 {
-            (1.0 - finite_or(mat.transmission, 0.0).clamp(0.0, 1.0) * 0.85).clamp(0.05, 1.0)
-        } else {
-            finite_or(mat.base_color[3], 1.0).clamp(0.0, 1.0)
-        };
-        let _ = writeln!(out, "                float inputs:opacity = {:.4}", opacity);
         if mat.alpha_mode == AlphaMode::Mask {
             let _ = writeln!(
                 out,
@@ -216,27 +194,17 @@ pub fn export_usda_string(scene: &Scene) -> String {
         if let Some(mid) = ent.material_id
             && mat_paths.binary_search_by_key(&mid, |&(k, _)| k).is_ok()
         {
-            let _ = writeln!(out, "        prepend apiSchemas = [\"MaterialBindingAPI\"]");
+            out.push_str("        prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
         }
-        let _ = writeln!(out, "    )");
-        let _ = writeln!(out, "    {{");
         let _ = writeln!(
             out,
-            "        double3 xformOp:translate = ({:.6}, {:.6}, {:.6})",
+            "    )\n    {{\n        double3 xformOp:translate = ({:.6}, {:.6}, {:.6})\n        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})\n        float3 xformOp:scale = ({:.6}, {:.6}, {:.6})",
             finite_or(world_tf.translation.x, 0.0),
             finite_or(world_tf.translation.y, 0.0),
             finite_or(world_tf.translation.z, 0.0),
-        );
-        let _ = writeln!(
-            out,
-            "        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
             finite_or(rot.x, 0.0),
             finite_or(rot.y, 0.0),
             finite_or(rot.z, 0.0),
-        );
-        let _ = writeln!(
-            out,
-            "        float3 xformOp:scale = ({:.6}, {:.6}, {:.6})",
             finite_or(world_tf.scale.x, 1.0),
             finite_or(world_tf.scale.y, 1.0),
             finite_or(world_tf.scale.z, 1.0),
@@ -265,12 +233,11 @@ pub fn export_usda_string(scene: &Scene) -> String {
                         finite_or(kf.value[2], 0.0),
                     );
                 }
-                let _ = writeln!(out, "        }}");
+                out.push_str("        }\n");
             }
         }
-        let _ = writeln!(
-            out,
-            "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\", \"xformOp:scale\"]"
+        out.push_str(
+            "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\", \"xformOp:scale\"]\n",
         );
         if let Some(mid) = ent.material_id
             && let Ok(idx) = mat_paths.binary_search_by_key(&mid, |&(k, _)| k)
@@ -278,60 +245,48 @@ pub fn export_usda_string(scene: &Scene) -> String {
             let mpath = &mat_paths[idx].1;
             let _ = writeln!(out, "        rel material:binding = <{mpath}>");
             if scene.materials.get(&mid).is_some_and(|m| m.double_sided) {
-                let _ = writeln!(out, "        uniform bool doubleSided = 1");
+                out.push_str("        uniform bool doubleSided = 1\n");
             }
         }
 
         // faceVertexCounts
         let tri_count = mesh.triangle_count();
-        let _ = write!(out, "        int[] faceVertexCounts = [");
+        out.push_str("        int[] faceVertexCounts = [");
         for i in 0..tri_count {
             if i > 0 {
                 out.push_str(", ");
             }
             out.push('3');
         }
-        let _ = writeln!(out, "]");
-
-        // faceVertexIndices
-        let _ = write!(out, "        int[] faceVertexIndices = [");
+        out.push_str("]\n        int[] faceVertexIndices = [");
         for (i, &idx) in mesh.indices.iter().take(tri_count * 3).enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
             let _ = write!(out, "{idx}");
         }
-        let _ = writeln!(out, "]");
-
-        // points
-        let _ = write!(out, "        point3f[] points = [");
-        for (i, v) in mesh.vertices.iter().enumerate() {
+        out.push_str("]\n        point3f[] points = [");
+        let push_v3 = |dst: &mut String, i: usize, x: f32, y: f32, z: f32| {
             if i > 0 {
-                out.push_str(", ");
+                dst.push_str(", ");
             }
-            let _ = write!(
-                out,
-                "({:.5}, {:.5}, {:.5})",
+            let _ = write!(dst, "({x:.5}, {y:.5}, {z:.5})");
+        };
+        for (i, v) in mesh.vertices.iter().enumerate() {
+            push_v3(
+                &mut out,
+                i,
                 finite_or(v.position[0], 0.0),
                 finite_or(v.position[1], 0.0),
                 finite_or(v.position[2], 0.0),
             );
         }
-        let _ = writeln!(out, "]");
-
-        // normals
-        let _ = write!(out, "        normal3f[] normals = [");
+        out.push_str("]\n        normal3f[] normals = [");
         for (i, v) in mesh.vertices.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
             let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y);
-            let _ = write!(out, "({:.5}, {:.5}, {:.5})", n.x, n.y, n.z);
+            push_v3(&mut out, i, n.x, n.y, n.z);
         }
-        let _ = writeln!(out, "] (interpolation = \"vertex\")");
-
-        // UVs
-        let _ = write!(out, "        texCoord2f[] primvars:st = [");
+        out.push_str("] (interpolation = \"vertex\")\n        texCoord2f[] primvars:st = [");
         for (i, v) in mesh.vertices.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -343,7 +298,7 @@ pub fn export_usda_string(scene: &Scene) -> String {
                 finite_or(v.uv[1], 0.0)
             );
         }
-        let _ = writeln!(out, "] (interpolation = \"vertex\")");
+        out.push_str("] (interpolation = \"vertex\")\n");
 
         // Per-vertex COLOR_0 (`primvars:displayColor` & optional `primvars:displayOpacity`)
         let has_rgb = mesh.vertices.iter().any(|v| {
@@ -353,32 +308,29 @@ pub fn export_usda_string(scene: &Scene) -> String {
         });
         let has_alpha = mesh.vertices.iter().any(|v| (v.color[3] - 1.0).abs() > 1e-4);
         if has_rgb {
-            let _ = write!(out, "        color3f[] primvars:displayColor = [");
+            out.push_str("        color3f[] primvars:displayColor = [");
             for (i, v) in mesh.vertices.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let _ = write!(
-                    out,
-                    "({:.5}, {:.5}, {:.5})",
+                push_v3(
+                    &mut out,
+                    i,
                     finite_or(v.color[0], 1.0).clamp(0.0, 1.0),
                     finite_or(v.color[1], 1.0).clamp(0.0, 1.0),
                     finite_or(v.color[2], 1.0).clamp(0.0, 1.0),
                 );
             }
-            let _ = writeln!(out, "] (interpolation = \"vertex\")");
+            out.push_str("] (interpolation = \"vertex\")\n");
         }
         if has_alpha {
-            let _ = write!(out, "        float[] primvars:displayOpacity = [");
+            out.push_str("        float[] primvars:displayOpacity = [");
             for (i, v) in mesh.vertices.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
                 let _ = write!(out, "{:.5}", finite_or(v.color[3], 1.0).clamp(0.0, 1.0));
             }
-            let _ = writeln!(out, "] (interpolation = \"vertex\")");
+            out.push_str("] (interpolation = \"vertex\")\n");
         }
-        let _ = writeln!(out, "    }}\n");
+        out.push_str("    }\n\n");
     }
 
     // 3. Lights (UsdLux with full aim rotation, area geometry & ShapingAPI spotlights/gridded softboxes)
@@ -404,18 +356,13 @@ pub fn export_usda_string(scene: &Scene) -> String {
         } else {
             let _ = writeln!(out, "    def {usd_type} \"{lname}\"");
         }
-        let _ = writeln!(out, "    {{");
         let _ = writeln!(
             out,
-            "        color3f inputs:color = ({:.4}, {:.4}, {:.4})",
+            "    {{\n        color3f inputs:color = ({:.4}, {:.4}, {:.4})\n        float inputs:intensity = {:.4}",
             finite_or(light.color[0], 1.0),
             finite_or(light.color[1], 1.0),
             finite_or(light.color[2], 1.0),
-        );
-        let _ = writeln!(
-            out,
-            "        float inputs:intensity = {:.4}",
-            finite_or(light.intensity, 1.0).max(0.0)
+            finite_or(light.intensity, 1.0).max(0.0),
         );
         match light.kind {
             LightKind::RectArea => {
@@ -478,23 +425,26 @@ pub fn export_usda_string(scene: &Scene) -> String {
         .euler_deg();
         let _ = writeln!(
             out,
-            "        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})",
+            "        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})\n        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})\n        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]\n    }}\n",
             finite_or(light.position.x, 0.0),
             finite_or(light.position.y, 0.0),
             finite_or(light.position.z, 0.0),
-        );
-        let _ = writeln!(
-            out,
-            "        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
             finite_or(rot.x, 0.0),
             finite_or(rot.y, 0.0),
             finite_or(rot.z, 0.0),
         );
+    }
+
+    // 3b. UsdLux DomeLight for equirectangular HDRI environment panoramas (Pixar OpenUSD / Blender / Solaris)
+    if let Some(ref hdri_path) = scene.environment.hdri_path
+        && !hdri_path.trim().is_empty()
+    {
+        let clean_path = hdri_path.trim().replace('@', "");
         let _ = writeln!(
             out,
-            "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]"
+            "    def DomeLight \"EnvironmentDome\"\n    {{\n        asset inputs:texture:file = @{clean_path}@\n        token inputs:texture:format = \"latlong\"\n        float inputs:intensity = {:.4}\n        color3f inputs:color = (1.0000, 1.0000, 1.0000)\n    }}\n",
+            finite_or(scene.environment.ambient_intensity, 1.0).max(0.0),
         );
-        let _ = writeln!(out, "    }}\n");
     }
 
     // 4. Active Camera (OpenUSD right-handed Y-up, local -Z forward, perspective or orthographic + aperture offset)
@@ -520,16 +470,14 @@ pub fn export_usda_string(scene: &Scene) -> String {
         let focal_len = (24.0 * 0.5) / (fov_rad * 0.5).tan().max(1e-4);
         let near = finite_or(cam.near, 0.01).max(1e-4);
         let far = finite_or(cam.far, 500.0).max(near + 0.1);
-        let _ = writeln!(out, "    def Camera \"{cname}\"");
-        let _ = writeln!(out, "    {{");
         let _ = writeln!(
             out,
-            "        token projection = \"{}\"",
-            if is_ortho { "orthographic" } else { "perspective" }
+            "    def Camera \"{cname}\"\n    {{\n        token projection = \"{}\"\n        float focalLength = {:.4}\n        float horizontalAperture = {:.4}\n        float verticalAperture = {:.4}",
+            if is_ortho { "orthographic" } else { "perspective" },
+            focal_len,
+            horiz_ap,
+            vert_ap,
         );
-        let _ = writeln!(out, "        float focalLength = {:.4}", focal_len);
-        let _ = writeln!(out, "        float horizontalAperture = {:.4}", horiz_ap);
-        let _ = writeln!(out, "        float verticalAperture = {:.4}", vert_ap);
         let sx = finite_or(cam.shift_x, 0.0).clamp(-2.0, 2.0);
         let sy = finite_or(cam.shift_y, 0.0).clamp(-2.0, 2.0);
         if sx.abs() > 1e-6 {
@@ -538,17 +486,14 @@ pub fn export_usda_string(scene: &Scene) -> String {
         if sy.abs() > 1e-6 {
             let _ = writeln!(out, "        float verticalApertureOffset = {:.5}", sy * vert_ap);
         }
-        let _ = writeln!(out, "        float2 clippingRange = ({:.5}, {:.4})", near, far);
         let _ = writeln!(
             out,
-            "        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})",
+            "        float2 clippingRange = ({:.5}, {:.4})\n        double3 xformOp:translate = ({:.5}, {:.5}, {:.5})\n        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
+            near,
+            far,
             finite_or(cam.position.x, 0.0),
             finite_or(cam.position.y, 0.0),
             finite_or(cam.position.z, 0.0),
-        );
-        let _ = writeln!(
-            out,
-            "        float3 xformOp:rotateXYZ = ({:.4}, {:.4}, {:.4})",
             finite_or(rot.x, 0.0),
             finite_or(rot.y, 0.0),
             finite_or(rot.z, 0.0),
@@ -849,9 +794,13 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                 let color = parse_tuple3(block, "inputs:color")
                     .map(|c| [finite_or(c[0], 1.0).clamp(0.0, 10.0), finite_or(c[1], 1.0).clamp(0.0, 10.0), finite_or(c[2], 1.0).clamp(0.0, 10.0)])
                     .unwrap_or([1.0, 1.0, 1.0]);
-                let intensity = parse_scalar(block, "inputs:intensity")
+                let raw_intensity = parse_scalar(block, "inputs:intensity")
                     .map(|v| finite_or(v, 1.0).max(0.0))
                     .unwrap_or(1.0);
+                let exposure_mult = parse_scalar(block, "inputs:exposure")
+                    .map(|e| 2.0f32.powf(finite_or(e, 0.0).clamp(-12.0, 12.0)))
+                    .unwrap_or(1.0);
+                let intensity = raw_intensity * exposure_mult;
                 let mut kind = base_kind;
                 let mut inner_cone_deg = 25.0f32;
                 let mut outer_cone_deg = 45.0f32;
@@ -910,6 +859,34 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
         }
     }
 
+    // Pass 3b: Parse UsdLux `def DomeLight "<name>"` (HDRI panorama + ambient intensity/tint)
+    if let Some(pos) = text.find("def DomeLight \"")
+        && let Some(after) = text.get(pos + "def DomeLight \"".len()..)
+        && let Some(name_end_rel) = after.find('"')
+        && let Some((block, _)) = extract_brace_block(text, pos + "def DomeLight \"".len() + name_end_rel)
+    {
+            let raw_int = parse_scalar(block, "inputs:intensity")
+                .map(|v| finite_or(v, 1.0).max(0.0))
+                .unwrap_or(1.0);
+            let exp_mult = parse_scalar(block, "inputs:exposure")
+                .map(|e| 2.0f32.powf(finite_or(e, 0.0).clamp(-12.0, 12.0)))
+                .unwrap_or(1.0);
+            scene.environment.ambient_intensity = (raw_int * exp_mult).clamp(0.0, 64.0);
+            if let Some(asset) = parse_asset_path(block, "inputs:texture:file")
+                && !asset.is_empty()
+            {
+                scene.environment.hdri_path = Some(asset.to_string());
+            } else if let Some(col) = parse_tuple3(block, "inputs:color") {
+                let c = [
+                    finite_or(col[0], 1.0).clamp(0.0, 4.0),
+                    finite_or(col[1], 1.0).clamp(0.0, 4.0),
+                    finite_or(col[2], 1.0).clamp(0.0, 4.0),
+                ];
+                scene.environment.sky_horizon = c;
+                scene.environment.sky_zenith = [c[0] * 0.65, c[1] * 0.65, c[2] * 0.65];
+            }
+    }
+
     // Pass 4: Parse primary `def Camera "<name>"` block into active camera
     if let Some(pos) = text.find("def Camera \"") {
         let name_start = pos + "def Camera \"".len();
@@ -953,10 +930,23 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
     Ok(created)
 }
 
-/// Import an OpenUSD ASCII (`.usda`) file from disk into `scene`.
+/// Import an OpenUSD ASCII (`.usda`) file from disk into `scene`, resolving relative
+/// `UsdLuxDomeLight` `@env.hdr@` asset references against the `.usda` directory when present.
 pub fn import_usda(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
     let text = std::fs::read_to_string(path)?;
-    import_usda_str(scene, &text)
+    let ids = import_usda_str(scene, &text)?;
+    if let Some(ref rel) = scene.environment.hdri_path {
+        let p = Path::new(rel);
+        if p.is_relative()
+            && let Some(parent) = path.parent()
+        {
+            let joined = parent.join(p);
+            if joined.exists() {
+                scene.environment.hdri_path = Some(joined.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn extract_brace_block(s: &str, from: usize) -> Option<(&str, usize)> {
@@ -982,10 +972,10 @@ fn extract_brace_block(s: &str, from: usize) -> Option<(&str, usize)> {
 fn parse_scalar(block: &str, key: &str) -> Option<f32> {
     let mut search = block;
     while let Some(idx) = search.find(key) {
-        let after = &search[idx + key.len()..];
+        let after = search.get(idx + key.len()..)?;
         if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '=') {
             let eq = after.find('=')?;
-            let line = after[eq + 1..].lines().next()?.trim();
+            let line = after.get(eq + 1..)?.lines().next()?.trim();
             let v: f32 = line.split_whitespace().next()?.parse().ok()?;
             return v.is_finite().then_some(v);
         }
@@ -994,21 +984,31 @@ fn parse_scalar(block: &str, key: &str) -> Option<f32> {
     None
 }
 
-fn parse_quoted_token<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+fn parse_delimited_token<'a>(block: &'a str, key: &str, delim: char) -> Option<&'a str> {
     let mut search = block;
     while let Some(idx) = search.find(key) {
-        let after = &search[idx + key.len()..];
+        let after = search.get(idx + key.len()..)?;
         if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '=') {
             let eq = after.find('=')?;
-            let line = after[eq + 1..].lines().next()?;
-            let q0 = line.find('"')?;
-            let rest = &line[q0 + 1..];
-            let q1 = rest.find('"')?;
-            return Some(&rest[..q1]);
+            let line = after.get(eq + 1..)?.lines().next()?;
+            let q0 = line.find(delim)?;
+            let rest = line.get(q0 + 1..)?;
+            let q1 = rest.find(delim)?;
+            return Some(rest.get(..q1)?.trim());
         }
         search = after;
     }
     None
+}
+
+#[inline]
+fn parse_quoted_token<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    parse_delimited_token(block, key, '"')
+}
+
+#[inline]
+fn parse_asset_path<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    parse_delimited_token(block, key, '@')
 }
 
 fn parse_float_array(block: &str, key: &str) -> Vec<f32> {
@@ -1033,48 +1033,49 @@ fn parse_bool(block: &str, key: &str) -> Option<bool> {
     }
 }
 
-fn parse_tuple2(block: &str, key: &str) -> Option<(f32, f32)> {
+fn parse_paren_nums(block: &str, key: &str) -> Option<Vec<f32>> {
     let idx = block.find(key)?;
-    let after = &block[idx + key.len()..];
+    let after = block.get(idx + key.len()..)?;
     let p0 = after.find('(')?;
-    let p1 = after[p0..].find(')')?;
-    let inner = &after[p0 + 1..p0 + p1];
-    let nums: Vec<f32> = inner
-        .split(',')
-        .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
-        .collect();
-    (nums.len() >= 2).then(|| (nums[0], nums[1]))
+    let tail = after.get(p0 + 1..)?;
+    let p1 = tail.find(')')?;
+    let inner = tail.get(..p1)?;
+    Some(
+        inner
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+            .collect(),
+    )
+}
+
+fn parse_tuple2(block: &str, key: &str) -> Option<(f32, f32)> {
+    let nums = parse_paren_nums(block, key)?;
+    Some((*nums.first()?, *nums.get(1)?))
 }
 
 fn parse_tuple3(block: &str, key: &str) -> Option<[f32; 3]> {
-    let idx = block.find(key)?;
-    let after = &block[idx + key.len()..];
-    let p0 = after.find('(')?;
-    let p1 = after[p0..].find(')')?;
-    let inner = &after[p0 + 1..p0 + p1];
-    let nums: Vec<f32> = inner
-        .split(',')
-        .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
-        .collect();
-    (nums.len() >= 3).then(|| [nums[0], nums[1], nums[2]])
+    let nums = parse_paren_nums(block, key)?;
+    Some([*nums.first()?, *nums.get(1)?, *nums.get(2)?])
 }
 
 fn parse_rel_path(block: &str, key: &str) -> Option<String> {
     let idx = block.find(key)?;
-    let after = &block[idx + key.len()..];
+    let after = block.get(idx + key.len()..)?;
     let a = after.find('<')?;
-    let b = after[a..].find('>')?;
-    Some(after[a + 1..a + b].to_string())
+    let tail = after.get(a + 1..)?;
+    let b = tail.find('>')?;
+    Some(tail.get(..b)?.to_string())
 }
 
 fn parse_bracket_slice<'a>(block: &'a str, key: &str) -> Option<&'a str> {
     let idx = block.find(key)?;
-    let after = &block[idx + key.len()..];
+    let after = block.get(idx + key.len()..)?;
     let eq = after.find('=')?;
-    let rest = &after[eq + 1..];
+    let rest = after.get(eq + 1..)?;
     let b0 = rest.find('[')?;
-    let b1 = rest[b0..].find(']')?;
-    Some(&rest[b0 + 1..b0 + b1])
+    let tail = rest.get(b0 + 1..)?;
+    let b1 = tail.find(']')?;
+    tail.get(..b1)
 }
 
 fn parse_int_array(block: &str, key: &str) -> Vec<i32> {
@@ -1094,18 +1095,18 @@ fn parse_vec3_array(block: &str, key: &str) -> Vec<Vec3> {
     let mut out = Vec::new();
     let mut cur = inner;
     while let Some(a) = cur.find('(') {
-        let Some(b) = cur[a..].find(')') else { break };
-        let parts: Vec<f32> = cur[a + 1..a + b]
-            .split(',')
-            .filter_map(|s| s.trim().parse::<f32>().ok())
-            .collect();
-        if parts.len() >= 3 && parts[0].is_finite() && parts[1].is_finite() && parts[2].is_finite()
-        {
-            out.push(Vec3::new(parts[0], parts[1], parts[2]));
-        } else if parts.len() >= 3 {
-            out.push(Vec3::ZERO);
+        let Some(tail) = cur.get(a + 1..) else { break };
+        let Some(b) = tail.find(')') else { break };
+        let Some(seg) = tail.get(..b) else { break };
+        let mut it = seg.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
+        if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
+            out.push(if x.is_finite() && y.is_finite() && z.is_finite() {
+                Vec3::new(x, y, z)
+            } else {
+                Vec3::ZERO
+            });
         }
-        cur = &cur[a + b + 1..];
+        cur = tail.get(b + 1..).unwrap_or("");
     }
     out
 }
@@ -1299,5 +1300,47 @@ mod tests {
         assert!((r_cam.ortho_half_height - 4.25).abs() < 1e-3);
         assert!((r_cam.shift_x - 0.12).abs() < 1e-3);
         assert!((r_cam.shift_y - (-0.18)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn usda_domelight_hdri_and_usdlux_exposure_roundtrip() {
+        let mut scene = Scene::new_empty("UsdDome");
+        scene.lights.clear();
+        scene.environment.hdri_path = Some("studio_4k.hdr".into());
+        scene.environment.ambient_intensity = 1.75;
+
+        let usda = export_usda_string(&scene);
+        assert!(usda.contains("def DomeLight \"EnvironmentDome\""));
+        assert!(usda.contains("asset inputs:texture:file = @studio_4k.hdr@"));
+        assert!(usda.contains("token inputs:texture:format = \"latlong\""));
+
+        let mut restored = Scene::new_empty("UsdDomeRestored");
+        import_usda_str(&mut restored, &usda).expect("import DomeLight usda");
+        assert_eq!(restored.environment.hdri_path.as_deref(), Some("studio_4k.hdr"));
+        assert!((restored.environment.ambient_intensity - 1.75).abs() < 1e-3);
+
+        // Verify UsdLux `inputs:exposure` EV scaling (2^exposure) on both DomeLight and RectLight
+        let solaris_usda = r#"#usda 1.0
+def Xform "World" {
+    def DomeLight "SkyDome" {
+        float inputs:intensity = 1.5
+        float inputs:exposure = 1.0
+        color3f inputs:color = (0.4, 0.6, 0.9)
+    }
+    def RectLight "KeySoftbox" {
+        float inputs:intensity = 2.0
+        float inputs:exposure = 3.0
+        float inputs:width = 2.0
+        float inputs:height = 1.0
+    }
+}
+"#;
+        let mut ev_scene = Scene::new_empty("UsdExposure");
+        ev_scene.lights.clear();
+        import_usda_str(&mut ev_scene, solaris_usda).expect("import Solaris EV usda");
+        assert!((ev_scene.environment.ambient_intensity - 3.0).abs() < 1e-3);
+        assert!((ev_scene.environment.sky_horizon[2] - 0.9).abs() < 1e-3);
+        let key = ev_scene.lights.values().find(|l| l.kind == LightKind::RectArea).expect("rect light");
+        assert!((key.intensity - 16.0).abs() < 1e-3, "2.0 * 2^3 must equal 16.0, got {}", key.intensity);
     }
 }
