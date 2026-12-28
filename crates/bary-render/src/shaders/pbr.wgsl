@@ -680,8 +680,12 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         t_frame = safe_normalize(t_frame - n * dot(n, t_frame), fallback_t);
         b_frame = safe_normalize(cross(n, t_frame), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
     }
+    var ao = 1.0;
     if (mat.extra.w > 0.5) {
         let mr = textureSample(mr_tex, mat_sampler, in.uv);
+        if ((aniso_tex_flags & 4u) != 0u) {
+            ao = clamp(sanitize_f32(mr.r, 1.0), 0.0, 1.0);
+        }
         roughness = clamp(roughness * sanitize_f32(mr.g, 1.0), 0.04, 1.0);
         metallic = clamp(metallic * sanitize_f32(mr.b, 1.0), 0.0, 1.0);
     }
@@ -911,7 +915,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let env_spec = prefiltered * f_ibl * ms_comp * (1.0 - roughness * 0.45);
     let env_sheen = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, sheen_rough) * sheen_col * sheen_albedo_v, max_sheen > 0.001);
     let env_cc = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, cc_rough) * (clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x), clearcoat > 0.01);
-    var ambient = sanitize_radiance((((env_diffuse + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
+    var ambient = sanitize_radiance((((env_diffuse + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y * ao);
 
     // Glass / transmission refraction with screen-space opaque backdrop, front/back eta switching,
     // TIR, 3-channel RGB chromatic dispersion, roughness blur & Beer-Lambert volume absorption

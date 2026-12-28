@@ -1658,7 +1658,14 @@ impl BaryRenderer {
                 }],
             });
 
-            let mat_u = MaterialUniform::from_pbr(mat);
+            let mut mat_u = MaterialUniform::from_pbr(mat);
+            if let Some(mr_tid) = mat.metallic_roughness_texture
+                && let Some(td) = scene.textures.get(&mr_tid)
+                && td.pixels.chunks_exact(4).any(|px| px[0] > 0)
+            {
+                let flags = (mat_u.aniso_params[3].max(0.0).round() as u32) | 4u32;
+                mat_u.aniso_params[3] = flags as f32;
+            }
             let mat_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: crate::dbg_label("MaterialUniform"),
                 contents: bytemuck::bytes_of(&mat_u),

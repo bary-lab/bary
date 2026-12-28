@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.49] - 2026-12-28
+
+### Added — Khronos glTF 2.0 `occlusionTexture` Packed-ORM Round-Trip & Real-Time Viewport Ambient Occlusion (`full-io` / `gpu` gated — 0 B in `bary-lite`)
+- **Khronos glTF 2.0 `occlusionTexture` ORM Import & Export (`crates/bary-io/src/gltf_io.rs`)**:
+  - Imported glTF 2.0 `occlusionTexture` (both shared ORM images with zero copy and separate occlusion maps with `strength` weighting + dimension resampling) into packed linear ORM (`R = AO`, `G = Roughness`, `B = Metallic`) without mutating non-occlusion MR textures (`64/64` `bary-io` tests).
+  - Emitted `occlusionTexture` on `.glb` export whenever packed-ORM AO modulation is present for lossless round-trip with Blender, Three.js, and `bary-web`.
+- **Zero-Binding Real-Time Viewport Ambient Occlusion (`crates/bary-render/src/{renderer.rs,shaders/pbr.wgsl,lib.rs}`)**:
+  - Wired packed ORM `mr.r` ambient occlusion into `pbr.wgsl` (`bit 2` of `aniso_params.w` -> **0 B `MaterialUniform` growth, 0 extra GPU texture bindings, 0 B in `bary-lite`**), guarding legacy all-zero R-channel MR textures against accidental darkening (`47/47` live Metal GPU tests).
+
 ## [2.5.48] - 2026-12-28
 
 ### Added — Pixar OpenUSD `UsdUVTexture` 2D PBR Texture Round-Trip (`full-io` gated — 0 B in `bary-lite`)

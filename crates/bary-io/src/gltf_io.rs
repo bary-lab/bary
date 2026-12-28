@@ -281,9 +281,68 @@ pub fn import_gltf_bytes_at_time(
         let normal_texture = mat
             .normal_texture()
             .and_then(|info| resolve_tex(scene, info.texture().source().index(), false));
-        let mr_texture = pbr
+        let mr_img_idx = pbr
             .metallic_roughness_texture()
-            .and_then(|info| resolve_tex(scene, info.texture().source().index(), false));
+            .map(|info| info.texture().source().index());
+        let occ_info = mat.occlusion_texture();
+        let mr_texture = match (mr_img_idx, occ_info) {
+            (Some(mi), Some(oi))
+                if mi == oi.texture().source().index()
+                    && (oi.strength().clamp(0.0, 1.0) - 1.0).abs() < 1e-4 =>
+            {
+                resolve_tex(scene, mi, false)
+            }
+            (mi_opt, Some(oi)) => {
+                let occ_idx = oi.texture().source().index();
+                let strength = if oi.strength().is_finite() {
+                    oi.strength().clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if let Some(occ_dec) = decoded_images.get(occ_idx).and_then(|o| o.as_ref()) {
+                    let mr_dec = mi_opt.and_then(|mi| decoded_images.get(mi).and_then(|o| o.as_ref()));
+                    let (w, h) = mr_dec
+                        .map(|m| (m.width, m.height))
+                        .unwrap_or((occ_dec.width, occ_dec.height));
+                    let mut pixels = vec![255u8; (w as usize) * (h as usize) * 4];
+                    let ow = occ_dec.width.max(1);
+                    let oh = occ_dec.height.max(1);
+                    for y in 0..h {
+                        let oy = ((y as u64 * oh as u64) / h.max(1) as u64).min(oh as u64 - 1) as usize;
+                        for x in 0..w {
+                            let ox = ((x as u64 * ow as u64) / w.max(1) as u64).min(ow as u64 - 1) as usize;
+                            let oi_px = (oy * ow as usize + ox) * 4;
+                            let occ_r = occ_dec.pixels.get(oi_px).copied().unwrap_or(255) as f32;
+                            let ao_u8 = (255.0 + strength * (occ_r - 255.0)).round().clamp(0.0, 255.0) as u8;
+                            let dst = (y as usize * w as usize + x as usize) * 4;
+                            if let Some(m) = mr_dec
+                                && let Some(mp) = m.pixels.get(dst..dst + 4)
+                            {
+                                pixels[dst] = ao_u8;
+                                pixels[dst + 1] = mp[1];
+                                pixels[dst + 2] = mp[2];
+                                pixels[dst + 3] = 255;
+                            } else {
+                                pixels[dst] = ao_u8;
+                            }
+                        }
+                    }
+                    Some(scene.add_texture(TextureData {
+                        id: TextureId(0),
+                        name: format!("{}_ORM", mat.name().unwrap_or("Mat")),
+                        width: w,
+                        height: h,
+                        srgb: false,
+                        pixels,
+                        generation: 1,
+                    }))
+                } else {
+                    mi_opt.and_then(|mi| resolve_tex(scene, mi, false))
+                }
+            }
+            (Some(mi), None) => resolve_tex(scene, mi, false),
+            (None, None) => None,
+        };
         let emissive_texture = mat
             .emissive_texture()
             .and_then(|info| resolve_tex(scene, info.texture().source().index(), true));
@@ -2678,6 +2737,14 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                 gltf_tex_ref(t_idx)
             };
         }
+        if let Some(tid) = mat.metallic_roughness_texture
+            && let Some(t_idx) = find_tex(tid)
+            && let Some(td) = scene.textures.get(&tid)
+            && td.pixels.chunks_exact(4).any(|px| px[0] > 0)
+            && td.pixels.chunks_exact(4).any(|px| px[0] < 252)
+        {
+            mat_obj["occlusionTexture"] = gltf_tex_ref(t_idx);
+        }
         if let Some(tid) = mat.emissive_texture
             && let Some(t_idx) = find_tex(tid)
         {
@@ -4043,5 +4110,91 @@ mod anim_export_tests {
         let ov2 = over_mesh.vertices[2];
         assert!((ov2.position[1] - 1.0).abs() < 1e-4, "override y must stay 1.0, got {:?}", ov2.position);
         assert!((ov2.position[2] - 4.0).abs() < 1e-4, "override z must be 4.0, got {:?}", ov2.position);
+    }
+
+    #[test]
+    fn glb_occlusion_texture_packed_orm_and_separate_strength_roundtrip() {
+        // 1. Separate occlusionTexture (R=55) + strength=0.5 + separate MR texture (G=180, B=220)
+        //    Expected packed ORM R = round(255 + 0.5*(55 - 255)) = 155, G=180, B=220
+        let occ_png = crate::png_enc::encode_rgba8_png(2, 2, &[55, 55, 55, 255].repeat(4)).unwrap();
+        let mr_png = crate::png_enc::encode_rgba8_png(2, 2, &[0, 180, 220, 255].repeat(4)).unwrap();
+
+        let mut bin = Vec::new();
+        let mut push_view = |data: &[u8]| -> (usize, usize) {
+            let off = bin.len();
+            bin.extend_from_slice(data);
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            (off, data.len())
+        };
+        let pos: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let pos_bytes: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (p_off, p_len) = push_view(&pos_bytes);
+        let (o_off, o_len) = push_view(&occ_png);
+        let (m_off, m_len) = push_view(&mr_png);
+
+        let gltf = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "OrmTri", "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }],
+            "materials": [{
+                "name": "SeparateOccMR",
+                "pbrMetallicRoughness": { "metallicRoughnessTexture": { "index": 1 } },
+                "occlusionTexture": { "index": 0, "strength": 0.5 }
+            }],
+            "textures": [{ "source": 0 }, { "source": 1 }],
+            "images": [
+                { "bufferView": 1, "mimeType": "image/png" },
+                { "bufferView": 2, "mimeType": "image/png" }
+            ],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+                { "buffer": 0, "byteOffset": o_off, "byteLength": o_len },
+                { "buffer": 0, "byteOffset": m_off, "byteLength": m_len }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut json_bytes = serde_json::to_vec(&gltf).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let mut scene = Scene::new_empty("OrmImport");
+        let ids = import_gltf_bytes(&mut scene, &glb, None).expect("import separate occ+mr glb");
+        let mid = scene.entities[&ids[0]].material_id.unwrap();
+        let orm_tid = scene.materials[&mid].metallic_roughness_texture.expect("packed ORM");
+        let orm = &scene.textures[&orm_tid];
+        assert_eq!((orm.pixels[0], orm.pixels[1], orm.pixels[2]), (155, 180, 220));
+
+        // 2. Re-export to GLB -> must emit occlusionTexture referencing the packed ORM texture!
+        let exported = export_glb_bytes(&scene).expect("export ORM glb");
+        let jlen = u32::from_le_bytes(exported[12..16].try_into().unwrap()) as usize;
+        let exp_json: serde_json::Value = serde_json::from_slice(&exported[20..20 + jlen]).unwrap();
+        assert!(
+            exp_json["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "SeparateOccMR" && m.get("occlusionTexture").is_some()),
+            "exported packed-ORM material must emit occlusionTexture"
+        );
     }
 }

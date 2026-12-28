@@ -4387,4 +4387,79 @@ mod tests {
             "height fog must attenuate faster toward zenith than horizon: horizon_b={foggy_h_b:.1}, zenith_b={foggy_z_b:.1}"
         );
     }
+
+    #[test]
+    fn headless_metal_viewport_orm_ambient_occlusion() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+        let mut scene = Scene::new_empty("ViewportOrmAoTest");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+        scene.environment.sky_zenith = [0.9, 0.9, 0.9];
+        scene.environment.sky_horizon = [0.85, 0.85, 0.85];
+        scene.environment.ground_color = [0.75, 0.75, 0.75];
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.0;
+
+        // Left half: occluded ORM (R=25, G=220, B=0); Right half: open ORM (R=255, G=220, B=0)
+        let mut orm_px = Vec::with_capacity(8 * 2 * 4);
+        for _y in 0..2 {
+            for x in 0..8 {
+                let ao = if x < 4 { 25u8 } else { 255u8 };
+                orm_px.extend_from_slice(&[ao, 220, 0, 255]);
+            }
+        }
+        let orm_tid = scene.add_texture(bary_scene::TextureData {
+            id: bary_scene::TextureId(0),
+            name: "SplitORM".into(),
+            width: 8,
+            height: 2,
+            srgb: false,
+            pixels: orm_px,
+            generation: 1,
+        });
+        let mut mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "OrmCard");
+        mat.base_color = [0.85, 0.85, 0.85, 1.0];
+        mat.metallic = 0.0;
+        mat.roughness = 0.9;
+        mat.metallic_roughness_texture = Some(orm_tid);
+        let mid = scene.add_material(mat);
+
+        scene.create_primitive_entity(
+            "orm_plane",
+            bary_geo::PrimitiveSpec::Plane {
+                width: 4.0,
+                depth: 4.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            },
+            bary_math::Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 3.2, 2.2);
+        scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        let frame = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 96,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("viewport ORM render");
+
+        let left_i = (32 * 96 + 26) * 4;
+        let right_i = (32 * 96 + 70) * 4;
+        let left_l = f32::from(frame.rgba[left_i]);
+        let right_l = f32::from(frame.rgba[right_i]);
+        assert!(
+            right_l > left_l + 60.0,
+            "ORM R-channel AO must visibly darken left cavity vs open right half: left={left_l:.1}, right={right_l:.1}"
+        );
+    }
 }
