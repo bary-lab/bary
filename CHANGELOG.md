@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.25] - 2026-12-28
+
+### Added & Fixed — Official 25th-Patch Release: Standalone HTML Dispersion + Live Animation, WebGPU Depth-Texture Fix & OpenUSD `timeSamples` (`v2.5.21 → v2.5.25` Milestone)
+- **Standalone HTML `KHR_materials_dispersion`, Live Keyframe Animation & Real WebGPU Depth Fix (`crates/bary-io/src/web_export.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - **Fixed real WebGPU bug**: replaced `GPUBufferUsage.RENDER_ATTACHMENT` (undefined in WebGPU!) with `GPUTextureUsage.RENDER_ATTACHMENT` on the depth-buffer creation path so standalone exported `.html` showcases initialize live WebGPU GGX·AgX cleanly in Chrome/Safari/Edge instead of falling back to Canvas2D!
+  - Packed `KHR_materials_dispersion` cleanly into the upper bits of `i.cc.w` (`(dispQ << 14) | ((nodeIdx & 4095) << 2) | flags`, **0 B GPU vertex stride growth** — stays `120 B`) and wired 3-channel Fraunhofer RGB Snell refraction with TIR fallback into `BARY_WEB_PBR_WGSL` (zero extra `envDome` lookups when `dispersion == 0`), plus surfaced `dispersion` in the sidebar inspector.
+  - Added live **`BarySceneIR v1` Keyframe Animation Playback** (`step` / `linear` / Hermite `cubic` + shortest-path SLERP, Play/Pause toolbar toggle, automatic world-matrix & GPU vertex buffer updates for animated scenes; zero per-frame copy overhead on static scenes), keeping standalone HTML `< 40 KB` raw!
+- **Pixar OpenUSD `.usda` `timeSamples` Keyframe Animation Export & Import (`crates/bary-io/src/usd.rs`, `full-io` gated)**:
+  - Exported `startTimeCode`, `endTimeCode`, `framesPerSecond`, `timeCodesPerSecond`, and per-mesh `xformOp:translate.timeSamples` / `xformOp:rotateXYZ.timeSamples` / `xformOp:scale.timeSamples` when `scene.animation.tracks` is populated, and implemented symmetric `timeSamples` import back into `Scene::animation`.
+- **Cumulative `v2.5.21 → v2.5.25` Official Release Highlights**:
+  - **11/11 Khronos PBR Next (`v2.5.21`)**: Real-time viewport `KHR_materials_dispersion` (zero-growth `160 B` `MaterialUniform`) & lossless `BarySceneIR v1` dispersion parity with `bary-web 2.4.21`.
+  - **Automatic glTF 2.0 `EXT_mesh_gpu_instancing` Export (`v2.5.22`)**: Zero-HashMap sibling compaction into single-draw-call WebGPU instancing (1:1 interop with `bary-web 2.4.22`).
+  - **ISO 10303-214 STEP AP214 Multi-Part Assembly & `SpatialGridIndex` (`v2.5.23`)**: Spec-compliant AP214 `NAUO` + `AXIS2_PLACEMENT_3D` rigid-part instancing (~8–10× smaller CAD assemblies) + compact zero-SwissTable `SpatialGridIndex` keeping stripped macOS arm64 `bary-lite` at **`848.94 KiB`** (`<= 850 KiB`).
+  - **`BarySceneIR v1` Keyframe Animation Tracks (`v2.5.24`)**: Lossless bidirectional Rust ↔ TypeScript animation clip export/import (1:1 interop with `bary-web 2.4.24`).
+  - **Standalone HTML Dispersion + Live Animation & OpenUSD `timeSamples` (`v2.5.25`)**: Complete offline `< 40 KB` animated 11/11 Khronos PBR WebGPU viewer + animated `.usda` exchange.
+
 ## [2.5.24] - 2026-12-28
 
 ### Added — `BarySceneIR v1` Keyframe Animation Tracks Parity (1:1 Interop with `bary-web 2.4.24`)

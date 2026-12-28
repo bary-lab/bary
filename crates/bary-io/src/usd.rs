@@ -7,7 +7,10 @@ use crate::IoError;
 use crate::triangulate::triangulate_polygon_ear_clip;
 use bary_geo::{TriMesh, Vertex};
 use bary_math::{Mat3, Quat, Transform, Vec2, Vec3};
-use bary_scene::{AlphaMode, Entity, EntityId, Light, LightKind, MaterialId, PbrMaterial, Scene};
+use bary_scene::{
+    AlphaMode, Entity, EntityId, InterpolationMode, Keyframe, Light, LightKind, MaterialId,
+    PbrMaterial, Scene, TrackTarget,
+};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -86,14 +89,32 @@ fn look_dir_quat(dir: Vec3, up_hint: Vec3) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(right, true_up, -fwd)).normalize()
 }
 
-/// Export the visible `Scene` into Pixar OpenUSD ASCII (`.usda`) text.
+/// Export the visible `Scene` into Pixar OpenUSD ASCII (`.usda`) text,
+/// including `timeSamples` keyframe animation curves when `scene.animation.tracks` is populated.
 pub fn export_usda_string(scene: &Scene) -> String {
     let mut out = String::new();
+    let fps = finite_or(scene.animation.fps, 30.0).clamp(1.0, 240.0);
+    let has_anim = scene.animation.tracks.iter().any(|t| !t.keyframes.is_empty());
+    let max_t = scene
+        .animation
+        .tracks
+        .iter()
+        .flat_map(|t| t.keyframes.iter().map(|k| finite_or(k.time, 0.0)))
+        .fold(finite_or(scene.animation.duration, 0.0), f32::max)
+        .max(0.0);
+    let end_tc = (max_t * fps).round().max(0.0);
+
     let _ = writeln!(out, "#usda 1.0");
     let _ = writeln!(out, "(");
     let _ = writeln!(out, "    defaultPrim = \"World\"");
     let _ = writeln!(out, "    metersPerUnit = 1");
     let _ = writeln!(out, "    upAxis = \"Y\"");
+    if has_anim {
+        let _ = writeln!(out, "    startTimeCode = 0");
+        let _ = writeln!(out, "    endTimeCode = {:.4}", end_tc);
+        let _ = writeln!(out, "    framesPerSecond = {:.4}", fps);
+        let _ = writeln!(out, "    timeCodesPerSecond = {:.4}", fps);
+    }
     let _ = writeln!(out, "    doc = \"Exported by Bary Studio OpenUSD Engine\"");
     let _ = writeln!(out, ")\n");
 
@@ -221,6 +242,33 @@ pub fn export_usda_string(scene: &Scene) -> String {
             finite_or(world_tf.scale.y, 1.0),
             finite_or(world_tf.scale.z, 1.0),
         );
+        // Optional Pixar OpenUSD `timeSamples` keyframe tracks for translation, rotation, and scale
+        for (usd_attr, target) in [
+            ("double3 xformOp:translate.timeSamples", TrackTarget::EntityTranslation { entity_id: eid }),
+            ("float3 xformOp:rotateXYZ.timeSamples", TrackTarget::EntityRotationEuler { entity_id: eid }),
+            ("float3 xformOp:scale.timeSamples", TrackTarget::EntityScale { entity_id: eid }),
+        ] {
+            if let Some(track) = scene
+                .animation
+                .tracks
+                .iter()
+                .find(|t| t.target == target && !t.keyframes.is_empty())
+            {
+                let _ = writeln!(out, "        {usd_attr} = {{");
+                for kf in &track.keyframes {
+                    let tc = finite_or(kf.time, 0.0).max(0.0) * fps;
+                    let _ = writeln!(
+                        out,
+                        "            {:.4}: ({:.6}, {:.6}, {:.6}),",
+                        tc,
+                        finite_or(kf.value[0], 0.0),
+                        finite_or(kf.value[1], 0.0),
+                        finite_or(kf.value[2], 0.0),
+                    );
+                }
+                let _ = writeln!(out, "        }}");
+            }
+        }
         let _ = writeln!(
             out,
             "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\", \"xformOp:scale\"]"
@@ -465,6 +513,17 @@ pub fn export_usda(scene: &Scene, path: &Path) -> Result<(), IoError> {
 pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, IoError> {
     let mut created = Vec::new();
     let mut mat_by_path: HashMap<String, MaterialId> = HashMap::new();
+    let header_slice = text.split("def ").next().unwrap_or(text);
+    let usd_fps = parse_scalar(header_slice, "timeCodesPerSecond")
+        .or_else(|| parse_scalar(header_slice, "framesPerSecond"))
+        .map(|f| finite_or(f, 30.0).clamp(1.0, 240.0))
+        .unwrap_or(30.0);
+    if let Some(end_tc) = parse_scalar(header_slice, "endTimeCode")
+        && end_tc > 0.0
+    {
+        scene.animation.fps = usd_fps;
+        scene.animation.duration = scene.animation.duration.max(end_tc / usd_fps);
+    }
 
     // Pass 1: Parse `def Material "<name>"` blocks
     let mut cursor = 0usize;
@@ -657,6 +716,25 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                         },
                     );
                     created.push(eid);
+                    // Import optional `timeSamples` keyframe animation tracks
+                    for (attr_key, target) in [
+                        ("xformOp:translate.timeSamples", TrackTarget::EntityTranslation { entity_id: eid }),
+                        ("xformOp:rotateXYZ.timeSamples", TrackTarget::EntityRotationEuler { entity_id: eid }),
+                        ("xformOp:scale.timeSamples", TrackTarget::EntityScale { entity_id: eid }),
+                    ] {
+                        let samples = parse_vec3_time_samples(block, attr_key);
+                        for (tc, vals) in samples {
+                            let sec = (tc / usd_fps).max(0.0);
+                            scene.animation.add_keyframe(
+                                target.clone(),
+                                Keyframe {
+                                    time: sec,
+                                    value: [vals[0], vals[1], vals[2], 0.0],
+                                    interpolation: InterpolationMode::Linear,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             cursor = end_idx;
@@ -926,4 +1004,88 @@ fn parse_vec2_array(block: &str, key: &str) -> Vec<Vec2> {
         cur = &cur[a + b + 1..];
     }
     out
+}
+
+fn parse_vec3_time_samples(block: &str, key: &str) -> Vec<(f32, [f32; 3])> {
+    let Some(idx) = block.find(key) else {
+        return Vec::new();
+    };
+    let Some((inner, _)) = extract_brace_block(block, idx + key.len()) else {
+        return Vec::new();
+    };
+    let mut samples = Vec::new();
+    for line in inner.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(tc) = lhs.trim().parse::<f32>() else {
+            continue;
+        };
+        if !tc.is_finite() {
+            continue;
+        }
+        let Some(p0) = rhs.find('(') else { continue };
+        let Some(p1) = rhs[p0..].find(')') else { continue };
+        let nums: Vec<f32> = rhs[p0 + 1..p0 + p1]
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+            .collect();
+        if nums.len() >= 3 {
+            samples.push((tc, [nums[0], nums[1], nums[2]]));
+        }
+    }
+    samples
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bary_geo::PrimitiveSpec;
+
+    #[test]
+    fn usda_keyframe_time_samples_roundtrip() {
+        let mut scene = Scene::new_empty("UsdAnimScene");
+        scene.animation.fps = 24.0;
+        scene.animation.duration = 2.0;
+        let eid = scene.create_primitive_entity(
+            "GearRotor",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::IDENTITY,
+            None,
+            vec![],
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityTranslation { entity_id: eid },
+            Keyframe { time: 0.0, value: [0.0, 0.5, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityTranslation { entity_id: eid },
+            Keyframe { time: 2.0, value: [4.0, 2.5, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: eid },
+            Keyframe { time: 0.0, value: [0.0, 0.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: eid },
+            Keyframe { time: 2.0, value: [0.0, 180.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+
+        let usda = export_usda_string(&scene);
+        assert!(usda.contains("timeCodesPerSecond = 24.0000"));
+        assert!(usda.contains("endTimeCode = 48.0000"));
+        assert!(usda.contains("xformOp:translate.timeSamples"));
+        assert!(usda.contains("xformOp:rotateXYZ.timeSamples"));
+
+        let mut imported = Scene::new_empty("Reimported");
+        let ids = import_usda_str(&mut imported, &usda).expect("import animated usda");
+        assert_eq!(ids.len(), 1);
+        assert_eq!(imported.animation.tracks.len(), 2);
+        assert!((imported.animation.fps - 24.0).abs() < 1e-3);
+        imported.evaluate_animation(1.0);
+        let ent = imported.entities.get(&ids[0]).unwrap();
+        assert!((ent.transform.translation.x - 2.0).abs() < 1e-3);
+        assert!((ent.transform.translation.y - 1.5).abs() < 1e-3);
+        assert!((ent.transform.euler_deg().y - 90.0).abs() < 0.25);
+    }
 }

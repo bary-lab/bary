@@ -11,162 +11,49 @@ use bary_scene::Scene;
 
 /// Standalone WebGPU Cook-Torrance GGX + Blender 5.3.1 25-Stop AgX Punchy + Multi-Light
 /// + Full KHR PBR + Line-List Grid/Wireframe WGSL shader embedded into exported HTML files.
-pub const BARY_WEB_PBR_WGSL: &str = r#"struct Lgt { posR: vec4f, colIn: vec4f, dirOut: vec4f };
-struct U { vp: mat4x4f, eye: vec4f, ldir: vec4f, lcol: vec4f, env: vec4f, bg: vec4f, lights: array<Lgt, 8> };
-@group(0) @binding(0) var<uniform> u: U;
-struct VSOut {
-  @builtin(position) pos: vec4f, @location(0) wp: vec3f, @location(1) wn: vec3f,
-  @location(2) col: vec4f, @location(3) ems: vec4f, @location(4) mr: vec4f,
-  @location(5) cc: vec4f, @location(6) sh: vec4f, @location(7) vol: vec4f
-};
-@vertex fn vs(
-  @location(0) p: vec3f, @location(1) n: vec3f, @location(2) c: vec4f, @location(3) e: vec4f,
-  @location(4) mr: vec4f, @location(5) cc: vec4f, @location(6) sh: vec4f, @location(7) vol: vec4f
-) -> VSOut {
-  var o: VSOut; o.pos = u.vp * vec4f(p, 1.0); o.wp = p; o.wn = n; o.col = c; o.ems = e; o.mr = mr; o.cc = cc; o.sh = sh; o.vol = vol; return o;
-}
-struct LOut { @builtin(position) pos: vec4f, @location(0) col: vec4f };
-@vertex fn vsL(@location(0) p: vec3f, @location(1) c: vec4f) -> LOut {
-  var o: LOut; o.pos = u.vp * vec4f(p, 1.0); o.col = c; return o;
-}
-@fragment fn fsL(i: LOut) -> @location(0) vec4f { return i.col; }
-fn agxCurve(x: f32) -> f32 {
-  var t = array<f32, 23>(0.0,0.00814,0.01773,0.02914,0.04354,0.0609,0.07903,0.10555,0.13984,0.18287,0.23837,0.31058,0.40412,0.51161,0.61686,0.70833,0.78577,0.84625,0.89479,0.9362,0.96856,0.9979,1.0);
-  let s = clamp(x * 32.0, 0.0, 22.0);
-  let i0 = min(u32(s), 21u);
-  return mix(t[i0], t[i0 + 1u], s - f32(i0));
-}
-fn agxPunchy(c: vec3f) -> vec3f {
-  let mIn = mat3x3f(vec3f(0.6285,0.1105,0.0885), vec3f(0.2785,0.7785,0.1880), vec3f(0.0930,0.1110,0.7235));
-  let mOut = mat3x3f(vec3f(1.6095,-0.1755,-0.1560), vec3f(-0.4510,1.2025,-0.2915), vec3f(-0.1585,-0.0270,1.4475));
-  var v = max(mIn * max(c, vec3f(1e-6)), vec3f(1e-6));
-  var x = clamp((log2(v) + 12.47393) / 25.0, vec3f(0.0), vec3f(1.0));
-  let sh = clamp((vec3f(0.393) - x) / 0.393, vec3f(0.0), vec3f(1.0));
-  x = pow(clamp(x - 1.7115 * pow(sh, vec3f(2.195)) * x, vec3f(0.0), vec3f(1.0)), vec3f(1.0937));
-  let y = pow(vec3f(agxCurve(x.r), agxCurve(x.g), agxCurve(x.b)), vec3f(2.4));
-  return clamp(mOut * y, vec3f(0.0), vec3f(1.0));
-}
-fn lin2srgb(c: vec3f) -> vec3f {
-  let v = clamp(c, vec3f(0.0), vec3f(1.0));
-  return select(1.055 * pow(v, vec3f(1.0 / 2.4)) - 0.055, 12.92 * v, v <= vec3f(0.0031308));
-}
-fn envDome(R: vec3f, r: f32) -> vec3f {
-  let h = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-  let gnd = max(u.bg.rgb * 0.7, vec3f(0.06, 0.07, 0.09));
-  let sky = mix(vec3f(0.42, 0.50, 0.62), vec3f(0.75, 0.86, 1.0), h);
-  let softbox = pow(max(R.y, 0.0), mix(14.0, 1.5, r)) * mix(1.15, 0.25, r);
-  return mix(gnd, sky, smoothstep(0.15, 0.85, h)) + vec3f(softbox);
-}
-fn evalPbr(N: vec3f, V: vec3f, L: vec3f, lc: vec3f, base: vec3f, met: f32, r: f32, F0: vec3f, F90: f32, cc: f32, ccR: f32, shC: vec3f, shR: f32, ms: vec3f) -> vec3f {
-  let ndl = max(dot(N, L), 0.0);
-  if (ndl <= 0.0) { return vec3f(0.0); }
-  let H = normalize(V + L);
-  let ndh = max(dot(N, H), 0.0);
-  let vdh = max(dot(V, H), 0.0);
-  let ndv = max(dot(N, V), 1e-4);
-  let a = r * r; let a2 = max(a * a, 1e-5);
-  let d = ndh * ndh * (a2 - 1.0) + 1.0;
-  let D = a2 / (3.14159265 * d * d);
-  let gv = ndl * sqrt(ndv * ndv * (1.0 - a2) + a2);
-  let gl = ndv * sqrt(ndl * ndl * (1.0 - a2) + a2);
-  let Vis = 0.5 / max(gv + gl, 1e-5);
-  let omv = clamp(1.0 - vdh, 0.0, 1.0);
-  let omv5 = omv * omv * omv * omv * omv;
-  let F = F0 + (vec3f(F90) - F0) * omv5;
-  let spec = D * Vis * F * ms;
-  let diff = (1.0 - F) * (1.0 - met) * base * 0.31830989;
-  var atten = 1.0; var coat = vec3f(0.0);
-  if (cc > 0.001) {
-    let ca = max(ccR * ccR, 0.002); let ca2 = ca * ca;
-    let cd = ndh * ndh * (ca2 - 1.0) + 1.0;
-    let cD = ca2 / (3.14159265 * cd * cd);
-    let cV = 0.25 / max(vdh * vdh, 0.01);
-    let cF = 0.04 + 0.96 * omv5;
-    coat = vec3f(cc * cD * cV * cF);
-    atten *= 1.0 - cc * cF;
-  }
-  var sheen = vec3f(0.0);
-  let shM = max(shC.r, max(shC.g, shC.b));
-  if (shM > 0.001) {
-    let invR = 1.0 / max(shR * shR, 0.04);
-    let s2 = max(1.0 - ndh * ndh, 1e-4);
-    let shD = (2.0 + invR) * pow(s2, invR * 0.5) * 0.15915494;
-    sheen = shC * shD * (0.25 / max(ndl + ndv - ndl * ndv, 0.1));
-    atten *= 1.0 - shM * 0.15;
-  }
-  return ((diff + spec) * atten + coat + sheen) * lc * ndl;
-}
-@fragment fn fs(i: VSOut, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
-  let packed = u32(i.cc.w + 0.5);
-  let flags = packed & 3u;
-  let nodeIdx = packed >> 2u;
-  if (!ff && (flags & 2u) == 0u) { discard; }
-  if (i.cc.z >= 0.0 && i.col.a < i.cc.z) { discard; }
-  let N = select(-normalize(i.wn), normalize(i.wn), ff);
-  let V = normalize(u.eye.xyz - i.wp);
-  let ndv = max(dot(N, V), 1e-4);
-  let omn = clamp(1.0 - ndv, 0.0, 1.0);
-  let selId = u32(u.bg.w + 0.5);
-  let selGlow = select(vec3f(0.0), vec3f(0.18, 0.52, 0.98) * (0.22 + 0.65 * pow(omn, 2.2)), selId > 0u && nodeIdx == selId);
-  if ((flags & 1u) != 0u) {
-    return vec4f(lin2srgb(agxPunchy((i.col.rgb + i.ems.xyz + selGlow) * u.env.y)), i.col.a);
-  }
-  let met = clamp(i.mr.x, 0.0, 1.0);
-  let r = clamp(i.mr.y, 0.045, 1.0);
-  let ior = max(i.mr.z, 0.0);
-  let tr = clamp(i.mr.w, 0.0, 1.0);
-  let r0 = (ior - 1.0) / max(ior + 1.0, 1e-4);
-  let dF0 = select(0.0, r0 * r0, ior > 0.001) * i.ems.w;
-  let F0 = mix(vec3f(dF0), i.col.rgb, met);
-  let F90 = mix(i.ems.w, 1.0, met);
-  let ms = vec3f(1.0) + F0 * (1.0 / max(1.0 - r * 0.45, 0.4) - 1.0);
-  let base = i.col.rgb * (1.0 - tr * (1.0 - met));
-  var col = evalPbr(N, V, normalize(u.ldir.xyz), u.lcol.rgb * u.lcol.w, base, met, r, F0, F90, i.cc.x, i.cc.y, i.sh.xyz, i.sh.w, ms);
-  let lcCount = min(u32(u.eye.w + 0.5), 8u);
-  for (var li = 0u; li < lcCount; li = li + 1u) {
-    let lg = u.lights[li];
-    let toL = lg.posR.xyz - i.wp;
-    let dist = length(toL);
-    let L = toL / max(dist, 1e-4);
-    let ratio = dist / max(lg.posR.w, 1e-3);
-    let r2 = ratio * ratio;
-    let w1 = clamp(1.0 - r2 * r2, 0.0, 1.0);
-    var att = (w1 * w1) / (dist * dist + 0.01);
-    if (lg.colIn.w > -1.5) {
-      let cd = dot(-L, normalize(lg.dirOut.xyz));
-      att *= smoothstep(lg.dirOut.w, max(lg.colIn.w, lg.dirOut.w + 1e-4), cd);
-    }
-    if (att > 1e-4) {
-      col += evalPbr(N, V, L, lg.colIn.xyz * att, base, met, r, F0, F90, i.cc.x, i.cc.y, i.sh.xyz, i.sh.w, ms);
-    }
-  }
-  let R = reflect(-V, N);
-  let omn5 = omn * omn * omn * omn * omn;
-  let Fv = F0 + (max(vec3f(1.0 - r), F0) - F0) * omn5;
-  let envS = envDome(R, r) * (0.35 + u.env.x * 1.45);
-  let envD = envDome(N, 0.92) * (0.25 + u.env.x * 1.25);
-  var ibl = envD * base * (1.0 - Fv) * (1.0 - met) + envS * Fv * ms;
-  if (i.cc.x > 0.001) {
-    let cFv = 0.04 + 0.96 * omn5;
-    ibl = ibl * (1.0 - i.cc.x * cFv) + envDome(R, i.cc.y) * (0.35 + u.env.x * 1.45) * i.cc.x * cFv;
-  }
-  var outA = i.col.a;
-  if (tr > 0.01) {
-    let eta = 1.0 / max(ior, 1.0);
-    let refr = refract(-V, N, eta);
-    let tDir = select(R, normalize(refr), dot(refr, refr) > 1e-4);
-    let fGl = dF0 + (1.0 - dF0) * omn5;
-    var volAtt = vec3f(1.0);
-    if (i.vol.w > 1e-4) {
-      let ac = clamp(i.vol.rgb, vec3f(1e-4), vec3f(1.0));
-      volAtt = exp(log(ac) * min(i.vol.w / max(ndv, 0.35), 24.0));
-    }
-    ibl += envDome(tDir, r * 0.7) * i.col.rgb * volAtt * tr * (1.0 - fGl) * (0.55 + u.env.x);
-    outA = clamp(fGl + (1.0 - tr) * (1.0 - fGl), 0.14, 1.0);
-  }
-  col += ibl + i.ems.xyz + selGlow;
-  return vec4f(lin2srgb(agxPunchy(col * u.env.y)), outA);
-}"#;
+pub const BARY_WEB_PBR_WGSL: &str = r#"struct Lgt{posR:vec4f,colIn:vec4f,dirOut:vec4f};
+struct U{vp:mat4x4f,eye:vec4f,ldir:vec4f,lcol:vec4f,env:vec4f,bg:vec4f,lights: array<Lgt, 8>};
+@group(0) @binding(0) var<uniform> u:U;
+struct VSOut{@builtin(position) pos:vec4f,@location(0) wp:vec3f,@location(1) wn:vec3f,@location(2) col:vec4f,@location(3) ems:vec4f,@location(4) mr:vec4f,@location(5) cc:vec4f,@location(6) sh:vec4f,@location(7) vol:vec4f};
+@vertex fn vs(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) c:vec4f,@location(3) e:vec4f,@location(4) mr:vec4f,@location(5) cc:vec4f,@location(6) sh:vec4f,@location(7) vol:vec4f)->VSOut{var o:VSOut;o.pos=u.vp*vec4f(p,1.0);o.wp=p;o.wn=n;o.col=c;o.ems=e;o.mr=mr;o.cc=cc;o.sh=sh;o.vol=vol;return o;}
+struct LOut{@builtin(position) pos:vec4f,@location(0) col:vec4f};
+@vertex fn vsL(@location(0) p:vec3f,@location(1) c:vec4f)->LOut{var o:LOut;o.pos=u.vp*vec4f(p,1.0);o.col=c;return o;}
+@fragment fn fsL(i:LOut)->@location(0) vec4f{return i.col;}
+fn agxCurve(x:f32)->f32{var t=array<f32,23>(0.0,0.00814,0.01773,0.02914,0.04354,0.0609,0.07903,0.10555,0.13984,0.18287,0.23837,0.31058,0.40412,0.51161,0.61686,0.70833,0.78577,0.84625,0.89479,0.9362,0.96856,0.9979,1.0);let s=clamp(x*32.0,0.0,22.0);let i0=min(u32(s),21u);return mix(t[i0],t[i0+1u],s-f32(i0));}
+fn agxPunchy(c:vec3f)->vec3f{let mIn=mat3x3f(vec3f(0.6285,0.1105,0.0885),vec3f(0.2785,0.7785,0.1880),vec3f(0.0930,0.1110,0.7235));let mOut=mat3x3f(vec3f(1.6095,-0.1755,-0.1560),vec3f(-0.4510,1.2025,-0.2915),vec3f(-0.1585,-0.0270,1.4475));var v=max(mIn*max(c,vec3f(1e-6)),vec3f(1e-6));var x=clamp((log2(v)+12.47393)/25.0,vec3f(0.0),vec3f(1.0));let sh=clamp((vec3f(0.393)-x)/0.393,vec3f(0.0),vec3f(1.0));x=pow(clamp(x-1.7115*pow(sh,vec3f(2.195))*x,vec3f(0.0),vec3f(1.0)),vec3f(1.0937));let y=pow(vec3f(agxCurve(x.r),agxCurve(x.g),agxCurve(x.b)),vec3f(2.4));return clamp(mOut*y,vec3f(0.0),vec3f(1.0));}
+fn lin2srgb(c:vec3f)->vec3f{let v=clamp(c,vec3f(0.0),vec3f(1.0));return select(1.055*pow(v,vec3f(1.0/2.4))-0.055,12.92*v,v<=vec3f(0.0031308));}
+fn envDome(R:vec3f,r:f32)->vec3f{let h=clamp(R.y*0.5+0.5,0.0,1.0);let gnd=max(u.bg.rgb*0.7,vec3f(0.06,0.07,0.09));let sky=mix(vec3f(0.42,0.50,0.62),vec3f(0.75,0.86,1.0),h);let sb=pow(max(R.y,0.0),mix(14.0,1.5,r))*mix(1.15,0.25,r);return mix(gnd,sky,smoothstep(0.15,0.85,h))+vec3f(sb);}
+fn evalPbr(N:vec3f,V:vec3f,L:vec3f,lc:vec3f,base:vec3f,met:f32,r:f32,F0:vec3f,F90:f32,cc:f32,ccR:f32,shC:vec3f,shR:f32,ms:vec3f)->vec3f{
+let ndl=max(dot(N,L),0.0);if(ndl<=0.0){return vec3f(0.0);}
+let H=normalize(V+L);let ndh=max(dot(N,H),0.0);let vdh=max(dot(V,H),0.0);let ndv=max(dot(N,V),1e-4);
+let a=r*r;let a2=max(a*a,1e-5);let d=ndh*ndh*(a2-1.0)+1.0;let D=a2/(3.14159265*d*d);
+let gv=ndl*sqrt(ndv*ndv*(1.0-a2)+a2);let gl=ndv*sqrt(ndl*ndl*(1.0-a2)+a2);let Vis=0.5/max(gv+gl,1e-5);
+let omv=clamp(1.0-vdh,0.0,1.0);let omv5=omv*omv*omv*omv*omv;let F=F0+(vec3f(F90)-F0)*omv5;
+let spec=D*Vis*F*ms;let diff=(1.0-F)*(1.0-met)*base*0.31830989;
+var atten=1.0;var coat=vec3f(0.0);
+if(cc>0.001){let ca=max(ccR*ccR,0.002);let ca2=ca*ca;let cd=ndh*ndh*(ca2-1.0)+1.0;let cD=ca2/(3.14159265*cd*cd);let cV=0.25/max(vdh*vdh,0.01);let cF=0.04+0.96*omv5;coat=vec3f(cc*cD*cV*cF);atten*=1.0-cc*cF;}
+var sheen=vec3f(0.0);let shM=max(shC.r,max(shC.g,shC.b));
+if(shM>0.001){let invR=1.0/max(shR*shR,0.04);let s2=max(1.0-ndh*ndh,1e-4);let shD=(2.0+invR)*pow(s2,invR*0.5)*0.15915494;sheen=shC*shD*(0.25/max(ndl+ndv-ndl*ndv,0.1));atten*=1.0-shM*0.15;}
+return((diff+spec)*atten+coat+sheen)*lc*ndl;}
+@fragment fn fs(i:VSOut,@builtin(front_facing) ff:bool)->@location(0) vec4f{
+let packed=u32(i.cc.w+0.5);let flags=packed&3u;let nodeIdx=(packed>>2u)&4095u;let disp = f32(packed >> 14u) * 0.04;
+if(!ff&&(flags&2u)==0u){discard;}if(i.cc.z>=0.0&&i.col.a<i.cc.z){discard;}
+let N=select(-normalize(i.wn),normalize(i.wn),ff);let V=normalize(u.eye.xyz-i.wp);let ndv=max(dot(N,V),1e-4);let omn=clamp(1.0-ndv,0.0,1.0);
+let selId=u32(u.bg.w+0.5);let selGlow=select(vec3f(0.0),vec3f(0.18,0.52,0.98)*(0.22+0.65*pow(omn,2.2)),selId>0u&&nodeIdx==selId);
+if((flags&1u)!=0u){return vec4f(lin2srgb(agxPunchy((i.col.rgb+i.ems.xyz+selGlow)*u.env.y)),i.col.a);}
+let met=clamp(i.mr.x,0.0,1.0);let r=clamp(i.mr.y,0.045,1.0);let ior=max(i.mr.z,0.0);let tr=clamp(i.mr.w,0.0,1.0);
+let r0=(ior-1.0)/max(ior+1.0,1e-4);let dF0=select(0.0,r0*r0,ior>0.001)*i.ems.w;let F0=mix(vec3f(dF0),i.col.rgb,met);let F90=mix(i.ems.w,1.0,met);
+let ms=vec3f(1.0)+F0*(1.0/max(1.0-r*0.45,0.4)-1.0);let base=i.col.rgb*(1.0-tr*(1.0-met));
+var col=evalPbr(N,V,normalize(u.ldir.xyz),u.lcol.rgb*u.lcol.w,base,met,r,F0,F90,i.cc.x,i.cc.y,i.sh.xyz,i.sh.w,ms);
+let lcCount=min(u32(u.eye.w+0.5),8u);
+for(var li=0u;li<lcCount;li=li+1u){let lg=u.lights[li];let toL=lg.posR.xyz-i.wp;let dist=length(toL);let L=toL/max(dist,1e-4);let ratio=dist/max(lg.posR.w,1e-3);let r2=ratio*ratio;let w1=clamp(1.0-r2*r2,0.0,1.0);var att=(w1*w1)/(dist*dist+0.01);if(lg.colIn.w>-1.5){let cd=dot(-L,normalize(lg.dirOut.xyz));att*=smoothstep(lg.dirOut.w,max(lg.colIn.w,lg.dirOut.w+1e-4),cd);}if(att>1e-4){col+=evalPbr(N,V,L,lg.colIn.xyz*att,base,met,r,F0,F90,i.cc.x,i.cc.y,i.sh.xyz,i.sh.w,ms);}}
+let R=reflect(-V,N);let omn5=omn*omn*omn*omn*omn;let Fv=F0+(max(vec3f(1.0-r),F0)-F0)*omn5;
+let envS=envDome(R,r)*(0.35+u.env.x*1.45);let envD=envDome(N,0.92)*(0.25+u.env.x*1.25);
+var ibl=envD*base*(1.0-Fv)*(1.0-met)+envS*Fv*ms;
+if(i.cc.x>0.001){let cFv=0.04+0.96*omn5;ibl=ibl*(1.0-i.cc.x*cFv)+envDome(R,i.cc.y)*(0.35+u.env.x*1.45)*i.cc.x*cFv;}
+var outA=i.col.a;
+if(tr>0.01){let eta=1.0/max(ior,1.0);let refr=refract(-V,N,eta);let tDir=select(R,normalize(refr),dot(refr,refr)>1e-4);let fGl=dF0+(1.0-dF0)*omn5;var volAtt=vec3f(1.0);if(i.vol.w>1e-4){let ac=clamp(i.vol.rgb,vec3f(1e-4),vec3f(1.0));volAtt=exp(log(ac)*min(i.vol.w/max(ndv,0.35),24.0));}var envT=envDome(tDir,r*0.7);if(disp>0.001){let hs=(max(ior,1.0)-1.0)*0.025*disp;let rR=refract(-V,N,1.0/max(1.001,ior-hs));let rB=refract(-V,N,1.0/max(1.001,ior+hs));let dR=select(R,normalize(rR),dot(rR,rR)>1e-4);let dB=select(R,normalize(rB),dot(rB,rB)>1e-4);envT=vec3f(envDome(dR,r*0.7).r,envT.g,envDome(dB,r*0.7).b);}ibl+=envT*i.col.rgb*volAtt*tr*(1.0-fGl)*(0.55+u.env.x);outA=clamp(fGl+(1.0-tr)*(1.0-fGl),0.14,1.0);}
+col+=ibl+i.ems.xyz+selGlow;return vec4f(lin2srgb(agxPunchy(col*u.env.y)),outA);}"#;
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -232,6 +119,7 @@ pre#irView{font:11px/1.4 ui-monospace,monospace;white-space:pre-wrap;word-break:
 
 const HTML_BODY_MID: &str = r#" <span class="badge">bary.scene.v1</span> <span class="badge" id="modeBadge">Init</span></h1>
   <div class="ctrls">
+    <button id="btnAnim" class="on" style="display:none">Pause</button>
     <button id="btnOrbit">Auto-Orbit</button>
     <button id="btnWire">Wireframe</button>
     <button id="btnGrid" class="on">Grid</button>
@@ -319,8 +207,36 @@ const drawables=[];
 for(const n of IR.nodes){
   if(!n.visible||!n.geometry)continue;
   const wm=worldMat(n.id),mesh=buildMesh(n),mat=matMap[n.materialId]||{baseColor:[.75,.77,.8,1],metallic:.15,roughness:.5,emissive:[0,0,0],emissiveStrength:1};
-  drawables.push({node:n,nodeIdx:nodeIdxMap[n.id],mat,wp:mesh.pos.map(v=>xfPt(wm,v)),wn:mesh.norm.map(v=>xfDir(wm,v)),idx:mesh.idx});
+  drawables.push({node:n,nodeIdx:nodeIdxMap[n.id],mat,lp:mesh.pos,ln:mesh.norm,wp:mesh.pos.map(v=>xfPt(wm,v)),wn:mesh.norm.map(v=>xfDir(wm,v)),idx:mesh.idx});
 }
+const animClip=Array.isArray(IR.animations)&&IR.animations.length>0?IR.animations[0]:null,animSt={play:!!animClip,t:0};
+const btnAnim=document.getElementById('btnAnim');
+if(animClip&&btnAnim){btnAnim.style.display='';btnAnim.onclick=()=>{animSt.play=!animSt.play;btnAnim.textContent=animSt.play?'Pause':'Play';btnAnim.classList.toggle('on',animSt.play);};}
+const evalChan=(ch,t)=>{
+  const ts=ch.times,vs=ch.values,st=ch.path==='rotation'?4:3,n=ts.length;
+  if(!n)return null;if(n===1||t<=ts[0])return vs.slice(0,st);if(t>=ts[n-1])return vs.slice((n-1)*st,n*st);
+  let lo=0,hi=n-1;while(lo+1<hi){const m=(lo+hi)>>1;if(ts[m]<=t)lo=m;else hi=m;}
+  if(ch.interpolation==='step')return vs.slice(lo*st,(lo+1)*st);
+  let u=Math.max(0,Math.min(1,(t-ts[lo])/Math.max(ts[hi]-ts[lo],1e-6)));
+  if(ch.interpolation==='cubic')u=u*u*(3-2*u);
+  const a=lo*st,b=hi*st;
+  if(st===4){
+    let ax=vs[a],ay=vs[a+1],az=vs[a+2],aw=vs[a+3],bx=vs[b],by=vs[b+1],bz=vs[b+2],bw=vs[b+3],d=ax*bx+ay*by+az*bz+aw*bw;
+    if(d<0){d=-d;bx=-bx;by=-by;bz=-bz;bw=-bw;}
+    let s0=1-u,s1=u;if(d<.9995){const th=Math.acos(Math.min(1,d)),sn=Math.sin(th);s0=Math.sin((1-u)*th)/sn;s1=Math.sin(u*th)/sn;}
+    const rx=ax*s0+bx*s1,ry=ay*s0+by*s1,rz=az*s0+bz*s1,rw=aw*s0+bw*s1,rl=Math.hypot(rx,ry,rz,rw)||1;return[rx/rl,ry/rl,rz/rl,rw/rl];
+  }
+  return[vs[a]+(vs[b]-vs[a])*u,vs[a+1]+(vs[b+1]-vs[a+1])*u,vs[a+2]+(vs[b+2]-vs[a+2])*u];
+};
+const stepAnim=dt=>{
+  if(!animClip||!animSt.play)return false;
+  const dur=Math.max(animClip.duration||0,1e-4);animSt.t+=dt;
+  const st=animClip.loop===false?Math.min(animSt.t,dur):(animSt.t%dur);
+  for(const ch of animClip.channels){const n=nodeMap[ch.nodeId];if(!n)continue;const v=evalChan(ch,st);if(!v)continue;if(ch.path==='translation')n.position=v;else if(ch.path==='rotation')n.rotationQuat=v;else if(ch.path==='scale')n.scale=v;}
+  wmCache.clear();
+  for(const d of drawables){const wm=worldMat(d.node.id);for(let i=0;i<d.lp.length;i++){d.wp[i]=xfPt(wm,d.lp[i]);d.wn[i]=xfDir(wm,d.ln[i]);}}
+  return true;
+};
 const cam={tgt:[...activeCam.target],yaw:0,pitch:.35,dist:8};
 const resetCam=()=>{cam.tgt=[...activeCam.target];const d=vSub(activeCam.position,activeCam.target);cam.dist=Math.max(.5,Math.hypot(d[0],d[1],d[2])||8);cam.yaw=Math.atan2(d[0],d[2]);cam.pitch=Math.asin(Math.max(-.98,Math.min(.98,d[1]/cam.dist)));};
 resetCam();
@@ -348,27 +264,33 @@ async function tryWebGPU(){
   const ad=await navigator.gpu.requestAdapter();if(!ad)return false;
   const dev=await ad.requestDevice(),ctx=cv.getContext('webgpu');if(!ctx)return false;
   const fmt=navigator.gpu.getPreferredCanvasFormat();ctx.configure({device:dev,format:fmt,alphaMode:'opaque'});
-  const opV=[],trV=[],wV=[],gV=[];
+  const gV=[];
   for(let i=-8;i<=8;i++){const c=i===0?.24:.1;gV.push(i,0,-8,.6,.75,.95,c,i,0,8,.6,.75,.95,c,-8,0,i,.6,.75,.95,c,8,0,i,.6,.75,.95,c);}
-  for(const d of drawables){
-    const m=d.mat,bc=m.baseColor||[.8,.8,.8,1],em=m.emissive||[0,0,0],es=m.emissiveStrength??1;
-    const shAmt=m.sheen??0,shC=m.sheenColor||(shAmt>0?[shAmt,shAmt,shAmt]:[0,0,0]);
-    const ac=m.attenuationColor||[1,1,1],th=m.thicknessFactor??0,ad=m.attenuationDistance??0,optD=th>0&&ad>0?th/ad:0;
-    const pk=(d.nodeIdx<<2)|(m.unlit?1:0)|(m.doubleSided?2:0);
-    const dst=(m.alphaMode==='blend'||(m.transmission??0)>.01||bc[3]<.999)?trV:opV;
-    const cut=m.alphaMode==='mask'?(m.alphaCutoff??.5):-1;
-    for(let i=0;i+2<d.idx.length;i+=3){
-      const ids=[d.idx[i],d.idx[i+1],d.idx[i+2]];
-      for(const vi of ids){
-        const p=d.wp[vi],nr=d.wn[vi];
-        dst.push(p[0],p[1],p[2],nr[0],nr[1],nr[2],bc[0],bc[1],bc[2],bc[3],em[0]*es,em[1]*es,em[2]*es,m.specularFactor??1,m.metallic??.15,Math.max(.045,m.roughness??.5),m.ior??1.5,m.transmission??0,m.clearcoat??0,Math.max(.04,m.clearcoatRoughness??.08),cut,pk,shC[0],shC[1],shC[2],Math.max(.08,m.sheenRoughness??.5),ac[0],ac[1],ac[2],optD);
+  const buildV=()=>{
+    const opV=[],trV=[],wV=[];
+    for(const d of drawables){
+      const m=d.mat,bc=m.baseColor||[.8,.8,.8,1],em=m.emissive||[0,0,0],es=m.emissiveStrength??1;
+      const shAmt=m.sheen??0,shC=m.sheenColor||(shAmt>0?[shAmt,shAmt,shAmt]:[0,0,0]);
+      const ac=m.attenuationColor||[1,1,1],th=m.thicknessFactor??0,ad=m.attenuationDistance??0,optD=th>0&&ad>0?th/ad:0;
+      const dispQ=Math.min(511,Math.round(Math.max(0,m.dispersion??0)*25));
+      const pk=(dispQ<<14)|((d.nodeIdx&4095)<<2)|(m.unlit?1:0)|(m.doubleSided?2:0);
+      const dst=(m.alphaMode==='blend'||(m.transmission??0)>.01||bc[3]<.999)?trV:opV;
+      const cut=m.alphaMode==='mask'?(m.alphaCutoff??.5):-1;
+      for(let i=0;i+2<d.idx.length;i+=3){
+        const ids=[d.idx[i],d.idx[i+1],d.idx[i+2]];
+        for(const vi of ids){
+          const p=d.wp[vi],nr=d.wn[vi];
+          dst.push(p[0],p[1],p[2],nr[0],nr[1],nr[2],bc[0],bc[1],bc[2],bc[3],em[0]*es,em[1]*es,em[2]*es,m.specularFactor??1,m.metallic??.15,Math.max(.045,m.roughness??.5),m.ior??1.5,m.transmission??0,m.clearcoat??0,Math.max(.04,m.clearcoatRoughness??.08),cut,pk,shC[0],shC[1],shC[2],Math.max(.08,m.sheenRoughness??.5),ac[0],ac[1],ac[2],optD);
+        }
+        const p0=d.wp[ids[0]],p1=d.wp[ids[1]],p2=d.wp[ids[2]];
+        wV.push(p0[0],p0[1],p0[2],.35,.65,1,.65,p1[0],p1[1],p1[2],.35,.65,1,.65,p1[0],p1[1],p1[2],.35,.65,1,.65,p2[0],p2[1],p2[2],.35,.65,1,.65,p2[0],p2[1],p2[2],.35,.65,1,.65,p0[0],p0[1],p0[2],.35,.65,1,.65);
       }
-      const p0=d.wp[ids[0]],p1=d.wp[ids[1]],p2=d.wp[ids[2]];
-      wV.push(p0[0],p0[1],p0[2],.35,.65,1,.65,p1[0],p1[1],p1[2],.35,.65,1,.65,p1[0],p1[1],p1[2],.35,.65,1,.65,p2[0],p2[1],p2[2],.35,.65,1,.65,p2[0],p2[1],p2[2],.35,.65,1,.65,p0[0],p0[1],p0[2],.35,.65,1,.65);
     }
-  }
+    return{opV,trV,wV};
+  };
+  const v0=buildV();
   const mk=(a,st)=>{const f=new Float32Array(a),b=dev.createBuffer({size:Math.max(st*4,f.byteLength),usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});if(f.byteLength)dev.queue.writeBuffer(b,0,f);return{b,n:a.length/st};};
-  const opM=mk(opV,30),trM=mk(trV,30),wM=mk(wV,7),gM=mk(gV,7);
+  const opM=mk(v0.opV,30),trM=mk(v0.trV,30),wM=mk(v0.wV,7),gM=mk(gV,7);
   const uB=dev.createBuffer({size:528,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
   const mod=dev.createShaderModule({code:WGSL});
   const vL=[{arrayStride:120,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},{shaderLocation:1,offset:12,format:'float32x3'},{shaderLocation:2,offset:24,format:'float32x4'},{shaderLocation:3,offset:40,format:'float32x4'},{shaderLocation:4,offset:56,format:'float32x4'},{shaderLocation:5,offset:72,format:'float32x4'},{shaderLocation:6,offset:88,format:'float32x4'},{shaderLocation:7,offset:104,format:'float32x4'}]}];
@@ -384,8 +306,9 @@ async function tryWebGPU(){
   function frame(now){
     const dt=Math.min(.05,(now-lastTs)/1000);lastTs=now;
     if(autoOrbit)cam.yaw+=dt*.45;
+    if(stepAnim(dt)){const nv=buildV();if(nv.opV.length)dev.queue.writeBuffer(opM.b,0,new Float32Array(nv.opV));if(nv.trV.length)dev.queue.writeBuffer(trM.b,0,new Float32Array(nv.trV));if(nv.wV.length)dev.queue.writeBuffer(wM.b,0,new Float32Array(nv.wV));}
     resize();
-    if(!dT||dT.width!==cv.width||dT.height!==cv.height){dT?.destroy();dT=dev.createTexture({size:[cv.width,cv.height],format:'depth24plus',usage:GPUBufferUsage.RENDER_ATTACHMENT});}
+    if(!dT||dT.width!==cv.width||dT.height!==cv.height){dT?.destroy();dT=dev.createTexture({size:[cv.width,cv.height],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT});}
     const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,cv.width/cv.height,activeCam.near||.05,activeCam.far||200),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
     const u=new Float32Array(132);u.set(vp,0);u.set([eye[0],eye[1],eye[2],localLights.length],16);u.set([keyDir[0],keyDir[1],keyDir[2],0],20);u.set([dirL.color[0],dirL.color[1],dirL.color[2],dirL.intensity],24);u.set([amb,exp,0,0],28);u.set([bg[0],bg[1],bg[2],selId?nodeIdxMap[selId]:0],32);
     for(let li=0;li<localLights.length;li++){const lg=localLights[li],o=36+li*12;u.set([lg.pos[0],lg.pos[1],lg.pos[2],lg.range],o);u.set([lg.ci[0],lg.ci[1],lg.ci[2],lg.inCos],o+4);u.set([lg.dir[0],lg.dir[1],lg.dir[2],lg.outCos],o+8);}
@@ -409,7 +332,7 @@ function startCanvas2D(){
   const bgHex=`rgb(${srgb(bg[0])},${srgb(bg[1])},${srgb(bg[2])})`;
   let lastTs=performance.now();
   function frame(now){
-    const dt=Math.min(.05,(now-lastTs)/1000);lastTs=now;if(autoOrbit)cam.yaw+=dt*.45;
+    const dt=Math.min(.05,(now-lastTs)/1000);lastTs=now;if(autoOrbit)cam.yaw+=dt*.45;stepAnim(dt);
     resize();const W=cv.width,H=cv.height;ctx.fillStyle=bgHex;ctx.fillRect(0,0,W,H);
     const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,W/H,activeCam.near||.05,activeCam.far||200),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
     const proj=p=>{const w=vp[3]*p[0]+vp[7]*p[1]+vp[11]*p[2]+vp[15];if(w<=.05)return null;return[((vp[0]*p[0]+vp[4]*p[1]+vp[8]*p[2]+vp[12])/w*.5+.5)*W,(.5-(vp[1]*p[0]+vp[5]*p[1]+vp[9]*p[2]+vp[13])/w*.5)*H,(vp[2]*p[0]+vp[6]*p[1]+vp[10]*p[2]+vp[14])/w];};
@@ -454,7 +377,7 @@ function selectNode(id){
   selId=selId===id?null:id;
   for(const el of nodesEl.children)el.classList.toggle('sel',el.dataset.id===selId);
   const n=selId?nodeMap[selId]:null,m=n&&matMap[n.materialId];
-  detEl.textContent=n?JSON.stringify({id:n.id,name:n.name,parentId:n.parentId,position:n.position,scale:n.scale,grounded:n.grounded,geometry:n.geometry?.kind,bounds:[n.geometry?.boundsMin,n.geometry?.boundsMax],material:m?{name:m.name,metallic:m.metallic,roughness:m.roughness,clearcoat:m.clearcoat,transmission:m.transmission,attenuationColor:m.attenuationColor,attenuationDistance:m.attenuationDistance,unlit:m.unlit}:null,tags:n.tags},null,2):'Select a node to inspect transform, bounds, and PBR material.';
+  detEl.textContent=n?JSON.stringify({id:n.id,name:n.name,parentId:n.parentId,position:n.position,scale:n.scale,grounded:n.grounded,geometry:n.geometry?.kind,bounds:[n.geometry?.boundsMin,n.geometry?.boundsMax],material:m?{name:m.name,metallic:m.metallic,roughness:m.roughness,clearcoat:m.clearcoat,transmission:m.transmission,dispersion:m.dispersion,attenuationColor:m.attenuationColor,attenuationDistance:m.attenuationDistance,unlit:m.unlit}:null,tags:n.tags},null,2):'Select a node to inspect transform, bounds, and PBR material.';
 }
 IR.nodes.forEach(n=>{
   const d=document.createElement('div');d.className='node';d.dataset.id=n.id;
@@ -503,4 +426,50 @@ pub fn export_scene_to_bary_web_html(scene: &Scene, title: &str) -> Result<Strin
     html.push_str(SCRIPT_SUFFIX);
 
     Ok(html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bary_geo::PrimitiveSpec;
+    use bary_math::Transform;
+    use bary_scene::{InterpolationMode, Keyframe, MaterialId, PbrMaterial, TrackTarget};
+
+    #[test]
+    fn bary_web_html_dispersion_live_animation_and_webgpu_depth_usage() {
+        let mut scene = Scene::new_empty("DispersionAnimWeb");
+        let mut diamond = PbrMaterial::default_clay(MaterialId(0), "DiamondPrism");
+        diamond.base_color = [0.99, 0.99, 1.0, 1.0];
+        diamond.roughness = 0.04;
+        diamond.ior = 2.417;
+        diamond.transmission = 0.98;
+        diamond.dispersion = 0.055;
+        let mid = scene.add_material(diamond);
+        let eid = scene.create_primitive_entity(
+            "DiamondGem",
+            PrimitiveSpec::IcoSphere { radius: 0.6, subdivisions: 2 },
+            Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+        scene.animation.duration = 3.0;
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: eid },
+            Keyframe { time: 0.0, value: [0.0, 0.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: eid },
+            Keyframe { time: 3.0, value: [0.0, 180.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+
+        let html = export_scene_to_bary_web_html(&scene, "Dispersion Showcase").expect("export html");
+        assert!(html.contains("GPUTextureUsage.RENDER_ATTACHMENT"));
+        assert!(!html.contains("GPUBufferUsage.RENDER_ATTACHMENT"));
+        assert!(html.contains("let disp = f32(packed >> 14u) * 0.04;"));
+        assert!(html.contains("id=\"btnAnim\""));
+        assert!(html.contains("stepAnim("));
+        assert!(html.contains("\"dispersion\""));
+        assert!(html.contains("\"animations\""));
+        assert!(html.len() < 40_000, "standalone HTML grew past 40 KB: {} B", html.len());
+    }
 }
