@@ -1516,6 +1516,8 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 } else {
                     0.0
                 },
+                dof_focus_distance: 0.0,
+                dof_aperture: 0.0,
             },
         );
         if c.active || active_cam.is_none() {

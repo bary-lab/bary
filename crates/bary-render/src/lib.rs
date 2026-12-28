@@ -4632,4 +4632,66 @@ mod tests {
             "film_grain=0.25 must introduce measurable film grain variance: clean={v_clean:.2}, grain={v_grain:.2}"
         );
     }
+
+    #[test]
+    fn pathtracer_inherits_camera_dof_aperture_and_focus_distance() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut pt = GpuPathTracer::new(ctx);
+
+        let mut scene = Scene::new_empty("CameraDofInherit");
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.environment.exposure = 1.0;
+        scene.environment.bloom_intensity = 0.0;
+        scene.environment.vignette = 0.0;
+
+        // Sharp emissive thin stripe far behind the focus plane (z = -6.0)
+        let mut em_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "BrightBar");
+        em_mat.base_color = [0.0, 0.0, 0.0, 1.0];
+        em_mat.emissive = [1.0, 1.0, 1.0];
+        em_mat.emissive_strength = 4.0;
+        let em_id = scene.add_material(em_mat);
+        scene.create_primitive_entity(
+            "BackStripe",
+            bary_geo::PrimitiveSpec::Cube { size: [0.35, 6.0, 0.2] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, 0.0, -6.0)),
+            Some(em_id),
+            vec![],
+        );
+
+        let cam = scene.active_camera_mut();
+        cam.position = bary_math::Vec3::new(0.0, 0.0, 2.0);
+        cam.target = bary_math::Vec3::new(0.0, 0.0, 0.0);
+        cam.fov_y_deg = 45.0;
+        cam.dof_focus_distance = 2.0;
+        cam.dof_aperture = 0.0;
+
+        // PathTraceConfig leaves aperture=0.0 so camera.dof_aperture is tested directly!
+        let cfg = PathTraceConfig {
+            width: 96,
+            height: 64,
+            samples: 32,
+            max_bounces: 2,
+            denoise: false,
+            aperture: 0.0,
+            ..Default::default()
+        };
+        let sharp = pt.render_offline(&scene, &cfg).expect("pinhole render");
+
+        scene.active_camera_mut().dof_aperture = 0.35;
+        scene.bump_version();
+        let bokeh = pt.render_offline(&scene, &cfg).expect("camera-dof render");
+
+        // Measure bright pixel spread across the horizontal center scanline (row 32)
+        let count_bright = |buf: &[u8]| -> usize {
+            (0..96)
+                .filter(|&x| buf[(32 * 96 + x) * 4] > 20)
+                .count()
+        };
+        let sharp_w = count_bright(&sharp.rgba);
+        let bokeh_w = count_bright(&bokeh.rgba);
+        assert!(
+            bokeh_w > sharp_w + 6,
+            "camera.dof_aperture must widen out-of-focus background stripe via thin-lens bokeh: sharp_w={sharp_w}, bokeh_w={bokeh_w}"
+        );
+    }
 }

@@ -1743,6 +1743,8 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     shift_x: 0.0,
                     shift_y: 0.0,
                     ortho_half_height: 0.0,
+                    dof_focus_distance: 0.0,
+                    dof_aperture: 0.0,
                 },
             );
             if set_active {

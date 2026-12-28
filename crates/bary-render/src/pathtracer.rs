@@ -1638,9 +1638,20 @@ impl GpuPathTracer {
             SkyModel::BlackStudio => 4.0,
         };
 
+        let (eff_aperture, eff_focus) = if aperture > 1e-5 {
+            (aperture, focus_distance.max(0.15))
+        } else if camera.dof_aperture > 1e-5 {
+            (
+                camera.dof_aperture.clamp(0.0, 2.0),
+                camera.effective_focus_distance().max(0.15),
+            )
+        } else {
+            (0.0, focus_distance.max(0.15))
+        };
+
         let params = PtParams {
-            cam_pos: [camera.position.x, camera.position.y, camera.position.z, aperture],
-            cam_forward: [fwd.x, fwd.y, fwd.z, focus_distance.max(0.15)],
+            cam_pos: [camera.position.x, camera.position.y, camera.position.z, eff_aperture],
+            cam_forward: [fwd.x, fwd.y, fwd.z, eff_focus],
             cam_right: [right_s.x, right_s.y, right_s.z, scene.environment.shutter_angle],
             cam_up: [up_s.x, up_s.y, up_s.z, scene.environment.bokeh_blades as f32],
             prev_cam_pos: [prev_cam.position.x, prev_cam.position.y, prev_cam.position.z, sky_model_id],

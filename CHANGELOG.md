@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.57] - 2026-12-28
+
+### Added — Scene Camera Thin-Lens Depth of Field, Pixar OpenUSD `focusDistance`/`fStop` Round-Trip & Path-Tracer Auto-Inheritance (`full-io`/`gpu` gated)
+- **Physical Camera DoF Attributes (`crates/bary-scene/src/camera.rs`)**:
+  - Added backward-compatible `dof_focus_distance` and `dof_aperture` fields on `Camera` alongside `effective_focus_distance()`, `f_stop_to_aperture_radius()`, and `aperture_radius_to_f_stop()`.
+- **Pixar OpenUSD `UsdGeomCamera` `focusDistance` & `fStop` Round-Trip (`crates/bary-io/src/usd.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Exported standard OpenUSD `float focusDistance` and `float fStop` properties and imported them back into `Camera.{dof_focus_distance, dof_aperture}` using thin-lens optics (`radius_m = (focal_mm * 0.001) / (2 * f_stop)`, `69/69` `bary-io` tests).
+- **GPU Path Tracer Camera DoF Inheritance (`crates/bary-render/src/pathtracer.rs`, `lib.rs`)**:
+  - Updated `GpuPathTracer::dispatch_internal` to inherit `camera.dof_aperture` and `camera.effective_focus_distance()` automatically when `PathTraceConfig.aperture <= 0`, while keeping explicit per-render `cfg.aperture` overrides authoritative (`50/50` live Metal GPU tests).
+
 ## [2.5.56] - 2026-12-28
 
 ### Added & Fixed — Real-Time PBR Viewport Cinema Vignette & Film Grain Parity + macOS CI Metal Stability (`gpu` gated — 0 B in `bary-lite`)

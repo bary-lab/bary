@@ -22,6 +22,12 @@ pub struct Camera {
     /// Orthographic vertical half-height in meters (`0.0` = perspective, `> 0.0` = orthographic).
     #[serde(default)]
     pub ortho_half_height: f32,
+    /// Physical thin-lens Depth-of-Field focus distance in meters (`0.0` = auto distance to `target`).
+    #[serde(default)]
+    pub dof_focus_distance: f32,
+    /// Physical thin-lens aperture radius in meters (`0.0` = pinhole; `radius = focal_m / (2 * f_stop)`).
+    #[serde(default)]
+    pub dof_aperture: f32,
 }
 
 impl Camera {
@@ -38,6 +44,38 @@ impl Camera {
             shift_x: 0.0,
             shift_y: 0.0,
             ortho_half_height: 0.0,
+            dof_focus_distance: 0.0,
+            dof_aperture: 0.0,
+        }
+    }
+
+    /// Returns the effective Depth-of-Field focus distance in meters, falling back to camera-to-target distance.
+    #[inline]
+    pub fn effective_focus_distance(&self) -> f32 {
+        if self.dof_focus_distance.is_finite() && self.dof_focus_distance > 1e-3 {
+            self.dof_focus_distance
+        } else {
+            (self.target - self.position).length().max(0.15)
+        }
+    }
+
+    /// Converts Pixar OpenUSD / cinema `fStop` & `focalLength` (mm) into thin-lens aperture radius (meters).
+    #[inline]
+    pub fn f_stop_to_aperture_radius(f_stop: f32, focal_len_mm: f32) -> f32 {
+        if f_stop.is_finite() && f_stop > 1e-3 && focal_len_mm.is_finite() && focal_len_mm > 0.0 {
+            ((focal_len_mm * 0.001) / (2.0 * f_stop)).clamp(0.0, 2.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Converts thin-lens aperture radius (meters) & `focalLength` (mm) into Pixar OpenUSD `fStop`.
+    #[inline]
+    pub fn aperture_radius_to_f_stop(aperture_m: f32, focal_len_mm: f32) -> f32 {
+        if aperture_m.is_finite() && aperture_m > 1e-6 && focal_len_mm.is_finite() && focal_len_mm > 0.0 {
+            ((focal_len_mm * 0.001) / (2.0 * aperture_m)).clamp(0.2, 256.0)
+        } else {
+            0.0
         }
     }
 

@@ -661,6 +661,18 @@ pub fn export_usda_string(scene: &Scene) -> String {
             usd_f(&mut out, "        float verticalApertureOffset = ", sy * vert_ap);
         }
         let _ = writeln!(out, "        float2 clippingRange = ({:.5}, {:.4})", near, far);
+        let dof_ap = finite_or(cam.dof_aperture, 0.0).max(0.0);
+        let dof_fd = finite_or(cam.dof_focus_distance, 0.0).max(0.0);
+        if dof_ap > 1e-6 || dof_fd > 1e-3 {
+            usd_f(&mut out, "        float focusDistance = ", cam.effective_focus_distance());
+            if dof_ap > 1e-6 {
+                usd_f(
+                    &mut out,
+                    "        float fStop = ",
+                    bary_scene::Camera::aperture_radius_to_f_stop(dof_ap, focal_len),
+                );
+            }
+        }
         usd_xform(&mut out, cam.position, rot, None);
         out.push_str("        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]\n    }\n\n");
     }
@@ -1282,6 +1294,13 @@ fn import_usda_inner(
                     cam.near = near.clamp(1e-4, 100.0);
                     cam.far = far.max(cam.near + 0.1);
                 }
+                cam.dof_focus_distance = parse_scalar(block, "focusDistance")
+                    .filter(|&v| v > 1e-3)
+                    .unwrap_or(0.0);
+                cam.dof_aperture = parse_scalar(block, "fStop")
+                    .filter(|&v| v > 1e-3)
+                    .map(|f_stop| bary_scene::Camera::f_stop_to_aperture_radius(f_stop, focal))
+                    .unwrap_or(0.0);
             }
         }
     }
@@ -1942,5 +1961,26 @@ def Xform "World" {
         assert!((ext.entities[&ext_ids[0]].transform.translation.x - 11.0).abs() < 1e-3);
         assert!((ext.entities[&ext_ids[1]].transform.translation.z - 0.0).abs() < 1e-3);
         assert!((ext.entities[&ext_ids[1]].transform.euler_deg().y - 90.0).abs() < 0.25);
+    }
+
+    #[test]
+    fn usda_camera_dof_focus_distance_and_fstop_roundtrip() {
+        let mut scene = Scene::new_empty("UsdDofCam");
+        {
+            let cam = scene.active_camera_mut();
+            cam.fov_y_deg = 36.0;
+            cam.dof_focus_distance = 4.25;
+            let focal_mm = 12.0 / (18.0f32.to_radians()).tan();
+            cam.dof_aperture = bary_scene::Camera::f_stop_to_aperture_radius(2.8, focal_mm);
+        }
+        let usda = export_usda_string(&scene);
+        assert!(usda.contains("float focusDistance = 4.2500"), "missing focusDistance in {usda}");
+        assert!(usda.contains("float fStop = 2.8000"), "missing fStop in {usda}");
+
+        let mut restored = Scene::new_empty("UsdDofRestored");
+        import_usda_str(&mut restored, &usda).expect("import USD DoF camera");
+        let rcam = restored.active_camera();
+        assert!((rcam.dof_focus_distance - 4.25).abs() < 1e-3);
+        assert!((rcam.dof_aperture - scene.active_camera().dof_aperture).abs() < 1e-4);
     }
 }
