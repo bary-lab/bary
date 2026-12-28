@@ -16,7 +16,7 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Weak};
 
@@ -115,50 +115,16 @@ fn tri_mesh_exact_eq(a: &TriMesh, b: &TriMesh) -> bool {
     a.generation == b.generation && tri_mesh_geometry_eq(a, b)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct MeshKey {
-    vertex_count: usize,
-    index_count: usize,
-    generation: u64,
-    content_hash: u64,
+fn mesh_digest(mesh: &TriMesh) -> u64 {
+    fx_mix(hash_trimesh_geometry(mesh), mesh.generation)
 }
 
-impl MeshKey {
-    fn from_mesh(mesh: &TriMesh) -> Self {
-        Self {
-            vertex_count: mesh.vertices.len(),
-            index_count: mesh.indices.len(),
-            generation: mesh.generation,
-            content_hash: hash_trimesh_geometry(mesh),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct TextureKey {
-    id: u64,
-    width: u32,
-    height: u32,
-    srgb: bool,
-    generation: u64,
-    pixel_len: usize,
-    content_hash: u64,
-}
-
-impl TextureKey {
-    fn from_texture(tex: &TextureData) -> Self {
-        let mut h = hash_bytes(0xcbf2_9ce4_8422_2325, tex.name.as_bytes());
-        h = hash_bytes(h, &tex.pixels);
-        Self {
-            id: tex.id.0,
-            width: tex.width,
-            height: tex.height,
-            srgb: tex.srgb,
-            generation: tex.generation,
-            pixel_len: tex.pixels.len(),
-            content_hash: h,
-        }
-    }
+fn texture_digest(tex: &TextureData) -> u64 {
+    let mut h = hash_bytes(0xcbf2_9ce4_8422_2325, tex.name.as_bytes());
+    h = hash_bytes(h, &tex.pixels);
+    h = fx_mix(h, tex.id.0);
+    h = fx_mix(h, ((tex.width as u64) << 32) | (tex.height as u64));
+    fx_mix(h, tex.generation ^ u64::from(tex.srgb))
 }
 
 fn texture_exact_eq(a: &TextureData, b: &TextureData) -> bool {
@@ -171,71 +137,54 @@ fn texture_exact_eq(a: &TextureData, b: &TextureData) -> bool {
         && a.pixels == b.pixels
 }
 
+fn intern_weak<T: Clone>(
+    entries: &mut Vec<(u64, Weak<T>)>,
+    digest: u64,
+    val: &T,
+    eq: fn(&T, &T) -> bool,
+) -> Arc<T> {
+    let mut found: Option<Arc<T>> = None;
+    entries.retain(|(h, weak)| {
+        if let Some(arc) = weak.upgrade() {
+            if found.is_none() && *h == digest && eq(&arc, val) {
+                found = Some(arc);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if let Some(existing) = found {
+        return existing;
+    }
+    let fresh = Arc::new(val.clone());
+    entries.push((digest, Arc::downgrade(&fresh)));
+    fresh
+}
+
 /// Content-addressed weak-reference deduplication pool for `TriMesh` and `TextureData`.
 ///
 /// Evicted history entries automatically drop their `Arc` references; dead `Weak` slots
 /// are pruned incrementally so unused assets never leak memory.
 #[derive(Default)]
 pub(crate) struct AssetPool {
-    meshes: HashMap<MeshKey, Vec<Weak<TriMesh>>>,
-    textures: HashMap<TextureKey, Vec<Weak<TextureData>>>,
+    meshes: Vec<(u64, Weak<TriMesh>)>,
+    textures: Vec<(u64, Weak<TextureData>)>,
 }
 
 impl AssetPool {
     pub(crate) fn intern_mesh(&mut self, mesh: &TriMesh) -> Arc<TriMesh> {
-        let key = MeshKey::from_mesh(mesh);
-        let bucket = self.meshes.entry(key).or_default();
-        let mut found: Option<Arc<TriMesh>> = None;
-        bucket.retain(|weak| {
-            if let Some(arc) = weak.upgrade() {
-                if found.is_none() && tri_mesh_exact_eq(&arc, mesh) {
-                    found = Some(arc);
-                }
-                true
-            } else {
-                false
-            }
-        });
-        if let Some(existing) = found {
-            return existing;
-        }
-        let fresh = Arc::new(mesh.clone());
-        bucket.push(Arc::downgrade(&fresh));
-        fresh
+        intern_weak(&mut self.meshes, mesh_digest(mesh), mesh, tri_mesh_exact_eq)
     }
 
     pub(crate) fn intern_texture(&mut self, tex: &TextureData) -> Arc<TextureData> {
-        let key = TextureKey::from_texture(tex);
-        let bucket = self.textures.entry(key).or_default();
-        let mut found: Option<Arc<TextureData>> = None;
-        bucket.retain(|weak| {
-            if let Some(arc) = weak.upgrade() {
-                if found.is_none() && texture_exact_eq(&arc, tex) {
-                    found = Some(arc);
-                }
-                true
-            } else {
-                false
-            }
-        });
-        if let Some(existing) = found {
-            return existing;
-        }
-        let fresh = Arc::new(tex.clone());
-        bucket.push(Arc::downgrade(&fresh));
-        fresh
+        intern_weak(&mut self.textures, texture_digest(tex), tex, texture_exact_eq)
     }
 
     /// Prune expired weak handles after history eviction or truncation.
     pub(crate) fn sweep_dead(&mut self) {
-        self.meshes.retain(|_, bucket| {
-            bucket.retain(|w| w.strong_count() > 0);
-            !bucket.is_empty()
-        });
-        self.textures.retain(|_, bucket| {
-            bucket.retain(|w| w.strong_count() > 0);
-            !bucket.is_empty()
-        });
+        self.meshes.retain(|(_, w)| w.strong_count() > 0);
+        self.textures.retain(|(_, w)| w.strong_count() > 0);
     }
 }
 

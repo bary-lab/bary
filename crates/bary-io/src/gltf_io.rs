@@ -28,7 +28,9 @@ use bary_math::{Mat4, Transform, Vec3};
 use bary_scene::{Entity, Light, LightId, PbrMaterial, TextureData};
 use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "full-io")]
+use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[cfg(feature = "full-io")]
@@ -2292,18 +2294,20 @@ fn gltf_tex_ref(idx: usize) -> Value {
 
 #[inline(never)]
 fn push_gltf_ext(
-    exts: &mut BTreeSet<&'static str>,
+    exts: &mut Vec<&'static str>,
     map: &mut serde_json::Map<String, Value>,
     name: &'static str,
     val: Value,
 ) {
-    exts.insert(name);
+    if !exts.contains(&name) {
+        exts.push(name);
+    }
     map.insert(name.into(), val);
 }
 
 #[inline(never)]
 fn push_gltf_ext_f32(
-    exts: &mut BTreeSet<&'static str>,
+    exts: &mut Vec<&'static str>,
     map: &mut serde_json::Map<String, Value>,
     ext: &'static str,
     key: &'static str,
@@ -2338,7 +2342,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     let mut gltf_materials = Vec::new();
     let mut gltf_meshes = Vec::new();
     let mut gltf_nodes: Vec<Value> = Vec::new();
-    let mut extensions_used: BTreeSet<&'static str> = BTreeSet::new();
+    let mut extensions_used: Vec<&'static str> = Vec::new();
 
     let align4 = |buf: &mut Vec<u8>| {
         while !buf.len().is_multiple_of(4) {
@@ -2545,8 +2549,8 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         }
     }
 
-    let mut exportable_yes: BTreeSet<EntityId> = BTreeSet::new();
-    let mut exportable_no: BTreeSet<EntityId> = BTreeSet::new();
+    let mut exportable_yes: Vec<EntityId> = Vec::new();
+    let mut exportable_no: Vec<EntityId> = Vec::new();
     let mut export_ctx = GlbExportContext {
         scene,
         bin: &mut bin,
@@ -2560,7 +2564,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     };
 
     let mut root_nodes = Vec::new();
-    let mut visited_export: BTreeSet<EntityId> = BTreeSet::new();
+    let mut visited_export: Vec<EntityId> = Vec::new();
     for root_eid in root_entities {
         if is_entity_exportable(
             scene,
@@ -2568,7 +2572,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             &children_map,
             &mut exportable_yes,
             &mut exportable_no,
-            &mut BTreeSet::new(),
+            &mut Vec::new(),
         ) && let Some(node_idx) = export_ctx.export_node_recursive(
             root_eid,
             Mat4::IDENTITY,
@@ -2620,8 +2624,8 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         ]));
         root_nodes.push(n_idx);
     }
-    if !khr_lights.is_empty() {
-        extensions_used.insert("KHR_lights_punctual");
+    if !khr_lights.is_empty() && !extensions_used.contains(&"KHR_lights_punctual") {
+        extensions_used.push("KHR_lights_punctual");
     }
 
     // 5. Export active camera via standard glTF 2.0 `cameras` (right-handed Y-up, local -Z forward)
@@ -2689,8 +2693,8 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         });
     }
     if !extensions_used.is_empty() {
-        let exts: Vec<&str> = extensions_used.into_iter().collect();
-        gltf_doc["extensionsUsed"] = json!(exts);
+        extensions_used.sort_unstable();
+        gltf_doc["extensionsUsed"] = json!(extensions_used);
     }
 
     let mut json_bytes = serde_json::to_vec(&gltf_doc)?;
@@ -2729,9 +2733,9 @@ fn is_entity_exportable(
     scene: &Scene,
     eid: EntityId,
     children_map: &BTreeMap<EntityId, Vec<EntityId>>,
-    memo_yes: &mut BTreeSet<EntityId>,
-    memo_no: &mut BTreeSet<EntityId>,
-    visiting: &mut BTreeSet<EntityId>,
+    memo_yes: &mut Vec<EntityId>,
+    memo_no: &mut Vec<EntityId>,
+    visiting: &mut Vec<EntityId>,
 ) -> bool {
     if memo_yes.contains(&eid) {
         return true;
@@ -2739,9 +2743,10 @@ fn is_entity_exportable(
     if memo_no.contains(&eid) {
         return false;
     }
-    if !visiting.insert(eid) {
+    if visiting.contains(&eid) {
         return false;
     }
+    visiting.push(eid);
     let result = if !scene.is_effectively_visible(eid) {
         false
     } else if entity_has_valid_mesh(scene, eid) {
@@ -2753,11 +2758,11 @@ fn is_entity_exportable(
     } else {
         false
     };
-    visiting.remove(&eid);
+    visiting.pop();
     if result {
-        memo_yes.insert(eid);
+        memo_yes.push(eid);
     } else {
-        memo_no.insert(eid);
+        memo_no.push(eid);
     }
     result
 }
@@ -2954,14 +2959,15 @@ impl GlbExportContext<'_> {
         &mut self,
         eid: EntityId,
         parent_reflection: Mat4,
-        exportable_yes: &mut BTreeSet<EntityId>,
-        exportable_no: &mut BTreeSet<EntityId>,
-        visited: &mut BTreeSet<EntityId>,
+        exportable_yes: &mut Vec<EntityId>,
+        exportable_no: &mut Vec<EntityId>,
+        visited: &mut Vec<EntityId>,
     ) -> Option<usize> {
-        if !visited.insert(eid) {
+        if visited.contains(&eid) {
             return None;
         }
         let ent = self.scene.entities.get(&eid)?;
+        visited.push(eid);
         let flip_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         let raw_local = ent.transform.to_mat4();
         let effective_local = parent_reflection * raw_local;
@@ -2996,7 +3002,7 @@ impl GlbExportContext<'_> {
                     self.children_map,
                     exportable_yes,
                     exportable_no,
-                    &mut BTreeSet::new(),
+                    &mut Vec::new(),
                 ) && let Some(c_node_idx) = self.export_node_recursive(
                     cid,
                     child_reflection,
@@ -3027,7 +3033,7 @@ impl GlbExportContext<'_> {
             node_obj["children"] = json!(child_node_indices);
         }
         self.gltf_nodes[node_idx] = node_obj;
-        visited.remove(&eid);
+        visited.pop();
         Some(node_idx)
     }
 }

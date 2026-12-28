@@ -26,6 +26,10 @@ struct CpuMat {
     transmission: f32,
     clearcoat: f32,
     clearcoat_roughness: f32,
+    dielectric_f0: Vec3,
+    spec_factor: f32,
+    sheen_col: Vec3,
+    sheen_rough: f32,
     emissive: Vec3,
     sigma_a: Vec3,
     proc_marble: bool,
@@ -73,6 +77,7 @@ struct CpuHit {
     entity_id: u32,
 }
 
+#[inline(never)]
 fn srgb_to_lin(c: f32) -> f32 {
     let x = c.clamp(0.0, 1.0);
     if x <= 0.04045 {
@@ -82,10 +87,12 @@ fn srgb_to_lin(c: f32) -> f32 {
     }
 }
 
+#[inline(never)]
 fn srgb3(c: [f32; 3]) -> Vec3 {
     Vec3::new(srgb_to_lin(c[0]), srgb_to_lin(c[1]), srgb_to_lin(c[2]))
 }
 
+#[inline(never)]
 pub(crate) fn lin_to_srgb_u8(c: f32) -> u8 {
     let x = c.clamp(0.0, 1.0);
     let s = if x <= 0.0031308 {
@@ -171,8 +178,8 @@ fn sample_ggx_vndf(n: Vec3, wo: Vec3, alpha: f32, seed: &mut u32) -> Vec3 {
 }
 
 #[inline]
-fn fresnel_schlick(cos_t: f32, f0: Vec3) -> Vec3 {
-    f0 + (Vec3::ONE - f0) * (1.0 - cos_t.clamp(0.0, 1.0)).powi(5)
+fn fresnel_schlick_f90(cos_t: f32, f0: Vec3, f90: Vec3) -> Vec3 {
+    f0 + (f90 - f0) * (1.0 - cos_t.clamp(0.0, 1.0)).powi(5)
 }
 
 fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
@@ -276,7 +283,7 @@ fn eval_cpu_surface(
 }
 
 /// Turquin (2019) / Kulla-Conty multi-scattering GGX energy compensation matching GPU `pathtrace.wgsl`.
-#[inline]
+#[inline(never)]
 fn ggx_multiscatter_comp(ndotv: f32, rough: f32, f0: Vec3) -> Vec3 {
     let r = rough.clamp(0.02, 1.0);
     let r2 = r * r;
@@ -291,9 +298,8 @@ fn ggx_multiscatter_comp(ndotv: f32, rough: f32, f0: Vec3) -> Vec3 {
     (Vec3::ONE + f_avg * ((1.0 - ess) / ess)).clamp(Vec3::ONE, Vec3::splat(4.0))
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn ggx_eval(n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32, cc: f32, cc_rough: f32) -> Vec3 {
+fn ggx_eval(m: &CpuMat, n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32) -> Vec3 {
     let ndotl = n.dot(wi);
     let ndotv = n.dot(wo).max(1e-4);
     if ndotl <= 0.0 {
@@ -308,19 +314,30 @@ fn ggx_eval(n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32
     let d = a2 / (PI * d_den * d_den).max(1e-6);
     let k = (rough + 1.0) * (rough + 1.0) * 0.125;
     let g = (ndotv / (ndotv * (1.0 - k) + k)) * (ndotl / (ndotl * (1.0 - k) + k));
-    let f0 = Vec3::splat(0.04).lerp(albedo, metallic);
-    let f = fresnel_schlick(vdoth, f0);
+    let f0 = m.dielectric_f0.lerp(albedo, metallic);
+    let f90 = Vec3::splat(m.spec_factor).lerp(Vec3::ONE, metallic);
+    let f = fresnel_schlick_f90(vdoth, f0, f90);
     let ms = ggx_multiscatter_comp(ndotv, rough, f0);
     let spec = (f * ms * (d * g / (4.0 * ndotv * ndotl).max(1e-4))).min(Vec3::splat(30.0));
     let diff = (Vec3::ONE - f) * (1.0 - metallic) * albedo * INV_PI;
     let mut out = diff + spec;
-    if cc > 0.01 {
-        let ca = (cc_rough * cc_rough).max(0.0025);
+    let sh_max = m.sheen_col.max_element();
+    if sh_max > 0.001 {
+        let sa = (m.sheen_rough * m.sheen_rough).clamp(0.05, 1.0);
+        let inv_a = 1.0 / sa;
+        let sin2h = (1.0 - ndoth * ndoth).max(0.007_812_5);
+        let d_ch = (2.0 + inv_a) * sin2h.powf(inv_a * 0.5) / TAU;
+        let vis = 1.0 / (4.0 * (ndotl + ndotv - ndotl * ndotv)).max(0.15);
+        let sh_scale = (1.0 - sh_max * (0.14 + 0.52 * (1.0 - ndotv).powf(2.5))).clamp(0.08, 1.0);
+        out = out * sh_scale + m.sheen_col * (d_ch * vis).min(8.0);
+    }
+    if m.clearcoat > 0.01 {
+        let ca = (m.clearcoat_roughness * m.clearcoat_roughness).max(0.0025);
         let ca2 = ca * ca;
         let cd = ca2 / (PI * (ndoth * ndoth * (ca2 - 1.0) + 1.0).powi(2)).max(1e-6);
-        let cf = fresnel_schlick(vdoth, Vec3::splat(0.04));
-        out = out * (1.0 - cc * cf.x)
-            + (cf * (cc * cd * 0.25 / (ndotv * ndotl).max(0.05))).min(Vec3::splat(16.0));
+        let cf = fresnel_schlick_f90(vdoth, Vec3::splat(0.04), Vec3::ONE);
+        out = out * (1.0 - m.clearcoat * cf.x)
+            + (cf * (m.clearcoat * cd * 0.25 / (ndotv * ndotl).max(0.05))).min(Vec3::splat(16.0));
     }
     out
 }
@@ -868,6 +885,14 @@ pub fn render_cpu_pathtrace(
         } else {
             Vec3::ZERO
         };
+        let spec_factor = m.specular_factor.clamp(0.0, 1.0);
+        let f0_ior = if m.ior > 0.001 {
+            let r = (m.ior.max(1.0) - 1.0) / (m.ior.max(1.0) + 1.0);
+            r * r
+        } else {
+            0.0
+        };
+        let dielectric_f0 = (srgb3(m.specular_color) * f0_ior).min(Vec3::ONE) * spec_factor;
         CpuMat {
             albedo,
             glass_tint: Vec3::new(albedo.x.max(0.02).sqrt(), albedo.y.max(0.02).sqrt(), albedo.z.max(0.02).sqrt()),
@@ -877,6 +902,10 @@ pub fn render_cpu_pathtrace(
             transmission: m.transmission.clamp(0.0, 1.0),
             clearcoat: m.clearcoat.clamp(0.0, 1.0),
             clearcoat_roughness: m.clearcoat_roughness.clamp(0.02, 1.0),
+            dielectric_f0,
+            spec_factor,
+            sheen_col: srgb3(m.sheen_tint) * m.sheen.clamp(0.0, 1.0),
+            sheen_rough: m.sheen_roughness.clamp(0.07, 1.0),
             emissive: srgb3(m.emissive) * m.emissive_strength,
             sigma_a,
             proc_marble,
@@ -1149,7 +1178,7 @@ pub fn render_cpu_pathtrace(
                                 if ndotl > 1e-4 && luma(l_contrib) > 1e-6 {
                                     let vis = is_occluded_cpu(insts_ref, tlas_ref, mats_ref, hit.pos + hit.geom_normal * 0.0015, wi, dist);
                                     if vis > 0.01 {
-                                        let f = ggx_eval(shade_n, wo, wi, albedo, metallic, roughness, m.clearcoat, m.clearcoat_roughness);
+                                        let f = ggx_eval(m, shade_n, wo, wi, albedo, metallic, roughness);
                                         let mis = if l_pdf > 0.0 {
                                             let b_pdf = ndotl * INV_PI;
                                             let l2 = l_pdf * l_pdf;
@@ -1208,11 +1237,16 @@ pub fn render_cpu_pathtrace(
                                 prev_spec = roughness < 0.14;
                                 prev_pdf = 1.0 / (alpha * alpha).max(0.005);
                             } else {
-                                let f0 = Vec3::splat(0.04).lerp(albedo, metallic);
+                                let f0 = m.dielectric_f0.lerp(albedo, metallic);
+                                let f90 = Vec3::splat(m.spec_factor).lerp(Vec3::ONE, metallic);
                                 let ndotv = shade_n.dot(wo).max(1e-4);
-                                let fv = fresnel_schlick(ndotv, f0);
-                                let spec_p = luma(fv).max(metallic * 0.85 + 0.04).clamp(0.04, 0.92);
-                                if rand_f32(&mut seed) < spec_p {
+                                let fv = fresnel_schlick_f90(ndotv, f0, f90);
+                                let spec_p = if f90.max_element() < 1e-4 {
+                                    0.0
+                                } else {
+                                    luma(fv).max(metallic * 0.85 + 0.04 * m.spec_factor).clamp(0.04, 0.92)
+                                };
+                                if spec_p > 0.0 && rand_f32(&mut seed) < spec_p {
                                     let a = (roughness * roughness).max(0.003);
                                     let hn = sample_ggx_vndf(shade_n, wo, a, &mut seed);
                                     let wi = (-wo - hn * (2.0 * (-wo).dot(hn))).normalize_or(shade_n);
@@ -1220,7 +1254,7 @@ pub fn render_cpu_pathtrace(
                                     if ndotl <= 1e-4 || wi.dot(hit.geom_normal) <= 0.001 {
                                         break;
                                     }
-                                    let fh = fresnel_schlick(wo.dot(hn).max(0.0), f0);
+                                    let fh = fresnel_schlick_f90(wo.dot(hn).max(0.0), f0, f90);
                                     let l_o = ggx_lambda(ndotv, a);
                                     let l_i = ggx_lambda(ndotl, a);
                                     let g2_g1 = (1.0 + l_o) / (1.0 + l_o + l_i);
@@ -1238,9 +1272,18 @@ pub fn render_cpu_pathtrace(
                                         break;
                                     }
                                     rd = sample_cosine_hemi(shade_n, &mut seed);
-                                    throughput *= (albedo * (1.0 - metallic) * (Vec3::ONE - fv) / (1.0 - spec_p)).min(Vec3::splat(10.0));
+                                    let sh_max = m.sheen_col.max_element();
+                                    let sh_rim = if sh_max > 0.001 {
+                                        let g = (1.0 - ndotv).powf(2.5);
+                                        m.sheen_col * (0.14 + 0.52 * g)
+                                    } else {
+                                        Vec3::ZERO
+                                    };
+                                    let sh_scale = (1.0 - sh_max * (0.14 + 0.52 * (1.0 - ndotv).powf(2.5))).clamp(0.08, 1.0);
+                                    let weight = (albedo * (1.0 - metallic) * (Vec3::ONE - fv) * sh_scale + sh_rim) / (1.0 - spec_p).max(0.05);
+                                    throughput *= weight.min(Vec3::splat(10.0));
                                     prev_spec = false;
-                                    prev_pdf = shade_n.dot(rd).max(1e-4) * INV_PI * (1.0 - spec_p);
+                                    prev_pdf = shade_n.dot(rd).max(1e-4) * INV_PI * (1.0 - spec_p).max(0.05);
                                 }
                                 ro = hit.pos + hit.geom_normal * 0.0015;
                             }
@@ -1647,5 +1690,55 @@ mod tests {
         // Smooth metal needs near-1.0 compensation; rough metal must boost energy > 1.25x to conserve flux
         assert!(smooth_c.x < 1.05, "smooth metal should not over-compensate: {smooth_c:?}");
         assert!(rough_c.x > 1.25 && rough_c.x < 2.5, "rough metal must recover multi-scatter energy: {rough_c:?}");
+    }
+
+    #[test]
+    fn cpu_khr_ior_specular_and_charlie_sheen_parity() {
+        let n = Vec3::Y;
+        let wo = Vec3::new(0.0, 0.25, 0.968).normalize(); // grazing angle
+        let wi = Vec3::new(0.0, 0.25, -0.968).normalize();
+        let make_mat = |ior: f32, spec_f: f32, sheen: Vec3, sheen_r: f32| -> CpuMat {
+            let r = (ior - 1.0) / (ior + 1.0);
+            CpuMat {
+                albedo: Vec3::new(0.3, 0.05, 0.08),
+                glass_tint: Vec3::ONE,
+                metallic: 0.0,
+                roughness: 0.25,
+                ior,
+                transmission: 0.0,
+                clearcoat: 0.0,
+                clearcoat_roughness: 0.1,
+                dielectric_f0: Vec3::splat((r * r) * spec_f),
+                spec_factor: spec_f,
+                sheen_col: sheen,
+                sheen_rough: sheen_r,
+                emissive: Vec3::ZERO,
+                sigma_a: Vec3::ZERO,
+                proc_marble: false,
+                proc_sec: Vec3::ZERO,
+                proc_scale: 1.0,
+                tex: [u16::MAX; 4],
+                normal_scale: 1.0,
+                unlit: false,
+            }
+        };
+        let diamond = make_mat(2.42, 1.0, Vec3::ZERO, 0.5);
+        let matte_zero = make_mat(1.5, 0.0, Vec3::ZERO, 0.5);
+        let velvet = make_mat(1.5, 0.0, Vec3::new(0.95, 0.55, 0.65), 0.30);
+
+        let f_diamond = ggx_eval(&diamond, n, wo, wi, diamond.albedo, 0.0, 0.25);
+        let f_matte = ggx_eval(&matte_zero, n, wo, wi, matte_zero.albedo, 0.0, 0.25);
+        // Charlie microfiber sheen peaks at grazing retro-reflection (sin(theta_h) -> 1, wi ≈ wo)
+        let f_velvet = ggx_eval(&velvet, n, wo, wo, velvet.albedo, 0.0, 0.85);
+        let f_cloth = ggx_eval(&matte_zero, n, wo, wo, matte_zero.albedo, 0.0, 0.85);
+
+        assert!(
+            luma(f_diamond) > luma(f_matte) * 3.0,
+            "high-IOR diamond must have stronger specular than specular_factor=0 matte: {f_diamond:?} vs {f_matte:?}"
+        );
+        assert!(
+            luma(f_velvet) > luma(f_cloth) * 1.5,
+            "Charlie sheen velvet must brighten grazing reflection over matte cloth: {f_velvet:?} vs {f_cloth:?}"
+        );
     }
 }

@@ -35,22 +35,11 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-#[inline(never)]
-fn lin_to_srgb_u8(v: f32) -> u8 {
-    let c = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-    let s = if c <= 0.003_130_8 {
-        12.92 * c
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (s.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
 /// Write Bary linear RGBA color as 3MF Core Spec §5.1.1 sRGB `#RRGGBBAA` directly into `out`.
 fn write_hex_rgba(out: &mut String, c: [f32; 4]) {
-    let r = lin_to_srgb_u8(c[0]);
-    let g = lin_to_srgb_u8(c[1]);
-    let b = lin_to_srgb_u8(c[2]);
+    let r = crate::cpu_pathtrace::lin_to_srgb_u8(if c[0].is_finite() { c[0] } else { 0.0 });
+    let g = crate::cpu_pathtrace::lin_to_srgb_u8(if c[1].is_finite() { c[1] } else { 0.0 });
+    let b = crate::cpu_pathtrace::lin_to_srgb_u8(if c[2].is_finite() { c[2] } else { 0.0 });
     let a = (if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 } * 255.0).round() as u8;
     let _ = write!(out, "#{r:02X}{g:02X}{b:02X}{a:02X}");
 }

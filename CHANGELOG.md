@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.19] - 2026-12-28
+
+### Fixed & Added — Zero-GPU CPU Path Tracer `KHR_materials_ior`, `KHR_materials_specular` & Charlie `KHR_materials_sheen` Parity
+- **Physical Dielectric IOR & `KHR_materials_specular` F0/F90 (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Replaced hardcoded `F0 = 0.04` in both direct NEE (`ggx_eval`) and indirect VNDF bounce sampling with exact Khronos dielectric `F0 = min(iorF0 * specular_color, 1) * specular_factor` and `F90 = lerp(specular_factor, 1, metallic)` — bringing `bary-lite` CPU renders into 1:1 physical parity with GPU `pathtrace.wgsl` on gemstones (`ior = 1.77..2.42`), ultra-matte plaster/chalk (`specular_factor = 0` with zero wasted plastic specular rays), and tinted dielectrics.
+- **Estevez–Kulla Charlie Microfiber Sheen (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Wired energy-conserving Charlie microfiber sheen (`sheen`, `sheen_tint`, `sheen_roughness`) across both direct NEE and indirect grazing GI bounces so plush velvet and cloth render with realistic grazing rims even in zero-GPU `bary-lite` (`<= 850 KiB`).
+- **Zero-Growth Binary Diet (`crates/bary-io/src/gltf_io.rs`, `crates/bary-command/src/snapshot_pool.rs`)**:
+  - Eliminated `BTreeSet<&str>` / `BTreeSet<EntityId>` monomorphizations in GLB export and `HashMap` bucket instantiations in the undo snapshot pool, bringing stripped macOS arm64 `bary-lite` down to **`848.95 KiB`** (`869,328 B`) and `bary` to **`3.74 MiB`** (`3,919,632 B`).
+
 ## [2.5.18] - 2026-12-28
 
 ### Added — Real-Time Viewport Rasterizer Full 10/10 Khronos PBR Parity (`Iridescence` + `Anisotropy` + `Beer-Lambert Volume Glass`)
