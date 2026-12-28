@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.28] - 2026-12-28
+
+### Added — Lossless `RectArea` / `DiskArea` Studio Softboxes Across `BarySceneIR v1`, glTF 2.0 `.glb` & Standalone HTML Viewer
+- **`BarySceneIR v1` Physical Area Lights (`crates/bary-io/src/bary_ir.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Replaced the previous lossy `Spot` downgrade with native `rectArea` / `diskArea` light kinds preserving exact `size: [w, h]`, `up`, and `spreadDeg` on both export and import — 1:1 lossless cross-repo interop with `bary-web 2.4.28`!
+- **glTF 2.0 `.glb` Physical Area Light Export & Recovery (`crates/bary-io/src/gltf_io.rs`, `full-io` gated)**:
+  - Fixed silent dropping of `LightKind::RectArea` / `LightKind::DiskArea` on glTF export: studio softboxes now export as flux-conserving `KHR_lights_punctual` directional cones (`radiance · area · 683 lm/W`) for universal viewer compatibility, with `extras.baryAreaLight` metadata enabling lossless round-trip recovery back into `RectArea` / `DiskArea` on import.
+- **Standalone HTML Studio Softbox Lighting (`crates/bary-io/src/web_viewer.html`)**:
+  - Wired `rectArea` and `diskArea` IR lights into the zero-CDN `< 40 KB` WebGPU & Canvas3D viewer's local light rig with area-flux scaling and oriented spread cones so studio softbox scenes render brightly out of the box.
+
 ## [2.5.27] - 2026-12-28
 
 ### Upgraded & Optimized — Real-Time PBR Viewport `RectArea` / `DiskArea` Studio Softboxes, `emissive_texture` Parity & Build-Time HTML Template Compression

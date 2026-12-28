@@ -17,7 +17,7 @@ use bary_scene::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const BARY_SCENE_IR_SCHEMA: &str = "bary.scene.v1";
@@ -137,6 +137,8 @@ pub enum BaryLightKind {
     Directional,
     Point,
     Spot,
+    RectArea,
+    DiskArea,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +158,12 @@ pub struct BaryLight {
     pub inner_cone_deg: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outer_cone_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_deg: Option<f32>,
     pub cast_shadow: bool,
 }
 
@@ -666,19 +674,36 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         .values()
         .filter(|l| l.enabled)
         .map(|l| {
-            let (kind, inner_cone_deg, outer_cone_deg) = match l.kind {
-                LightKind::Directional => (BaryLightKind::Directional, None, None),
-                LightKind::Point => (BaryLightKind::Point, None, None),
+            let (kind, inner_cone_deg, outer_cone_deg, size, up, spread_deg) = match l.kind {
+                LightKind::Directional => (BaryLightKind::Directional, None, None, None, None, None),
+                LightKind::Point => (BaryLightKind::Point, None, None, None, None, None),
                 LightKind::Spot => (
                     BaryLightKind::Spot,
                     Some(clean_f32(l.inner_cone_deg)),
                     Some(clean_f32(l.outer_cone_deg)),
+                    None,
+                    None,
+                    None,
                 ),
-                LightKind::RectArea | LightKind::DiskArea => (
-                    BaryLightKind::Spot,
-                    Some(clean_f32((l.spread_deg * 0.4).clamp(5.0, 85.0))),
-                    Some(clean_f32((l.spread_deg * 0.5).clamp(10.0, 90.0))),
+                LightKind::RectArea => (
+                    BaryLightKind::RectArea,
+                    None,
+                    None,
+                    Some([clean_f32(l.size[0].max(0.02)), clean_f32(l.size[1].max(0.02))]),
+                    Some(clean_arr3(l.up.normalize_or(Vec3::Y).to_array())),
+                    (l.spread_deg < 179.9).then(|| clean_f32(l.spread_deg.clamp(5.0, 180.0))),
                 ),
+                LightKind::DiskArea => {
+                    let d = clean_f32(l.size[0].max(0.02));
+                    (
+                        BaryLightKind::DiskArea,
+                        None,
+                        None,
+                        Some([d, d]),
+                        None,
+                        (l.spread_deg < 179.9).then(|| clean_f32(l.spread_deg.clamp(5.0, 180.0))),
+                    )
+                }
             };
             BaryLight {
                 id: fmt_light_id(l.id),
@@ -692,6 +717,9 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 range: clean_f32(l.range),
                 inner_cone_deg,
                 outer_cone_deg,
+                size,
+                up,
+                spread_deg,
                 cast_shadow: l.cast_shadows,
             }
         })
@@ -825,8 +853,8 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         })
         .collect();
 
-    // Precompute world AABBs to determine grounded status accurately
-    let world_boxes: HashMap<EntityId, bary_math::Aabb> = scene
+    // Precompute world AABBs (sorted by EntityId from BTreeMap -> O(log N) lookup, zero HashMap bloat)
+    let world_boxes: Vec<(EntityId, bary_math::Aabb)> = scene
         .entities
         .keys()
         .filter_map(|&id| scene.world_aabb(id).map(|b| (id, b)))
@@ -842,9 +870,10 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 .any(|t| t == "floor" || t == "environment" || t == "grounded")
             {
                 true
-            } else if let Some(b) = world_boxes.get(&ent.id) {
+            } else if let Ok(idx) = world_boxes.binary_search_by_key(&ent.id, |&(id, _)| id) {
+                let b = &world_boxes[idx].1;
                 b.min.y.abs() <= 0.05
-                    || world_boxes.iter().any(|(&oid, ob)| {
+                    || world_boxes.iter().any(|&(oid, ob)| {
                         oid != ent.id
                             && (b.min.y - ob.max.y).abs() <= 0.06
                             && b.min.x < ob.max.x
@@ -1317,7 +1346,25 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             BaryLightKind::Directional => LightKind::Directional,
             BaryLightKind::Point => LightKind::Point,
             BaryLightKind::Spot => LightKind::Spot,
+            BaryLightKind::RectArea => LightKind::RectArea,
+            BaryLightKind::DiskArea => LightKind::DiskArea,
         };
+        let size = l
+            .size
+            .filter(|s| s[0].is_finite() && s[1].is_finite() && s[0] > 0.0 && s[1] > 0.0)
+            .map(|s| [s[0].max(0.02), s[1].max(0.02)])
+            .unwrap_or([1.0, 1.0]);
+        let up = l
+            .up
+            .map(Vec3::from_array)
+            .filter(|v| v.is_finite())
+            .map(|v| v.normalize_or(Vec3::Y))
+            .unwrap_or(Vec3::Y);
+        let spread_deg = l
+            .spread_deg
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(5.0, 180.0))
+            .unwrap_or(180.0);
         scene.lights.insert(
             lid,
             Light {
@@ -1334,17 +1381,17 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 outer_cone_deg: l.outer_cone_deg.unwrap_or(42.0),
                 cast_shadows: l.cast_shadow,
                 enabled: true,
-                size: [1.0, 1.0],
-                up: Vec3::Y,
-                spread_deg: 180.0,
+                size,
+                up,
+                spread_deg,
                 visible_to_camera: false,
             },
         );
     }
 
-    // 3b. Embedded Textures (optional for backward compatibility)
+    // 3b. Embedded Textures (optional for backward compatibility; sorted Vec -> zero HashMap bloat)
     #[allow(unused_mut)]
-    let mut tex_map: HashMap<String, TextureId> = HashMap::new();
+    let mut tex_map: Vec<(&str, TextureId)> = Vec::new();
     for t in &ir.textures {
         let tid = match parse_prefixed_id(&t.id, "tex_") {
             Some(n) if n > 0 && !scene.textures.contains_key(&TextureId(n)) => {
@@ -1390,7 +1437,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                     generation: 1,
                 },
             );
-            tex_map.insert(t.id.clone(), tid);
+            tex_map.push((t.id.as_str(), tid));
         }
         #[cfg(not(feature = "full-io"))]
         {
@@ -1401,9 +1448,10 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             ));
         }
     }
+    tex_map.sort_by_key(|&(k, _)| k);
 
     // 4. Materials
-    let mut mat_map: HashMap<String, MaterialId> = HashMap::new();
+    let mut mat_map: Vec<(&str, MaterialId)> = Vec::with_capacity(ir.materials.len());
     for m in &ir.materials {
         let mid = match parse_prefixed_id(&m.id, "mat_") {
             Some(n) if n > 0 && !scene.materials.contains_key(&MaterialId(n)) => {
@@ -1414,12 +1462,15 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         };
         let resolve_opt_tex = |slot: &Option<String>, field: &str| -> Result<Option<TextureId>, IoError> {
             match slot {
-                Some(s) => tex_map.get(s).copied().map(Some).ok_or_else(|| {
-                    IoError::InvalidSceneIr(format!(
-                        "material '{}' references unknown {} '{}'",
-                        m.id, field, s
-                    ))
-                }),
+                Some(s) => tex_map
+                    .binary_search_by_key(&s.as_str(), |&(k, _)| k)
+                    .map(|idx| Some(tex_map[idx].1))
+                    .map_err(|_| {
+                        IoError::InvalidSceneIr(format!(
+                            "material '{}' references unknown {} '{}'",
+                            m.id, field, s
+                        ))
+                    }),
                 None => Ok(None),
             }
         };
@@ -1515,12 +1566,13 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             pbr.dispersion = (((pbr.ior - 1.0).max(0.05) * khr_disp) / 40.0).clamp(0.0, 0.20);
         }
         scene.materials.insert(mid, pbr);
-        mat_map.insert(m.id.clone(), mid);
+        mat_map.push((m.id.as_str(), mid));
     }
+    mat_map.sort_by_key(|&(k, _)| k);
 
     // 5. Nodes (Pass 1: allocate entities & meshes)
-    let mut node_map: HashMap<String, EntityId> = HashMap::new();
-    let mut pending_parents: Vec<(EntityId, String)> = Vec::new();
+    let mut node_map: Vec<(&str, EntityId)> = Vec::with_capacity(ir.nodes.len());
+    let mut pending_parents: Vec<(EntityId, &str)> = Vec::new();
 
     for n in &ir.nodes {
         let eid = match parse_prefixed_id(&n.id, "node_") {
@@ -1553,12 +1605,17 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         let mesh_id = mesh_opt.map(|m| scene.add_mesh(format!("{}_Mesh", n.name), m));
 
         let material_id = match &n.material_id {
-            Some(mid_str) => Some(*mat_map.get(mid_str).ok_or_else(|| {
-                IoError::InvalidSceneIr(format!(
-                    "node '{}' references unknown materialId '{}'",
-                    n.id, mid_str
-                ))
-            })?),
+            Some(mid_str) => {
+                let idx = mat_map
+                    .binary_search_by_key(&mid_str.as_str(), |&(k, _)| k)
+                    .map_err(|_| {
+                        IoError::InvalidSceneIr(format!(
+                            "node '{}' references unknown materialId '{}'",
+                            n.id, mid_str
+                        ))
+                    })?;
+                Some(mat_map[idx].1)
+            }
             None => None,
         };
 
@@ -1613,19 +1670,23 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 metadata: json!({ "baryIrNodeId": n.id, "grounded": n.grounded }),
             },
         );
-        node_map.insert(n.id.clone(), eid);
+        node_map.push((n.id.as_str(), eid));
         if let Some(ref pid) = n.parent_id {
-            pending_parents.push((eid, pid.clone()));
+            pending_parents.push((eid, pid.as_str()));
         }
     }
+    node_map.sort_by_key(|&(k, _)| k);
 
     // Pass 2: wire parents through cycle-safe `Scene::set_parent`
     for (child_id, parent_str) in pending_parents {
-        let parent_id = *node_map.get(&parent_str).ok_or_else(|| {
-            IoError::InvalidSceneIr(format!(
-                "entity {child_id} references unknown parentId '{parent_str}'"
-            ))
-        })?;
+        let p_idx = node_map
+            .binary_search_by_key(&parent_str, |&(k, _)| k)
+            .map_err(|_| {
+                IoError::InvalidSceneIr(format!(
+                    "entity {child_id} references unknown parentId '{parent_str}'"
+                ))
+            })?;
+        let parent_id = node_map[p_idx].1;
         scene
             .set_parent(child_id, Some(parent_id))
             .map_err(|e| IoError::InvalidSceneIr(e.to_string()))?;
@@ -1645,12 +1706,15 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             scene.animation.tracks.clear();
         }
         for ch in &clip.channels {
-            let entity_id = *node_map.get(&ch.node_id).ok_or_else(|| {
-                IoError::InvalidSceneIr(format!(
-                    "animation clip '{}' channel references unknown nodeId '{}'",
-                    clip.id, ch.node_id
-                ))
-            })?;
+            let n_idx = node_map
+                .binary_search_by_key(&ch.node_id.as_str(), |&(k, _)| k)
+                .map_err(|_| {
+                    IoError::InvalidSceneIr(format!(
+                        "animation clip '{}' channel references unknown nodeId '{}'",
+                        clip.id, ch.node_id
+                    ))
+                })?;
+            let entity_id = node_map[n_idx].1;
             let stride = if ch.path == BaryAnimationPath::Rotation { 4 } else { 3 };
             if ch.times.is_empty() || ch.times.iter().any(|t| !t.is_finite()) {
                 return Err(IoError::InvalidSceneIr(format!(
@@ -1888,5 +1952,74 @@ mod tests {
         let mut bad_ir = ir.clone();
         bad_ir.animations[0].channels[0].values.pop();
         assert!(import_bary_ir_to_scene(&bad_ir).is_err());
+    }
+
+    #[test]
+    fn bary_ir_v1_and_glb_preserve_rect_and_disk_area_lights() {
+        let mut scene = Scene::new_empty("AreaLightsParity");
+        scene.lights.clear();
+        let mut rect = Light::rect_area(
+            LightId(1),
+            "KeySoftbox",
+            Vec3::new(2.0, 3.0, 2.0),
+            Vec3::ZERO,
+            [2.2, 1.4],
+            [1.0, 0.95, 0.88],
+            12.0,
+            false,
+        );
+        rect.spread_deg = 110.0;
+        let disk = Light::disk_area(
+            LightId(2),
+            "BeautyDish",
+            Vec3::new(-2.0, 2.5, 1.5),
+            Vec3::ZERO,
+            1.3,
+            [0.82, 0.90, 1.0],
+            8.5,
+            false,
+        );
+        scene.lights.insert(rect.id, rect);
+        scene.lights.insert(disk.id, disk);
+        scene.create_primitive_entity(
+            "HeroCube",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::IDENTITY,
+            None,
+            vec![],
+        );
+
+        // 1. BarySceneIR v1 round-trip
+        let ir = export_scene_to_bary_ir(&scene);
+        let json = ir.to_canonical_json().expect("serialize area ir");
+        assert!(json.contains("\"kind\": \"rectArea\""));
+        assert!(json.contains("\"kind\": \"diskArea\""));
+        assert!(json.contains("\"spreadDeg\": 110.0"));
+
+        let imported = import_bary_ir_json(&json).expect("import area ir");
+        let ir_rect = imported.lights.values().find(|l| l.name == "KeySoftbox").expect("rect light");
+        assert_eq!(ir_rect.kind, LightKind::RectArea);
+        assert!((ir_rect.size[0] - 2.2).abs() < 1e-3 && (ir_rect.size[1] - 1.4).abs() < 1e-3);
+        assert!((ir_rect.spread_deg - 110.0).abs() < 1e-3);
+        let ir_disk = imported.lights.values().find(|l| l.name == "BeautyDish").expect("disk light");
+        assert_eq!(ir_disk.kind, LightKind::DiskArea);
+        assert!((ir_disk.size[0] - 1.3).abs() < 1e-3);
+
+        // 2. glTF 2.0 binary (.glb) export + lossless area light recovery
+        #[cfg(feature = "full-io")]
+        {
+            let glb = crate::gltf_io::export_glb_bytes(&scene).expect("export glb with area lights");
+            let mut glb_scene = Scene::new_empty("GlbAreaImport");
+            glb_scene.lights.clear();
+            crate::gltf_io::import_gltf_bytes(&mut glb_scene, &glb, None)
+                .expect("import glb with area lights");
+            let g_rect = glb_scene.lights.values().find(|l| l.name == "KeySoftbox").expect("glb rect light");
+            assert_eq!(g_rect.kind, LightKind::RectArea);
+            assert!((g_rect.size[0] - 2.2).abs() < 1e-3 && (g_rect.size[1] - 1.4).abs() < 1e-3);
+            assert!((g_rect.spread_deg - 110.0).abs() < 1e-3);
+            let g_disk = glb_scene.lights.values().find(|l| l.name == "BeautyDish").expect("glb disk light");
+            assert_eq!(g_disk.kind, LightKind::DiskArea);
+            assert!((g_disk.size[0] - 1.3).abs() < 1e-3);
+        }
     }
 }

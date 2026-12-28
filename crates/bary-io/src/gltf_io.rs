@@ -1716,36 +1716,93 @@ fn import_punctual_light(
 
     let pos = node_world.w_axis.truncate();
     let dir = (Mat3::from_mat4(node_world) * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y);
-    let mut light = match ltype {
-        "directional" => {
-            let mut l = Light::directional(LightId(0), lname, dir, color, intensity);
-            l.unit = bary_scene::LightUnit::Lux;
-            l
-        }
-        "spot" => {
-            let spot = ldef.get("spot");
-            let inner_rad = spot
-                .and_then(|s| s.get("innerConeAngle"))
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0) as f32;
-            let outer_rad = spot
-                .and_then(|s| s.get("outerConeAngle"))
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite())
-                .unwrap_or(std::f64::consts::FRAC_PI_4) as f32;
-            let mut l = Light::point(LightId(0), lname, pos, color, intensity, range);
-            l.kind = LightKind::Spot;
-            l.unit = bary_scene::LightUnit::Candela;
-            l.direction = dir;
-            l.inner_cone_deg = inner_rad.to_degrees().clamp(0.0, 89.0);
-            l.outer_cone_deg = outer_rad.to_degrees().clamp(l.inner_cone_deg + 0.5, 90.0);
-            l
-        }
-        _ => {
-            let mut l = Light::point(LightId(0), lname, pos, color, intensity, range);
-            l.unit = bary_scene::LightUnit::Candela;
-            l
+    let area_ext = ldef.get("extras").and_then(|e| e.get("baryAreaLight"));
+    let mut light = if let Some(ae) = area_ext {
+        let akind = ae.get("kind").and_then(|v| v.as_str()).unwrap_or("rectArea");
+        let sz = ae
+            .get("size")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() >= 2)
+            .map(|a| {
+                [
+                    (a[0].as_f64().unwrap_or(1.0) as f32).max(0.02),
+                    (a[1].as_f64().unwrap_or(1.0) as f32).max(0.02),
+                ]
+            })
+            .unwrap_or([1.0, 1.0]);
+        let spread = ae
+            .get("spreadDeg")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(5.0, 180.0))
+            .unwrap_or(180.0);
+        let orig_int = ae
+            .get("intensity")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v as f32)
+            .unwrap_or(intensity);
+        let orig_unit = ae
+            .get("unit")
+            .and_then(|v| v.as_str())
+            .and_then(bary_scene::LightUnit::from_str_opt)
+            .unwrap_or(bary_scene::LightUnit::Legacy);
+        let up = ae
+            .get("up")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() >= 3)
+            .map(|a| {
+                Vec3::new(
+                    a[0].as_f64().unwrap_or(0.0) as f32,
+                    a[1].as_f64().unwrap_or(1.0) as f32,
+                    a[2].as_f64().unwrap_or(0.0) as f32,
+                )
+                .normalize_or(Vec3::Y)
+            })
+            .unwrap_or(Vec3::Y);
+        let mut l = if akind == "diskArea" {
+            Light::disk_area(LightId(0), lname, pos, pos + dir, sz[0], color, orig_int, false)
+        } else {
+            Light::rect_area(LightId(0), lname, pos, pos + dir, sz, color, orig_int, false)
+        };
+        l.direction = dir;
+        l.up = up;
+        l.range = range;
+        l.spread_deg = spread;
+        l.unit = orig_unit;
+        l
+    } else {
+        match ltype {
+            "directional" => {
+                let mut l = Light::directional(LightId(0), lname, dir, color, intensity);
+                l.unit = bary_scene::LightUnit::Lux;
+                l
+            }
+            "spot" => {
+                let spot = ldef.get("spot");
+                let inner_rad = spot
+                    .and_then(|s| s.get("innerConeAngle"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0) as f32;
+                let outer_rad = spot
+                    .and_then(|s| s.get("outerConeAngle"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(std::f64::consts::FRAC_PI_4) as f32;
+                let mut l = Light::point(LightId(0), lname, pos, color, intensity, range);
+                l.kind = LightKind::Spot;
+                l.unit = bary_scene::LightUnit::Candela;
+                l.direction = dir;
+                l.inner_cone_deg = inner_rad.to_degrees().clamp(0.0, 89.0);
+                l.outer_cone_deg = outer_rad.to_degrees().clamp(l.inner_cone_deg + 0.5, 90.0);
+                l
+            }
+            _ => {
+                let mut l = Light::point(LightId(0), lname, pos, color, intensity, range);
+                l.unit = bary_scene::LightUnit::Candela;
+                l
+            }
         }
     };
     light.position = pos;
@@ -2601,25 +2658,31 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     #[cfg(feature = "full-io")]
     let gltf_animations = export_ctx.export_animations();
 
-    // 4. Export enabled punctual lights (Directional / Point / Spot) via KHR_lights_punctual
+    // 4. Export enabled lights (Directional / Point / Spot + flux-conserving RectArea/DiskArea) via KHR_lights_punctual
     let mut khr_lights: Vec<Value> = Vec::new();
     for light in scene.lights.values() {
         if !light.enabled {
             continue;
         }
+        let is_area = matches!(light.kind, LightKind::RectArea | LightKind::DiskArea);
         let ltype = match light.kind {
             LightKind::Directional => "directional",
             LightKind::Point => "point",
-            LightKind::Spot => "spot",
-            LightKind::RectArea | LightKind::DiskArea => continue,
+            LightKind::Spot | LightKind::RectArea | LightKind::DiskArea => "spot",
+        };
+        let exported_intensity = if is_area {
+            // Preserve equivalent axial candela (radiance * area * 683 lm/W) for standard glTF viewers
+            light.effective_radiometric_intensity() * light.emitter_area() * bary_scene::LUMENS_PER_WATT
+        } else {
+            light.to_khr_punctual_intensity()
         };
         let mut lobj = json_kv(&[
             ("name", Value::from(light.name.as_str())),
             ("type", Value::from(ltype)),
             ("color", json_f32s(&gltf_srgb3_to_lin(light.color, 1.0))),
-            ("intensity", Value::from(light.to_khr_punctual_intensity())),
+            ("intensity", Value::from(exported_intensity)),
         ]);
-        if matches!(light.kind, LightKind::Point | LightKind::Spot) && light.range > 0.0 {
+        if !matches!(light.kind, LightKind::Directional) && light.range > 0.0 {
             lobj["range"] = Value::from(light.range);
         }
         if light.kind == LightKind::Spot {
@@ -2627,6 +2690,34 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                 ("innerConeAngle", Value::from(light.inner_cone_deg.to_radians().clamp(0.0, 1.55))),
                 ("outerConeAngle", Value::from(light.outer_cone_deg.to_radians().clamp(0.01, 1.57))),
             ]);
+        } else if is_area {
+            let outer_rad = (light.spread_deg.clamp(5.0, 178.0) * 0.5).to_radians().clamp(0.05, 1.56);
+            let inner_rad = (outer_rad * 0.65).clamp(0.0, outer_rad - 0.02);
+            lobj["spot"] = json_kv(&[
+                ("innerConeAngle", Value::from(inner_rad)),
+                ("outerConeAngle", Value::from(outer_rad)),
+            ]);
+            #[cfg(feature = "full-io")]
+            {
+                let akind = if light.kind == LightKind::DiskArea { "diskArea" } else { "rectArea" };
+                let sz = if light.kind == LightKind::DiskArea {
+                    let d = light.size[0].max(0.02);
+                    [d, d]
+                } else {
+                    [light.size[0].max(0.02), light.size[1].max(0.02)]
+                };
+                lobj["extras"] = json_kv(&[(
+                    "baryAreaLight",
+                    json_kv(&[
+                        ("kind", Value::from(akind)),
+                        ("size", json_f32s(&sz)),
+                        ("up", json_f32s(&light.up.normalize_or(Vec3::Y).to_array())),
+                        ("spreadDeg", Value::from(light.spread_deg.clamp(5.0, 180.0))),
+                        ("intensity", Value::from(light.intensity)),
+                        ("unit", Value::from(light.unit.as_str())),
+                    ]),
+                )]);
+            }
         }
         let l_idx = khr_lights.len();
         khr_lights.push(lobj);

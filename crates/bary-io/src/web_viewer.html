@@ -163,8 +163,9 @@ resetCam();
 const getEye=()=>{const cp=Math.cos(cam.pitch);return[cam.tgt[0]+cam.dist*cp*Math.sin(cam.yaw),cam.tgt[1]+cam.dist*Math.sin(cam.pitch),cam.tgt[2]+cam.dist*cp*Math.cos(cam.yaw)];};
 const dirL=IR.lights.find(l=>l.kind==='directional')||{direction:[-.45,-.8,-.4],color:[1,.98,.95],intensity:2.6};
 const keyDir=vNorm([-(dirL.direction||[-.4,-.8,-.4])[0],-(dirL.direction||[-.4,-.8,-.4])[1],-(dirL.direction||[-.4,-.8,-.4])[2]]);
-const localLights=IR.lights.filter(l=>l.kind==='point'||l.kind==='spot').slice(0,8).map(l=>{
-  const c=l.color||[1,1,1],it=l.intensity??1,sp=l.kind==='spot',inD=l.innerConeDeg??22,outD=Math.max(inD+.5,l.outerConeDeg??38);
+const localLights=IR.lights.filter(l=>l.kind==='point'||l.kind==='spot'||l.kind==='rectArea'||l.kind==='diskArea').slice(0,8).map(l=>{
+  const c=l.color||[1,1,1],isArea=l.kind==='rectArea'||l.kind==='diskArea',sz=l.size||[1,1],area=l.kind==='diskArea'?Math.PI*(sz[0]*.5)*(sz[0]*.5):sz[0]*sz[1];
+  const it=(l.intensity??1)*(isArea?Math.max(.25,area):1),sp=l.kind==='spot'||isArea,outD=isArea?Math.min(89,(l.spreadDeg??180)*.5):Math.max((l.innerConeDeg??22)+.5,l.outerConeDeg??38),inD=isArea?outD*.6:(l.innerConeDeg??22);
   return{pos:l.position||[0,3,0],range:l.range>0?l.range:25,ci:[c[0]*it,c[1]*it,c[2]*it],dir:vNorm(l.direction||[0,-1,0]),inCos:sp?Math.cos(inD*Math.PI/180):-2,outCos:sp?Math.cos(outD*Math.PI/180):-2};
 });
 const bg=IR.environment.background||[.06,.08,.11],amb=IR.environment.ambientIntensity??.35,exp=IR.environment.exposure??1;
