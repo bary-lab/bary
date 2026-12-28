@@ -5,10 +5,19 @@
 //! empty meshes, and NaN/degenerate input triangles with deterministic coplanar tie-breaking
 //! and automatic post-boolean mesh hygiene (sliver stripping, epsilon vertex welding, outward normals).
 
-use crate::mesh::{TriMesh, Vertex};
+use crate::mesh::{SpatialGridIndex, TriMesh, Vertex};
 use bary_math::{Aabb, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+
+#[inline]
+fn edge_key(a: u32, b: u32) -> (i64, i64, i64) {
+    (a as i64, b as i64, 0)
+}
+
+#[inline]
+fn undir_edge_key(a: u32, b: u32) -> (i64, i64, i64) {
+    (a.min(b) as i64, a.max(b) as i64, 0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -720,18 +729,18 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
         if n_verts == 0 || mesh.indices.len() < 3 {
             break;
         }
-        let mut dir_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len());
-        let mut undir_edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len());
+        let mut dir_edges = SpatialGridIndex::with_capacity(mesh.indices.len());
+        let mut undir_edges = SpatialGridIndex::with_capacity(mesh.indices.len());
         for tri in mesh.indices.chunks_exact(3) {
             for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                *dir_edges.entry((a, b)).or_insert(0) += 1;
-                *undir_edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+                dir_edges.increment(edge_key(a, b));
+                undir_edges.increment(undir_edge_key(a, b));
             }
         }
-        let mut boundary_edges: HashMap<(u32, u32), u32> = HashMap::new();
-        for (&(a, b), &cnt) in &dir_edges {
-            if cnt == 1 && !dir_edges.contains_key(&(b, a)) {
-                boundary_edges.insert((a, b), 1);
+        let mut boundary_edges = SpatialGridIndex::new();
+        for ((a, b, _), cnt) in dir_edges.iter() {
+            if cnt == 1 && !dir_edges.contains_key((b, a, 0)) {
+                boundary_edges.insert((a, b, 0), 1);
             }
         }
         if boundary_edges.is_empty() {
@@ -740,7 +749,7 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
 
         // Deterministic sorted list of boundary vertices (zero HashSet / sort_unstable codegen!)
         let mut is_bvert = vec![false; n_verts];
-        for &(a, b) in boundary_edges.keys() {
+        for ((a, b, _), _) in boundary_edges.iter() {
             if (a as usize) < n_verts {
                 is_bvert[a as usize] = true;
             }
@@ -763,7 +772,7 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                 let a = tri[edge_i];
                 let b = tri[(edge_i + 1) % 3];
                 let c = tri[(edge_i + 2) % 3];
-                if !boundary_edges.contains_key(&(a, b)) {
+                if !boundary_edges.contains_key(edge_key(a, b)) {
                     continue;
                 }
                 let pa = DVec3::from_vec3(mesh.vertices[a as usize].pos());
@@ -798,12 +807,11 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                     }
                     // Live manifold guard: interior split chord (cand, c) MUST NOT already exist,
                     // and neither outer split half-edge may already exist in the same direction!
-                    let chord = (cand.min(c), cand.max(c));
-                    if undir_edges.get(&chord).copied().unwrap_or(0) > 0 {
+                    if undir_edges.get(undir_edge_key(cand, c)).unwrap_or(0) > 0 {
                         continue;
                     }
-                    if dir_edges.get(&(a, cand)).copied().unwrap_or(0) > 0
-                        || dir_edges.get(&(cand, b)).copied().unwrap_or(0) > 0
+                    if dir_edges.get(edge_key(a, cand)).unwrap_or(0) > 0
+                        || dir_edges.get(edge_key(cand, b)).unwrap_or(0) > 0
                     {
                         continue;
                     }
@@ -839,7 +847,7 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                         continue;
                     }
                     let exact_pair =
-                        boundary_edges.contains_key(&(cand, a)) || boundary_edges.contains_key(&(b, cand));
+                        boundary_edges.contains_key(edge_key(cand, a)) || boundary_edges.contains_key(edge_key(b, cand));
                     let mid_err = (t - 0.5).abs();
                     if (exact_pair && !best_is_exact)
                         || (exact_pair == best_is_exact && mid_err < best_mid_err)
@@ -851,19 +859,15 @@ fn stitch_t_junctions(mesh: &mut TriMesh, tol: f64) {
                 }
                 if let Some(p_idx) = best_v {
                     // Update live edge counts so subsequent triangles in this pass stay manifold!
-                    if let Some(v) = dir_edges.get_mut(&(a, b)) {
-                        *v = v.saturating_sub(1);
-                    }
-                    if let Some(v) = undir_edges.get_mut(&(a.min(b), a.max(b))) {
-                        *v = v.saturating_sub(1);
-                    }
-                    *dir_edges.entry((a, p_idx)).or_insert(0) += 1;
-                    *dir_edges.entry((p_idx, b)).or_insert(0) += 1;
-                    *dir_edges.entry((p_idx, c)).or_insert(0) += 1;
-                    *dir_edges.entry((c, p_idx)).or_insert(0) += 1;
-                    *undir_edges.entry((a.min(p_idx), a.max(p_idx))).or_insert(0) += 1;
-                    *undir_edges.entry((p_idx.min(b), p_idx.max(b))).or_insert(0) += 1;
-                    *undir_edges.entry((p_idx.min(c), p_idx.max(c))).or_insert(0) += 2;
+                    dir_edges.dec(edge_key(a, b));
+                    undir_edges.dec(undir_edge_key(a, b));
+                    dir_edges.increment(edge_key(a, p_idx));
+                    dir_edges.increment(edge_key(p_idx, b));
+                    dir_edges.increment(edge_key(p_idx, c));
+                    dir_edges.increment(edge_key(c, p_idx));
+                    undir_edges.increment(undir_edge_key(a, p_idx));
+                    undir_edges.increment(undir_edge_key(p_idx, b));
+                    undir_edges.add(undir_edge_key(p_idx, c), 2);
                     new_indices.extend_from_slice(&[a, p_idx, c, p_idx, b, c]);
                     split_done = true;
                     any_split = true;
@@ -900,7 +904,7 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
         let mut tri_alive = vec![true; tris.len()];
         let mut tri_norm: Vec<DVec3> = Vec::with_capacity(tris.len());
         let mut v_to_tris: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
-        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(tris.len() * 2);
+        let mut edge_counts = SpatialGridIndex::with_capacity(tris.len() * 2);
 
         for (ti, &[a, b, c]) in tris.iter().enumerate() {
             let pa = DVec3::from_vec3(mesh.vertices[a as usize].pos());
@@ -912,7 +916,7 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
             v_to_tris[b as usize].push(ti);
             v_to_tris[c as usize].push(ti);
             for (u, w) in [(a, b), (b, c), (c, a)] {
-                *edge_counts.entry((u.min(w), u.max(w))).or_insert(0) += 1;
+                edge_counts.increment(undir_edge_key(u, w));
             }
         }
 
@@ -999,9 +1003,7 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
                     tri_alive[ti] = false;
                     let [a, b, c] = tris[ti];
                     for (u, w) in [(a, b), (b, c), (c, a)] {
-                        if let Some(cnt) = edge_counts.get_mut(&(u.min(w), u.max(w))) {
-                            *cnt = cnt.saturating_sub(1);
-                        }
+                        edge_counts.dec(undir_edge_key(u, w));
                     }
                 }
                 for &idx in &ring {
@@ -1011,7 +1013,7 @@ fn simplify_coplanar_interior_vertices(mesh: &mut TriMesh) {
                 for t in new_fan {
                     let [a, b, c] = t;
                     for (u, w) in [(a, b), (b, c), (c, a)] {
-                        *edge_counts.entry((u.min(w), u.max(w))).or_insert(0) += 1;
+                        edge_counts.increment(undir_edge_key(u, w));
                     }
                     tris.push(t);
                     tri_alive.push(true);
@@ -1048,7 +1050,7 @@ fn point_in_tri_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
 
 fn ear_clip_2d(
     ring_in: &[(u32, [f64; 2])],
-    existing_edges: &HashMap<(u32, u32), u32>,
+    existing_edges: &SpatialGridIndex,
 ) -> Option<Vec<[u32; 3]>> {
     if ring_in.len() < 3 {
         return None;
@@ -1080,8 +1082,7 @@ fn ear_clip_2d(
             }
             // Manifold guard: never introduce an interior chord that already exists elsewhere
             // in the mesh (prevents non-manifold 4-incident bridge edges on bolted flanges!).
-            let chord = (prev.0.min(next.0), prev.0.max(next.0));
-            if existing_edges.get(&chord).copied().unwrap_or(0) > 0 {
+            if existing_edges.get(undir_edge_key(prev.0, next.0)).unwrap_or(0) > 0 {
                 continue;
             }
             let mut contains_other = false;

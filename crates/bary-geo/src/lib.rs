@@ -28,7 +28,7 @@ pub use collision::{
 pub use half_edge::{
     HalfEdgeBuildDiagnostics, HalfEdgeBuildError, HalfEdgeMesh, HalfEdgeTopologySummary,
 };
-pub use mesh::{MeshCleanReport, MeshTopologyStats, TopologyReport, TriMesh, Vertex};
+pub use mesh::{MeshCleanReport, MeshTopologyStats, SpatialGridIndex, TopologyReport, TriMesh, Vertex};
 pub use nodes::{GeoLink, GeoNode, GeoNodeError, GeoNodeGraph, GeoNodeKind};
 pub use physics::{
     BodyMotion, ClothConstraint, ClothState, ColliderShape, RigidBodyState, SolverBody,

@@ -279,7 +279,7 @@ impl HalfEdgeMesh {
         merge_coplanar_quads: bool,
     ) -> (Self, HalfEdgeBuildDiagnostics) {
         let mut diag = HalfEdgeBuildDiagnostics::default();
-        let mut pos_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        let mut pos_map = crate::mesh::SpatialGridIndex::new();
         let mut positions = Vec::new();
         let mut uvs = Vec::new();
         let mut remap = vec![usize::MAX; mesh.vertices.len()];
@@ -295,13 +295,12 @@ impl HalfEdgeMesh {
                 (p.y as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
                 (p.z as f64 * 1e4).round().clamp(-1e15, 1e15) as i64,
             );
-            let idx = *pos_map.entry(key).or_insert_with(|| {
-                let id = positions.len();
+            let (idx, inserted) = pos_map.entry_or_insert(key, positions.len());
+            if inserted {
                 positions.push(p);
                 let uv = Vec2::from_array(v.uv);
                 uvs.push(if uv.is_finite() { uv } else { Vec2::ZERO });
-                id
-            });
+            }
             remap[i] = idx;
         }
 

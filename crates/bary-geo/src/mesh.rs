@@ -1,7 +1,187 @@
 use bytemuck::{Pod, Zeroable};
 use bary_math::{Aabb, Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+
+/// Compact open-addressing FNV-1a index mapping `(i64, i64, i64) -> usize` (`val != usize::MAX`).
+/// Faster than `HashMap` (zero SipHash syscalls) and avoids duplicate SwissTable monomorphizations
+/// across spatial welding, topology diagnostics, half-edge construction, and CAD STEP merging.
+#[derive(Debug, Default, Clone)]
+pub struct SpatialGridIndex {
+    slots: Vec<([i64; 3], usize)>,
+    len: usize,
+}
+
+impl SpatialGridIndex {
+    const EMPTY: usize = usize::MAX;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline(never)]
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut s = Self::new();
+        if cap > 0 {
+            let need = (cap.saturating_mul(10) / 7 + 1).next_power_of_two().max(16);
+            s.slots.resize(need, ([0; 3], Self::EMPTY));
+        }
+        s
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.fill(([0; 3], Self::EMPTY));
+        self.len = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn hash_key(k: [i64; 3]) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for v in k {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 33;
+        }
+        h as usize
+    }
+
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut next = vec![([0; 3], Self::EMPTY); new_cap];
+        for &(k, v) in &self.slots {
+            if v != Self::EMPTY {
+                let mut i = Self::hash_key(k) & mask;
+                while next[i].1 != Self::EMPTY {
+                    i = (i + 1) & mask;
+                }
+                next[i] = (k, v);
+            }
+        }
+        self.slots = next;
+    }
+
+    #[inline(never)]
+    pub fn get(&self, key: (i64, i64, i64)) -> Option<usize> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let k = [key.0, key.1, key.2];
+        let mask = cap - 1;
+        let mut i = Self::hash_key(k) & mask;
+        loop {
+            let (sk, sv) = self.slots[i];
+            if sv == Self::EMPTY {
+                return None;
+            }
+            if sk == k {
+                return Some(sv);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[inline(never)]
+    fn slot_mut(&mut self, key: (i64, i64, i64)) -> (&mut usize, bool) {
+        if (self.len + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        let k = [key.0, key.1, key.2];
+        let mask = self.slots.len() - 1;
+        let mut i = Self::hash_key(k) & mask;
+        loop {
+            let (sk, sv) = self.slots[i];
+            if sv == Self::EMPTY {
+                self.slots[i].0 = k;
+                self.len += 1;
+                return (&mut self.slots[i].1, true);
+            }
+            if sk == k {
+                return (&mut self.slots[i].1, false);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    pub fn insert(&mut self, key: (i64, i64, i64), val: usize) -> Option<usize> {
+        debug_assert!(val != Self::EMPTY);
+        let (slot, is_new) = self.slot_mut(key);
+        let prev = if is_new { None } else { Some(*slot) };
+        *slot = val;
+        prev
+    }
+
+    /// Returns `(value, was_inserted)`. If absent, inserts `default_val`.
+    pub fn entry_or_insert(&mut self, key: (i64, i64, i64), default_val: usize) -> (usize, bool) {
+        debug_assert!(default_val != Self::EMPTY);
+        let (slot, is_new) = self.slot_mut(key);
+        if is_new {
+            *slot = default_val;
+        }
+        (*slot, is_new)
+    }
+
+    /// Increment integer counter for `key` (starting at 0) and return the new count.
+    pub fn increment(&mut self, key: (i64, i64, i64)) -> usize {
+        self.add(key, 1)
+    }
+
+    /// Add `delta` to integer counter for `key` (starting at 0) and return the new count.
+    pub fn add(&mut self, key: (i64, i64, i64), delta: usize) -> usize {
+        let (slot, is_new) = self.slot_mut(key);
+        let next = if is_new { delta } else { slot.saturating_add(delta) };
+        *slot = next;
+        next
+    }
+
+    /// Saturating decrement of an existing counter for `key` (no-op if absent).
+    #[inline(never)]
+    pub fn dec(&mut self, key: (i64, i64, i64)) {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return;
+        }
+        let k = [key.0, key.1, key.2];
+        let mask = cap - 1;
+        let mut i = Self::hash_key(k) & mask;
+        loop {
+            let (sk, sv) = self.slots[i];
+            if sv == Self::EMPTY {
+                return;
+            }
+            if sk == k {
+                self.slots[i].1 = sv.saturating_sub(1);
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    pub fn contains_key(&self, key: (i64, i64, i64)) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ((i64, i64, i64), usize)> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|&(k, v)| (v != Self::EMPTY).then_some(((k[0], k[1], k[2]), v)))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|&(_, v)| (v != Self::EMPTY).then_some(v))
+    }
+}
 
 /// 64-byte cache-aligned, GPU-ready vertex format shared by rasterizer & path tracer.
 #[repr(C)]
@@ -267,7 +447,7 @@ impl TriMesh {
     /// (so split UV/normal seams belong to the same solid shell).
     pub fn connected_component_count(&self) -> usize {
         let quantize = quantize_pos_1e5;
-        let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        let mut vert_map = SpatialGridIndex::new();
         let mut parent: Vec<usize> = Vec::new();
 
         fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -286,18 +466,15 @@ impl TriMesh {
         }
 
         fn get_vid(
-            vert_map: &mut HashMap<(i64, i64, i64), usize>,
+            vert_map: &mut SpatialGridIndex,
             parent: &mut Vec<usize>,
             q: (i64, i64, i64),
         ) -> usize {
-            if let Some(&id) = vert_map.get(&q) {
-                id
-            } else {
-                let id = parent.len();
+            let (id, inserted) = vert_map.entry_or_insert(q, parent.len());
+            if inserted {
                 parent.push(id);
-                vert_map.insert(q, id);
-                id
             }
+            id
         }
 
         let mut any_tri = false;
@@ -329,9 +506,8 @@ impl TriMesh {
     /// Compute the quantized Euler characteristic `V - E + F` over valid non-degenerate triangles.
     pub fn euler_characteristic(&self) -> i64 {
         let quantize = quantize_pos_1e5;
-        type QEdge = ((i64, i64, i64), (i64, i64, i64));
-        let mut verts: HashMap<(i64, i64, i64), usize> = HashMap::new();
-        let mut edges: HashMap<QEdge, usize> = HashMap::new();
+        let mut verts = SpatialGridIndex::new();
+        let mut edges = SpatialGridIndex::new();
         let mut faces = 0i64;
         for tri in self.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -354,11 +530,14 @@ impl TriMesh {
             if q[0] == q[1] || q[1] == q[2] || q[2] == q[0] {
                 continue;
             }
-            verts.insert(q[0], 0);
-            verts.insert(q[1], 0);
-            verts.insert(q[2], 0);
-            for (a, b) in [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])] {
-                edges.insert(if a < b { (a, b) } else { (b, a) }, 0);
+            let mut v = [0usize; 3];
+            for k in 0..3 {
+                let next_id = verts.len();
+                v[k] = verts.entry_or_insert(q[k], next_id).0;
+            }
+            for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
+                let key = if a < b { (a as i64, b as i64, 0) } else { (b as i64, a as i64, 0) };
+                edges.entry_or_insert(key, 0);
             }
             faces += 1;
         }
@@ -394,10 +573,9 @@ impl TriMesh {
         let inv_cell = 1.0 / cell;
         let eps2 = (eps as f64) * (eps as f64);
 
-        // Reuse `HashMap<(i64, i64, i64), usize>` with an intrusive `next_in_cell` index chain
-        // (avoids per-cell Vec heap allocations and duplicate SwissTable monomorphization).
-        let mut grid: HashMap<(i64, i64, i64), usize> =
-            HashMap::with_capacity(self.vertices.len());
+        // Reuse `SpatialGridIndex` with an intrusive `next_in_cell` index chain
+        // (avoids per-cell Vec heap allocations and SwissTable monomorphization).
+        let mut grid = SpatialGridIndex::with_capacity(self.vertices.len());
         let mut next_in_cell: Vec<usize> = Vec::with_capacity(self.vertices.len());
         let mut new_verts: Vec<Vertex> = Vec::with_capacity(self.vertices.len());
         let mut remap = vec![0u32; self.vertices.len()];
@@ -419,7 +597,7 @@ impl TriMesh {
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(&head) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        if let Some(head) = grid.get((cx + dx, cy + dy, cz + dz)) {
                             let mut cand_idx = head;
                             while cand_idx != usize::MAX {
                                 let cp = new_verts[cand_idx].pos();
@@ -750,8 +928,8 @@ impl TriMesh {
             .count();
 
         let quantize = quantize_pos_1e5;
-        type QuantizedEdge = ((i64, i64, i64), (i64, i64, i64));
-        let mut edge_counts: HashMap<QuantizedEdge, usize> = HashMap::new();
+        let mut verts = SpatialGridIndex::new();
+        let mut edge_counts = SpatialGridIndex::new();
         let mut degenerate_triangles = 0usize;
         let mut out_of_bounds_indices = 0usize;
 
@@ -797,15 +975,20 @@ impl TriMesh {
                 degenerate_triangles += 1;
                 continue;
             }
-            for (a, b) in [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])] {
-                let key = if a < b { (a, b) } else { (b, a) };
-                *edge_counts.entry(key).or_insert(0) += 1;
+            let mut v = [0usize; 3];
+            for k in 0..3 {
+                let next_id = verts.len();
+                v[k] = verts.entry_or_insert(q[k], next_id).0;
+            }
+            for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
+                let key = if a < b { (a as i64, b as i64, 0) } else { (b as i64, a as i64, 0) };
+                edge_counts.increment(key);
             }
         }
 
         let mut boundary_edges = 0usize;
         let mut non_manifold_edges = 0usize;
-        for &count in edge_counts.values() {
+        for count in edge_counts.values() {
             if count == 1 {
                 boundary_edges += 1;
             } else if count > 2 {

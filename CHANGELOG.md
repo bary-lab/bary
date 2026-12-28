@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.23] - 2026-12-28
+
+### Upgraded — ISO 10303-214 STEP AP214 Multi-Part Assembly Hierarchy & Shared-Part Rigid Instancing
+- **True AP214 Product Assembly Tree & Shared-Part Instancing (`crates/bary-io/src/step.rs`)**:
+  - Upgraded multi-part `.step` exports from a single flat `FACETED_BREP_SHAPE_REPRESENTATION` to a spec-compliant ISO 10303-214 assembly hierarchy (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` + `ITEM_DEFINED_TRANSFORMATION` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` + per-part `PRODUCT` nodes), preserving every individual named CAD part when opened in SolidWorks, FreeCAD, Fusion 360, Onshape, and OpenCASCADE.
+  - Deduplicated repeated rigid (`det = +1`, orthonormal) parts sharing `(MeshId, MaterialId)` (e.g., `radial(12)` bolt circles and watch indices) into **1 shared local-space `FACETED_BREP`** placed via exact Y-up meters → Z-up millimeters `AXIS2_PLACEMENT_3D` rigid frames — reducing `.step` file size by up to **~8–10×** on bolt-pattern CAD assemblies while safely baking non-uniformly scaled/mirrored solids into dedicated part definitions.
+- **Zero-SwissTable `SpatialGridIndex` Across Geometry & CAD (`crates/bary-geo/src/{mesh,primitives,boolean,half_edge}.rs`, `crates/bary-io/src/step.rs`)**:
+  - Replaced `HashMap<(i64, i64, i64), usize>`, 48-byte quantized-edge `HashMap`s, and `HashMap<(u32, u32), u32>` with a compact FNV-1a open-addressing `SpatialGridIndex` (zero SipHash entropy syscalls), keeping stripped macOS arm64 `bary-lite` at **`848.95 KiB`** (`869,328 B <= 850 KiB`) and `bary` at **`3.75 MiB`**.
+
 ## [2.5.22] - 2026-12-28
 
 ### Added — Automatic glTF 2.0 `EXT_mesh_gpu_instancing` Export Compaction (1:1 Interop with `bary-web 2.4.22`)

@@ -1,7 +1,6 @@
-use crate::mesh::{TriMesh, Vertex};
+use crate::mesh::{SpatialGridIndex, TriMesh, Vertex};
 use bary_math::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 /// Parametric primitive specifications with sensible defaults.
@@ -338,18 +337,16 @@ pub fn build_icosphere(radius: f32, subdivisions: u32) -> TriMesh {
     ];
 
     for _ in 0..subdivisions {
-        let mut midpoint_cache: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut midpoint_cache = SpatialGridIndex::new();
         let mut next_tris = Vec::with_capacity(tris.len() * 4);
         let mut get_mid = |a: u32, b: u32, positions: &mut Vec<Vec3>| -> u32 {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if let Some(&idx) = midpoint_cache.get(&key) {
-                return idx;
+            let key = if a < b { (a as i64, b as i64, 0) } else { (b as i64, a as i64, 0) };
+            let (idx, inserted) = midpoint_cache.entry_or_insert(key, positions.len());
+            if inserted {
+                let mid = (positions[a as usize] + positions[b as usize]).normalize();
+                positions.push(mid);
             }
-            let mid = (positions[a as usize] + positions[b as usize]).normalize();
-            let idx = positions.len() as u32;
-            positions.push(mid);
-            midpoint_cache.insert(key, idx);
-            idx
+            idx as u32
         };
 
         for [a, b, c] in tris {
