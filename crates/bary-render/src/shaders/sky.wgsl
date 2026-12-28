@@ -9,9 +9,13 @@ struct CameraUniform {
     sun_dir_color: vec4<f32>,
     light_view_proj: mat4x4<f32>,
     light_view_proj_near: mat4x4<f32>,
+    spot_shadow_view_proj: mat4x4<f32>,
+    spot_shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
+@group(0) @binding(7) var hdri_tex: texture_2d<f32>;
+@group(0) @binding(8) var hdri_sampler: sampler;
 
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
@@ -97,13 +101,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.10, 0.11, 0.13, 1.0);
     }
 
+    let near_clip = cam.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
     let far_clip = cam.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
-    let world_dir = normalize(far_clip.xyz / far_clip.w - cam.camera_pos.xyz);
+    let near_pt = near_clip.xyz / select(1.0, near_clip.w, abs(near_clip.w) > 1e-6);
+    let far_pt = far_clip.xyz / select(1.0, far_clip.w, abs(far_clip.w) > 1e-6);
+    let world_dir = normalize(far_pt - near_pt);
 
     let y = clamp(world_dir.y, -1.0, 1.0);
     let sky_model = u32(cam.sky_horizon.w + 0.5);
     var col: vec3<f32>;
-    if (sky_model == 4u) {
+    if (cam.sun_dir_color.w > 0.5) {
+        let u = fract(atan2(world_dir.z, world_dir.x) / 6.28318530718 + 0.5);
+        let v = clamp(acos(y) * 0.31830988618, 0.0, 1.0);
+        col = max(textureSampleLevel(hdri_tex, hdri_sampler, vec2<f32>(u, v), 0.0).rgb, vec3<f32>(0.0))
+            * max(cam.params.y, 0.1);
+    } else if (sky_model == 4u) {
         col = cam.ground_color.rgb * 0.04;
     } else if (sky_model == 2u) {
         let base_dome = mix(cam.ground_color.rgb, cam.sky_horizon.rgb, smoothstep(-0.3, 0.4, y));

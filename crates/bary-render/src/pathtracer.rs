@@ -12,7 +12,6 @@ use bary_scene::{
     SkyModel, TextureId, ToneMapper,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
@@ -372,9 +371,9 @@ pub struct GpuPathTracer {
     tonemap_pipeline: wgpu::ComputePipeline,
     post_params_bufs: [wgpu::Buffer; 16],
 
-    prev_transforms: HashMap<EntityId, Mat4>,
+    prev_transforms: Vec<(EntityId, Mat4)>,
     prev_camera: Option<Camera>,
-    blas_cache: HashMap<BlasKey, CachedBlas>,
+    blas_cache: Vec<(BlasKey, CachedBlas)>,
     blas_build_count: u64,
     tlas_build_count: u64,
     scene_accel: Option<GpuSceneAccel>,
@@ -391,21 +390,21 @@ impl GpuPathTracer {
         let device = &ctx.device;
 
         let pt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio v2 Cinema PathTrace Shader"),
+            label: crate::dbg_label("Bary Studio v2 Cinema PathTrace Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/pathtrace.wgsl.z"
             )))),
         });
         let svgf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio v2 SVGF Denoiser Shader"),
+            label: crate::dbg_label("Bary Studio v2 SVGF Denoiser Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/svgf.wgsl.z"
             )))),
         });
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio v2 Optical PostProcess & AgX Shader"),
+            label: crate::dbg_label("Bary Studio v2 Optical PostProcess & AgX Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/postprocess.wgsl.z"
@@ -414,7 +413,7 @@ impl GpuPathTracer {
 
         // PathTrace bind group 0 (Scene: Uniform + Flat SAH BVH + Instances + Tris + Mats + Lights + HDRI + 2D PBR Textures + Sky 2D CDF)
         let pt_scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("PT Scene BGL"),
+            label: crate::dbg_label("PT Scene BGL"),
             entries: &[
                 bgl_uniform(0),
                 bgl_storage(1, true),
@@ -429,7 +428,7 @@ impl GpuPathTracer {
             ],
         });
         let pt_fb_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("PT Framebuffer BGL"),
+            label: crate::dbg_label("PT Framebuffer BGL"),
             entries: &[
                 bgl_storage(0, false),
                 bgl_storage(1, false),
@@ -439,12 +438,12 @@ impl GpuPathTracer {
             ],
         });
         let pt_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("PT Layout"),
+            label: crate::dbg_label("PT Layout"),
             bind_group_layouts: &[Some(&pt_scene_bgl), Some(&pt_fb_bgl)],
             immediate_size: 0,
         });
         let pt_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("PT Compute Pipeline"),
+            label: crate::dbg_label("PT Compute Pipeline"),
             layout: Some(&pt_layout),
             module: &pt_shader,
             entry_point: Some("cs_pathtrace"),
@@ -454,11 +453,11 @@ impl GpuPathTracer {
 
         // ReSTIR DI BGL & Pipelines (only binds accum_buf + gbuf_albedo on Group 1 -> 9+2+3 = 14 <= 16 storage buffers!)
         let restir_fb_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ReSTIR FB BGL"),
+            label: crate::dbg_label("ReSTIR FB BGL"),
             entries: &[bgl_storage(0, false), bgl_storage(1, false)],
         });
         let restir_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ReSTIR DI BGL"),
+            label: crate::dbg_label("ReSTIR DI BGL"),
             entries: &[
                 bgl_uniform(0),
                 bgl_storage(1, true),
@@ -467,13 +466,13 @@ impl GpuPathTracer {
             ],
         });
         let restir_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ReSTIR DI Layout"),
+            label: crate::dbg_label("ReSTIR DI Layout"),
             bind_group_layouts: &[Some(&pt_scene_bgl), Some(&restir_fb_bgl), Some(&restir_bgl)],
             immediate_size: 0,
         });
         let restir_init_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ReSTIR DI Init Pipeline"),
+                label: crate::dbg_label("ReSTIR DI Init Pipeline"),
                 layout: Some(&restir_layout),
                 module: &pt_shader,
                 entry_point: Some("cs_restir_init"),
@@ -482,7 +481,7 @@ impl GpuPathTracer {
             });
         let restir_spatial_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ReSTIR DI Spatial Pipeline"),
+                label: crate::dbg_label("ReSTIR DI Spatial Pipeline"),
                 layout: Some(&restir_layout),
                 module: &pt_shader,
                 entry_point: Some("cs_restir_spatial"),
@@ -491,7 +490,7 @@ impl GpuPathTracer {
             });
         let restir_params_bufs = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("RestirParams Slot"),
+                label: crate::dbg_label("RestirParams Slot"),
                 size: std::mem::size_of::<RestirParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -500,7 +499,7 @@ impl GpuPathTracer {
 
         // SVGF Denoiser BGL & Pipelines
         let svgf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("SVGF BGL"),
+            label: crate::dbg_label("SVGF BGL"),
             entries: &[
                 bgl_uniform(0),
                 bgl_storage(1, true),
@@ -516,13 +515,13 @@ impl GpuPathTracer {
             ],
         });
         let svgf_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("SVGF Layout"),
+            label: crate::dbg_label("SVGF Layout"),
             bind_group_layouts: &[Some(&svgf_bgl)],
             immediate_size: 0,
         });
         let svgf_temporal_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("SVGF Temporal Pipeline"),
+                label: crate::dbg_label("SVGF Temporal Pipeline"),
                 layout: Some(&svgf_layout),
                 module: &svgf_shader,
                 entry_point: Some("cs_svgf_temporal"),
@@ -531,7 +530,7 @@ impl GpuPathTracer {
             });
         let svgf_atrous_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("SVGF Atrous Pipeline"),
+                label: crate::dbg_label("SVGF Atrous Pipeline"),
                 layout: Some(&svgf_layout),
                 module: &svgf_shader,
                 entry_point: Some("cs_svgf_atrous"),
@@ -541,7 +540,7 @@ impl GpuPathTracer {
 
         // Post-Processing BGL & Pipelines (Bloom Extract, Blur, AgX Tonemap Resolve)
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("PostProcess BGL"),
+            label: crate::dbg_label("PostProcess BGL"),
             entries: &[
                 bgl_uniform(0),
                 bgl_storage(1, true),
@@ -560,13 +559,13 @@ impl GpuPathTracer {
             ],
         });
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("PostProcess Layout"),
+            label: crate::dbg_label("PostProcess Layout"),
             bind_group_layouts: &[Some(&post_bgl)],
             immediate_size: 0,
         });
         let bloom_extract_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Bloom Extract Pipeline"),
+                label: crate::dbg_label("Bloom Extract Pipeline"),
                 layout: Some(&post_layout),
                 module: &post_shader,
                 entry_point: Some("cs_bloom_extract"),
@@ -575,7 +574,7 @@ impl GpuPathTracer {
             });
         let bloom_downsample_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Bloom Downsample Pipeline"),
+                label: crate::dbg_label("Bloom Downsample Pipeline"),
                 layout: Some(&post_layout),
                 module: &post_shader,
                 entry_point: Some("cs_bloom_downsample"),
@@ -584,7 +583,7 @@ impl GpuPathTracer {
             });
         let bloom_upsample_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Bloom Upsample Pipeline"),
+                label: crate::dbg_label("Bloom Upsample Pipeline"),
                 layout: Some(&post_layout),
                 module: &post_shader,
                 entry_point: Some("cs_bloom_upsample"),
@@ -592,7 +591,7 @@ impl GpuPathTracer {
                 cache: None,
             });
         let tonemap_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("AgX Tonemap Resolve Pipeline"),
+            label: crate::dbg_label("AgX Tonemap Resolve Pipeline"),
             layout: Some(&post_layout),
             module: &post_shader,
             entry_point: Some("cs_tonemap_resolve"),
@@ -601,7 +600,7 @@ impl GpuPathTracer {
         });
 
         let pt_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("PtParams"),
+            label: crate::dbg_label("PtParams"),
             size: std::mem::size_of::<PtParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -620,7 +619,7 @@ impl GpuPathTracer {
         });
         let post_params_bufs = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("PostParams Slot"),
+                label: crate::dbg_label("PostParams Slot"),
                 size: std::mem::size_of::<PostParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -630,7 +629,7 @@ impl GpuPathTracer {
         // 1-texel dummy HDRI buffer until a `.hdr` file is configured
         let dummy_hdri = [0.0f32; 4];
         let hdri_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Dummy HDRI"),
+            label: crate::dbg_label("Dummy HDRI"),
             contents: bytemuck::cast_slice(&dummy_hdri),
             usage: wgpu::BufferUsages::STORAGE,
         });
@@ -656,9 +655,9 @@ impl GpuPathTracer {
             bloom_upsample_pipeline,
             tonemap_pipeline,
             post_params_bufs,
-            prev_transforms: HashMap::new(),
+            prev_transforms: Vec::new(),
             prev_camera: None,
-            blas_cache: HashMap::new(),
+            blas_cache: Vec::new(),
             blas_build_count: 0,
             tlas_build_count: 0,
             scene_accel: None,
@@ -751,7 +750,7 @@ impl GpuPathTracer {
                     .ctx
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Cinema HDRI"),
+                        label: crate::dbg_label("Cinema HDRI"),
                         contents: bytemuck::cast_slice(&pixels),
                         usage: wgpu::BufferUsages::STORAGE,
                     });
@@ -834,7 +833,7 @@ impl GpuPathTracer {
                 continue;
             }
             let key = compute_blas_key(mid, &asset.mesh);
-            if !self.blas_cache.contains_key(&key)
+            if self.blas_cache.binary_search_by_key(&key, |(k, _)| *k).is_err()
                 && let Err(pos) = missing_seen.binary_search(&key)
             {
                 missing_seen.insert(pos, key);
@@ -873,20 +872,27 @@ impl GpuPathTracer {
                 });
                 for chunk in built {
                     for (k, blas) in chunk {
-                        self.blas_cache.insert(k, blas);
+                        match self.blas_cache.binary_search_by_key(&k, |(bk, _)| *bk) {
+                            Ok(i) => self.blas_cache[i].1 = blas,
+                            Err(i) => self.blas_cache.insert(i, (k, blas)),
+                        }
                         self.blas_build_count += 1;
                     }
                 }
             } else {
                 for (k, mesh) in missing_blas {
-                    self.blas_cache.insert(k, build_cached_blas(mesh));
+                    let blas = build_cached_blas(mesh);
+                    match self.blas_cache.binary_search_by_key(&k, |(bk, _)| *bk) {
+                        Ok(i) => self.blas_cache[i].1 = blas,
+                        Err(i) => self.blas_cache.insert(i, (k, blas)),
+                    }
                     self.blas_build_count += 1;
                 }
             }
         }
 
         let mut raw_instances: Vec<RawInstance> = Vec::new();
-        let mut curr_transforms: HashMap<EntityId, Mat4> = HashMap::new();
+        let mut curr_transforms: Vec<(EntityId, Mat4)> = Vec::with_capacity(scene.entities.len());
         let mut unique_blas_keys: Vec<BlasKey> = Vec::new();
         let mut unique_blas_index: Vec<(BlasKey, usize)> = Vec::new();
         let mut instanced_tri_count = 0usize;
@@ -908,11 +914,21 @@ impl GpuPathTracer {
                 continue;
             }
             let inv_world = world.inverse();
-            let prev_world = self.prev_transforms.get(&eid).copied().unwrap_or(world);
-            curr_transforms.insert(eid, world);
+            let prev_world = self
+                .prev_transforms
+                .binary_search_by_key(&eid, |(k, _)| *k)
+                .ok()
+                .map(|i| self.prev_transforms[i].1)
+                .unwrap_or(world);
+            curr_transforms.push((eid, world));
 
             let key = compute_blas_key(mid, &asset.mesh);
-            let Some(cached) = self.blas_cache.get(&key) else {
+            let Some(cached) = self
+                .blas_cache
+                .binary_search_by_key(&key, |(k, _)| *k)
+                .ok()
+                .map(|i| &self.blas_cache[i].1)
+            else {
                 continue;
             };
             if cached.bvh.is_empty() || cached.local_geom.is_empty() {
@@ -964,7 +980,12 @@ impl GpuPathTracer {
             tlas_nodes.len()
                 + unique_blas_keys
                     .iter()
-                    .map(|k| self.blas_cache[k].bvh.nodes.len())
+                    .filter_map(|k| {
+                        self.blas_cache
+                            .binary_search_by_key(k, |(bk, _)| *bk)
+                            .ok()
+                            .map(|i| self.blas_cache[i].1.bvh.nodes.len())
+                    })
                     .sum::<usize>(),
         );
         all_nodes.extend_from_slice(&tlas_nodes);
@@ -980,7 +1001,11 @@ impl GpuPathTracer {
         let mut running_tri_offset: u32 = 0;
 
         for &key in &unique_blas_keys {
-            let cached = &self.blas_cache[&key];
+            let blas_pos = self
+                .blas_cache
+                .binary_search_by_key(&key, |(bk, _)| *bk)
+                .expect("active BLAS must exist in cache");
+            let cached = &self.blas_cache[blas_pos].1;
             let node_base = all_nodes.len() as u32;
             let tri_base = running_tri_offset;
             blas_root_offsets.push(node_base);
@@ -1068,7 +1093,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT Two-Level TLAS+BLAS Nodes"),
+                label: crate::dbg_label("PT Two-Level TLAS+BLAS Nodes"),
                 contents: bytemuck::cast_slice(&all_nodes),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -1076,7 +1101,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT Instances"),
+                label: crate::dbg_label("PT Instances"),
                 contents: bytemuck::cast_slice(&gpu_instances),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -1096,7 +1121,7 @@ impl GpuPathTracer {
             self.ctx
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("PT Shared BLAS Hot/Cold SoA Triangles"),
+                    label: crate::dbg_label("PT Shared BLAS Hot/Cold SoA Triangles"),
                     contents: &packed,
                     usage: wgpu::BufferUsages::STORAGE,
                 })
@@ -1105,7 +1130,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT Materials"),
+                label: crate::dbg_label("PT Materials"),
                 contents: bytemuck::cast_slice(&gpu_mats),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -1113,7 +1138,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT Analytic + Emissive Mesh Lights"),
+                label: crate::dbg_label("PT Analytic + Emissive Mesh Lights"),
                 contents: bytemuck::cast_slice(&gpu_lights),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -1121,7 +1146,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT 2D Texture Metadata"),
+                label: crate::dbg_label("PT 2D Texture Metadata"),
                 contents: bytemuck::cast_slice(&gpu_textures),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -1129,7 +1154,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT 2D Texture Texels"),
+                label: crate::dbg_label("PT 2D Texture Texels"),
                 contents: bytemuck::cast_slice(&gpu_texels),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -1138,7 +1163,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("PT 64x32 Sky/HDRI Importance Sampling CDF"),
+                label: crate::dbg_label("PT 64x32 Sky/HDRI Importance Sampling CDF"),
                 contents: bytemuck::cast_slice(&sky_cdf_data),
                 usage: wgpu::BufferUsages::STORAGE,
             });
@@ -1195,7 +1220,7 @@ impl GpuPathTracer {
             })
         };
         let output_texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio Cinema Output"),
+            label: crate::dbg_label("Bary Studio Cinema Output"),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -1228,14 +1253,14 @@ impl GpuPathTracer {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let output_padded_bpr = unpadded_bpr.div_ceil(align) * align;
         let output_staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("PT Persistent Readback Staging"),
+            label: crate::dbg_label("PT Persistent Readback Staging"),
             size: (output_padded_bpr * h) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         #[cfg(feature = "oidn")]
         let oidn_staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("OIDN Persistent Batched AOV Staging"),
+            label: crate::dbg_label("OIDN Persistent Batched AOV Staging"),
             size: byte_size * 3,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -1574,7 +1599,7 @@ impl GpuPathTracer {
         self.prev_transforms.clear();
         for &eid in scene.entities.keys() {
             if scene.is_effectively_visible(eid) {
-                self.prev_transforms.insert(eid, scene.world_matrix(eid));
+                self.prev_transforms.push((eid, scene.world_matrix(eid)));
             }
         }
         if let Some(acc) = self.accum.as_mut() {
@@ -1596,7 +1621,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("PT Readback"),
+                label: crate::dbg_label("PT Readback"),
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -1755,7 +1780,7 @@ impl GpuPathTracer {
             .write_buffer(&self.pt_params_buf, 0, bytemuck::bytes_of(&params));
 
         let pt_scene_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("PT Scene BG"),
+            label: crate::dbg_label("PT Scene BG"),
             layout: &self.pt_scene_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.pt_params_buf.as_entire_binding() },
@@ -1771,7 +1796,7 @@ impl GpuPathTracer {
             ],
         });
         let pt_fb_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("PT FB BG"),
+            label: crate::dbg_label("PT FB BG"),
             layout: &self.pt_fb_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: acc.accum_buf.as_entire_binding() },
@@ -1834,11 +1859,11 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("PT Trace + ReSTIR DI Encoder"),
+                label: crate::dbg_label("PT Trace + ReSTIR DI Encoder"),
             });
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Cinema PathTrace Pass"),
+                label: crate::dbg_label("Cinema PathTrace Pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.pt_pipeline);
@@ -1849,7 +1874,7 @@ impl GpuPathTracer {
         // Unbiased Spatiotemporal ReSTIR DI (Initial M=16 RIS + Visibility + Temporal + 2-Pass Pairwise MIS Spatial)
         let restir_fb_bg = if restir_subpasses > 0 {
             Some(self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ReSTIR FB BG"),
+                label: crate::dbg_label("ReSTIR FB BG"),
                 layout: &self.restir_fb_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: acc.accum_buf.as_entire_binding() },
@@ -1863,7 +1888,7 @@ impl GpuPathTracer {
             let r_fb_bg = restir_fb_bg.as_ref().unwrap();
             let base_slot = sp_i * 3;
             let init_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ReSTIR Init BG"),
+                label: crate::dbg_label("ReSTIR Init BG"),
                 layout: &self.restir_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot].as_entire_binding() },
@@ -1873,7 +1898,7 @@ impl GpuPathTracer {
                 ],
             });
             let sp1_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ReSTIR Spatial 1 BG"),
+                label: crate::dbg_label("ReSTIR Spatial 1 BG"),
                 layout: &self.restir_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot + 1].as_entire_binding() },
@@ -1883,7 +1908,7 @@ impl GpuPathTracer {
                 ],
             });
             let sp2_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ReSTIR Spatial 2 Shade BG"),
+                label: crate::dbg_label("ReSTIR Spatial 2 Shade BG"),
                 layout: &self.restir_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.restir_params_bufs[base_slot + 2].as_entire_binding() },
@@ -1894,7 +1919,7 @@ impl GpuPathTracer {
             });
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ReSTIR DI Init"),
+                    label: crate::dbg_label("ReSTIR DI Init"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.restir_init_pipeline);
@@ -1905,7 +1930,7 @@ impl GpuPathTracer {
             }
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ReSTIR DI Spatial 1"),
+                    label: crate::dbg_label("ReSTIR DI Spatial 1"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.restir_spatial_pipeline);
@@ -1916,7 +1941,7 @@ impl GpuPathTracer {
             }
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ReSTIR DI Spatial 2 + Shade"),
+                    label: crate::dbg_label("ReSTIR DI Spatial 2 + Shade"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.restir_spatial_pipeline);
@@ -2010,7 +2035,7 @@ impl GpuPathTracer {
         }
 
         let temp_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("SVGF Temporal BG"),
+            label: crate::dbg_label("SVGF Temporal BG"),
             layout: &self.svgf_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_bufs[0].as_entire_binding() },
@@ -2031,13 +2056,13 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Cinema Batched Resolve (SVGF + Bloom + AgX)"),
+                label: crate::dbg_label("Cinema Batched Resolve (SVGF + Bloom + AgX)"),
             });
 
         // Pass 2: SVGF Temporal Reprojection + Moments/Variance
         {
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("SVGF Temporal"),
+                label: crate::dbg_label("SVGF Temporal"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.svgf_temporal_pipeline);
@@ -2055,7 +2080,7 @@ impl GpuPathTracer {
                 (&acc.atrous_pong, &acc.atrous_ping)
             };
             let atrous_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("SVGF Atrous BG"),
+                label: crate::dbg_label("SVGF Atrous BG"),
                 layout: &self.svgf_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.svgf_params_bufs[1 + i].as_entire_binding() },
@@ -2072,7 +2097,7 @@ impl GpuPathTracer {
                 ],
             });
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("SVGF Atrous"),
+                label: crate::dbg_label("SVGF Atrous"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.svgf_atrous_pipeline);
@@ -2143,7 +2168,7 @@ impl GpuPathTracer {
                 .ctx
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("OIDN Batched AOV Readback"),
+                    label: crate::dbg_label("OIDN Batched AOV Readback"),
                 });
             enc.copy_buffer_to_buffer(&acc.hdr_buf, 0, &acc.oidn_staging, 0, byte_size);
             enc.copy_buffer_to_buffer(&acc.gbuf_albedo, 0, &acc.oidn_staging, byte_size, byte_size);
@@ -2211,7 +2236,7 @@ impl GpuPathTracer {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Cinema Pro PostProcess (5-Mip Bloom + AgX)"),
+                label: crate::dbg_label("Cinema Pro PostProcess (5-Mip Bloom + AgX)"),
             });
         self.encode_bloom_and_tonemap(&mut enc, scene, acc, w, h);
         self.ctx.queue.submit(Some(enc.finish()));
@@ -2409,7 +2434,7 @@ impl GpuPathTracer {
         wg_y: u32,
     ) {
         let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("PostProcess BG"),
+            label: crate::dbg_label("PostProcess BG"),
             layout: &self.post_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
@@ -2420,7 +2445,7 @@ impl GpuPathTracer {
             ],
         });
         let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Cinema PostProcess"),
+            label: crate::dbg_label("Cinema PostProcess"),
             timestamp_writes: None,
         });
         cpass.set_pipeline(pipeline);
@@ -3675,7 +3700,7 @@ fn readback_vec4_buffer(
 ) -> Result<Vec<[f32; 4]>, RenderError> {
     let byte_size = (w as u64) * (h as u64) * 16;
     let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("AOV Readback Staging"),
+        label: crate::dbg_label("AOV Readback Staging"),
         size: byte_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
@@ -3683,7 +3708,7 @@ fn readback_vec4_buffer(
     let mut enc = ctx
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("AOV Readback"),
+            label: crate::dbg_label("AOV Readback"),
         });
     enc.copy_buffer_to_buffer(src, 0, &staging, 0, byte_size);
     ctx.queue.submit(Some(enc.finish()));
@@ -3709,7 +3734,7 @@ fn readback_vec4_buffer(
 }
 
 /// Pure-Rust Radiance `.hdr` (RGBE) Panorama Loader (supports both RLE and uncompressed scanlines).
-fn load_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<[f32; 4]>), String> {
+pub(crate) fn load_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<[f32; 4]>), String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut pos = 0usize;
     // Skip header lines until empty line

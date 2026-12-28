@@ -16,8 +16,7 @@ use bary_scene::{
     ToneMapper, TrackTarget,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::{Map as JsonMap, Value, json};
 use std::path::Path;
 
 pub const BARY_SCENE_IR_SCHEMA: &str = "bary.scene.v1";
@@ -287,7 +286,7 @@ pub enum BaryGeometryKind {
 pub struct BaryGeometry {
     pub kind: BaryGeometryKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<BTreeMap<String, Value>>,
+    pub params: Option<JsonMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
     pub bounds_min: [f32; 3],
@@ -510,8 +509,8 @@ fn mesh_has_vertex_colors(mesh: &TriMesh) -> bool {
     })
 }
 
-fn build_inline_mesh_params(mesh: &TriMesh) -> BTreeMap<String, Value> {
-    let mut params = BTreeMap::new();
+fn build_inline_mesh_params(mesh: &TriMesh) -> JsonMap<String, Value> {
+    let mut params = JsonMap::new();
     let positions: Vec<f32> = mesh
         .vertices
         .iter()
@@ -567,7 +566,7 @@ fn export_node_geometry(scene: &Scene, ent: &Entity) -> BaryGeometry {
             None => true,
         };
         if matches_mesh {
-            let mut params = BTreeMap::new();
+            let mut params = JsonMap::new();
             match *prim {
                 PrimitiveSpec::Cube { size } => {
                     let s = clean_arr3(size);
@@ -1075,7 +1074,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
     ir
 }
 
-fn param_f32(params: Option<&BTreeMap<String, Value>>, key: &str, default: f32) -> f32 {
+fn param_f32(params: Option<&JsonMap<String, Value>>, key: &str, default: f32) -> f32 {
     params
         .and_then(|m| m.get(key))
         .and_then(|v| v.as_f64())
@@ -1084,7 +1083,7 @@ fn param_f32(params: Option<&BTreeMap<String, Value>>, key: &str, default: f32) 
         .unwrap_or(default)
 }
 
-fn param_u32(params: Option<&BTreeMap<String, Value>>, key: &str, default: u32) -> u32 {
+fn param_u32(params: Option<&JsonMap<String, Value>>, key: &str, default: u32) -> u32 {
     params
         .and_then(|m| m.get(key))
         .and_then(|v| v.as_u64())
@@ -1092,7 +1091,7 @@ fn param_u32(params: Option<&BTreeMap<String, Value>>, key: &str, default: u32) 
         .unwrap_or(default)
 }
 
-fn param_vec3(params: Option<&BTreeMap<String, Value>>, key: &str) -> Option<[f32; 3]> {
+fn param_vec3(params: Option<&JsonMap<String, Value>>, key: &str) -> Option<[f32; 3]> {
     let arr = params?.get(key)?.as_array()?;
     if arr.len() < 3 {
         return None;

@@ -28,8 +28,6 @@ use bary_math::{Mat4, Transform, Vec3};
 use bary_scene::{Entity, InterpolationMode, Keyframe, Light, LightId, PbrMaterial, TextureData, TrackTarget};
 use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
-#[cfg(feature = "full-io")]
-use std::collections::BTreeSet;
 use std::path::Path;
 
 #[cfg(feature = "full-io")]
@@ -588,7 +586,6 @@ pub fn import_gltf_bytes_at_time(
 
     let default_mat = scene.materials.keys().next().copied();
     let mut created = Vec::new();
-    let mut visited_nodes: BTreeSet<usize> = BTreeSet::new();
 
     // Evaluate glTF keyframe animation (explicit `anim_time`, `BARY_GLTF_ANIM_TIME`, or default t=0.0)
     // and compute per-node local/world matrices for exact skeletal skinning & animated hierarchies!
@@ -602,6 +599,7 @@ pub fn import_gltf_bytes_at_time(
         })
         .unwrap_or(0.0);
     let (node_local_mats, node_world_mats) = evaluate_gltf_pose(&gltf_doc, &buffers, anim_time);
+    let mut visited_nodes = vec![false; node_local_mats.len()];
 
     // Mesh cache keyed by `(gltf_mesh_idx, prim_idx, uv_transform_bits, neg_bake, skin_node_key)`
     let mut imported_mesh_cache: Vec<(MeshCacheKey, MeshId)> = Vec::new();
@@ -612,7 +610,7 @@ pub fn import_gltf_bytes_at_time(
         .and_then(|e| e.get("KHR_lights_punctual"))
         .and_then(|k| k.get("lights"))
         .and_then(|v| v.as_array());
-    let mut imported_light_nodes: BTreeSet<usize> = BTreeSet::new();
+    let mut imported_light_nodes = vec![false; node_local_mats.len()];
 
     // Per glTF 2.0 §3.5 ("Scenes"), load ONLY `default_scene` (falling back to scene 0) so
     // multi-scene Blender exports never merge hidden/asset scenes or duplicate every mesh N times!
@@ -1593,20 +1591,21 @@ fn evaluate_gltf_pose(
         parent_w: Mat4,
         local_mats: &[Mat4],
         world_mats: &mut [Mat4],
-        vis: &mut BTreeSet<usize>,
+        vis: &mut [bool],
     ) {
         let idx = node.index();
-        if idx >= local_mats.len() || !vis.insert(idx) {
+        if idx >= local_mats.len() || vis[idx] {
             return;
         }
+        vis[idx] = true;
         let w = parent_w * local_mats[idx];
         world_mats[idx] = if w.is_finite() { w } else { parent_w };
         for ch in node.children() {
             dfs_world(&ch, world_mats[idx], local_mats, world_mats, vis);
         }
-        vis.remove(&idx);
+        vis[idx] = false;
     }
-    let mut vis = BTreeSet::new();
+    let mut vis = vec![false; local_mats.len()];
     if let Some(sc) = gltf_doc.default_scene().or_else(|| gltf_doc.scenes().next()) {
         for root in sc.nodes() {
             dfs_world(&root, Mat4::IDENTITY, &local_mats, &mut world_mats, &mut vis);
@@ -1656,7 +1655,7 @@ fn import_punctual_light(
     node_world: Mat4,
     raw_nodes: Option<&Vec<Value>>,
     raw_lights: Option<&Vec<Value>>,
-    imported_light_nodes: &mut BTreeSet<usize>,
+    imported_light_nodes: &mut [bool],
 ) {
     let (Some(rnodes), Some(rlights)) = (raw_nodes, raw_lights) else {
         return;
@@ -1670,9 +1669,13 @@ fn import_punctual_light(
     else {
         return;
     };
-    if !imported_light_nodes.insert(node_idx) {
+    let Some(slot) = imported_light_nodes.get_mut(node_idx) else {
+        return;
+    };
+    if *slot {
         return;
     }
+    *slot = true;
     let Some(ldef) = rlights.get(lidx as usize) else {
         return;
     };
@@ -1876,20 +1879,23 @@ fn import_node(
     node_world_mats: &[Mat4],
     raw_nodes: Option<&Vec<Value>>,
     raw_punctual_lights: Option<&Vec<Value>>,
-    imported_light_nodes: &mut BTreeSet<usize>,
+    imported_light_nodes: &mut [bool],
     mat_map: &[Option<MaterialId>],
     mat_uv_transforms: &[Option<GltfUvTransform>],
     default_mat: Option<MaterialId>,
     imported_mesh_cache: &mut Vec<(MeshCacheKey, MeshId)>,
-    visited_nodes: &mut BTreeSet<usize>,
+    visited_nodes: &mut [bool],
     created: &mut Vec<EntityId>,
 ) -> Result<(), IoError> {
     // Guard against cyclic node graphs in malformed glTF files
-    if !visited_nodes.insert(node.index()) {
-        return Err(IoError::Gltf(format!(
-            "cycle detected in glTF node hierarchy at node {}",
-            node.index()
-        )));
+    if let Some(v) = visited_nodes.get_mut(node.index()) {
+        if *v {
+            return Err(IoError::Gltf(format!(
+                "cycle detected in glTF node hierarchy at node {}",
+                node.index()
+            )));
+        }
+        *v = true;
     }
 
     let raw_local = node_local_mats
@@ -2283,7 +2289,7 @@ fn import_node(
                 }
             }
         }
-    } else if (!imported_light_nodes.contains(&node.index()) && node.camera().is_none())
+    } else if (!imported_light_nodes.get(node.index()).copied().unwrap_or(false) && node.camera().is_none())
         || node.children().next().is_some()
     {
         let eid = scene.alloc_entity_id();
@@ -2334,7 +2340,9 @@ fn import_node(
         )?;
     }
 
-    visited_nodes.remove(&node.index());
+    if let Some(v) = visited_nodes.get_mut(node.index()) {
+        *v = false;
+    }
     Ok(())
 }
 } // mod import_impl

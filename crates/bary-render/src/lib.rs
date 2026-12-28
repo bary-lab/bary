@@ -21,6 +21,13 @@ pub use types::{
     ShadingMode,
 };
 
+/// Zero-cost debug-only `wgpu` resource label: keeps full Metal/Vulkan debugger names in
+/// debug builds while constant-folding to `None` in release builds to shed static string bloat.
+#[inline(always)]
+pub(crate) const fn dbg_label(s: &'static str) -> Option<&'static str> {
+    if cfg!(debug_assertions) { Some(s) } else { None }
+}
+
 /// Inflate a build-time minified + raw-deflated WGSL shader (`build.rs`) into UTF-8 source.
 /// Cuts ~100 KiB of static ASCII WGSL out of `bary` & `bary-pro` with < 0.5 ms total init cost.
 #[inline(never)]
@@ -3970,6 +3977,112 @@ mod tests {
         assert!(
             center_unshadowed > center_shadowed + 60.0,
             "disabling spot cast_shadows must illuminate the occluded floor center (off={center_unshadowed:.1}, on={center_shadowed:.1})"
+        );
+    }
+
+    #[test]
+    fn headless_metal_viewport_hdri_skybox_and_ibl_reflections() {
+        // Synthesize a tiny valid uncompressed Radiance .hdr file:
+        // top half = bright emerald green sky [0.05, 4.0, 0.10], bottom half = dim crimson ground [0.25, 0.02, 0.02]
+        let hdr_path = std::env::temp_dir().join(format!(
+            "bary_vp_hdri_test_{}.hdr",
+            std::process::id()
+        ));
+        let w = 16usize;
+        let h = 8usize;
+        let mut bytes = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n").into_bytes();
+        // RGBE helper: v = m * 2^(e - 128) / 256
+        let encode_rgbe = |r: f32, g: f32, b: f32| -> [u8; 4] {
+            let max_c = r.max(g).max(b);
+            if max_c < 1e-32 {
+                return [0, 0, 0, 0];
+            }
+            let exp = max_c.log2().floor() as i32 + 1;
+            let scale = 256.0 / (2.0f32).powi(exp);
+            [
+                (r * scale).clamp(0.0, 255.0) as u8,
+                (g * scale).clamp(0.0, 255.0) as u8,
+                (b * scale).clamp(0.0, 255.0) as u8,
+                (exp + 128).clamp(0, 255) as u8,
+            ]
+        };
+        let top_px = encode_rgbe(0.01, 1.2, 0.02);
+        let bot_px = encode_rgbe(0.25, 0.02, 0.02);
+        for y in 0..h {
+            let px = if y < h / 2 { top_px } else { bot_px };
+            for _ in 0..w {
+                bytes.extend_from_slice(&px);
+            }
+        }
+        std::fs::write(&hdr_path, &bytes).expect("write test hdr");
+
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+        let mut scene = Scene::new_empty("ViewportHdriTest");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.environment.ground_color = [0.02, 0.02, 0.02];
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.0;
+        scene.environment.hdri_path = Some(hdr_path.to_string_lossy().into_owned());
+
+        let mut chrome = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "MirrorChrome");
+        chrome.base_color = [0.98, 0.98, 0.98, 1.0];
+        chrome.metallic = 1.0;
+        chrome.roughness = 0.06;
+        let mid = scene.add_material(chrome);
+        scene.create_primitive_entity(
+            "chrome_sphere",
+            bary_geo::PrimitiveSpec::UvSphere {
+                radius: 0.9,
+                segments: 32,
+                rings: 16,
+            },
+            bary_math::Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.15, 3.2);
+        scene.active_camera_mut().target = bary_math::Vec3::new(0.0, 0.0, 0.0);
+
+        let req = OffscreenRenderRequest {
+            width: 96,
+            height: 96,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+
+        let with_hdri = renderer.render_offscreen(&scene, &req).expect("hdri viewport render");
+
+        // Top-left sky pixel (8, 8) must sample emerald HDRI sky
+        let sky_i = (8 * 96 + 8) * 4;
+        let (sr, sg, sb) = (with_hdri.rgba[sky_i], with_hdri.rgba[sky_i + 1], with_hdri.rgba[sky_i + 2]);
+        assert!(
+            sg > 140 && sg > sr.saturating_add(70) && sg > sb.saturating_add(70),
+            "viewport skybox must render emerald HDRI upper hemisphere: rgb=({sr},{sg},{sb})"
+        );
+
+        // Upper-center of chrome sphere (48, 34) reflects upper emerald HDRI hemisphere via mipmapped IBL
+        let sph_i = (34 * 96 + 48) * 4;
+        let (mr, mg, mb) = (with_hdri.rgba[sph_i], with_hdri.rgba[sph_i + 1], with_hdri.rgba[sph_i + 2]);
+        assert!(
+            mg > 100 && mg > mr.saturating_add(45) && mg > mb.saturating_add(45),
+            "chrome sphere must reflect emerald HDRI via viewport mipmapped IBL: rgb=({mr},{mg},{mb})"
+        );
+
+        // Clearing hdri_path must cleanly revert back to dark BlackStudio procedural environment
+        scene.environment.hdri_path = None;
+        scene.bump_version();
+        let without_hdri = renderer.render_offscreen(&scene, &req).expect("no-hdri fallback render");
+        let _ = std::fs::remove_file(&hdr_path);
+
+        assert!(
+            with_hdri.mean_luminance() > without_hdri.mean_luminance() + 0.15,
+            "clearing hdri_path must revert to dark BlackStudio: with={:.3}, without={:.3}",
+            with_hdri.mean_luminance(),
+            without_hdri.mean_luminance()
         );
     }
 }

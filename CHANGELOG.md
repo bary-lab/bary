@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.41] - 2026-12-28
+
+### Added, Fixed & Optimized — Real-Time PBR Viewport Equirectangular HDRI Skybox + Mipmapped IBL, Orthographic Sky Fix & Zero-HashMap PathTracer Caches (`gpu` gated — 0 B in `bary-lite`)
+- **Real-Time Viewport Equirectangular HDRI Skybox & Prefiltered Mipmapped IBL (`crates/bary-render/src/{renderer.rs,pathtracer.rs,shaders/sky.wgsl,shaders/pbr.wgsl,lib.rs}`)**:
+  - Shared `pub(crate) load_radiance_hdr` from `pathtracer.rs` into `BaryRenderer` with a zero-dependency IEEE-754 `f32 -> f16` (`Rgba16Float`) uploader and wrap-around 2×2 mipmap pyramid generator (`mip_level_count = max(w, h).ilog2() + 1`, clamped safely to `[0, 65000]` so extreme HDRI solar spikes never overflow to `Inf`/`NaN`).
+  - Extended `camera_bgl` with `@binding(7) hdri_tex` and `@binding(8) hdri_sampler` (`Repeat` U / `ClampToEdge` V, trilinear filtering) and packed `hdri_max_mip` into the free `CameraUniform.sun_dir_color.w` slot (**0 B uniform struct growth**; lazy 1×1 dummy fallback when `hdri_path` is unset).
+  - Upgraded `sky.wgsl` and `pbr.wgsl` `sample_sky_ibl(dir, roughness)` to sample the exact same equirectangular longitude/latitude convention as `pathtrace.wgsl`, giving real-time HDRI skybox backdrops, glossy-to-rough prefiltered reflections, smooth diffuse HDRI irradiance, and refracted glass HDRI parity.
+  - Added live Metal GPU regression test `headless_metal_viewport_hdri_skybox_and_ibl_reflections` (`43/43` Metal GPU tests).
+- **Real-Time Viewport Orthographic Sky Ray & `KHR_materials_iridescence` Nanometer Fix (`crates/bary-render/src/shaders/{sky.wgsl,pbr.wgsl}`)**:
+  - Fixed `sky.wgsl` ray reconstruction to use `normalize(far_pt - near_pt)` so orthographic CAD views render exact parallel sky/HDRI rays without perspective radial warping.
+  - Fixed `pbr.wgsl` `eval_iridescence` thin-film fade threshold from `0.03` (micrometers) to `30.0` (nanometers), matching `pathtrace.wgsl` and Khronos `KHR_materials_iridescence` 1:1.
+- **Zero-HashMap PathTracer & Zero-BTreeSet glTF Diet (`crates/bary-render/src/pathtracer.rs`, `crates/bary-io/src/{gltf_io.rs,bary_ir.rs}`)**:
+  - Replaced the last two `HashMap`s in `bary-render` (`prev_transforms` and `blas_cache`) with sorted `Vec` + `binary_search_by_key`, replaced `BTreeSet<usize>` node trackers in `gltf_io.rs` with O(1) `Vec<bool>`, and switched `BaryGeometry::params` to `serde_json::Map` to eliminate redundant monomorphizations and keep both `bary-lite` and `bary` lean under their hard ceilings.
+
 ## [2.5.40] - 2026-12-28
 
 ### Added — Official 40th-Patch Release: `BarySceneIR v1` `environment.toneMapping` & Standalone HTML 4-Mode Tone-Mapper Parity (`v2.5.36 → v2.5.40` Milestone)

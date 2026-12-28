@@ -81,7 +81,7 @@ impl GpuContext {
                 ..wgpu::Limits::default()
             };
             match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("Bary Studio Headless GPU"),
+                label: crate::dbg_label("Bary Studio Headless GPU"),
                 required_features: wgpu::Features::empty(),
                 required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -199,7 +199,7 @@ impl ViewportTarget {
             depth_or_array_layers: 1,
         };
         let color_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio Viewport Color"),
+            label: crate::dbg_label("Bary Studio Viewport Color"),
             size,
             mip_level_count: 1,
             sample_count: 1,
@@ -213,7 +213,7 @@ impl ViewportTarget {
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let msaa_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio Viewport MSAA"),
+            label: crate::dbg_label("Bary Studio Viewport MSAA"),
             size,
             mip_level_count: 1,
             sample_count: MSAA_SAMPLES,
@@ -225,7 +225,7 @@ impl ViewportTarget {
         let msaa_view = msaa_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio Viewport Depth"),
+            label: crate::dbg_label("Bary Studio Viewport Depth"),
             size,
             mip_level_count: 1,
             sample_count: MSAA_SAMPLES,
@@ -299,6 +299,216 @@ struct OpaqueBackdropCache {
     camera_bg: wgpu::BindGroup,
 }
 
+struct ViewportHdri {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    max_mip: f32,
+}
+
+/// Pure-Rust non-negative IEEE-754 f32 -> binary16 (f16) bits converter for `Rgba16Float` HDRI uploads.
+/// Safely clamps to `[0.0, 65000.0]` so extreme HDRI solar spikes never overflow to `Inf`/`NaN`.
+#[inline]
+fn f32_to_f16_nonneg(val: f32) -> u16 {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let v = val.min(65000.0);
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = bits & 0x007F_FFFF;
+    if exp <= 0 {
+        if exp < -10 {
+            return 0;
+        }
+        let shift = (14 - exp) as u32;
+        return ((mant | 0x0080_0000) >> shift) as u16;
+    }
+    if exp >= 31 {
+        return 0x7BFF;
+    }
+    let half = ((exp as u16) << 10) | ((mant >> 13) as u16);
+    if (mant & 0x1000) != 0 && half < 0x7BFF {
+        half + 1
+    } else {
+        half
+    }
+}
+
+#[inline(never)]
+fn downsample_hdri_2x(src: &[[f32; 4]], sw: usize, sh: usize) -> (usize, usize, Vec<[f32; 4]>) {
+    let nw = (sw / 2).max(1);
+    let nh = (sh / 2).max(1);
+    let mut dst = vec![[0.0f32; 4]; nw * nh];
+    for y in 0..nh {
+        let y0 = (y * 2).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        for x in 0..nw {
+            let x0 = (x * 2).min(sw - 1);
+            let x1 = (x0 + 1) % sw;
+            let c00 = src[y0 * sw + x0];
+            let c10 = src[y0 * sw + x1];
+            let c01 = src[y1 * sw + x0];
+            let c11 = src[y1 * sw + x1];
+            dst[y * nw + x] = [
+                0.25 * (c00[0] + c10[0] + c01[0] + c11[0]),
+                0.25 * (c00[1] + c10[1] + c01[1] + c11[1]),
+                0.25 * (c00[2] + c10[2] + c01[2] + c11[2]),
+                1.0,
+            ];
+        }
+    }
+    (nw, nh, dst)
+}
+
+#[inline(never)]
+fn write_rgba16f_mip(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    mip_level: u32,
+    w: u32,
+    h: u32,
+    packed: &[u16],
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(packed),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 8),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+#[inline(never)]
+fn upload_viewport_hdri(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut w: u32,
+    mut h: u32,
+    mut cur: Vec<[f32; 4]>,
+) -> ViewportHdri {
+    let max_dim = device.limits().max_texture_dimension_2d.clamp(2, 2048);
+    while w > max_dim || h > max_dim {
+        let (nw, nh, next) = downsample_hdri_2x(&cur, w as usize, h as usize);
+        w = nw as u32;
+        h = nh as u32;
+        cur = next;
+    }
+
+    let mip_level_count = (w.max(h).ilog2() + 1).max(2);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    let mut cw = w as usize;
+    let mut ch = h as usize;
+    let mut packed: Vec<u16> = Vec::with_capacity(cw * ch * 4);
+    for mip in 0..mip_level_count {
+        packed.clear();
+        for px in &cur {
+            packed.push(f32_to_f16_nonneg(px[0]));
+            packed.push(f32_to_f16_nonneg(px[1]));
+            packed.push(f32_to_f16_nonneg(px[2]));
+            packed.push(0x3C00);
+        }
+        write_rgba16f_mip(queue, &texture, mip, cw as u32, ch as u32, &packed);
+        if mip + 1 < mip_level_count {
+            let (nw, nh, next) = downsample_hdri_2x(&cur, cw, ch);
+            cw = nw;
+            ch = nh;
+            cur = next;
+        }
+    }
+
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    ViewportHdri {
+        _texture: texture,
+        view,
+        max_mip: (mip_level_count - 1) as f32,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn create_camera_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera_buffer: &wgpu::Buffer,
+    light_buffer: &wgpu::Buffer,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    opaque_view: &wgpu::TextureView,
+    opaque_sampler: &wgpu::Sampler,
+    spot_view: &wgpu::TextureView,
+    hdri_view: &wgpu::TextureView,
+    hdri_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: light_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(opaque_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(opaque_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(spot_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(hdri_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(hdri_sampler),
+            },
+        ],
+    })
+}
+
 /// Native `wgpu` PBR Realtime & Offscreen Renderer.
 pub struct BaryRenderer {
     pub ctx: GpuContext,
@@ -334,6 +544,11 @@ pub struct BaryRenderer {
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     opaque_sampler: wgpu::Sampler,
+    hdri_sampler: wgpu::Sampler,
+    _dummy_hdri_texture: wgpu::Texture,
+    dummy_hdri_view: wgpu::TextureView,
+    hdri_path: Option<String>,
+    viewport_hdri: Option<ViewportHdri>,
     camera_bg: wgpu::BindGroup,
 
     white_texture: GpuTexture,
@@ -352,7 +567,7 @@ impl BaryRenderer {
 
         // Bind group layouts
         let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Bary Studio Camera BGL"),
+            label: crate::dbg_label("Bary Studio Camera BGL"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -416,11 +631,27 @@ impl BaryRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
         let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Bary Studio Model BGL"),
+            label: crate::dbg_label("Bary Studio Model BGL"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -434,7 +665,7 @@ impl BaryRenderer {
         });
 
         let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Bary Studio Material BGL"),
+            label: crate::dbg_label("Bary Studio Material BGL"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -496,7 +727,7 @@ impl BaryRenderer {
         });
 
         let shadow_cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Bary Studio Shadow Camera BGL"),
+            label: crate::dbg_label("Bary Studio Shadow Camera BGL"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
@@ -511,19 +742,19 @@ impl BaryRenderer {
 
         // Persistent buffers & shadow map
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bary Studio Camera Uniform"),
+            label: crate::dbg_label("Bary Studio Camera Uniform"),
             size: std::mem::size_of::<CameraUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let shadow_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bary Studio Shadow Uniform (Far)"),
+            label: crate::dbg_label("Bary Studio Shadow Uniform (Far)"),
             size: std::mem::size_of::<ShadowUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Bary Studio Shadow Cam BG (Far)"),
+            label: crate::dbg_label("Bary Studio Shadow Cam BG (Far)"),
             layout: &shadow_cam_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
@@ -531,13 +762,13 @@ impl BaryRenderer {
             }],
         });
         let shadow_near_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bary Studio Shadow Uniform (Near)"),
+            label: crate::dbg_label("Bary Studio Shadow Uniform (Near)"),
             size: std::mem::size_of::<ShadowUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let shadow_near_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Bary Studio Shadow Cam BG (Near)"),
+            label: crate::dbg_label("Bary Studio Shadow Cam BG (Near)"),
             layout: &shadow_cam_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
@@ -545,13 +776,13 @@ impl BaryRenderer {
             }],
         });
         let spot_shadow_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bary Studio Shadow Uniform (Spot)"),
+            label: crate::dbg_label("Bary Studio Shadow Uniform (Spot)"),
             size: std::mem::size_of::<ShadowUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let spot_shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Bary Studio Shadow Cam BG (Spot)"),
+            label: crate::dbg_label("Bary Studio Shadow Cam BG (Spot)"),
             layout: &shadow_cam_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
@@ -561,14 +792,14 @@ impl BaryRenderer {
 
         let light_capacity = 64usize;
         let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bary Studio Lights Storage"),
+            label: crate::dbg_label("Bary Studio Lights Storage"),
             size: (std::mem::size_of::<GpuLight>() * light_capacity) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio 2-Cascade Shadow Atlas"),
+            label: crate::dbg_label("Bary Studio 2-Cascade Shadow Atlas"),
             size: wgpu::Extent3d {
                 width: SHADOW_MAP_SIZE * 2,
                 height: SHADOW_MAP_SIZE,
@@ -583,7 +814,7 @@ impl BaryRenderer {
         });
         let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let dummy_spot_shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio Dummy Spot Shadow 1x1"),
+            label: crate::dbg_label("Bary Studio Dummy Spot Shadow 1x1"),
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
@@ -599,7 +830,7 @@ impl BaryRenderer {
         let dummy_spot_shadow_view =
             dummy_spot_shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Bary Studio Shadow Sampler"),
+            label: crate::dbg_label("Bary Studio Shadow Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
@@ -608,7 +839,7 @@ impl BaryRenderer {
             ..Default::default()
         });
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Bary Studio Linear Sampler"),
+            label: crate::dbg_label("Bary Studio Linear Sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
@@ -616,13 +847,39 @@ impl BaryRenderer {
             ..Default::default()
         });
         let opaque_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Bary Studio Opaque Backdrop Sampler"),
+            label: crate::dbg_label("Bary Studio Opaque Backdrop Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let hdri_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: None,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let dummy_hdri_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        write_rgba16f_mip(queue, &dummy_hdri_texture, 0, 1, 1, &[0, 0, 0, 0x3C00]);
+        let dummy_hdri_view =
+            dummy_hdri_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Default 1x1 textures
         let white_texture = upload_texture(
@@ -636,72 +893,51 @@ impl BaryRenderer {
             &TextureData::solid_color(TextureId(0), "FlatNormal1x1", [128, 128, 255, 255], false),
         );
 
-        let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Bary Studio Camera BG"),
-            layout: &camera_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: light_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&white_texture.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&opaque_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&dummy_spot_shadow_view),
-                },
-            ],
-        });
+        let camera_bg = create_camera_bind_group(
+            device,
+            &camera_bgl,
+            &camera_buffer,
+            &light_buffer,
+            &shadow_view,
+            &shadow_sampler,
+            &white_texture.view,
+            &opaque_sampler,
+            &dummy_spot_shadow_view,
+            &dummy_hdri_view,
+            &hdri_sampler,
+        );
 
         // Compile deflate-compressed WGSL shaders
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio PBR Shader"),
+            label: crate::dbg_label("Bary Studio PBR Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/pbr.wgsl.z"
             )))),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio Shadow Shader"),
+            label: crate::dbg_label("Bary Studio Shadow Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/shadow.wgsl.z"
             )))),
         });
         let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio Sky Shader"),
+            label: crate::dbg_label("Bary Studio Sky Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/sky.wgsl.z"
             )))),
         });
         let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio Grid Shader"),
+            label: crate::dbg_label("Bary Studio Grid Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/grid.wgsl.z"
             )))),
         });
         let gizmo_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bary Studio Gizmo Shader"),
+            label: crate::dbg_label("Bary Studio Gizmo Shader"),
             source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/gizmo.wgsl.z"
@@ -759,12 +995,12 @@ impl BaryRenderer {
 
         // 1. Shadow pipeline
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Bary Studio Shadow Layout"),
+            label: crate::dbg_label("Bary Studio Shadow Layout"),
             bind_group_layouts: &[Some(&shadow_cam_bgl), Some(&model_bgl)],
             immediate_size: 0,
         });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Bary Studio Shadow Pipeline"),
+            label: crate::dbg_label("Bary Studio Shadow Pipeline"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shadow_shader,
@@ -796,12 +1032,12 @@ impl BaryRenderer {
 
         // 2. Sky pipeline
         let cam_only_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Bary Studio Camera-Only Layout"),
+            label: crate::dbg_label("Bary Studio Camera-Only Layout"),
             bind_group_layouts: &[Some(&camera_bgl)],
             immediate_size: 0,
         });
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Bary Studio Sky Pipeline"),
+            label: crate::dbg_label("Bary Studio Sky Pipeline"),
             layout: Some(&cam_only_layout),
             vertex: wgpu::VertexState {
                 module: &sky_shader,
@@ -838,7 +1074,7 @@ impl BaryRenderer {
 
         // 3. PBR pipelines (opaque depth-write + transparent/transmissive depth-test-only, culled & double-sided)
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Bary Studio PBR Layout"),
+            label: crate::dbg_label("Bary Studio PBR Layout"),
             bind_group_layouts: &[Some(&camera_bgl), Some(&model_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
@@ -901,7 +1137,7 @@ impl BaryRenderer {
 
         // 4. Infinite grid pipeline
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Bary Studio Grid Pipeline"),
+            label: crate::dbg_label("Bary Studio Grid Pipeline"),
             layout: Some(&cam_only_layout),
             vertex: wgpu::VertexState {
                 module: &grid_shader,
@@ -1014,6 +1250,11 @@ impl BaryRenderer {
             shadow_sampler,
             linear_sampler,
             opaque_sampler,
+            hdri_sampler,
+            _dummy_hdri_texture: dummy_hdri_texture,
+            dummy_hdri_view,
+            hdri_path: None,
+            viewport_hdri: None,
             camera_bg,
             white_texture,
             flat_normal_texture,
@@ -1045,41 +1286,43 @@ impl BaryRenderer {
             .unwrap_or(&self.dummy_spot_shadow_view)
     }
 
-    fn build_camera_bind_group(&self, opaque_view: &wgpu::TextureView, label: &str) -> wgpu::BindGroup {
-        self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &self.camera_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.light_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(opaque_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&self.opaque_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(self.active_spot_shadow_view()),
-                },
-            ],
-        })
+    fn active_hdri_view(&self) -> &wgpu::TextureView {
+        self.viewport_hdri
+            .as_ref()
+            .map(|h| &h.view)
+            .unwrap_or(&self.dummy_hdri_view)
+    }
+
+    fn build_camera_bind_group(&self, opaque_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        create_camera_bind_group(
+            &self.ctx.device,
+            &self.camera_bgl,
+            &self.camera_buffer,
+            &self.light_buffer,
+            &self.shadow_view,
+            &self.shadow_sampler,
+            opaque_view,
+            &self.opaque_sampler,
+            self.active_spot_shadow_view(),
+            self.active_hdri_view(),
+            &self.hdri_sampler,
+        )
+    }
+
+    fn ensure_hdri(&mut self, scene: &Scene) {
+        if self.hdri_path == scene.environment.hdri_path {
+            return;
+        }
+        self.hdri_path = scene.environment.hdri_path.clone();
+        self.viewport_hdri = self.hdri_path.as_deref().and_then(|p| {
+            let (w, h, pixels) = crate::pathtracer::load_radiance_hdr(std::path::Path::new(p)).ok()?;
+            if w < 2 || h < 2 || pixels.len() < (w as usize) * (h as usize) {
+                return None;
+            }
+            Some(upload_viewport_hdri(&self.ctx.device, &self.ctx.queue, w, h, pixels))
+        });
+        self.camera_bg = self.build_camera_bind_group(&self.white_texture.view);
+        self.opaque_backdrop = None;
     }
 
     fn ensure_spot_shadow_target(&mut self) {
@@ -1087,7 +1330,7 @@ impl BaryRenderer {
             return;
         }
         let tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bary Studio Spot Shadow Map"),
+            label: None,
             size: wgpu::Extent3d {
                 width: SPOT_SHADOW_MAP_SIZE,
                 height: SPOT_SHADOW_MAP_SIZE,
@@ -1102,7 +1345,7 @@ impl BaryRenderer {
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.spot_shadow_target = Some((tex, view));
-        self.camera_bg = self.build_camera_bind_group(&self.white_texture.view, "Bary Studio Camera BG");
+        self.camera_bg = self.build_camera_bind_group(&self.white_texture.view);
         self.opaque_backdrop = None;
     }
 
@@ -1211,6 +1454,7 @@ impl BaryRenderer {
             return (0, 0);
         }
         self.sync_resources(scene);
+        self.ensure_hdri(scene);
 
         let aspect = target.width as f32 / target.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
@@ -1285,7 +1529,12 @@ impl BaryRenderer {
                 scene.environment.ground_color[2],
                 tone_mapper_id,
             ],
-            sun_dir_color: [sun_to_light.x, sun_to_light.y, sun_to_light.z, 0.0],
+            sun_dir_color: [
+                sun_to_light.x,
+                sun_to_light.y,
+                sun_to_light.z,
+                self.viewport_hdri.as_ref().map(|h| h.max_mip).unwrap_or(0.0),
+            ],
             light_view_proj: light_vp.to_cols_array_2d(),
             light_view_proj_near: light_vp_near.to_cols_array_2d(),
             spot_shadow_view_proj: spot_vp,
@@ -1372,12 +1621,12 @@ impl BaryRenderer {
                 entity_meta: [id_rgb[0], id_rgb[1], id_rgb[2], meta_flags as f32],
             };
             let model_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ModelUniform"),
+                label: crate::dbg_label("ModelUniform"),
                 contents: bytemuck::bytes_of(&model_u),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let model_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ModelBG"),
+                label: crate::dbg_label("ModelBG"),
                 layout: &self.model_bgl,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
@@ -1387,7 +1636,7 @@ impl BaryRenderer {
 
             let mat_u = MaterialUniform::from_pbr(mat);
             let mat_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("MaterialUniform"),
+                label: crate::dbg_label("MaterialUniform"),
                 contents: bytemuck::bytes_of(&mat_u),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
@@ -1413,7 +1662,7 @@ impl BaryRenderer {
                 .unwrap_or(&self.white_texture.view);
 
             let mat_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("MaterialBG"),
+                label: crate::dbg_label("MaterialBG"),
                 layout: &self.material_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -1506,7 +1755,7 @@ impl BaryRenderer {
                 .is_none_or(|b| b.width != target.width || b.height != target.height);
             if needs_alloc {
                 let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Bary Studio Opaque Backdrop"),
+                    label: crate::dbg_label("Bary Studio Opaque Backdrop"),
                     size: wgpu::Extent3d {
                         width: target.width,
                         height: target.height,
@@ -1520,7 +1769,7 @@ impl BaryRenderer {
                     view_formats: &[],
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let bg = self.build_camera_bind_group(&view, "Bary Studio Transparent Camera BG");
+                let bg = self.build_camera_bind_group(&view);
                 self.opaque_backdrop = Some(OpaqueBackdropCache {
                     width: target.width,
                     height: target.height,
@@ -1537,7 +1786,7 @@ impl BaryRenderer {
             self.ctx
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("WireframeVB"),
+                    label: crate::dbg_label("WireframeVB"),
                     contents: bytemuck::cast_slice(&wire_lines),
                     usage: wgpu::BufferUsages::VERTEX,
                 })
@@ -1546,7 +1795,7 @@ impl BaryRenderer {
             self.ctx
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("GizmoVB"),
+                    label: crate::dbg_label("GizmoVB"),
                     contents: bytemuck::cast_slice(&gizmo_lines),
                     usage: wgpu::BufferUsages::VERTEX,
                 })
@@ -1556,13 +1805,13 @@ impl BaryRenderer {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Bary Studio Frame Encoder"),
+                label: crate::dbg_label("Bary Studio Frame Encoder"),
             });
 
         // Pass 1: 2-Cascade Directional Shadow Atlas (left 2048x2048 = Near Hero, right 2048x2048 = Far World)
         if options.shading == ShadingMode::Pbr {
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Bary Studio 2-Cascade Shadow Pass"),
+                label: crate::dbg_label("Bary Studio 2-Cascade Shadow Pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.shadow_view,
@@ -1608,7 +1857,7 @@ impl BaryRenderer {
             && let Some((_, ref spot_view)) = self.spot_shadow_target
         {
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Bary Studio Spot Shadow Pass"),
+                label: crate::dbg_label("Bary Studio Spot Shadow Pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: spot_view,
@@ -1639,7 +1888,7 @@ impl BaryRenderer {
         let mut total_tris = 0usize;
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Bary Studio Main Pass"),
+                label: crate::dbg_label("Bary Studio Main Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.msaa_view,
                     depth_slice: None,
@@ -1762,7 +2011,7 @@ impl BaryRenderer {
             );
 
             let mut tpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Bary Studio Transparent Refraction Pass"),
+                label: crate::dbg_label("Bary Studio Transparent Refraction Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.msaa_view,
                     depth_slice: None,
@@ -1978,7 +2227,7 @@ impl BaryRenderer {
         let padded_bpr = unpadded_bpr.div_ceil(align) * align;
 
         let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bary Studio Readback Staging"),
+            label: crate::dbg_label("Bary Studio Readback Staging"),
             size: (padded_bpr * height) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -1988,7 +2237,7 @@ impl BaryRenderer {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Bary Studio Readback Encoder"),
+                label: crate::dbg_label("Bary Studio Readback Encoder"),
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {

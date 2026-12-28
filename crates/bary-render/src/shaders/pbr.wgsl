@@ -6,7 +6,7 @@ struct CameraUniform {
     sky_zenith: vec4<f32>,     // rgb = zenith, w = light_count
     sky_horizon: vec4<f32>,    // rgb = horizon, w = sky_model (0=StudioGradient, 1=Nishita, 2=SoftboxDome, 3=NightCity, 4=BlackStudio)
     ground_color: vec4<f32>,   // rgb = ground, w = tone_mapper (0=AgxPunchy, 1=AgxBase, 2=AcesFilmic, 3=Neutral)
-    sun_dir_color: vec4<f32>,  // xyz = sun dir (towards light), w = pad
+    sun_dir_color: vec4<f32>,  // xyz = sun dir (towards light), w = hdri_max_mip (>0.5 when active)
     light_view_proj: mat4x4<f32>,
     light_view_proj_near: mat4x4<f32>,
     spot_shadow_view_proj: mat4x4<f32>,
@@ -48,6 +48,8 @@ struct MaterialUniform {
 @group(0) @binding(4) var opaque_scene_tex: texture_2d<f32>;
 @group(0) @binding(5) var opaque_sampler: sampler;
 @group(0) @binding(6) var spot_shadow_map: texture_depth_2d;
+@group(0) @binding(7) var hdri_tex: texture_2d<f32>;
+@group(0) @binding(8) var hdri_sampler: sampler;
 
 @group(1) @binding(0) var<uniform> model: ModelUniform;
 
@@ -176,7 +178,7 @@ fn eval_irid_sensitivity(opd: f32, shift: vec3<f32>) -> vec3<f32> {
 }
 
 fn eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thin_film_thickness: f32, base_f0: vec3<f32>) -> vec3<f32> {
-    let irid_ior = mix(outside_ior, eta2, smoothstep(0.0, 0.03, thin_film_thickness));
+    let irid_ior = mix(outside_ior, eta2, smoothstep(0.0, 30.0, thin_film_thickness));
     let sin2_t2 = (outside_ior / max(irid_ior, 1.0)) * (outside_ior / max(irid_ior, 1.0)) * (1.0 - cos_theta1 * cos_theta1);
     let cos_t2_sq = 1.0 - sin2_t2;
     if (cos_t2_sq < 0.0) {
@@ -277,6 +279,12 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let d = safe_normalize(dir, vec3<f32>(0.0, 1.0, 0.0));
     let y = clamp(d.y, -1.0, 1.0);
     let r = clamp(roughness, 0.04, 1.0);
+    if (cam.sun_dir_color.w > 0.5) {
+        let u = fract(atan2(d.z, d.x) / (2.0 * PI) + 0.5);
+        let v = clamp(acos(y) / PI, 0.0, 1.0);
+        let lod = clamp(r * cam.sun_dir_color.w, 0.0, cam.sun_dir_color.w);
+        return sanitize_radiance(textureSampleLevel(hdri_tex, hdri_sampler, vec2<f32>(u, v), lod).rgb);
+    }
     let sky_model = u32(cam.sky_horizon.w + 0.5);
 
     if (sky_model == 4u) {
