@@ -11,8 +11,9 @@ use bary_math::{Quat, Transform, Vec2, Vec3};
 #[cfg(feature = "full-io")]
 use bary_scene::TextureData;
 use bary_scene::{
-    AlphaMode, Camera, CameraId, Entity, EntityId, EnvironmentSettings, Light, LightId, LightKind,
-    LightUnit, MaterialId, PbrMaterial, Scene, SkyModel, TextureId,
+    AlphaMode, Camera, CameraId, Entity, EntityId, EnvironmentSettings, InterpolationMode, Keyframe,
+    Light, LightId, LightKind, LightUnit, MaterialId, PbrMaterial, Scene, SkyModel, TextureId,
+    TrackTarget,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,6 +37,47 @@ pub struct BarySceneIR {
     pub textures: Vec<BaryTexture>,
     pub materials: Vec<BaryMaterial>,
     pub nodes: Vec<BaryNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animations: Vec<BaryAnimationClip>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BaryAnimationPath {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BaryAnimationInterpolation {
+    #[default]
+    Linear,
+    Step,
+    Cubic,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryAnimationChannel {
+    pub node_id: String,
+    pub path: BaryAnimationPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpolation: Option<BaryAnimationInterpolation>,
+    pub times: Vec<f32>,
+    pub values: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaryAnimationClip {
+    pub id: String,
+    pub name: String,
+    pub duration: f32,
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    pub looping: Option<bool>,
+    pub channels: Vec<BaryAnimationChannel>,
 }
 
 /// Embedded RGBA8 PNG texture asset inside `BarySceneIR v1` (optional for backward compatibility).
@@ -310,6 +352,17 @@ impl BarySceneIR {
         sort_by_id(&mut self.textures, |t| &t.id);
         sort_by_id(&mut self.materials, |m| &m.id);
         sort_by_id(&mut self.nodes, |n| &n.id);
+        sort_by_id(&mut self.animations, |a| &a.id);
+        for clip in &mut self.animations {
+            clip.channels.sort_by(|a, b| {
+                let rank = |p: BaryAnimationPath| match p {
+                    BaryAnimationPath::Translation => 0u8,
+                    BaryAnimationPath::Rotation => 1u8,
+                    BaryAnimationPath::Scale => 2u8,
+                };
+                a.node_id.cmp(&b.node_id).then_with(|| rank(a.path).cmp(&rank(b.path)))
+            });
+        }
     }
 
     /// Serialize to canonical pretty-printed JSON with deterministic field and collection ordering.
@@ -836,6 +889,90 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         })
         .collect();
 
+    let mut anim_channels: Vec<BaryAnimationChannel> = Vec::new();
+    let mut max_kf_time = 0.0f32;
+    for track in &scene.animation.tracks {
+        if track.keyframes.is_empty() {
+            continue;
+        }
+        let (entity_id, path) = match track.target {
+            TrackTarget::EntityTranslation { entity_id } => (entity_id, BaryAnimationPath::Translation),
+            TrackTarget::EntityRotationEuler { entity_id } => (entity_id, BaryAnimationPath::Rotation),
+            TrackTarget::EntityScale { entity_id } => (entity_id, BaryAnimationPath::Scale),
+            _ => continue,
+        };
+        if !scene.entities.contains_key(&entity_id) {
+            continue;
+        }
+        let mut sorted_kfs: Vec<&Keyframe> = track
+            .keyframes
+            .iter()
+            .filter(|k| k.time.is_finite() && k.time >= 0.0)
+            .collect();
+        if sorted_kfs.is_empty() {
+            continue;
+        }
+        sorted_kfs.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let interp = match sorted_kfs[0].interpolation {
+            InterpolationMode::Step => BaryAnimationInterpolation::Step,
+            InterpolationMode::Linear => BaryAnimationInterpolation::Linear,
+            InterpolationMode::CubicBezier => BaryAnimationInterpolation::Cubic,
+        };
+        let mut times = Vec::with_capacity(sorted_kfs.len());
+        let stride = if path == BaryAnimationPath::Rotation { 4 } else { 3 };
+        let mut values = Vec::with_capacity(sorted_kfs.len() * stride);
+        let mut prev_q: Option<Quat> = None;
+        for kf in sorted_kfs {
+            let t = clean_f32(kf.time.max(0.0));
+            max_kf_time = max_kf_time.max(t);
+            times.push(t);
+            match path {
+                BaryAnimationPath::Translation | BaryAnimationPath::Scale => {
+                    values.push(clean_f32(kf.value[0]));
+                    values.push(clean_f32(kf.value[1]));
+                    values.push(clean_f32(kf.value[2]));
+                }
+                BaryAnimationPath::Rotation => {
+                    let mut q = Transform::from_euler_deg(
+                        Vec3::ZERO,
+                        Vec3::new(clean_f32(kf.value[0]), clean_f32(kf.value[1]), clean_f32(kf.value[2])),
+                        Vec3::ONE,
+                    )
+                    .rotation
+                    .normalize();
+                    if let Some(pq) = prev_q
+                        && pq.dot(q) < 0.0
+                    {
+                        q = -q;
+                    }
+                    prev_q = Some(q);
+                    values.push(clean_f32(q.x));
+                    values.push(clean_f32(q.y));
+                    values.push(clean_f32(q.z));
+                    values.push(clean_f32(q.w));
+                }
+            }
+        }
+        anim_channels.push(BaryAnimationChannel {
+            node_id: fmt_node_id(entity_id),
+            path,
+            interpolation: Some(interp),
+            times,
+            values,
+        });
+    }
+    let animations = if anim_channels.is_empty() {
+        Vec::new()
+    } else {
+        vec![BaryAnimationClip {
+            id: "anim_main".to_string(),
+            name: "MainTimeline".to_string(),
+            duration: clean_f32(scene.animation.duration.max(max_kf_time).max(0.0)),
+            looping: Some(scene.animation.looping),
+            channels: anim_channels,
+        }]
+    };
+
     let mut ir = BarySceneIR {
         schema: BARY_SCENE_IR_SCHEMA.to_string(),
         version: BARY_SCENE_IR_VERSION.to_string(),
@@ -857,6 +994,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         textures,
         materials,
         nodes,
+        animations,
     };
     ir.sort_deterministically();
     ir
@@ -1493,6 +1631,101 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             .map_err(|e| IoError::InvalidSceneIr(e.to_string()))?;
     }
 
+    // 6. Optional Keyframe Animation Clips (validate all clips; load primary clip into `scene.animation`)
+    for (clip_idx, clip) in ir.animations.iter().enumerate() {
+        if !clip.duration.is_finite() || clip.duration < 0.0 {
+            return Err(IoError::InvalidSceneIr(format!(
+                "animation clip '{}' has invalid duration {}",
+                clip.id, clip.duration
+            )));
+        }
+        if clip_idx == 0 {
+            scene.animation.duration = clip.duration;
+            scene.animation.looping = clip.looping.unwrap_or(true);
+            scene.animation.tracks.clear();
+        }
+        for ch in &clip.channels {
+            let entity_id = *node_map.get(&ch.node_id).ok_or_else(|| {
+                IoError::InvalidSceneIr(format!(
+                    "animation clip '{}' channel references unknown nodeId '{}'",
+                    clip.id, ch.node_id
+                ))
+            })?;
+            let stride = if ch.path == BaryAnimationPath::Rotation { 4 } else { 3 };
+            if ch.times.is_empty() || ch.times.iter().any(|t| !t.is_finite()) {
+                return Err(IoError::InvalidSceneIr(format!(
+                    "animation clip '{}' channel '{}' has empty or non-finite times",
+                    clip.id, ch.node_id
+                )));
+            }
+            for w in ch.times.windows(2) {
+                if w[1] < w[0] {
+                    return Err(IoError::InvalidSceneIr(format!(
+                        "animation clip '{}' channel '{}' times must be monotonically non-decreasing",
+                        clip.id, ch.node_id
+                    )));
+                }
+            }
+            if ch.values.len() != ch.times.len() * stride || ch.values.iter().any(|v| !v.is_finite()) {
+                return Err(IoError::InvalidSceneIr(format!(
+                    "animation clip '{}' channel '{}' expected {} finite values, got {}",
+                    clip.id,
+                    ch.node_id,
+                    ch.times.len() * stride,
+                    ch.values.len()
+                )));
+            }
+            if clip_idx == 0 {
+                let interp = match ch.interpolation.unwrap_or(BaryAnimationInterpolation::Linear) {
+                    BaryAnimationInterpolation::Step => InterpolationMode::Step,
+                    BaryAnimationInterpolation::Linear => InterpolationMode::Linear,
+                    BaryAnimationInterpolation::Cubic => InterpolationMode::CubicBezier,
+                };
+                let target = match ch.path {
+                    BaryAnimationPath::Translation => TrackTarget::EntityTranslation { entity_id },
+                    BaryAnimationPath::Rotation => TrackTarget::EntityRotationEuler { entity_id },
+                    BaryAnimationPath::Scale => TrackTarget::EntityScale { entity_id },
+                };
+                for (ki, &t) in ch.times.iter().enumerate() {
+                    let base = ki * stride;
+                    let value = match ch.path {
+                        BaryAnimationPath::Translation | BaryAnimationPath::Scale => {
+                            [ch.values[base], ch.values[base + 1], ch.values[base + 2], 0.0]
+                        }
+                        BaryAnimationPath::Rotation => {
+                            let raw_q = Quat::from_xyzw(
+                                ch.values[base],
+                                ch.values[base + 1],
+                                ch.values[base + 2],
+                                ch.values[base + 3],
+                            );
+                            let q = if raw_q.length_squared() > 1e-12 {
+                                raw_q.normalize()
+                            } else {
+                                Quat::IDENTITY
+                            };
+                            let euler = Transform {
+                                translation: Vec3::ZERO,
+                                rotation: q,
+                                scale: Vec3::ONE,
+                            }
+                            .euler_deg();
+                            [euler.x, euler.y, euler.z, 0.0]
+                        }
+                    };
+                    scene.animation.add_keyframe(
+                        target.clone(),
+                        Keyframe {
+                            time: t,
+                            value,
+                            interpolation: interp,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     scene.bump_version();
     Ok(scene)
 }
@@ -1597,5 +1830,63 @@ mod tests {
         assert!((g.absorption_color[1] - 0.86).abs() < 1e-3);
         assert!((g.absorption_distance - 0.35).abs() < 1e-3);
         assert!((g.dispersion - 0.045).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bary_ir_v1_keyframe_animation_tracks_roundtrip_and_validation() {
+        let mut scene = Scene::new_empty("AnimIRParity");
+        let spec = PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] };
+        let eid = scene.create_primitive_entity("Rotor", spec, Transform::IDENTITY, None, vec![]);
+        scene.animation.duration = 2.0;
+        scene.animation.looping = true;
+        scene.animation.add_keyframe(
+            TrackTarget::EntityTranslation { entity_id: eid },
+            Keyframe { time: 0.0, value: [0.0, 0.5, 0.0, 0.0], interpolation: InterpolationMode::CubicBezier },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityTranslation { entity_id: eid },
+            Keyframe { time: 2.0, value: [4.0, 2.5, -1.0, 0.0], interpolation: InterpolationMode::CubicBezier },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: eid },
+            Keyframe { time: 0.0, value: [0.0, 0.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: eid },
+            Keyframe { time: 2.0, value: [0.0, 90.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityScale { entity_id: eid },
+            Keyframe { time: 0.0, value: [1.0, 1.0, 1.0, 0.0], interpolation: InterpolationMode::Step },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityScale { entity_id: eid },
+            Keyframe { time: 1.0, value: [2.0, 2.0, 2.0, 0.0], interpolation: InterpolationMode::Step },
+        );
+
+        let ir = export_scene_to_bary_ir(&scene);
+        assert_eq!(ir.animations.len(), 1);
+        assert_eq!(ir.animations[0].channels.len(), 3);
+        assert_eq!(ir.animations[0].looping, Some(true));
+        let json = ir.to_canonical_json().expect("serialize animated ir");
+        assert!(json.contains("\"animations\""));
+        assert!(json.contains("\"interpolation\": \"cubic\""));
+        assert!(json.contains("\"loop\": true"));
+
+        let mut imported = import_bary_ir_json(&json).expect("import animated ir");
+        assert_eq!(imported.animation.tracks.len(), 3);
+        assert!((imported.animation.duration - 2.0).abs() < 1e-4);
+        assert!(imported.animation.looping);
+        imported.evaluate_animation(1.0);
+        let ent = imported.entities.values().find(|e| e.name == "Rotor").unwrap();
+        assert!((ent.transform.translation.x - 2.0).abs() < 1e-3);
+        assert!((ent.transform.translation.y - 1.5).abs() < 1e-3);
+        assert!((ent.transform.euler_deg().y - 45.0).abs() < 0.25);
+        assert!((ent.transform.scale.x - 2.0).abs() < 1e-3);
+
+        // Reject malformed channel stride cleanly
+        let mut bad_ir = ir.clone();
+        bad_ir.animations[0].channels[0].values.pop();
+        assert!(import_bary_ir_to_scene(&bad_ir).is_err());
     }
 }

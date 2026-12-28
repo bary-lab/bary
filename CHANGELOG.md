@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.24] - 2026-12-28
+
+### Added — `BarySceneIR v1` Keyframe Animation Tracks Parity (1:1 Interop with `bary-web 2.4.24`)
+- **Lossless Keyframe Animation Export & Import (`crates/bary-io/src/bary_ir.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Added `BaryAnimationClip`, `BaryAnimationChannel`, `BaryAnimationPath` (`translation` | `rotation` | `scale`), and `BaryAnimationInterpolation` (`linear` | `step` | `cubic`) to `BarySceneIR v1` (`animations?: IRAnimationClip[]`), matching `bary-web 2.4.24` 1:1.
+  - Exported `Scene::animation` tracks (`EntityTranslation`, `EntityRotationEuler` -> hemisphere-aligned unit quaternions for shortest-path SLERP, `EntityScale`) with canonical channel sorting, and implemented validated bidirectional import back into `Scene::animation` (strict finite/monotonic timestamp, stride, and `nodeId` guards).
+
 ## [2.5.23] - 2026-12-28
 
 ### Upgraded — ISO 10303-214 STEP AP214 Multi-Part Assembly Hierarchy & Shared-Part Rigid Instancing

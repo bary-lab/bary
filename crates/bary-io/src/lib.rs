@@ -29,7 +29,8 @@ pub use aov_io::{
 };
 #[cfg(feature = "full-io")]
 pub use bary_ir::{
-    BARY_SCENE_IR_SCHEMA, BARY_SCENE_IR_VERSION, BaryAlphaMode, BaryCamera, BaryEnvironment,
+    BARY_SCENE_IR_SCHEMA, BARY_SCENE_IR_VERSION, BaryAlphaMode, BaryAnimationChannel,
+    BaryAnimationClip, BaryAnimationInterpolation, BaryAnimationPath, BaryCamera, BaryEnvironment,
     BaryGeometry, BaryGeometryKind, BaryLight, BaryLightKind, BaryMaterial, BaryNode, BaryPhysics,
     BarySceneIR, BarySceneMeta, BaryTexture, export_bary_ir_file, export_bary_ir_json,
     export_scene_to_bary_ir, import_bary_ir_file, import_bary_ir_json, import_bary_ir_to_scene,
