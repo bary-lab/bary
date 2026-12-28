@@ -62,7 +62,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sky_model = u32(cam.sky_horizon.w + 0.5);
     var col: vec3<f32>;
     if (cam.sun_dir_color.w > 0.5) {
-        let u = fract(atan2(world_dir.z, world_dir.x) / 6.28318530718 + 0.5);
+        let u = fract((atan2(world_dir.z, world_dir.x) + cam.params.w) / 6.28318530718 + 0.5);
         let v = clamp(acos(y) * 0.31830988618, 0.0, 1.0);
         col = max(textureSampleLevel(hdri_tex, hdri_sampler, vec2<f32>(u, v), 0.0).rgb, vec3<f32>(0.0))
             * max(cam.params.y, 0.1);

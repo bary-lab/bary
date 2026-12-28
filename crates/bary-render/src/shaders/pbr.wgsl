@@ -289,7 +289,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let y = clamp(d.y, -1.0, 1.0);
     let r = clamp(roughness, 0.04, 1.0);
     if (cam.sun_dir_color.w > 0.5) {
-        let u = fract(atan2(d.z, d.x) / (2.0 * PI) + 0.5);
+        let u = fract((atan2(d.z, d.x) + cam.params.w) / (2.0 * PI) + 0.5);
         let v = clamp(acos(y) / PI, 0.0, 1.0);
         let lod = clamp(r * cam.sun_dir_color.w, 0.0, cam.sun_dir_color.w);
         return sanitize_radiance(textureSampleLevel(hdri_tex, hdri_sampler, vec2<f32>(u, v), lod).rgb);

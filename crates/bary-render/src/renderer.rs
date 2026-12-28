@@ -1418,7 +1418,11 @@ impl BaryRenderer {
                 options.shading.as_shader_id(),
                 scene.environment.ambient_intensity,
                 camera.near,
-                camera.far,
+                if scene.environment.background_rotation.is_finite() {
+                    scene.environment.background_rotation
+                } else {
+                    0.0
+                },
             ],
             sky_zenith: [
                 scene.environment.sky_zenith[0],

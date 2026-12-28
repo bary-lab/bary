@@ -1694,7 +1694,11 @@ impl GpuPathTracer {
                 srgb_to_linear(scene.environment.fog_albedo[0]),
                 srgb_to_linear(scene.environment.fog_albedo[1]),
                 srgb_to_linear(scene.environment.fog_albedo[2]),
-                0.0,
+                if scene.environment.background_rotation.is_finite() {
+                    scene.environment.background_rotation
+                } else {
+                    0.0
+                },
             ],
             cam_clip: [
                 camera.near.max(0.0),
@@ -2623,6 +2627,7 @@ fn compute_scene_fingerprint(scene: &Scene) -> u64 {
         env.ambient_intensity,
         env.sun_elevation_deg,
         env.sun_azimuth_deg,
+        env.background_rotation,
         env.fog_density,
         env.exposure,
     ] {

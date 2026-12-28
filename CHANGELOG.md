@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.59] - 2026-12-28
+
+### Fixed & Added — Synchronized HDRI Yaw Rotation (`background_rotation`) Across GPU Path Tracer, Real-Time PBR Viewport & `BarySceneIR v1`
+- **Scene Environment & `BarySceneIR v1` Parity (`crates/bary-scene/src/light.rs`, `crates/bary-io/src/bary_ir.rs`)**:
+  - Added backward-compatible `EnvironmentSettings.background_rotation` (Y-axis yaw in radians) and wired lossless bidirectional `export_scene_to_bary_ir` / `import_bary_ir_to_scene` sync matching `bary-web`'s `IREnvironment.backgroundRotation` 1:1.
+- **GPU Path Tracer + MIS CDF + Real-Time PBR Viewport Lockstep (`crates/bary-render/src/{pathtracer,renderer}.rs`, `shaders/{sky,pbr}.wgsl`, `lib.rs`)**:
+  - Replaced the hardcoded `0.0` placeholder in `GpuPathTracer` `fog_albedo[3]` with `scene.environment.background_rotation` (activating `pathtrace.wgsl`'s equirectangular lookup & sky-CDF importance sampling rotation) and hashed it into `compute_scene_signature` to invalidate temporal accumulation on yaw changes.
+  - Packed `background_rotation` into `CameraUniform.params[3]` (zero uniform buffer growth) and rotated both `sky.wgsl` and `pbr.wgsl` `sample_sky_ibl`, verified by live Metal GPU test `headless_metal_hdri_background_rotation_syncs_pathtracer_and_viewport` (`51/51` Metal GPU tests).
+- **Bary-Pipe `env()` HDRI Rotation & Binary Slimming (`crates/bary-mcp/src/{dsl,tools}.rs`)**:
+  - Added `hdri_rot=` / `bg_rot=` / `hdri_rot_deg=` to Bary-Pipe `env(...)` and replaced 7 additional `json!()` macros in `tools.rs` to keep both stripped binaries comfortably under budget (`bary-lite <= 850 KiB`, `bary <= 3.80 MiB`).
+
 ## [2.5.58] - 2026-12-28
 
 ### Added — Pure-CPU Path Tracer Thin-Lens Depth of Field (`bary-lite` & `bary`) + Bary-Pipe `cam()` DoF Authoring

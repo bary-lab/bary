@@ -1469,6 +1469,20 @@ fn run_creator(
                     shutter_angle: None,
                 },
             )?;
+            let bg_rot = stage
+                .opt_num(state, 99, &["hdri_rot", "bg_rot", "env_rot", "background_rotation"])
+                .or_else(|| {
+                    stage
+                        .opt_num(state, 99, &["hdri_rot_deg", "bg_rot_deg"])
+                        .map(f32::to_radians)
+                });
+            if let Some(rot) = bg_rot
+                && rot.is_finite()
+                && let Ok(mut eng) = shared.engine.lock()
+            {
+                eng.scene_mut().environment.background_rotation = rot;
+                eng.scene_mut().bump_version();
+            }
             Ok(None)
         }
         "light" | "softbox" => {

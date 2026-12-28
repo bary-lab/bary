@@ -377,6 +377,9 @@ pub struct EnvironmentSettings {
     pub ozone: f32,
     #[serde(default)]
     pub hdri_path: Option<String>,
+    /// Horizontal Y-axis yaw rotation of the HDRI environment map in radians (`0.0` default).
+    #[serde(default)]
+    pub background_rotation: f32,
     /// Volumetric fog density (`0.0` off, `0.015..0.08` atmospheric God Rays / neon mist).
     #[serde(default)]
     pub fog_density: f32,
@@ -422,6 +425,7 @@ impl Default for EnvironmentSettings {
             turbidity: default_turbidity(),
             ozone: default_ozone(),
             hdri_path: None,
+            background_rotation: 0.0,
             fog_density: 0.0,
             fog_height_falloff: default_fog_falloff(),
             fog_anisotropy: default_fog_g(),

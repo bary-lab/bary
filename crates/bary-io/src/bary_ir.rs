@@ -1094,7 +1094,8 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 .then(|| clean_f32(scene.environment.chromatic_aberration.clamp(0.0, 0.05))),
             film_grain: (scene.environment.film_grain > 1e-6)
                 .then(|| clean_f32(scene.environment.film_grain.clamp(0.0, 1.0))),
-            background_rotation: None,
+            background_rotation: (scene.environment.background_rotation.abs() > 1e-6)
+                .then(|| clean_f32(scene.environment.background_rotation)),
             sun_elevation_deg: (scene.environment.sky_model == SkyModel::NishitaPhysical
                 || (scene.environment.sun_elevation_deg - 32.0).abs() > 1e-3
                 || (scene.environment.sun_azimuth_deg - 38.0).abs() > 1e-3)
@@ -1455,12 +1456,14 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
     if let Some(fg) = check_env_range(ir.environment.film_grain, 0.0, 1.0, "filmGrain")? {
         scene.environment.film_grain = fg;
     }
-    let _ = check_env_range(
+    if let Some(rot) = check_env_range(
         ir.environment.background_rotation,
         f32::NEG_INFINITY,
         f32::INFINITY,
         "backgroundRotation",
-    )?;
+    )? {
+        scene.environment.background_rotation = rot;
+    }
     let sun_el = check_env_range(ir.environment.sun_elevation_deg, -15.0, 90.0, "sunElevationDeg")?;
     let sun_az = check_env_range(ir.environment.sun_azimuth_deg, -360.0, 360.0, "sunAzimuthDeg")?;
     if sun_el.is_some() || sun_az.is_some() {
@@ -2403,10 +2406,12 @@ mod tests {
         scene.environment.film_grain = 0.08;
         scene.environment.sun_elevation_deg = 14.5;
         scene.environment.sun_azimuth_deg = 128.0;
+        scene.environment.background_rotation = 1.25;
 
         let json = export_bary_ir_json(&scene).expect("export cinema optics & Nishita sun IR");
         assert!(json.contains("\"chromaticAberration\""));
         assert!(json.contains("\"filmGrain\""));
+        assert!(json.contains("\"backgroundRotation\""));
         assert!(json.contains("\"sunElevationDeg\""));
         assert!(json.contains("\"sunAzimuthDeg\""));
 
@@ -2414,6 +2419,7 @@ mod tests {
         assert_eq!(restored.environment.sky_model, SkyModel::NishitaPhysical);
         assert!((restored.environment.chromatic_aberration - 0.012).abs() < 1e-5);
         assert!((restored.environment.film_grain - 0.08).abs() < 1e-5);
+        assert!((restored.environment.background_rotation - 1.25).abs() < 1e-5);
         assert!((restored.environment.sun_elevation_deg - 14.5).abs() < 1e-4);
         assert!((restored.environment.sun_azimuth_deg - 128.0).abs() < 1e-4);
         // Sun travel direction points downward (-Y) for positive elevation
@@ -2421,8 +2427,9 @@ mod tests {
 
         // Cross-engine backgroundRotation (authored by bary-web) validates & imports cleanly
         let mut ir = export_scene_to_bary_ir(&scene);
-        ir.environment.background_rotation = Some(1.25);
-        assert!(import_bary_ir_to_scene(&ir).is_ok());
+        ir.environment.background_rotation = Some(-0.75);
+        let rot_scene = import_bary_ir_to_scene(&ir).expect("valid negative backgroundRotation");
+        assert!((rot_scene.environment.background_rotation - (-0.75)).abs() < 1e-5);
 
         // Reject out-of-range optics & sun angles
         let mut bad_ca = ir.clone();

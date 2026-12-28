@@ -4694,4 +4694,116 @@ mod tests {
             "camera.dof_aperture must widen out-of-focus background stripe via thin-lens bokeh: sharp_w={sharp_w}, bokeh_w={bokeh_w}"
         );
     }
+
+    #[test]
+    fn headless_metal_hdri_background_rotation_syncs_pathtracer_and_viewport() {
+        // Synthesize a 16x8 equirectangular .hdr split vertically by longitude:
+        // left half (u in [0, 0.5), phi in [-PI, 0), dir.z < 0) = bright crimson [2.4, 0.02, 0.02]
+        // right half (u in [0.5, 1.0), phi in [0, PI), dir.z > 0) = bright cobalt [0.02, 0.04, 2.6]
+        let hdr_path = std::env::temp_dir().join(format!(
+            "bary_hdri_rot_test_{}.hdr",
+            std::process::id()
+        ));
+        let (w, h) = (16usize, 8usize);
+        let mut bytes = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n").into_bytes();
+        let encode_rgbe = |r: f32, g: f32, b: f32| -> [u8; 4] {
+            let max_c = r.max(g).max(b);
+            if max_c < 1e-32 {
+                return [0, 0, 0, 0];
+            }
+            let exp = max_c.log2().floor() as i32 + 1;
+            let scale = 256.0 / (2.0f32).powi(exp);
+            [
+                (r * scale).clamp(0.0, 255.0) as u8,
+                (g * scale).clamp(0.0, 255.0) as u8,
+                (b * scale).clamp(0.0, 255.0) as u8,
+                (exp + 128).clamp(0, 255) as u8,
+            ]
+        };
+        let red_px = encode_rgbe(2.4, 0.02, 0.02);
+        let blue_px = encode_rgbe(0.02, 0.04, 2.6);
+        for _ in 0..h {
+            for x in 0..w {
+                bytes.extend_from_slice(if x < w / 2 { &red_px } else { &blue_px });
+            }
+        }
+        std::fs::write(&hdr_path, &bytes).expect("write split hdri");
+
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut vp = BaryRenderer::new(ctx.clone());
+        let mut pt = GpuPathTracer::new(ctx);
+
+        let mut scene = Scene::new_empty("HdriYawSync");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.0;
+        scene.environment.bloom_intensity = 0.0;
+        scene.environment.vignette = 0.0;
+        scene.environment.hdri_path = Some(hdr_path.to_string_lossy().into_owned());
+
+        let mut chrome = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Chrome");
+        chrome.base_color = [0.98, 0.98, 0.98, 1.0];
+        chrome.metallic = 1.0;
+        chrome.roughness = 0.05;
+        let mid = scene.add_material(chrome);
+        scene.create_primitive_entity(
+            "chrome_sphere",
+            bary_geo::PrimitiveSpec::UvSphere { radius: 0.85, segments: 24, rings: 12 },
+            bary_math::Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+        // Camera at +Z looking toward -Z: sky looks at -Z (crimson at rot=0), sphere front reflects +Z (cobalt at rot=0)!
+        let cam = scene.active_camera_mut();
+        cam.position = bary_math::Vec3::new(0.0, 0.0, 3.2);
+        cam.target = bary_math::Vec3::ZERO;
+
+        let vp_req = OffscreenRenderRequest {
+            width: 64,
+            height: 64,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+        let pt_cfg = PathTraceConfig {
+            width: 64,
+            height: 64,
+            samples: 16,
+            max_bounces: 2,
+            denoise: false,
+            ..Default::default()
+        };
+
+        // 0 rad: skybox (-Z) is crimson; chrome center reflects +Z (cobalt)
+        scene.environment.background_rotation = 0.0;
+        let vp_0 = vp.render_offscreen(&scene, &vp_req).expect("vp rot=0");
+        let pt_0 = pt.render_offline(&scene, &pt_cfg).expect("pt rot=0");
+
+        // PI rad: skybox (-Z) flips to cobalt; chrome center reflects +Z (crimson)
+        scene.environment.background_rotation = std::f32::consts::PI;
+        scene.bump_version();
+        let vp_pi = vp.render_offscreen(&scene, &vp_req).expect("vp rot=PI");
+        let pt_pi = pt.render_offline(&scene, &pt_cfg).expect("pt rot=PI");
+        let _ = std::fs::remove_file(&hdr_path);
+
+        let px = |frame: &RenderFrameOutput, x: usize, y: usize| -> (u8, u8, u8) {
+            let i = (y * frame.width as usize + x) * 4;
+            (frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2])
+        };
+
+        let (vp_sky0, vp_sph0) = (px(&vp_0, 4, 32), px(&vp_0, 32, 32));
+        let (vp_sky1, vp_sph1) = (px(&vp_pi, 4, 32), px(&vp_pi, 32, 32));
+        assert!(vp_sky0.0 > vp_sky0.2 + 80, "viewport sky at rot=0 must be crimson: {vp_sky0:?}");
+        assert!(vp_sph0.2 > vp_sph0.0 + 60, "viewport chrome IBL at rot=0 must reflect cobalt: {vp_sph0:?}");
+        assert!(vp_sky1.2 > vp_sky1.0 + 80, "viewport sky at rot=PI must flip to cobalt: {vp_sky1:?}");
+        assert!(vp_sph1.0 > vp_sph1.2 + 60, "viewport chrome IBL at rot=PI must flip to crimson: {vp_sph1:?}");
+
+        let (pt_sky0, pt_sph0) = (px(&pt_0, 4, 32), px(&pt_0, 32, 32));
+        let (pt_sky1, pt_sph1) = (px(&pt_pi, 4, 32), px(&pt_pi, 32, 32));
+        assert!(pt_sky0.0 > pt_sky0.2 + 80, "pathtracer sky at rot=0 must be crimson: {pt_sky0:?}");
+        assert!(pt_sph0.2 > pt_sph0.0 + 60, "pathtracer chrome at rot=0 must reflect cobalt: {pt_sph0:?}");
+        assert!(pt_sky1.2 > pt_sky1.0 + 80, "pathtracer sky at rot=PI must flip to cobalt: {pt_sky1:?}");
+        assert!(pt_sph1.0 > pt_sph1.2 + 60, "pathtracer chrome at rot=PI must flip to crimson: {pt_sph1:?}");
+    }
 }

@@ -995,14 +995,14 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             } else {
                 scene.scene_bounds(false)
             };
-            Ok(ToolCallOutput::text(json!({
-                "valid": aabb.is_valid(),
-                "min": aabb.min.to_array(),
-                "max": aabb.max.to_array(),
-                "center": aabb.center().to_array(),
-                "size": aabb.size().to_array(),
-                "volume": aabb.volume(),
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("valid", Value::from(aabb.is_valid())),
+                ("min", t_f3(aabb.min.to_array())),
+                ("max", t_f3(aabb.max.to_array())),
+                ("center", t_f3(aabb.center().to_array())),
+                ("size", t_f3(aabb.size().to_array())),
+                ("volume", Value::from(aabb.volume())),
+            ])))
         }
         #[cfg(feature = "full-tools")]
         "spatial_measure" => {
@@ -1016,12 +1016,12 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let bb = scene
                 .world_aabb(b)
                 .ok_or_else(|| format!("entity {b} not found"))?;
-            Ok(ToolCallOutput::text(json!({
-                "center_distance": ba.center().distance(bb.center()),
-                "surface_aabb_gap": ba.distance_to_aabb(&bb),
-                "overlapping": ba.overlaps(&bb, 1e-4),
-                "delta_a_to_b": (bb.center() - ba.center()).to_array(),
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("center_distance", Value::from(ba.center().distance(bb.center()))),
+                ("surface_aabb_gap", Value::from(ba.distance_to_aabb(&bb))),
+                ("overlapping", Value::from(ba.overlaps(&bb, 1e-4))),
+                ("delta_a_to_b", t_f3((bb.center() - ba.center()).to_array())),
+            ])))
         }
         #[cfg(feature = "full-tools")]
         "spatial_place_relative" => {
@@ -1049,10 +1049,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             let max_dist = opt_f32(&args, "max_distance").unwrap_or(200.0);
             let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
             let hit = eng.scene_mut().raycast(&Ray::new(origin, dir), max_dist);
-            Ok(ToolCallOutput::text(json!({
-                "hit": hit.is_some(),
-                "result": hit,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("hit", Value::from(hit.is_some())),
+                ("result", serde_json::to_value(hit).unwrap_or(Value::Null)),
+            ])))
         }
         #[cfg(feature = "full-tools")]
         "spatial_check_overlap" => {
@@ -1063,10 +1063,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .unwrap_or(true);
             let eng = shared.engine.lock().map_err(|e| e.to_string())?;
             let overlaps = eng.scene().check_overlaps(eps, ignore_env);
-            Ok(ToolCallOutput::text(json!({
-                "overlap_count": overlaps.len(),
-                "overlaps": overlaps,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("overlap_count", Value::from(overlaps.len())),
+                ("overlaps", serde_json::to_value(overlaps).unwrap_or(Value::Null)),
+            ])))
         }
         "viewport_render" => {
             let width = args
@@ -1126,16 +1126,16 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
 
             let frame = shared.viewport.render_offscreen(&scene_snapshot, &req)?;
-            let meta = json!({
-                "width": frame.width,
-                "height": frame.height,
-                "shading": shading,
-                "quad_view": quad_view,
-                "render_ms": frame.render_ms,
-                "draw_calls": frame.draw_calls,
-                "triangles": frame.triangles,
-                "mean_luminance": frame.mean_luminance(),
-            });
+            let meta = t_obj(&[
+                ("width", Value::from(frame.width)),
+                ("height", Value::from(frame.height)),
+                ("shading", serde_json::to_value(shading).unwrap_or(Value::Null)),
+                ("quad_view", Value::from(quad_view)),
+                ("render_ms", Value::from(frame.render_ms)),
+                ("draw_calls", Value::from(frame.draw_calls)),
+                ("triangles", Value::from(frame.triangles)),
+                ("mean_luminance", Value::from(frame.mean_luminance())),
+            ]);
             finalize_render_output(&frame, save_path, include_image, meta)
         }
         #[cfg(feature = "full-tools")]
@@ -1160,16 +1160,16 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .map_err(|e| e.to_string())?;
             }
             shared.notify_changed();
-            Ok(ToolCallOutput::text(json!({
-                "imported_count": imported.len(),
-                "entity_ids": imported,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("imported_count", Value::from(imported.len())),
+                ("entity_ids", serde_json::to_value(imported).unwrap_or(Value::Null)),
+            ])))
         }
         "io_export" => {
             let path = req_str(&args, "path")?;
             let eng = shared.engine.lock().map_err(|e| e.to_string())?;
             bary_io::export_asset(eng.scene(), path).map_err(|e| e.to_string())?;
-            Ok(ToolCallOutput::text(json!({ "exported": path })))
+            Ok(t_kv_out("exported", Value::from(path)))
         }
         #[cfg(feature = "full-tools")]
         "mesh_extrude_faces" => {
