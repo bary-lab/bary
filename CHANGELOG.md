@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.35] - 2026-12-28
+
+### Added — Official 35th-Patch Release: `BarySceneIR v1` & Zero-CDN HTML Viewer Per-Vertex `COLOR_0` Parity (`v2.5.31 → v2.5.35` Milestone)
+- **Bidirectional `BarySceneIR v1` `meshInline` `params.colors` (`COLOR_0`) & Standalone HTML Rendering (`crates/bary-io/src/{bary_ir.rs,web_viewer.html}`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Extended `bary_ir.rs` to export per-vertex linear RGBA `params.colors` on `meshInline` geometry whenever any vertex carries non-white `COLOR_0` (automatically falling through painted primitives so vertex colors are never lost, while emitting **0 extra bytes** for unpainted meshes) and import both 3-component RGB and 4-component RGBA `params.colors` losslessly.
+  - Upgraded the build-time-deflated standalone zero-CDN HTML 3D viewer (`web_viewer.html`, `< 40 KB` raw) to multiply `baseColor * vertColor` across both the WebGPU GGX·AgX pipeline and Canvas3D fallback (preserving flat-normal expansion and per-triangle alpha-mask fidelity), achieving 1:1 cross-repo `COLOR_0` interop with `bary-web v2.4.35`.
+  - Added round-trip regression test `bary_ir_v1_and_html_preserve_mesh_inline_color0_vertex_colors`.
+- **Fixed Real-Time PBR Viewport Transmissive Glass Diffuse Leak (`crates/bary-render/src/shaders/pbr.wgsl`, `gpu` gated — 0 B in `bary-lite`)**:
+  - Split direct illumination into `lo_diff` and `lo_spec` and tightened `kd` to exact glTF 2.0 `(1.0 - transmission)` so highly transmissive sapphire/crystal materials (`transmission ~ 0.98`) no longer blend 15% opaque Lambertian diffuse over refracted geometry in screen-space refraction.
+- **Cumulative `v2.5.31 → v2.5.35` Official Release Highlights**:
+  - **Real-Time PBR Viewport Screen-Space Opaque Refraction & Transparent Sorting (`v2.5.31`)**: Back-to-front transparent pass (`depth_write_enabled: false`) + lazy `OpaqueBackdropCache` refraction with 3-channel RGB dispersion, 5-tap frosted blur, Beer-Lambert absorption, and single-tonemap compositing.
+  - **Real-Time PBR Viewport 2-Cascade CSM (`4096×2048`) & Macro-to-City Adaptive Shadow Bounds (`v2.5.32`)**: Texel-snapped `0.28×` near hero cascade, IGN-dithered transitions, adaptive `[0.25, 250.0] m` bounds (`>24×` sharper macro watch shadows), and zero-`BTreeMap` glTF export diet.
+  - **Full glTF 2.0 `COLOR_0` Across GPU Path Tracer, ReSTIR DI, Viewport & `.glb` Export (`v2.5.33`)**: Cold `GpuTriShade` `pack4x8unorm` vertex colors (keeping hot 48-byte BVH `GpuTriGeom` untouched!), fixed viewport double-gamma bug, and compact normalized U8 `.glb` `COLOR_0` export.
+  - **Zero-GPU CPU Path Tracer Orthographic Camera & Oriented Gridded Softbox Parity (`v2.5.34`)**: Full 3-renderer parity across Metal Viewport, GPU Compute Path Tracer + ReSTIR DI, and `849 KiB` `bary-lite` pure-CPU Path Tracer.
+  - **End-to-End `BarySceneIR v1` + Zero-CDN HTML Viewer `COLOR_0` Parity (`v2.5.35`)**: Verified across all 3 binaries (`bary-lite <= 850 KiB`, `bary <= 3.80 MiB`, `bary-pro` with OIDN 2.5.1), `39/39` live Metal GPU tests, and live Metal visual inspection.
+
 ## [2.5.34] - 2026-12-28
 
 ### Added — Zero-GPU CPU Path Tracer Orthographic Camera & Oriented Gridded Studio Softbox Parity (`bary-lite` & `bary`)

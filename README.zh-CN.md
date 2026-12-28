@@ -1,4 +1,4 @@
-# Bary `v2.5.30`
+# Bary `v2.5.35`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
@@ -9,7 +9,7 @@
 
 > **零 Python · 零桌面 GUI 包袱 · 告别 1.3 GiB 庞大运行时。** 按场景选择精准档位：
 > - **`bary-lite`（`849 KiB`）** — 纯 CPU 多核路径追踪 + 参数化 CAD / `f64` CSG + DFM 3D 打印质检 + ISO STEP AP214 / STL / 3MF / 自动孔径 PCD 蓝图 + Slim MCP。
-> - **`bary`（`3.77 MiB`）** — 零依赖 `wgpu` Metal/Vulkan/DX12 计算着色器路径追踪（ReSTIR DI、5×5 SVGF、glTF 2.0 骨骼蒙皮、`EXT_mesh_gpu_instancing` 与全量 11/11 Khronos PBR Next 光学扩展、AgX、OpenUSD `timeSamples`、6-AOV EXR/NPY）+ 5 工具精简 / 78 工具全量 MCP。
+> - **`bary`（`3.79 MiB`）** — 零依赖 `wgpu` Metal/Vulkan/DX12 计算着色器路径追踪（ReSTIR DI、5×5 SVGF、glTF 2.0 骨骼蒙皮、`EXT_mesh_gpu_instancing` 与全量 11/11 Khronos PBR Next 光学扩展、AgX、OpenUSD `timeSamples`、6-AOV EXR/NPY）+ 5 工具精简 / 78 工具全量 MCP。
 > - **`bary-pro`（`53 MiB`）** — 自包含打包 Apache-2.0 **Intel OpenImageDenoise 2.5.1**；在 **53 套成熟开源资产对比（51/53 更快，中位提速 `4.38×`，最高 `14.91×`）**、**10/10 渲染动画** 及 **3/3 企业级 4K 20 秒六镜头电影级大片（快 `1.30×–2.17×`）** 中全面快于 Blender 5.3.1 Cycles。
 >
 > **访问 [▶ 官方 4K 交互展示站（含白模↔PBR 拖拽对比）](https://bary-lab.github.io/bary/) · 在 `bary` 中无头创作 → 在 [`bary-web`](https://github.com/bary-lab/bary-web) 浏览器交付（[▶ 在线 WebGPU 演示](https://bary-lab.github.io/bary-web/)）。**
@@ -100,7 +100,7 @@ claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp
 | 引擎 / 档位 | 实测体积 | 需要 GPU？ | 内置核心能力 | 最佳适用场景 |
 | :--- | ---: | :---: | :--- | :--- |
 | **`bary-lite`** *（轻量版）* | **`848.94 KiB`**（`869,312 B`） | **不需要（纯 CPU）** | 亚 850 KiB 单文件 · 参数化 CAD + 流形保护 `f64` CSG + Bishop 标架 `tube()`/`pipe()` + 凹多边形倒角 `extrude2d()` + DFM 3D 打印质检 + `Bary-Pipe` DSL + **多核 `CpuTlas` SAH-BVH2 CPU 路径追踪器**（GGX VNDF、KHR IOR/Specular/Charlie Sheen、面积光 MIS、自适应采样、AgX）+ **ISO STEP AP214 多装配体实例** / STL / 3MF 实例化 / GLB `EXT_mesh_gpu_instancing` / OBJ / **自动 Ø 孔径与分度圆 PCD 四视图 SVG 蓝图** + Slim 5 工具 MCP | Docker 容器、CI/CD、无显卡服务器、3D 打印、工业 CAD（`STEP`）、极致轻量 AI Agent |
-| **`bary`** *（正式版，默认）* | **`3.77 MiB`**（`3,952,832 B`） | **Metal / Vulkan / DX12** *（懒初始化 + CPU 回退）* | 零外部依赖 · 5 工具精简 / 78 工具全量 MCP + **WGSL Compute GPU 路径追踪器**（15 层深度 SAH TLAS + 48B 热冷 SoA + 36 深度统一栈 TLAS/BLAS、单遍透明阴影、O(1) Walker-Vose 别名表、**无偏时空 ReSTIR DI**、M=8 Equi-Angular 体积雾、256×128 天空 CDF MIS、全量 11/11 Khronos PBR Next 含色散与 glTF 2.0 骨骼蒙皮、**5×5 SVGF**、**Blender 5.3.1 AgX**、Float32 OpenEXR / `.npy` 6-AOV、OpenUSD `timeSamples`、`.barys` v3、`< 40 KB` 动态 WebGPU 单文件 HTML 导出） | **Claude Code、Cursor、Codex、Antigravity**、AI 合成数据管线、无头渲染农场 |
+| **`bary`** *（正式版，默认）* | **`3.79 MiB`**（`3,969,568 B`） | **Metal / Vulkan / DX12** *（懒初始化 + CPU 回退）* | 零外部依赖 · 5 工具精简 / 78 工具全量 MCP + **WGSL Compute GPU 路径追踪器**（15 层深度 SAH TLAS + 48B 热冷 SoA + 36 深度统一栈 TLAS/BLAS、单遍透明阴影、O(1) Walker-Vose 别名表、**无偏时空 ReSTIR DI**、M=8 Equi-Angular 体积雾、256×128 天空 CDF MIS、全量 11/11 Khronos PBR Next 含色散与 glTF 2.0 骨骼蒙皮、**5×5 SVGF**、**Blender 5.3.1 AgX**、Float32 OpenEXR / `.npy` 6-AOV、OpenUSD `timeSamples`、`.barys` v3、`< 40 KB` 动态 WebGPU 单文件 HTML 导出） | **Claude Code、Cursor、Codex、Antigravity**、AI 合成数据管线、无头渲染农场 |
 | **`bary-pro`** *（专业版）* | **`53.05 MiB`** *（主程序 + OIDN）* | **Metal / Vulkan / DX12** | 包含 `bary` 全部能力 **+ 自包含打包 Apache-2.0 Intel OpenImageDenoise 2.5.1**（分辨率缓存 Metal/CPU 缓冲区、Apple Silicon 统一内存零拷贝、抗锯齿反照率/法线持续细化、未截断 HDR 输入） | 在高达 **873 万面**的 Blender 官方场景与动画上实现比肩 Cycles 的画质与 **`1.1×–14.9×`** 提速 |
 | *Blender 5.3.1（参照）* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *完整交互式桌面 DCC 套件（约 `bary-pro` 的 24.5×、`bary` 的 354×、`bary-lite` 的 1,568×）* | *桌面交互建模、雕刻、绑定与合成制作* |
 

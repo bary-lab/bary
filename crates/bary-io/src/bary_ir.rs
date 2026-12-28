@@ -480,6 +480,15 @@ fn apply_hdri_preset(env: &mut EnvironmentSettings, preset: Option<&str>) {
     }
 }
 
+fn mesh_has_vertex_colors(mesh: &TriMesh) -> bool {
+    mesh.vertices.iter().any(|v| {
+        (v.color[0] - 1.0).abs() > 1e-4
+            || (v.color[1] - 1.0).abs() > 1e-4
+            || (v.color[2] - 1.0).abs() > 1e-4
+            || (v.color[3] - 1.0).abs() > 1e-4
+    })
+}
+
 fn build_inline_mesh_params(mesh: &TriMesh) -> BTreeMap<String, Value> {
     let mut params = BTreeMap::new();
     let positions: Vec<f32> = mesh
@@ -497,6 +506,14 @@ fn build_inline_mesh_params(mesh: &TriMesh) -> BTreeMap<String, Value> {
         .iter()
         .flat_map(|v| [clean_f32(v.uv[0]), clean_f32(v.uv[1])])
         .collect();
+    if mesh_has_vertex_colors(mesh) {
+        let colors: Vec<f32> = mesh
+            .vertices
+            .iter()
+            .flat_map(|v| clean_arr4(v.color))
+            .collect();
+        params.insert("colors".into(), json!(colors));
+    }
     params.insert("indices".into(), json!(mesh.indices));
     params.insert("normals".into(), json!(normals));
     params.insert("positions".into(), json!(positions));
@@ -517,13 +534,14 @@ fn export_node_geometry(scene: &Scene, ent: &Entity) -> BaryGeometry {
         ([0.0; 3], [0.0; 3])
     };
 
-    // Preserve parametric primitive representation when unmodified by topology edits
+    // Preserve parametric primitive representation when unmodified by topology or vertex-color edits
     if let Some(ref prim) = ent.primitive {
         let matches_mesh = match mesh_opt {
             Some(actual) => {
                 let reference = prim.build();
                 actual.vertex_count() == reference.vertex_count()
                     && actual.triangle_count() == reference.triangle_count()
+                    && !mesh_has_vertex_colors(actual)
             }
             None => true,
         };
@@ -1179,6 +1197,11 @@ fn reconstruct_geometry(geom: &BaryGeometry) -> Result<(Option<PrimitiveSpec>, O
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
                 .unwrap_or_default();
+            let colors: Vec<f32> = map
+                .get("colors")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().map(|x| x.as_f64().unwrap_or(1.0) as f32).collect())
+                .unwrap_or_default();
             let indices: Vec<u32> = map
                 .get("indices")
                 .and_then(|v| v.as_array())
@@ -1186,6 +1209,13 @@ fn reconstruct_geometry(geom: &BaryGeometry) -> Result<(Option<PrimitiveSpec>, O
                 .unwrap_or_else(|| (0..(positions.len() / 3) as u32).collect());
 
             let vcount = positions.len() / 3;
+            let color_stride = if colors.len() >= vcount * 4 {
+                4
+            } else if colors.len() >= vcount * 3 {
+                3
+            } else {
+                0
+            };
             let mut vertices = Vec::with_capacity(vcount);
             let has_normals = normals.len() >= vcount * 3;
             for i in 0..vcount {
@@ -1207,7 +1237,21 @@ fn reconstruct_geometry(geom: &BaryGeometry) -> Result<(Option<PrimitiveSpec>, O
                 } else {
                     Vec2::ZERO
                 };
-                vertices.push(Vertex::new(pos, norm, uv));
+                let mut vert = Vertex::new(pos, norm, uv);
+                if color_stride > 0 {
+                    let co = i * color_stride;
+                    vert.color = [
+                        clean_f32(colors[co]).clamp(0.0, 1.0),
+                        clean_f32(colors[co + 1]).clamp(0.0, 1.0),
+                        clean_f32(colors[co + 2]).clamp(0.0, 1.0),
+                        if color_stride == 4 {
+                            clean_f32(colors[co + 3]).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        },
+                    ];
+                }
+                vertices.push(vert);
             }
             let vc_u32 = vcount as u32;
             let safe_indices: Vec<u32> = indices
@@ -2054,5 +2098,71 @@ mod tests {
             assert!(o_glb_scene.active_camera().is_orthographic());
             assert!((o_glb_scene.active_camera().ortho_half_height - 6.25).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn bary_ir_v1_and_html_preserve_mesh_inline_color0_vertex_colors() {
+        let mut scene = Scene::new_empty("VertexColorIR");
+        let mut v0 = Vertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, Vec2::ZERO);
+        v0.color = [1.0, 0.1, 0.1, 1.0];
+        let mut v1 = Vertex::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Z, Vec2::X);
+        v1.color = [0.1, 1.0, 0.1, 0.75];
+        let mut v2 = Vertex::new(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, Vec2::Y);
+        v2.color = [0.1, 0.1, 1.0, 0.5];
+        let mesh = TriMesh::from_parts(vec![v0, v1, v2], vec![0, 1, 2]);
+        let mesh_id = scene.add_mesh("ColoredTri_Mesh", mesh);
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            Entity {
+                id: eid,
+                name: "ColoredTri".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(mesh_id),
+                material_id: None,
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: json!({}),
+            },
+        );
+
+        let json = export_bary_ir_json(&scene).expect("export vertex-colored IR");
+        assert!(json.contains("\"colors\""));
+        let restored = import_bary_ir_json(&json).expect("import vertex-colored IR");
+        let eid = restored.find_entity_by_name("ColoredTri").unwrap();
+        let rmesh = &restored.meshes[&restored.entities[&eid].mesh_id.unwrap()].mesh;
+        assert!((rmesh.vertices[0].color[0] - 1.0).abs() < 1e-4);
+        assert!((rmesh.vertices[1].color[1] - 1.0).abs() < 1e-4);
+        assert!((rmesh.vertices[1].color[3] - 0.75).abs() < 1e-4);
+        assert!((rmesh.vertices[2].color[2] - 1.0).abs() < 1e-4);
+        assert!((rmesh.vertices[2].color[3] - 0.5).abs() < 1e-4);
+
+        // Also verify 3-component RGB params.colors (authored by TS/external tools) defaults alpha to 1.0
+        let mut rgb_ir = export_scene_to_bary_ir(&scene);
+        rgb_ir.nodes[0]
+            .geometry
+            .params
+            .as_mut()
+            .unwrap()
+            .insert("colors".into(), json!([0.9, 0.2, 0.1, 0.2, 0.8, 0.3, 0.1, 0.3, 0.95]));
+        let rgb_restored = import_bary_ir_to_scene(&rgb_ir).expect("import RGB vertex colors");
+        let rgb_eid = rgb_restored.find_entity_by_name("ColoredTri").unwrap();
+        let rgb_mesh = &rgb_restored.meshes[&rgb_restored.entities[&rgb_eid].mesh_id.unwrap()].mesh;
+        assert!((rgb_mesh.vertices[0].color[0] - 0.9).abs() < 1e-4);
+        assert!((rgb_mesh.vertices[2].color[3] - 1.0).abs() < 1e-4);
+
+        // Standalone zero-CDN HTML viewer stays < 40 KB and includes COLOR_0 multiplication
+        let html = crate::web_export::export_scene_to_bary_web_html(&scene, "Vertex Color Test")
+            .expect("export html");
+        assert!(html.len() < 40_960, "expected < 40 KB, got {} B", html.len());
+        assert!(html.contains("\"colors\""));
+        assert!(html.contains("bc[0]*(vc?vc[0]:1)"));
     }
 }

@@ -540,7 +540,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let sheen_scale = clamp(1.0 - max_sheen * sheen_albedo_v, 0.05, 1.0);
 
     let light_count = u32(cam.sky_zenith.w + 0.5);
-    var lo = vec3<f32>(0.0);
+    let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0) * (1.0 - metallic);
+    var lo_diff = vec3<f32>(0.0);
+    var lo_spec = vec3<f32>(0.0);
 
     for (var i = 0u; i < light_count; i++) {
         let light = lights[i];
@@ -687,11 +689,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
                 spec = ((ndf * g * f) / max(4.0 * ndotv * ndotl_s, 1e-5)) * ms_comp * spec_norm;
             }
         }
-        let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic) * (1.0 - mat.emissive.w * 0.85);
+        let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic) * (1.0 - transmission);
         let sheen_l = eval_charlie_sheen(n, v, l_dir, sheen_col, sheen_rough);
         let diff_term = (kd * albedo / PI * sheen_scale + sheen_l) * ndotl;
         let spec_term = (spec * sheen_scale) * ndotl_s;
-        var contrib = (diff_term + spec_term) * coat_atten * radiance * vis;
+        var spec_contrib = spec_term * coat_atten * radiance * vis;
 
         // Clearcoat specular layer (attenuated base above)
         if (clearcoat > 0.01 && ndotl_s > 0.0) {
@@ -699,11 +701,13 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             let cc_g = geometry_smith(n, v, l_spec, cc_rough);
             let cc_f = fresnel_schlick(max(dot(h, v), 0.0), vec3<f32>(0.04));
             let cc_spec = (cc_d * cc_g * cc_f) / max(4.0 * ndotv * ndotl_s, 1e-5);
-            contrib += cc_spec * spec_norm * clearcoat * radiance * ndotl_s * vis;
+            spec_contrib += cc_spec * spec_norm * clearcoat * radiance * ndotl_s * vis;
         }
 
-        lo += sanitize_radiance(contrib);
+        lo_diff += sanitize_radiance(diff_term * coat_atten * radiance * vis);
+        lo_spec += sanitize_radiance(spec_contrib);
     }
+    let lo = lo_diff + lo_spec;
 
     // Procedural Studio / Sky IBL (Multi-Scatter GGX + Iridescence + Anisotropy + Sheen + Clearcoat)
     let f_ibl = fresnel_schlick_f90(ndotv, eff_f0, f90 * vec3<f32>(1.0 - roughness * 0.5));
@@ -722,7 +726,6 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let is_selected = (meta_flags & 1u) != 0u;
     let has_opaque_backdrop = (meta_flags & 2u) != 0u;
     let exposure = max(sanitize_f32(cam.camera_pos.w, 1.0), 0.0);
-    let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0) * (1.0 - metallic);
 
     var rim_add = vec3<f32>(0.0);
     if (is_selected) {
@@ -787,7 +790,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             }
             let opaque_lin = agx_tonemap_punchy(sanitize_radiance(lo + ambient + emissive_col + rim_add) * exposure);
             let spec_amb = sanitize_radiance(((env_spec * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
-            let spec_lin = agx_tonemap_punchy(sanitize_radiance(lo + spec_amb + emissive_col + rim_add) * exposure);
+            let spec_lin = agx_tonemap_punchy(sanitize_radiance(lo_spec + spec_amb + emissive_col + rim_add) * exposure);
             let f_trans = clamp(vec3<f32>(1.0) - f_ibl, vec3<f32>(0.0), vec3<f32>(1.0));
             let glass_lin = clamp(refr_bg_lin * f_trans + spec_lin, vec3<f32>(0.0), vec3<f32>(1.0));
             let final_lin = clamp(mix(opaque_lin, glass_lin, transmission), vec3<f32>(0.0), vec3<f32>(1.0));

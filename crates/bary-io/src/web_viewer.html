@@ -76,12 +76,14 @@ const xfDir=(m,v)=>vNorm([m[0]*v[0]+m[4]*v[1]+m[8]*v[2],m[1]*v[0]+m[5]*v[1]+m[9]
 const wmCache=new Map();
 const worldMat=(id,seen=new Set())=>{if(wmCache.has(id))return wmCache.get(id);if(seen.has(id))return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);seen.add(id);const n=nodeMap[id],lm=trsMat(n.position,n.rotationQuat,n.scale),wm=n.parentId&&nodeMap[n.parentId]?mulM(worldMat(n.parentId,seen),lm):lm;wmCache.set(id,wm);return wm;};
 function buildMesh(n){
-const g=n.geometry||{},p=g.params||{},b0=g.boundsMin||[-.5,-.5,-.5],b1=g.boundsMax||[.5,.5,.5],dx=M.max(.02,b1[0]-b0[0]),dy=M.max(.02,b1[1]-b0[1]),dz=M.max(.02,b1[2]-b0[2]),pos=[],norm=[],idx=[];
+const g=n.geometry||{},p=g.params||{},b0=g.boundsMin||[-.5,-.5,-.5],b1=g.boundsMax||[.5,.5,.5],dx=M.max(.02,b1[0]-b0[0]),dy=M.max(.02,b1[1]-b0[1]),dz=M.max(.02,b1[2]-b0[2]),pos=[],norm=[],idx=[];let col=null;
 const quad=(c,nr)=>{const b=pos.length;for(const v of c){pos.push(v);norm.push(nr);}idx.push(b,b+1,b+2,b,b+2,b+3);};
 if(g.kind==='meshInline'&&Array.isArray(p.positions)&&p.positions.length>=9){
 const vc=M.floor(p.positions.length/3),hasN=Array.isArray(p.normals)&&p.normals.length>=vc*3,rawI=Array.isArray(p.indices)&&p.indices.length>=3?p.indices:Array.from({length:vc},(_,i)=>i),g3=k=>[p.positions[k*3],p.positions[k*3+1],p.positions[k*3+2]];
-if(hasN){for(let i=0;i<vc;i++){pos.push(g3(i));norm.push([p.normals[i*3],p.normals[i*3+1],p.normals[i*3+2]]);}for(const k of rawI)idx.push(k);}
-else{for(let i=0;i+2<rawI.length;i+=3){const a=g3(rawI[i]),b=g3(rawI[i+1]),c=g3(rawI[i+2]),fn=vNorm(vCross(vSub(b,a),vSub(c,a))),base=pos.length;pos.push(a,b,c);norm.push(fn,fn,fn);idx.push(base,base+1,base+2);}}
+const rc=Array.isArray(p.colors)?p.colors:null,cs=rc&&rc.length>=vc*4?4:(rc&&rc.length>=vc*3?3:0),gc=k=>[rc[k*cs],rc[k*cs+1],rc[k*cs+2],cs===4?rc[k*4+3]:1];
+if(cs)col=[];
+if(hasN){for(let i=0;i<vc;i++){pos.push(g3(i));norm.push([p.normals[i*3],p.normals[i*3+1],p.normals[i*3+2]]);if(cs)col.push(gc(i));}for(const k of rawI)idx.push(k);}
+else{for(let i=0;i+2<rawI.length;i+=3){const k0=rawI[i],k1=rawI[i+1],k2=rawI[i+2],a=g3(k0),b=g3(k1),c=g3(k2),fn=vNorm(vCross(vSub(b,a),vSub(c,a))),base=pos.length;pos.push(a,b,c);norm.push(fn,fn,fn);if(cs)col.push(gc(k0),gc(k1),gc(k2));idx.push(base,base+1,base+2);}}
 }else if(g.kind==='sphere'){
 const r=p.radius??dx/2,ws=18,hs=12;
 for(let y=0;y<=hs;y++){const th=y*PI/hs,st=sin(th),ct=cos(th);for(let x=0;x<=ws;x++){const ph=x*2*PI/ws,nx=-cos(ph)*st,ny=ct,nz=sin(ph)*st;pos.push([nx*r,ny*r,nz*r]);norm.push([nx,ny,nz]);}}
@@ -104,13 +106,13 @@ quad([[-hx,-hy,hz],[hx,-hy,hz],[hx,hy,hz],[-hx,hy,hz]],[0,0,1]);quad([[hx,-hy,-h
 quad([[hx,-hy,hz],[hx,-hy,-hz],[hx,hy,-hz],[hx,hy,hz]],[1,0,0]);quad([[-hx,-hy,-hz],[-hx,-hy,hz],[-hx,hy,hz],[-hx,hy,-hz]],[-1,0,0]);
 quad([[-hx,hy,hz],[hx,hy,hz],[hx,hy,-hz],[-hx,hy,-hz]],[0,1,0]);quad([[-hx,-hy,-hz],[hx,-hy,-hz],[hx,-hy,hz],[-hx,-hy,hz]],[0,-1,0]);
 }
-return{pos,norm,idx};
+return{pos,norm,idx,col};
 }
 const drawables=[];
 for(const n of IR.nodes){
 if(!n.visible||!n.geometry)continue;
 const wm=worldMat(n.id),mesh=buildMesh(n),mat=matMap[n.materialId]||{baseColor:[.75,.77,.8,1],metallic:.15,roughness:.5,emissive:[0,0,0],emissiveStrength:1};
-drawables.push({node:n,nodeIdx:nodeIdxMap[n.id],mat,lp:mesh.pos,ln:mesh.norm,wp:mesh.pos.map(v=>xfPt(wm,v)),wn:mesh.norm.map(v=>xfDir(wm,v)),idx:mesh.idx});
+drawables.push({node:n,nodeIdx:nodeIdxMap[n.id],mat,lp:mesh.pos,ln:mesh.norm,wp:mesh.pos.map(v=>xfPt(wm,v)),wn:mesh.norm.map(v=>xfDir(wm,v)),idx:mesh.idx,col:mesh.col});
 }
 const animClip=Array.isArray(IR.animations)&&IR.animations.length>0?IR.animations[0]:null,animSt={play:!!animClip,t:0},btnAnim=$('btnAnim');
 if(animClip&&btnAnim){btnAnim.style.display='';btnAnim.onclick=()=>{animSt.play=!animSt.play;btnAnim.textContent=animSt.play?'Pause':'Play';btnAnim.classList.toggle('on',animSt.play);};}
@@ -211,7 +213,7 @@ for(const d of drawables){
 const m=d.mat,bc=m.baseColor||[.8,.8,.8,1],em=m.emissive||[0,0,0],es=m.emissiveStrength??1,shA=m.sheen??0,shC=m.sheenColor||(shA>0?[shA,shA,shA]:[0,0,0]),ac=m.attenuationColor||[1,1,1],th=m.thicknessFactor??0,ad=m.attenuationDistance??0,optD=th>0&&ad>0?th/ad:0,dispQ=M.min(511,M.round(M.max(0,m.dispersion??0)*25)),pk=(dispQ<<14)|((d.nodeIdx&4095)<<2)|(m.unlit?1:0)|(m.doubleSided?2:0),dst=(m.alphaMode==='blend'||(m.transmission??0)>.01||bc[3]<.999)?trV:opV,cut=m.alphaMode==='mask'?(m.alphaCutoff??.5):-1;
 for(let i=0;i+2<d.idx.length;i+=3){
 const ids=[d.idx[i],d.idx[i+1],d.idx[i+2]];
-for(const vi of ids){const p=d.wp[vi],nr=d.wn[vi];dst.push(p[0],p[1],p[2],nr[0],nr[1],nr[2],bc[0],bc[1],bc[2],bc[3],em[0]*es,em[1]*es,em[2]*es,m.specularFactor??1,m.metallic??.15,M.max(.045,m.roughness??.5),m.ior??1.5,m.transmission??0,m.clearcoat??0,M.max(.04,m.clearcoatRoughness??.08),cut,pk,shC[0],shC[1],shC[2],M.max(.08,m.sheenRoughness??.5),ac[0],ac[1],ac[2],optD);}
+for(const vi of ids){const p=d.wp[vi],nr=d.wn[vi],vc=d.col?d.col[vi]:null;dst.push(p[0],p[1],p[2],nr[0],nr[1],nr[2],bc[0]*(vc?vc[0]:1),bc[1]*(vc?vc[1]:1),bc[2]*(vc?vc[2]:1),bc[3]*(vc?vc[3]:1),em[0]*es,em[1]*es,em[2]*es,m.specularFactor??1,m.metallic??.15,M.max(.045,m.roughness??.5),m.ior??1.5,m.transmission??0,m.clearcoat??0,M.max(.04,m.clearcoatRoughness??.08),cut,pk,shC[0],shC[1],shC[2],M.max(.08,m.sheenRoughness??.5),ac[0],ac[1],ac[2],optD);}
 const p0=d.wp[ids[0]],p1=d.wp[ids[1]],p2=d.wp[ids[2]],seg=(a,b)=>wV.push(a[0],a[1],a[2],.35,.65,1,.65,b[0],b[1],b[2],.35,.65,1,.65);
 seg(p0,p1);seg(p1,p2);seg(p2,p0);
 }
@@ -257,21 +259,24 @@ const proj=p=>{const w=vp[3]*p[0]+vp[7]*p[1]+vp[11]*p[2]+vp[15];if(w<=.05)return
 if(showGrid){ctx.strokeStyle='rgba(255,255,255,.1)';ctx.lineWidth=1;ctx.beginPath();for(let i=-8;i<=8;i++){const a=proj([i,0,-8]),b=proj([i,0,8]),c=proj([-8,0,i]),d=proj([8,0,i]);if(a&&b){ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}if(c&&d){ctx.moveTo(c[0],c[1]);ctx.lineTo(d[0],d[1]);}}ctx.stroke();}
 const tris=[];
 for(const d of drawables){
-const m=d.mat,bc=m.baseColor||[.8,.8,.8,1];if(m.alphaMode==='mask'&&bc[3]<(m.alphaCutoff??.5))continue;
+const m=d.mat,bc=m.baseColor||[.8,.8,.8,1];if(m.alphaMode==='mask'&&!d.col&&bc[3]<(m.alphaCutoff??.5))continue;
 const em=m.emissive||[0,0,0],es=m.emissiveStrength??1,isSel=d.node.id===selId;
 for(let i=0;i+2<d.idx.length;i+=3){
-const p0=d.wp[d.idx[i]],p1=d.wp[d.idx[i+1]],p2=d.wp[d.idx[i+2]],s0=proj(p0),s1=proj(p1),s2=proj(p2);if(!s0||!s1||!s2)continue;
+const i0=d.idx[i],i1=d.idx[i+1],i2=d.idx[i+2],p0=d.wp[i0],p1=d.wp[i1],p2=d.wp[i2],s0=proj(p0),s1=proj(p1),s2=proj(p2);if(!s0||!s1||!s2)continue;
 const area=(s1[0]-s0[0])*(s2[1]-s0[1])-(s1[1]-s0[1])*(s2[0]-s0[0]);if(area>=0&&!m.doubleSided)continue;
-let r=bc[0]+em[0]*es,g=bc[1]+em[1]*es,b=bc[2]+em[2]*es;
+const vc0=d.col?d.col[i0]:null,vc1=d.col?d.col[i1]:null,vc2=d.col?d.col[i2]:null;
+const br=bc[0]*(vc0?(vc0[0]+vc1[0]+vc2[0])/3:1),bgc=bc[1]*(vc0?(vc0[1]+vc1[1]+vc2[1])/3:1),bb=bc[2]*(vc0?(vc0[2]+vc1[2]+vc2[2])/3:1),ba=bc[3]*(vc0?(vc0[3]+vc1[3]+vc2[3])/3:1);
+if(m.alphaMode==='mask'&&ba<(m.alphaCutoff??.5))continue;
+let r=br+em[0]*es,g=bgc+em[1]*es,b=bb+em[2]*es;
 if(!m.unlit){
 let fn=vNorm(vCross(vSub(p1,p0),vSub(p2,p0)));if(area>=0)fn=[-fn[0],-fn[1],-fn[2]];
 const ndl=M.max(0,vDot(fn,keyDir));let lr=amb+ndl*dirL.color[0]*dirL.intensity*.45,lg=amb+ndl*dirL.color[1]*dirL.intensity*.45,lb=amb+ndl*dirL.color[2]*dirL.intensity*.45;
 const cx=(p0[0]+p1[0]+p2[0])/3,cy=(p0[1]+p1[1]+p2[1])/3,cz=(p0[2]+p1[2]+p2[2])/3;
 for(const lt of localLights){const dx=lt.pos[0]-cx,dy=lt.pos[1]-cy,dz=lt.pos[2]-cz,dist=M.hypot(dx,dy,dz)||1e-4;if(lt.inCos>-1.5&&-(dx*lt.dir[0]+dy*lt.dir[1]+dz*lt.dir[2])/dist<lt.outCos)continue;const lnd=M.max(0,(fn[0]*dx+fn[1]*dy+fn[2]*dz)/dist),att=M.pow(M.max(0,1-M.pow(dist/lt.range,4)),2)/(dist*dist+.01);lr+=lnd*lt.ci[0]*att*.45;lg+=lnd*lt.ci[1]*att*.45;lb+=lnd*lt.ci[2]*att*.45;}
-r=bc[0]*lr+em[0]*es;g=bc[1]*lg+em[1]*es;b=bc[2]*lb+em[2]*es;
+r=br*lr+em[0]*es;g=bgc*lg+em[1]*es;b=bb*lb+em[2]*es;
 }
 if(isSel){r+=.18;g+=.35;b+=.65;}
-const alpha=(m.transmission??0)>.01?M.max(.22,1-m.transmission*.72):bc[3];
+const alpha=(m.transmission??0)>.01?M.max(.22,1-m.transmission*.72):ba;
 if((m.transmission??0)>.01&&m.thicknessFactor>0&&m.attenuationDistance>0&&m.attenuationColor){const od=M.min(m.thicknessFactor/m.attenuationDistance,24);r*=M.exp(M.log(M.max(1e-4,m.attenuationColor[0]))*od);g*=M.exp(M.log(M.max(1e-4,m.attenuationColor[1]))*od);b*=M.exp(M.log(M.max(1e-4,m.attenuationColor[2]))*od);}
 tris.push({z:(s0[2]+s1[2]+s2[2])/3,s0,s1,s2,col:alpha<.99?`rgba(${tone(r)},${tone(g)},${tone(b)},${alpha.toFixed(2)})`:`rgb(${tone(r)},${tone(g)},${tone(b)})`,sel:isSel});
 }
