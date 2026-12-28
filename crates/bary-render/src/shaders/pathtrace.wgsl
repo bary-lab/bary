@@ -410,7 +410,7 @@ fn compute_surface_tbn(
         return onb_fb;
     }
     let gbase = tri_idx * 3u;
-    let sbase = (tri_count + tri_idx) * 3u;
+    let sbase = tri_count * 3u + tri_idx * 4u;
     let g0 = tri_data[gbase];
     let g1 = tri_data[gbase + 1u];
     let g2 = tri_data[gbase + 2u];
@@ -1085,6 +1085,7 @@ struct HitInfo {
     mat_idx: u32,
     inst_idx: u32,
     uv: vec2<f32>,
+    vert_color: vec4<f32>,
     tri_idx: u32,
     tri_world_area: f32,
 };
@@ -1098,6 +1099,7 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
     out.mat_idx = 0u;
     out.inst_idx = 0u;
     out.uv = vec2<f32>(0.0);
+    out.vert_color = vec4<f32>(1.0);
     out.tri_idx = 0u;
     out.tri_world_area = 0.0;
 
@@ -1192,13 +1194,18 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
                         let t = f * dot(e2, q);
                         if (t > 1e-5 && t < best_t) {
                             if (cur_alpha_mode == 1u) {
-                                let sbase = (tri_count + ti) * 3u;
+                                let sbase = tri_count * 3u + ti * 4u;
+                                let bw = 1.0 - u - v;
                                 let t_uv0 = vec2<f32>(g0.w, g1.w);
                                 let t_uv1 = vec2<f32>(g2.w, tri_data[sbase].w);
                                 let t_uv2 = vec2<f32>(tri_data[sbase + 1u].w, tri_data[sbase + 2u].w);
-                                let hit_uv = t_uv0 * (1.0 - u - v) + t_uv1 * u + t_uv2 * v;
+                                let hit_uv = t_uv0 * bw + t_uv1 * u + t_uv2 * v;
+                                let c_pack = tri_data[sbase + 3u];
+                                let vc_a = unpack4x8unorm(bitcast<u32>(c_pack.x)).a * bw
+                                         + unpack4x8unorm(bitcast<u32>(c_pack.y)).a * u
+                                         + unpack4x8unorm(bitcast<u32>(c_pack.z)).a * v;
                                 let imat = materials[cur_mat];
-                                var eff_alpha = imat.proc_extra2.z;
+                                var eff_alpha = imat.proc_extra2.z * vc_a;
                                 let alb_tid = imat.tex_ids.x;
                                 if (alb_tid != INVALID_TEX_ID) {
                                     eff_alpha *= sample_pt_alpha_fast(alb_tid, hit_uv);
@@ -1335,13 +1342,14 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
 
     if (out.hit) {
         let gbase = best_tri * 3u;
-        let sbase = (tri_count + best_tri) * 3u;
+        let sbase = tri_count * 3u + best_tri * 4u;
         let g0 = tri_data[gbase];
         let g1 = tri_data[gbase + 1u];
         let g2 = tri_data[gbase + 2u];
         let s0 = tri_data[sbase];
         let s1 = tri_data[sbase + 1u];
         let s2 = tri_data[sbase + 2u];
+        let s3 = tri_data[sbase + 3u];
         let inst = instances[best_inst];
         out.t = best_t;
         out.pos = ro + rd * best_t;
@@ -1364,6 +1372,9 @@ fn trace_ray(ro: vec3<f32>, rd: vec3<f32>, max_t: f32, any_hit_opaque: bool) -> 
         let uv1 = vec2<f32>(g2.w, s0.w);
         let uv2 = vec2<f32>(s1.w, s2.w);
         out.uv = uv0 * w + uv1 * best_u + uv2 * best_v;
+        out.vert_color = unpack4x8unorm(bitcast<u32>(s3.x)) * w
+                       + unpack4x8unorm(bitcast<u32>(s3.y)) * best_u
+                       + unpack4x8unorm(bitcast<u32>(s3.z)) * best_v;
         out.tri_idx = best_tri;
 
         if (any_hit_opaque) {
@@ -1487,12 +1498,17 @@ fn trace_shadow_anyhit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> vec3<f32> {
                         let t = f * dot(e2, q);
                         if (t > 1e-5 && t < max_t) {
                             if (cur_alpha_mode == 1u) {
-                                let sbase = (tri_count + ti) * 3u;
-                                let hit_uv = vec2<f32>(g0.w, g1.w) * (1.0 - u - v)
+                                let sbase = tri_count * 3u + ti * 4u;
+                                let bw = 1.0 - u - v;
+                                let hit_uv = vec2<f32>(g0.w, g1.w) * bw
                                     + vec2<f32>(g2.w, tri_data[sbase].w) * u
                                     + vec2<f32>(tri_data[sbase + 1u].w, tri_data[sbase + 2u].w) * v;
+                                let c_pack = tri_data[sbase + 3u];
+                                let vc_a = unpack4x8unorm(bitcast<u32>(c_pack.x)).a * bw
+                                         + unpack4x8unorm(bitcast<u32>(c_pack.y)).a * u
+                                         + unpack4x8unorm(bitcast<u32>(c_pack.z)).a * v;
                                 let imat = materials[cur_mat];
-                                var eff_alpha = imat.proc_extra2.z;
+                                var eff_alpha = imat.proc_extra2.z * vc_a;
                                 if (imat.tex_ids.x != INVALID_TEX_ID) {
                                     eff_alpha *= sample_pt_alpha_fast(imat.tex_ids.x, hit_uv);
                                 }
@@ -1507,17 +1523,22 @@ fn trace_shadow_anyhit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> vec3<f32> {
                                 return vec3<f32>(-1.0);
                             }
                             let mat = materials[cur_mat];
-                            let sbase = (tri_count + ti) * 3u;
-                            let hit_uv = vec2<f32>(g0.w, g1.w) * (1.0 - u - v)
+                            let sbase = tri_count * 3u + ti * 4u;
+                            let bw = 1.0 - u - v;
+                            let hit_uv = vec2<f32>(g0.w, g1.w) * bw
                                 + vec2<f32>(g2.w, tri_data[sbase].w) * u
                                 + vec2<f32>(tri_data[sbase + 1u].w, tri_data[sbase + 2u].w) * v;
+                            let c_pack = tri_data[sbase + 3u];
+                            let vc_a = unpack4x8unorm(bitcast<u32>(c_pack.x)).a * bw
+                                     + unpack4x8unorm(bitcast<u32>(c_pack.y)).a * u
+                                     + unpack4x8unorm(bitcast<u32>(c_pack.z)).a * v;
                             var sh_metal = mat.base_color.w;
                             if (mat.params.z > 0.05 && mat.tex_ids.z != INVALID_TEX_ID) {
                                 sh_metal = clamp(sh_metal * sample_pt_texture(mat.tex_ids.z, hit_uv, false).b, 0.0, 1.0);
                             }
                             let trans = mat.params.z * (1.0 - sh_metal);
                             if (cur_alpha_mode == 2u) {
-                                var eff_alpha = mat.proc_extra2.z;
+                                var eff_alpha = mat.proc_extra2.z * vc_a;
                                 if (mat.tex_ids.x != INVALID_TEX_ID) {
                                     eff_alpha *= sample_pt_texture(mat.tex_ids.x, hit_uv, false).a;
                                 }
@@ -2730,8 +2751,8 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let mat = materials[min(hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
             let surf = eval_procedural_surface(mat, hit.pos, local_pos, hit.normal, is_primary);
 
-            var albedo = surf.albedo;
-            var eff_alpha = mat.proc_extra2.z;
+            var albedo = surf.albedo * hit.vert_color.rgb;
+            var eff_alpha = mat.proc_extra2.z * hit.vert_color.a;
             if (mat.tex_ids.x != INVALID_TEX_ID) {
                 let alb_s = sample_pt_texture(mat.tex_ids.x, hit.uv, true);
                 albedo *= alb_s.rgb;
@@ -3183,7 +3204,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
                             let r_lpos = (r_inst.world_to_local * vec4<f32>(r_hit.pos, 1.0)).xyz;
                             let r_mat = materials[min(r_hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
                             let r_surf = eval_procedural_surface(r_mat, r_hit.pos, r_lpos, r_hit.normal, false);
-                            var r_albedo = r_surf.albedo;
+                            var r_albedo = r_surf.albedo * r_hit.vert_color.rgb;
                             if (r_mat.tex_ids.x != INVALID_TEX_ID) {
                                 r_albedo *= sample_pt_texture(r_mat.tex_ids.x, r_hit.uv, true).rgb;
                             }
@@ -3773,7 +3794,7 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         let mat_c = materials[min(hit.mat_idx, max(pt.counts.z, 1u) - 1u)];
-        var alpha_c = mat_c.proc_extra2.z;
+        var alpha_c = mat_c.proc_extra2.z * hit.vert_color.a;
         if (mat_c.tex_ids.x != INVALID_TEX_ID) {
             alpha_c *= sample_pt_alpha_fast(mat_c.tex_ids.x, hit.uv);
         }
@@ -3810,7 +3831,7 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let transmission = mat.params.z * (1.0 - metallic);
     let surf = eval_procedural_surface(mat, hit.pos, local_pos, hit.normal, true);
-    var albedo = surf.albedo;
+    var albedo = surf.albedo * hit.vert_color.rgb;
     if (mat.tex_ids.x != INVALID_TEX_ID) {
         albedo *= sample_pt_texture(mat.tex_ids.x, hit.uv, true).rgb;
     }

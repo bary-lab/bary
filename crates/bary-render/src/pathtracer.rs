@@ -130,13 +130,26 @@ struct GpuTriGeom {
     e2: [f32; 4], // xyz = local (p2 - p0), w = u1
 }
 
-/// Cold 48-byte triangle shading block (only read once on final closest hit; never touched during shadow traversal).
+/// Cold 64-byte triangle shading block (only read once on final closest hit; never touched during shadow traversal).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuTriShade {
-    n0: [f32; 4], // xyz = local n0, w = v1
-    n1: [f32; 4], // xyz = local n1, w = u2
-    n2: [f32; 4], // xyz = local n2, w = v2
+    n0: [f32; 4],   // xyz = local n0, w = v1
+    n1: [f32; 4],   // xyz = local n1, w = u2
+    n2: [f32; 4],   // xyz = local n2, w = v2
+    c012: [u32; 4], // x/y/z = pack4x8unorm(v0/v1/v2 linear RGBA COLOR_0), w = 0
+}
+
+#[inline]
+fn pack_rgba8_unorm(c: [f32; 4]) -> u32 {
+    let ch = |v: f32| -> u32 {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u32
+        } else {
+            255
+        }
+    };
+    ch(c[0]) | (ch(c[1]) << 8) | (ch(c[2]) << 16) | (ch(c[3]) << 24)
 }
 
 #[repr(C)]
@@ -234,7 +247,7 @@ struct GpuReservoir {
 const _: () = assert!(std::mem::size_of::<PtParams>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuInstance>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuTriGeom>() == 48);
-const _: () = assert!(std::mem::size_of::<GpuTriShade>() == 48);
+const _: () = assert!(std::mem::size_of::<GpuTriShade>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuPtTexture>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuPtMaterial>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<GpuPtLight>().is_multiple_of(16));
@@ -2723,6 +2736,12 @@ fn build_cached_blas(mesh: &TriMesh) -> CachedBlas {
             n0: [v0.normal[0], v0.normal[1], v0.normal[2], uv1[1]],
             n1: [v1.normal[0], v1.normal[1], v1.normal[2], uv2[0]],
             n2: [v2.normal[0], v2.normal[1], v2.normal[2], uv2[1]],
+            c012: [
+                pack_rgba8_unorm(v0.color),
+                pack_rgba8_unorm(v1.color),
+                pack_rgba8_unorm(v2.color),
+                0,
+            ],
         });
     }
     CachedBlas {

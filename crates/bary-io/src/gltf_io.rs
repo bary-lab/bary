@@ -3079,6 +3079,41 @@ impl GlbExportContext<'_> {
             None,
         );
 
+        // Optional compact normalized U8 `COLOR_0` (4 bytes/vertex) only when non-white vertex colors are present
+        let has_vert_colors = dedup_verts.iter().any(|v| {
+            (v.color[0] - 1.0).abs() > 1e-4
+                || (v.color[1] - 1.0).abs() > 1e-4
+                || (v.color[2] - 1.0).abs() > 1e-4
+                || (v.color[3] - 1.0).abs() > 1e-4
+        });
+        let color_acc = if has_vert_colors {
+            self.align4();
+            let col_off = self.bin.len();
+            for v in &dedup_verts {
+                for ch in v.color {
+                    let b = if ch.is_finite() {
+                        (ch.clamp(0.0, 1.0) * 255.0).round() as u8
+                    } else {
+                        255
+                    };
+                    self.bin.push(b);
+                }
+            }
+            let acc = self.push_bv_accessor(
+                col_off,
+                dedup_verts.len() * 4,
+                34962,
+                5121,
+                dedup_verts.len(),
+                "VEC4",
+                None,
+            );
+            self.accessors[acc]["normalized"] = json!(true);
+            Some(acc)
+        } else {
+            None
+        };
+
         // Indices: compact u16 (componentType 5123) whenever <= 65535 vertices, else u32 (5125)
         self.align4();
         let idx_off = self.bin.len();
@@ -3109,6 +3144,9 @@ impl GlbExportContext<'_> {
             },
             "indices": idx_acc,
         });
+        if let Some(c_acc) = color_acc {
+            prim["attributes"]["COLOR_0"] = json!(c_acc);
+        }
         if let Some(mat_id) = material_id
             && let Some(m_idx) = self.mat_idx_map.iter().find(|e| e.0 == mat_id).map(|e| e.1)
         {
@@ -3491,7 +3529,7 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
     let table_cap = (mesh.vertices.len().max(16) * 2).next_power_of_two();
     let mask = table_cap - 1;
     let mut table: Vec<u32> = vec![u32::MAX; table_cap];
-    let mut keys: Vec<[i64; 8]> = Vec::with_capacity(mesh.vertices.len());
+    let mut keys: Vec<[i64; 9]> = Vec::with_capacity(mesh.vertices.len());
     let mut out_verts: Vec<Vertex> = Vec::with_capacity(mesh.vertices.len());
     let mut out_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
     let v_len = mesh.vertices.len();
@@ -3505,6 +3543,17 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
         for (slot, old_i) in mapped.iter_mut().zip([i0, i1, i2]) {
             let v = mesh.vertices[old_i];
             let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
+            let c_u8 = |ch: f32| -> u64 {
+                if ch.is_finite() {
+                    (ch.clamp(0.0, 1.0) * 255.0).round() as u64
+                } else {
+                    255
+                }
+            };
+            let packed_col = (c_u8(v.color[0])
+                | (c_u8(v.color[1]) << 8)
+                | (c_u8(v.color[2]) << 16)
+                | (c_u8(v.color[3]) << 24)) as i64;
             let key = [
                 q(v.position[0], 1e5),
                 q(v.position[1], 1e5),
@@ -3514,6 +3563,7 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
                 q(n[2], 1e3),
                 q(v.uv[0], 1e6),
                 q(v.uv[1], 1e6),
+                packed_col,
             ];
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for &word in &key {
@@ -3629,5 +3679,69 @@ mod anim_export_tests {
         assert!((bolt0.transform.translation.y - 1.0).abs() < 1e-3);
         assert!((bolt0.transform.euler_deg().y - 45.0).abs() < 0.25);
         assert!((bolt0.transform.scale.x - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn glb_color0_vertex_colors_roundtrip_and_preserve_color_seams() {
+        let mut scene = Scene::new_empty("Color0Roundtrip");
+        // Two triangles sharing an edge along x=0, left red, right blue (must NOT collapse shared edge vertices!)
+        let mk = |x: f32, y: f32, col: [f32; 4]| {
+            let mut v = Vertex::new(Vec3::new(x, y, 0.0), Vec3::Z, Vec2::ZERO);
+            v.color = col;
+            v
+        };
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.2, 1.0, 0.5];
+        let verts = vec![
+            mk(-1.0, 0.0, red),
+            mk(0.0, 0.0, red),
+            mk(0.0, 1.0, red),
+            mk(0.0, 0.0, blue),
+            mk(1.0, 0.0, blue),
+            mk(0.0, 1.0, blue),
+        ];
+        let mesh_id = scene.add_mesh("ColorSeam", TriMesh::from_parts(verts, vec![0, 1, 2, 3, 4, 5]));
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            Entity {
+                id: eid,
+                name: "colored_mesh".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(mesh_id),
+                material_id: None,
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Value::Null,
+            },
+        );
+
+        let glb = export_glb_bytes(&scene).expect("export COLOR_0 glb");
+        let parsed = gltf::Gltf::from_slice(&glb).expect("valid glb");
+        let prim = parsed.meshes().next().unwrap().primitives().next().unwrap();
+        let col_acc = prim.get(&gltf::Semantic::Colors(0)).expect("COLOR_0 attribute exported");
+        assert_eq!(col_acc.data_type(), gltf::accessor::DataType::U8);
+        assert!(col_acc.normalized());
+        assert_eq!(col_acc.count(), 6);
+
+        let mut back = Scene::new_empty("Back");
+        import_gltf_bytes(&mut back, &glb, None).expect("reimport COLOR_0 glb");
+        let imported_mesh = back.meshes.values().next().unwrap();
+        assert_eq!(imported_mesh.mesh.vertices.len(), 6);
+        assert!(imported_mesh.mesh.vertices.iter().any(|v| v.color[0] > 0.95 && v.color[2] < 0.05));
+        assert!(
+            imported_mesh
+                .mesh
+                .vertices
+                .iter()
+                .any(|v| v.color[2] > 0.95 && (v.color[3] - 0.5).abs() < 0.02)
+        );
     }
 }

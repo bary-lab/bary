@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.33] - 2026-12-28
+
+### Fixed & Added — Full glTF 2.0 `COLOR_0` Per-Vertex Color Support Across GPU Path Tracer, ReSTIR DI, Viewport Linear Color Space & `.glb` Export
+- **GPU Compute Path Tracer & ReSTIR DI `COLOR_0` Parity (`crates/bary-render/src/{pathtracer.rs,shaders/pathtrace.wgsl}`, `gpu` gated — 0 B in `bary-lite`)**:
+  - Fixed silent dropping of per-vertex `COLOR_0` in GPU path tracing: packed triangle vertex colors (`pack4x8unorm`) into the cold `GpuTriShade` block (keeping the hot 48-byte `GpuTriGeom` BVH traversal block untouched!) and interpolated `hit.vert_color` across barycentrics in `cs_pathtrace`, glass secondary reflections, ReSTIR DI initial sampling, and alpha-mask/transparent shadow rays.
+  - **Fixed Viewport `pbr.wgsl` `COLOR_0` Double-Gamma Bug**: Applied `pow(2.2)` strictly to sRGB `mat.base_color.rgb` before multiplying by already-linear `in.vert_color.rgb` per **glTF 2.0 §3.7.2.1** (exact parity with `cpu_pathtrace.rs`, `pathtrace.wgsl`, and `bary-web 2.4.33`).
+  - Added live Metal GPU regression test `pathtracer_and_restir_render_per_vertex_color0_linear_rgba`.
+- **Compact Normalized U8 `COLOR_0` glTF 2.0 `.glb` Export & Color-Seam Deduplication (`crates/bary-io/src/gltf_io.rs`)**:
+  - Added vertex color packing to `deduplicate_gltf_mesh` so vertices sharing a position/normal/UV across a hard color seam are never merged.
+  - Exported compact 4-byte normalized `UNSIGNED_BYTE` (`5121`) `VEC4` `"COLOR_0"` attributes whenever a mesh carries non-white vertex colors (0 extra bytes for default-white meshes), achieving 1:1 round-trip parity with `bary-web 2.4.33` and Blender.
+
 ## [2.5.32] - 2026-12-28
 
 ### Added — Real-Time PBR Viewport 2-Cascade Directional Shadow Atlas (`4096×2048` CSM) & Macro-to-City Adaptive Shadow Bounds (`gpu` gated — 0 B in `bary-lite`)

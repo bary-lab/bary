@@ -3607,4 +3607,114 @@ mod tests {
             "macro pillar must cast a crisp near-cascade shadow onto floor: shadowed={shadowed}, sunlit={sunlit}"
         );
     }
+
+    #[test]
+    fn pathtracer_and_restir_render_per_vertex_color0_linear_rgba() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut pt = GpuPathTracer::new(ctx);
+
+        // Two-quad vertical wall: left half pure red COLOR_0, right half pure blue COLOR_0, white unlit material
+        let mut verts = Vec::new();
+        let mut push_quad = |x0: f32, x1: f32, col: [f32; 4]| {
+            let base = verts.len() as u32;
+            for (x, y) in [(x0, -1.0), (x1, -1.0), (x1, 1.0), (x0, 1.0)] {
+                let mut v = bary_geo::Vertex::new(
+                    bary_math::Vec3::new(x, y, 0.0),
+                    bary_math::Vec3::Z,
+                    bary_math::Vec2::ZERO,
+                );
+                v.color = col;
+                verts.push(v);
+            }
+            [base, base + 1, base + 2, base, base + 2, base + 3]
+        };
+        let mut indices = Vec::new();
+        indices.extend_from_slice(&push_quad(-2.0, 0.0, [1.0, 0.0, 0.0, 1.0]));
+        indices.extend_from_slice(&push_quad(0.0, 2.0, [0.0, 0.0, 1.0, 1.0]));
+
+        let mut scene = Scene::new_empty("VertexColorPtTest");
+        scene.lights.clear();
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.sky_zenith = [1.0, 1.0, 1.0];
+        scene.environment.sky_horizon = [1.0, 1.0, 1.0];
+        scene.environment.ground_color = [1.0, 1.0, 1.0];
+        let sun = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "FrontKey",
+            bary_math::Vec3::new(0.0, 0.0, -1.0),
+            [1.0, 1.0, 1.0],
+            3.0,
+        );
+        scene.lights.insert(sun.id, sun);
+
+        let mut white = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "WhiteMatte");
+        white.base_color = [1.0, 1.0, 1.0, 1.0];
+        white.roughness = 0.9;
+        let mid = scene.add_material(white);
+        let mesh_id = scene.add_mesh("ColorWall", bary_geo::TriMesh::from_parts(verts, indices));
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            bary_scene::Entity {
+                id: eid,
+                name: "wall".into(),
+                parent: None,
+                transform: bary_math::Transform::IDENTITY,
+                mesh_id: Some(mesh_id),
+                material_id: Some(mid),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 0.0, 3.0);
+        scene.active_camera_mut().target = bary_math::Vec3::ZERO;
+
+        // Test both 1-light (standard NEE) and 2-light (ReSTIR DI path)
+        for add_second_light in [false, true] {
+            if add_second_light {
+                let fill = bary_scene::Light::point(
+                    bary_scene::LightId(2),
+                    "FillPt",
+                    bary_math::Vec3::new(0.0, 1.5, 2.5),
+                    [1.0, 1.0, 1.0],
+                    12.0,
+                    15.0,
+                );
+                scene.lights.insert(fill.id, fill);
+            }
+            let frame = pt
+                .render_offline(
+                    &scene,
+                    &PathTraceConfig {
+                        width: 64,
+                        height: 64,
+                        samples: 8,
+                        max_bounces: 2,
+                        denoise: false,
+                        ..Default::default()
+                    },
+                )
+                .expect("vertex color pathtrace render");
+            let l_idx = (32 * 64 + 16) * 4;
+            let r_idx = (32 * 64 + 48) * 4;
+            let (lr, lg, lb) = (frame.rgba[l_idx], frame.rgba[l_idx + 1], frame.rgba[l_idx + 2]);
+            let (rr, rg, rb) = (frame.rgba[r_idx], frame.rgba[r_idx + 1], frame.rgba[r_idx + 2]);
+            assert!(
+                lr > 120 && lr > lb.saturating_add(80) && lr > lg.saturating_add(80),
+                "GPU pathtracer (2lights={add_second_light}) must render red left COLOR_0: rgb=({lr},{lg},{lb})"
+            );
+            assert!(
+                rb > 120 && rb > rr.saturating_add(80) && rb > rg.saturating_add(80),
+                "GPU pathtracer (2lights={add_second_light}) must render blue right COLOR_0: rgb=({rr},{rg},{rb})"
+            );
+        }
+    }
 }

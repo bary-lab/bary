@@ -456,9 +456,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         b_frame = safe_normalize(cross(n, t_frame), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
     }
 
-    var albedo_sample = mat.base_color * in.vert_color;
-    var albedo_alpha = clamp(sanitize_f32(albedo_sample.a, 1.0), 0.0, 1.0);
-    var albedo = pow(max(sanitize_vec3(albedo_sample.rgb), vec3<f32>(0.0)), vec3<f32>(2.2));
+    let vc_lin = clamp(sanitize_vec3(in.vert_color.rgb), vec3<f32>(0.0), vec3<f32>(1.0));
+    var albedo_alpha = clamp(sanitize_f32(mat.base_color.a, 1.0) * sanitize_f32(in.vert_color.a, 1.0), 0.0, 1.0);
+    var albedo = pow(max(sanitize_vec3(mat.base_color.rgb), vec3<f32>(0.0)), vec3<f32>(2.2)) * vc_lin;
     if (mat.extra.y > 0.5) {
         let tex_s = textureSample(albedo_tex, mat_sampler, in.uv);
         albedo *= sanitize_radiance(tex_s.rgb);
