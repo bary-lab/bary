@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.39] - 2026-12-28
+
+### Added & Optimized — Real-Time PBR Viewport Perspective Spot-Light Shadow Maps & Zero-HashMap Renderer Cache Diet (`gpu` gated — 0 B in `bary-lite`)
+- **Real-Time Perspective Spot-Light Shadow Maps (`crates/bary-render/src/{types.rs,renderer.rs,shaders/pbr.wgsl,lib.rs}`)**:
+  - Added `compute_spot_shadow_matrix()` building a tight WebGPU `[0, 1]` perspective frustum matching the first enabled shadow-casting `LightKind::Spot`'s outer cone and attenuation range (`1024×1024 Depth32Float`, lazily allocated only when a shadow-casting spotlight is active so scenes without spot shadows pay 0 extra VRAM and 0 extra shadow passes).
+  - Bound `@group(0) @binding(6) spot_shadow_map` and added uniform-control-flow 8-tap IGN-rotated Vogel Disk PCF (`sample_spot_shadow_pcf8`) with normal-slope bias in `pbr.wgsl` — 1:1 visual parity with `bary-web 2.4.39`.
+  - Added live Metal GPU regression test `headless_metal_viewport_spot_light_casts_perspective_shadow` (`42/42` Metal GPU tests).
+- **Zero-HashMap Renderer Resource Cache Diet (`crates/bary-render/src/renderer.rs`)**:
+  - Replaced `mesh_cache: HashMap<MeshId, GpuMesh>` and `texture_cache: HashMap<TextureId, GpuTexture>` with binary-searched sorted `Vec` caches, removing both SwissTable monomorphizations from `bary` (`release-lite`).
+
 ## [2.5.38] - 2026-12-28
 
 ### Added & Optimized — Real-Time PBR Viewport & Skybox 4-Mode Tone-Mapper Parity (`AgxPunchy`/`AgxBase`/`AcesFilmic`/`Neutral`) & `pathtracer.rs` SwissTable Diet

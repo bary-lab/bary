@@ -3863,4 +3863,113 @@ mod tests {
         assert_ne!(pbr_rgbs[2], pbr_rgbs[3], "AcesFilmic and Neutral must differ on PBR surface: {pbr_rgbs:?}");
         assert_ne!(sky_rgbs[0], sky_rgbs[2], "Sky backdrop must also switch cleanly between AgxPunchy and AcesFilmic: {sky_rgbs:?}");
     }
+
+    #[test]
+    fn headless_metal_viewport_spot_light_casts_perspective_shadow() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        let mut scene = Scene::new_empty("ViewportSpotShadowTest");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        scene.environment.exposure = 1.0;
+
+        let mut floor_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Floor");
+        floor_mat.base_color = [0.9, 0.9, 0.9, 1.0];
+        floor_mat.roughness = 0.85;
+        let floor_mid = scene.add_material(floor_mat);
+        scene.create_primitive_entity(
+            "Floor",
+            bary_geo::PrimitiveSpec::Plane {
+                width: 12.0,
+                depth: 12.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            },
+            bary_math::Transform::IDENTITY,
+            Some(floor_mid),
+            vec![],
+        );
+
+        let mut blk_mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Blocker");
+        blk_mat.base_color = [0.2, 0.2, 0.2, 1.0];
+        let blk_mid = scene.add_material(blk_mat);
+        scene.create_primitive_entity(
+            "Blocker",
+            bary_geo::PrimitiveSpec::Cube { size: [1.0, 0.2, 1.0] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, 1.8, 0.0)),
+            Some(blk_mid),
+            vec![],
+        );
+
+        let lid = bary_scene::LightId(1);
+        scene.lights.insert(
+            lid,
+            bary_scene::Light {
+                id: lid,
+                name: "StageSpot".into(),
+                kind: bary_scene::LightKind::Spot,
+                position: bary_math::Vec3::new(0.0, 6.0, 0.0),
+                direction: bary_math::Vec3::NEG_Y,
+                color: [1.0, 0.96, 0.9],
+                intensity: 140.0,
+                unit: bary_scene::LightUnit::Legacy,
+                range: 20.0,
+                inner_cone_deg: 26.0,
+                outer_cone_deg: 40.0,
+                cast_shadows: true,
+                enabled: true,
+                size: [1.0, 1.0],
+                up: bary_math::Vec3::Z,
+                spread_deg: 180.0,
+                visible_to_camera: false,
+            },
+        );
+
+        // Camera positioned below blocker height looking across floor under the blocker
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 1.1, 4.2);
+        scene.active_camera_mut().target = bary_math::Vec3::new(0.0, 0.0, 0.0);
+
+        let req = OffscreenRenderRequest {
+            width: 128,
+            height: 96,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+
+        let shadowed = renderer.render_offscreen(&scene, &req).expect("spot shadow on render");
+        scene.lights.get_mut(&lid).unwrap().cast_shadows = false;
+        scene.bump_version();
+        let unshadowed = renderer.render_offscreen(&scene, &req).expect("spot shadow off render");
+
+        let patch_luma = |rgba: &[u8], cx: usize, cy: usize| -> f32 {
+            let mut sum = 0.0f32;
+            let mut n = 0.0f32;
+            for y in (cy - 2)..=(cy + 2) {
+                for x in (cx - 2)..=(cx + 2) {
+                    let i = (y * 128 + x) * 4;
+                    sum += f32::from(rgba[i]) + f32::from(rgba[i + 1]) + f32::from(rgba[i + 2]);
+                    n += 3.0;
+                }
+            }
+            sum / n
+        };
+
+        // Center pixel (64, 48) hits world origin (0, 0, 0) directly under the floating blocker;
+        // outer spot cone pixel (28, 56) hits the lit floor beside the blocker's shadow!
+        let center_shadowed = patch_luma(&shadowed.rgba, 64, 48);
+        let side_lit = patch_luma(&shadowed.rgba, 28, 56);
+        let center_unshadowed = patch_luma(&unshadowed.rgba, 64, 48);
+
+        assert!(
+            side_lit > center_shadowed + 40.0,
+            "lit floor inside spot cone must be much brighter than shadowed center (side={side_lit:.1}, center={center_shadowed:.1})"
+        );
+        assert!(
+            center_unshadowed > center_shadowed + 60.0,
+            "disabling spot cast_shadows must illuminate the occluded floor center (off={center_unshadowed:.1}, on={center_shadowed:.1})"
+        );
+    }
 }

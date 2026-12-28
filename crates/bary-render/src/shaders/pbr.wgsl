@@ -9,6 +9,8 @@ struct CameraUniform {
     sun_dir_color: vec4<f32>,  // xyz = sun dir (towards light), w = pad
     light_view_proj: mat4x4<f32>,
     light_view_proj_near: mat4x4<f32>,
+    spot_shadow_view_proj: mat4x4<f32>,
+    spot_shadow_params: vec4<f32>, // x = spot_idx, y = depth_bias, z = inv_spot_size, w = enabled (>0.5)
 };
 
 struct GpuLight {
@@ -45,6 +47,7 @@ struct MaterialUniform {
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
 @group(0) @binding(4) var opaque_scene_tex: texture_2d<f32>;
 @group(0) @binding(5) var opaque_sampler: sampler;
+@group(0) @binding(6) var spot_shadow_map: texture_depth_2d;
 
 @group(1) @binding(0) var<uniform> model: ModelUniform;
 
@@ -389,6 +392,44 @@ fn sample_shadow_pcss(shadow_pos_near: vec4<f32>, shadow_pos: vec4<f32>, frag_xy
     return mix(1.0, pcss, in_bounds);
 }
 
+// Perspective Spot-Light 8-tap IGN-rotated Vogel Disk PCF (strict uniform control flow).
+fn sample_spot_shadow_pcf8(world_pos: vec3<f32>, n: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+    if (cam.spot_shadow_params.w <= 0.5) {
+        return 1.0;
+    }
+    let spot_idx = u32(cam.spot_shadow_params.x + 0.5);
+    let to_spot = lights[spot_idx].pos_kind.xyz - world_pos;
+    let spot_dist = max(length(to_spot), 0.05);
+    let l_spot = to_spot / spot_dist;
+    let cos_t = clamp(dot(n, l_spot), 0.0, 1.0);
+    let slope = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    let normal_off = clamp(spot_dist * 0.006, 0.004, 0.08) * (0.35 + slope * 0.65);
+
+    let clip = cam.spot_shadow_view_proj * vec4<f32>(world_pos + n * normal_off, 1.0);
+    let ndc = clip.xyz / max(abs(clip.w), 1e-4);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+    let in_bounds =
+        step(1e-4, clip.w)
+        * step(0.002, uv.x) * step(uv.x, 0.998)
+        * step(0.002, uv.y) * step(uv.y, 0.998)
+        * step(0.0, ndc.z) * step(ndc.z, 1.0);
+
+    let depth_bias = cam.spot_shadow_params.y * (0.4 + (1.0 - cos_t) * 1.6);
+    let ref_depth = clamp(ndc.z - depth_bias, 0.0, 1.0);
+    let noise = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let base_angle = noise * 6.2831853;
+    let radius = cam.spot_shadow_params.z * 2.2;
+
+    var sum = 0.0;
+    for (var k = 0; k < 8; k++) {
+        let r = sqrt((f32(k) + 0.5) / 8.0) * radius;
+        let theta = f32(k) * 2.39996323 + base_angle;
+        let suv = clamp(uv + vec2<f32>(cos(theta), sin(theta)) * r, vec2<f32>(0.001), vec2<f32>(0.999));
+        sum += textureSampleCompare(spot_shadow_map, shadow_sampler, suv, ref_depth);
+    }
+    return mix(1.0, sum * 0.125, in_bounds);
+}
+
 // Blender 5.3.1 calibrated 25-stop AgX Punchy tone mapping + exact IEC 61966-2-1 sRGB EOTF
 fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
     var tbl = array<f32, 23>(
@@ -521,8 +562,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         albedo_alpha *= clamp(sanitize_f32(tex_s.a, 1.0), 0.0, 1.0);
     }
 
-    // Uniform-control-flow 2-Cascade CSM shadow evaluation BEFORE any per-fragment alpha-mask discard
+    // Uniform-control-flow 2-Cascade CSM & Perspective Spot shadow evaluations BEFORE any per-fragment alpha-mask discard
     let shadow_vis = sample_shadow_pcss(in.shadow_pos_near, in.shadow_pos, in.clip_pos.xy);
+    let spot_shadow_vis = sample_spot_shadow_pcf8(in.world_pos, n, in.clip_pos.xy);
 
     let alpha_mode = u32(mat.khr_flags.y + 0.5);
     if (alpha_mode == 1u && albedo_alpha < mat.khr_flags.z) {
@@ -716,6 +758,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
                 let eps = max(light.spot_params.x - light.spot_params.y, 1e-4);
                 let cone = clamp((theta - light.spot_params.y) / eps, 0.0, 1.0);
                 radiance *= cone * cone;
+                if (cam.spot_shadow_params.w > 0.5 && i == u32(cam.spot_shadow_params.x + 0.5)) {
+                    vis = spot_shadow_vis;
+                }
             }
         }
 

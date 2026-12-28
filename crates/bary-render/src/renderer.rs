@@ -1,13 +1,13 @@
 use crate::gizmo::{build_aabb_wireframe, build_gizmo_lines, build_mesh_wireframe_lines};
 use crate::types::{
     CameraUniform, GizmoAxis, GizmoMode, GpuLight, LineVertex, MaterialUniform, ModelUniform,
-    OffscreenRenderRequest, RenderFrameOutput, RenderStats, ShadingMode, ShadowUniform,
-    build_gpu_lights, compute_shadow_cascades, entity_id_to_rgb,
+    OffscreenRenderRequest, RenderFrameOutput, RenderStats, SPOT_SHADOW_MAP_SIZE, ShadingMode,
+    ShadowUniform, build_gpu_lights, compute_shadow_cascades, compute_spot_shadow_matrix,
+    entity_id_to_rgb,
 };
 use bary_geo::Vertex;
 use bary_math::{Mat4, Vec3};
 use bary_scene::{AlphaMode, Camera, EntityId, MeshId, PbrMaterial, Scene, TextureData, TextureId};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
@@ -322,10 +322,15 @@ pub struct BaryRenderer {
     shadow_cam_bg: wgpu::BindGroup,
     shadow_near_cam_buffer: wgpu::Buffer,
     shadow_near_cam_bg: wgpu::BindGroup,
+    spot_shadow_cam_buffer: wgpu::Buffer,
+    spot_shadow_cam_bg: wgpu::BindGroup,
     light_buffer: wgpu::Buffer,
     light_capacity: usize,
     _shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
+    _dummy_spot_shadow_texture: wgpu::Texture,
+    dummy_spot_shadow_view: wgpu::TextureView,
+    spot_shadow_target: Option<(wgpu::Texture, wgpu::TextureView)>,
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     opaque_sampler: wgpu::Sampler,
@@ -334,8 +339,8 @@ pub struct BaryRenderer {
     white_texture: GpuTexture,
     flat_normal_texture: GpuTexture,
 
-    mesh_cache: HashMap<MeshId, GpuMesh>,
-    texture_cache: HashMap<TextureId, GpuTexture>,
+    mesh_cache: Vec<(MeshId, GpuMesh)>,
+    texture_cache: Vec<(TextureId, GpuTexture)>,
     offscreen_target: Option<ViewportTarget>,
     opaque_backdrop: Option<OpaqueBackdropCache>,
 }
@@ -399,6 +404,16 @@ impl BaryRenderer {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -529,6 +544,20 @@ impl BaryRenderer {
                 resource: shadow_near_cam_buffer.as_entire_binding(),
             }],
         });
+        let spot_shadow_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Bary Studio Shadow Uniform (Spot)"),
+            size: std::mem::size_of::<ShadowUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let spot_shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Bary Studio Shadow Cam BG (Spot)"),
+            layout: &shadow_cam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: spot_shadow_cam_buffer.as_entire_binding(),
+            }],
+        });
 
         let light_capacity = 64usize;
         let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -553,6 +582,22 @@ impl BaryRenderer {
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_spot_shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Bary Studio Dummy Spot Shadow 1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_spot_shadow_view =
+            dummy_spot_shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Bary Studio Shadow Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -618,6 +663,10 @@ impl BaryRenderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::Sampler(&opaque_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&dummy_spot_shadow_view),
                 },
             ],
         });
@@ -953,21 +1002,108 @@ impl BaryRenderer {
             shadow_cam_bg,
             shadow_near_cam_buffer,
             shadow_near_cam_bg,
+            spot_shadow_cam_buffer,
+            spot_shadow_cam_bg,
             light_buffer,
             light_capacity,
             _shadow_texture: shadow_texture,
             shadow_view,
+            _dummy_spot_shadow_texture: dummy_spot_shadow_texture,
+            dummy_spot_shadow_view,
+            spot_shadow_target: None,
             shadow_sampler,
             linear_sampler,
             opaque_sampler,
             camera_bg,
             white_texture,
             flat_normal_texture,
-            mesh_cache: HashMap::new(),
-            texture_cache: HashMap::new(),
+            mesh_cache: Vec::new(),
+            texture_cache: Vec::new(),
             offscreen_target: None,
             opaque_backdrop: None,
         }
+    }
+
+    fn get_cached_mesh(&self, id: MeshId) -> Option<&GpuMesh> {
+        self.mesh_cache
+            .binary_search_by_key(&id.0, |(k, _)| k.0)
+            .ok()
+            .map(|i| &self.mesh_cache[i].1)
+    }
+
+    fn get_cached_texture(&self, id: TextureId) -> Option<&GpuTexture> {
+        self.texture_cache
+            .binary_search_by_key(&id.0, |(k, _)| k.0)
+            .ok()
+            .map(|i| &self.texture_cache[i].1)
+    }
+
+    fn active_spot_shadow_view(&self) -> &wgpu::TextureView {
+        self.spot_shadow_target
+            .as_ref()
+            .map(|(_, v)| v)
+            .unwrap_or(&self.dummy_spot_shadow_view)
+    }
+
+    fn build_camera_bind_group(&self, opaque_view: &wgpu::TextureView, label: &str) -> wgpu::BindGroup {
+        self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.camera_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.light_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(opaque_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.opaque_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(self.active_spot_shadow_view()),
+                },
+            ],
+        })
+    }
+
+    fn ensure_spot_shadow_target(&mut self) {
+        if self.spot_shadow_target.is_some() {
+            return;
+        }
+        let tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Bary Studio Spot Shadow Map"),
+            size: wgpu::Extent3d {
+                width: SPOT_SHADOW_MAP_SIZE,
+                height: SPOT_SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.spot_shadow_target = Some((tex, view));
+        self.camera_bg = self.build_camera_bind_group(&self.white_texture.view, "Bary Studio Camera BG");
+        self.opaque_backdrop = None;
     }
 
     pub fn stats_header(&self) -> RenderStats {
@@ -984,12 +1120,16 @@ impl BaryRenderer {
         let queue = &self.ctx.queue;
 
         // Prune deleted meshes
-        self.mesh_cache.retain(|id, _| scene.meshes.contains_key(id));
+        self.mesh_cache.retain(|(id, _)| scene.meshes.contains_key(id));
         for (&mid, asset) in &scene.meshes {
             let fp = mesh_content_fp(&asset.mesh);
-            let needs_upload = match self.mesh_cache.get(&mid) {
-                Some(gpu) => gpu.generation != asset.mesh.generation || gpu.content_fp != fp,
-                None => true,
+            let existing_idx = self.mesh_cache.binary_search_by_key(&mid.0, |(k, _)| k.0);
+            let needs_upload = match existing_idx {
+                Ok(i) => {
+                    let gpu = &self.mesh_cache[i].1;
+                    gpu.generation != asset.mesh.generation || gpu.content_fp != fp
+                }
+                Err(_) => true,
             };
             if needs_upload && !asset.mesh.vertices.is_empty() && asset.mesh.indices.len() >= 3 {
                 let tri_idx_len = (asset.mesh.indices.len() / 3) * 3;
@@ -1003,30 +1143,38 @@ impl BaryRenderer {
                     contents: bytemuck::cast_slice(&asset.mesh.indices[..tri_idx_len]),
                     usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 });
-                self.mesh_cache.insert(
-                    mid,
-                    GpuMesh {
-                        generation: asset.mesh.generation,
-                        content_fp: fp,
-                        vertex_buffer: vb,
-                        index_buffer: ib,
-                        index_count: tri_idx_len as u32,
-                    },
-                );
+                let entry = GpuMesh {
+                    generation: asset.mesh.generation,
+                    content_fp: fp,
+                    vertex_buffer: vb,
+                    index_buffer: ib,
+                    index_count: tri_idx_len as u32,
+                };
+                match existing_idx {
+                    Ok(i) => self.mesh_cache[i].1 = entry,
+                    Err(i) => self.mesh_cache.insert(i, (mid, entry)),
+                }
             }
         }
 
         self.texture_cache
-            .retain(|id, _| scene.textures.contains_key(id));
+            .retain(|(id, _)| scene.textures.contains_key(id));
         for (&tid, tex) in &scene.textures {
             let tfp = texture_content_fp(tex);
-            let needs_upload = match self.texture_cache.get(&tid) {
-                Some(g) => g.generation != tex.generation || g.content_fp != tfp,
-                None => true,
+            let existing_idx = self.texture_cache.binary_search_by_key(&tid.0, |(k, _)| k.0);
+            let needs_upload = match existing_idx {
+                Ok(i) => {
+                    let g = &self.texture_cache[i].1;
+                    g.generation != tex.generation || g.content_fp != tfp
+                }
+                Err(_) => true,
             };
             if needs_upload && tex.width > 0 && tex.height > 0 {
-                self.texture_cache
-                    .insert(tid, upload_texture(device, queue, tex));
+                let uploaded = upload_texture(device, queue, tex);
+                match existing_idx {
+                    Ok(i) => self.texture_cache[i].1 = uploaded,
+                    Err(i) => self.texture_cache.insert(i, (tid, uploaded)),
+                }
             }
         }
     }
@@ -1069,6 +1217,21 @@ impl BaryRenderer {
         let inv_view_proj = view_proj.inverse();
         let (light_vp_near, light_vp, sun_to_light, _, _) =
             compute_shadow_cascades(scene, camera.target, SHADOW_MAP_SIZE);
+        let spot_shadow = if options.shading == ShadingMode::Pbr {
+            compute_spot_shadow_matrix(scene)
+        } else {
+            None
+        };
+        if spot_shadow.is_some() {
+            self.ensure_spot_shadow_target();
+        }
+        let (spot_vp, spot_params) = match spot_shadow {
+            Some((idx, vp)) => (
+                vp.to_cols_array_2d(),
+                [idx as f32, 0.0012, 1.0 / SPOT_SHADOW_MAP_SIZE as f32, 1.0],
+            ),
+            None => (Mat4::IDENTITY.to_cols_array_2d(), [0.0; 4]),
+        };
 
         let gpu_lights = build_gpu_lights(scene);
         let active_light_count = scene.lights.len().min(self.light_capacity) as f32;
@@ -1125,6 +1288,8 @@ impl BaryRenderer {
             sun_dir_color: [sun_to_light.x, sun_to_light.y, sun_to_light.z, 0.0],
             light_view_proj: light_vp.to_cols_array_2d(),
             light_view_proj_near: light_vp_near.to_cols_array_2d(),
+            spot_shadow_view_proj: spot_vp,
+            spot_shadow_params: spot_params,
         };
         self.ctx
             .queue
@@ -1142,6 +1307,14 @@ impl BaryRenderer {
         self.ctx
             .queue
             .write_buffer(&self.shadow_near_cam_buffer, 0, bytemuck::bytes_of(&shadow_near_u));
+        if let Some((_, spot_mat)) = spot_shadow {
+            let spot_u = ShadowUniform {
+                light_view_proj: spot_mat.to_cols_array_2d(),
+            };
+            self.ctx
+                .queue
+                .write_buffer(&self.spot_shadow_cam_buffer, 0, bytemuck::bytes_of(&spot_u));
+        }
 
         // Partition per-entity draw list into opaque (depth-write) and back-to-front sorted
         // transparent/transmissive passes (depth-test-only + lazy screen-space refraction backdrop).
@@ -1167,7 +1340,7 @@ impl BaryRenderer {
                 continue;
             }
             let Some(mesh_id) = ent.mesh_id else { continue };
-            let Some(gpu_mesh) = self.mesh_cache.get(&mesh_id) else {
+            let Some(gpu_mesh) = self.get_cached_mesh(mesh_id) else {
                 continue;
             };
             let mat = ent
@@ -1220,22 +1393,22 @@ impl BaryRenderer {
             });
             let albedo_view = mat
                 .albedo_texture
-                .and_then(|t| self.texture_cache.get(&t))
+                .and_then(|t| self.get_cached_texture(t))
                 .map(|g| &g.view)
                 .unwrap_or(&self.white_texture.view);
             let normal_view = mat
                 .normal_texture
-                .and_then(|t| self.texture_cache.get(&t))
+                .and_then(|t| self.get_cached_texture(t))
                 .map(|g| &g.view)
                 .unwrap_or(&self.flat_normal_texture.view);
             let mr_view = mat
                 .metallic_roughness_texture
-                .and_then(|t| self.texture_cache.get(&t))
+                .and_then(|t| self.get_cached_texture(t))
                 .map(|g| &g.view)
                 .unwrap_or(&self.white_texture.view);
             let emissive_view = mat
                 .emissive_texture
-                .and_then(|t| self.texture_cache.get(&t))
+                .and_then(|t| self.get_cached_texture(t))
                 .map(|g| &g.view)
                 .unwrap_or(&self.white_texture.view);
 
@@ -1347,36 +1520,7 @@ impl BaryRenderer {
                     view_formats: &[],
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Bary Studio Transparent Camera BG"),
-                    layout: &self.camera_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.camera_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.light_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.shadow_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::Sampler(&self.opaque_sampler),
-                        },
-                    ],
-                });
+                let bg = self.build_camera_bind_group(&view, "Bary Studio Transparent Camera BG");
                 self.opaque_backdrop = Some(OpaqueBackdropCache {
                     width: target.width,
                     height: target.height,
@@ -1449,12 +1593,43 @@ impl BaryRenderer {
                 spass.set_scissor_rect(vx, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
                 spass.set_bind_group(0, bg, &[]);
                 for item in opaque_items.iter().chain(trans_items.iter()) {
-                    if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                    if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
                         spass.set_bind_group(1, &item.model_bg, &[]);
                         spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
                         spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                         spass.draw_indexed(0..gm.index_count, 0, 0..1);
                     }
+                }
+            }
+        }
+
+        // Pass 1b: Perspective Spot-Light Shadow Pass (1024x1024 depth32float, lazily allocated)
+        if spot_shadow.is_some()
+            && let Some((_, ref spot_view)) = self.spot_shadow_target
+        {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Bary Studio Spot Shadow Pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: spot_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            spass.set_pipeline(&self.shadow_pipeline);
+            spass.set_bind_group(0, &self.spot_shadow_cam_bg, &[]);
+            for item in opaque_items.iter().chain(trans_items.iter()) {
+                if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
+                    spass.set_bind_group(1, &item.model_bg, &[]);
+                    spass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                    spass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    spass.draw_indexed(0..gm.index_count, 0, 0..1);
                 }
             }
         }
@@ -1504,7 +1679,7 @@ impl BaryRenderer {
 
             // Opaque & alpha-mask meshes (depthWrite = true)
             for item in &opaque_items {
-                if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
                     if item.double_sided {
                         rpass.set_pipeline(&self.pbr_double_sided_pipeline);
                     } else {
@@ -1535,7 +1710,7 @@ impl BaryRenderer {
             // Non-transmissive frames keep everything in a single pass with zero texture copy
             if !has_transmissive_pbr {
                 for item in &trans_items {
-                    if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                    if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
                         if item.double_sided {
                             rpass.set_pipeline(&self.pbr_blend_double_sided_pipeline);
                         } else {
@@ -1611,7 +1786,7 @@ impl BaryRenderer {
             });
 
             for item in &trans_items {
-                if let Some(gm) = self.mesh_cache.get(&item.mesh_id) {
+                if let Some(gm) = self.get_cached_mesh(item.mesh_id) {
                     if item.double_sided {
                         tpass.set_pipeline(&self.pbr_blend_double_sided_pipeline);
                     } else {
