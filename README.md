@@ -1,4 +1,4 @@
-# Bary `v2.5.35`
+# Bary `v2.5.40`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
@@ -65,7 +65,7 @@
 ### Install Prebuilt Binaries (SHA-256 Verified)
 
 ```bash
-# macOS (Apple Silicon) & Linux (x86_64) — default installs `bary` (3.67 MiB GPU Path Tracer + Slim MCP)
+# macOS (Apple Silicon) & Linux (x86_64) — default installs `bary` (3.79 MiB GPU Path Tracer + Slim MCP)
 curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
 # Or pick a specific tier:
@@ -99,8 +99,8 @@ claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp
 
 | Engine / Tier | Stripped Footprint | GPU Required? | What's Included | Ideal For |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** *(Ultra-Light)* | **`848.94 KiB`** (`869,312 B`) | **No (Pure CPU)** | Sub-850 KiB single binary · Parametric CAD + Manifold-Guarded `f64` CSG + Bishop-Frame `tube()`/`pipe()` + Concave `extrude2d()` + DFM 3D-Print Critique + `Bary-Pipe` DSL + **Multi-Core `CpuTlas` SAH-BVH2 CPU Path Tracer** (GGX VNDF, KHR IOR/Specular/Charlie Sheen, Area-Light MIS, Adaptive Sampling, AgX) + **ISO STEP AP214 Multi-Part Assembly Instancing** / STL / 3MF Instanced / GLB `EXT_mesh_gpu_instancing` / OBJ / **Auto Ø Bore & PCD SVG Blueprints** + Slim 5-Tool MCP | Docker containers, CI/CD, headless SSH servers, 3D printing, CAD/CAM (`STEP`), ultra-light AI agents |
-| **`bary`** *(Standard, default)* | **`3.79 MiB`** (`3,969,568 B`) | **Metal / Vulkan / DX12** *(lazy init + CPU fallback)* | Zero runtime deps · Slim 5-tool / Full 78-tool MCP + **WGSL Compute GPU Path Tracer** (Depth-15 SAH TLAS + 48B Hot/Cold SoA + Unified Stack-36 TLAS/BLAS, Single-Pass Transparent Shadows, O(1) Walker-Vose Alias Table, **Unbiased Spatiotemporal ReSTIR DI**, M=8 Equi-Angular Fog, 256×128 Sky CDF MIS, Full 11/11 Khronos PBR Next incl. Dispersion & glTF 2.0 Skinning, **5×5 SVGF**, **Blender 5.3.1 AgX**, Float32 OpenEXR / `.npy` 6-AOVs, OpenUSD `timeSamples`, `.barys` v3, `< 40 KB` Animated WebGPU HTML Showcase) | **Claude Code, Cursor, Codex, Antigravity**, AI synthetic-data pipelines, headless render farms |
+| **`bary-lite`** *(Ultra-Light)* | **`848.97 KiB`** (`869,344 B`) | **No (Pure CPU)** | Sub-850 KiB single binary · Parametric CAD + Manifold-Guarded `f64` CSG + Bishop-Frame `tube()`/`pipe()` + Concave `extrude2d()` + DFM 3D-Print Critique + `Bary-Pipe` DSL + **Multi-Core `CpuTlas` SAH-BVH2 CPU Path Tracer** (GGX VNDF, KHR IOR/Specular/Charlie Sheen, Area-Light MIS, Adaptive Sampling, AgX) + **ISO STEP AP214 Multi-Part Assembly Instancing** / STL / 3MF Instanced / GLB `EXT_mesh_gpu_instancing` / OBJ / **Auto Ø Bore & PCD SVG Blueprints** + Slim 5-Tool MCP | Docker containers, CI/CD, headless SSH servers, 3D printing, CAD/CAM (`STEP`), ultra-light AI agents |
+| **`bary`** *(Standard, default)* | **`3.79 MiB`** (`3,969,488 B`) | **Metal / Vulkan / DX12** *(lazy init + CPU fallback)* | Zero runtime deps · Slim 5-tool / Full 78-tool MCP + **WGSL Compute GPU Path Tracer** (Depth-15 SAH TLAS + 48B Hot/Cold SoA + Unified Stack-36 TLAS/BLAS, Single-Pass Transparent Shadows, O(1) Walker-Vose Alias Table, **Unbiased Spatiotemporal ReSTIR DI**, M=8 Equi-Angular Fog, 256×128 Sky CDF MIS, Full 11/11 Khronos PBR Next incl. Dispersion & glTF 2.0 Skinning, **5×5 SVGF**, **Blender 5.3.1 AgX**, Float32 OpenEXR / `.npy` 6-AOVs, OpenUSD `timeSamples`, `.barys` v3, `< 40 KB` Animated WebGPU HTML Showcase) | **Claude Code, Cursor, Codex, Antigravity**, AI synthetic-data pipelines, headless render farms |
 | **`bary-pro`** *(Cinema Pro)* | **`53.05 MiB`** *(binary + OIDN)* | **Metal / Vulkan / DX12** | Everything in `bary` **+ Bundled Apache-2.0 Intel OpenImageDenoise 2.5.1** (resolution-cached Metal/CPU buffers, zero-copy Apple Silicon unified memory, `cleanAux` control, AA albedo/normal refinement, unclipped pre-OIDN HDR) | Cycles-class photorealism & `1.1×–14.9×` speedups on up to **8.73M-triangle** official Blender scenes & animations |
 | *Blender 5.3.1 (reference)* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *Full interactive desktop DCC suite (`24.5×` larger than `bary-pro`, `354×` larger than `bary`, `1,568×` larger than `bary-lite`)* | *Interactive GUI modeling, sculpting, rigging & compositing* |
 
@@ -116,7 +116,7 @@ bary-lite eval examples/cad_bracket.bary
 bary-lite render examples/showcase_chronometer.bary -o chronometer_cpu.png --w 960 --h 540 --spp 32
 bary-lite export examples/cad_bracket.bary -o servo_flange.step
 
-# 3.67 MiB bary / 53 MiB bary-pro: Metal/Vulkan/DX12 GPU Cinema Path Tracer + ReSTIR DI + OIDN
+# 3.79 MiB bary / 53 MiB bary-pro: Metal/Vulkan/DX12 GPU Cinema Path Tracer + ReSTIR DI + OIDN
 bary-pro run -f examples/showcase_chronometer.bary
 ```
 
@@ -232,7 +232,7 @@ cargo clippy -p bary-mcp --no-default-features --bin bary-lite -- -D warnings -A
 
 ## Part of the [Bary Lab](https://github.com/bary-lab) Pure-Rust AI Visual Toolchain
 
-- **[`bary`](https://github.com/bary-lab/bary)** *(this repo)* — Headless 3D, CAD & GPU path tracing (`849 KiB` / `3.67 MiB` / `53 MiB`).
+- **[`bary`](https://github.com/bary-lab/bary)** *(this repo)* — Headless 3D, CAD & GPU path tracing (`849 KiB` / `3.79 MiB` / `53 MiB`).
 - **[`bary-web`](https://github.com/bary-lab/bary-web)** — `78 KB` Rust WASM + WebGPU browser runtime, `bary/three` 1-line Three.js drop-in, `verify-3d` autofix & `35 KB` zero-CDN HTML export ([Live Demo](https://bary-lab.github.io/bary-web/)).
 - Also in the same pure-Rust family: [`kyne`](https://github.com/bary-lab/kyne) *(GPU programmatic video & `bary` post-compositing)* · [`kyrn`](https://github.com/bary-lab/kyrn) *(true B-Rep/NURBS CAD + URDF)* · [`vernis`](https://github.com/bary-lab/vernis) *(headless posters & print PDF)* · [`rulen`](https://github.com/bary-lab/rulen) *(sub-1MB diagrams & Mermaid)* · [`kerndeck`](https://github.com/bary-lab/kerndeck) *(sub-1MB PPTX/PDF decks)*.
 

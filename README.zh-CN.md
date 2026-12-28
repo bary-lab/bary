@@ -1,4 +1,4 @@
-# Bary `v2.5.35`
+# Bary `v2.5.40`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)
@@ -65,7 +65,7 @@
 ### 一键安装预编译二进制（SHA-256 校验）
 
 ```bash
-# macOS (Apple Silicon) & Linux (x86_64) — 默认安装 bary（3.67 MiB 零依赖 GPU 光追 + Slim MCP）
+# macOS (Apple Silicon) & Linux (x86_64) — 默认安装 bary（3.79 MiB 零依赖 GPU 光追 + Slim MCP）
 curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
 # 或按需选择档位：
@@ -99,8 +99,8 @@ claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp
 
 | 引擎 / 档位 | 实测体积 | 需要 GPU？ | 内置核心能力 | 最佳适用场景 |
 | :--- | ---: | :---: | :--- | :--- |
-| **`bary-lite`** *（轻量版）* | **`848.94 KiB`**（`869,312 B`） | **不需要（纯 CPU）** | 亚 850 KiB 单文件 · 参数化 CAD + 流形保护 `f64` CSG + Bishop 标架 `tube()`/`pipe()` + 凹多边形倒角 `extrude2d()` + DFM 3D 打印质检 + `Bary-Pipe` DSL + **多核 `CpuTlas` SAH-BVH2 CPU 路径追踪器**（GGX VNDF、KHR IOR/Specular/Charlie Sheen、面积光 MIS、自适应采样、AgX）+ **ISO STEP AP214 多装配体实例** / STL / 3MF 实例化 / GLB `EXT_mesh_gpu_instancing` / OBJ / **自动 Ø 孔径与分度圆 PCD 四视图 SVG 蓝图** + Slim 5 工具 MCP | Docker 容器、CI/CD、无显卡服务器、3D 打印、工业 CAD（`STEP`）、极致轻量 AI Agent |
-| **`bary`** *（正式版，默认）* | **`3.79 MiB`**（`3,969,568 B`） | **Metal / Vulkan / DX12** *（懒初始化 + CPU 回退）* | 零外部依赖 · 5 工具精简 / 78 工具全量 MCP + **WGSL Compute GPU 路径追踪器**（15 层深度 SAH TLAS + 48B 热冷 SoA + 36 深度统一栈 TLAS/BLAS、单遍透明阴影、O(1) Walker-Vose 别名表、**无偏时空 ReSTIR DI**、M=8 Equi-Angular 体积雾、256×128 天空 CDF MIS、全量 11/11 Khronos PBR Next 含色散与 glTF 2.0 骨骼蒙皮、**5×5 SVGF**、**Blender 5.3.1 AgX**、Float32 OpenEXR / `.npy` 6-AOV、OpenUSD `timeSamples`、`.barys` v3、`< 40 KB` 动态 WebGPU 单文件 HTML 导出） | **Claude Code、Cursor、Codex、Antigravity**、AI 合成数据管线、无头渲染农场 |
+| **`bary-lite`** *（轻量版）* | **`848.97 KiB`**（`869,344 B`） | **不需要（纯 CPU）** | 亚 850 KiB 单文件 · 参数化 CAD + 流形保护 `f64` CSG + Bishop 标架 `tube()`/`pipe()` + 凹多边形倒角 `extrude2d()` + DFM 3D 打印质检 + `Bary-Pipe` DSL + **多核 `CpuTlas` SAH-BVH2 CPU 路径追踪器**（GGX VNDF、KHR IOR/Specular/Charlie Sheen、面积光 MIS、自适应采样、AgX）+ **ISO STEP AP214 多装配体实例** / STL / 3MF 实例化 / GLB `EXT_mesh_gpu_instancing` / OBJ / **自动 Ø 孔径与分度圆 PCD 四视图 SVG 蓝图** + Slim 5 工具 MCP | Docker 容器、CI/CD、无显卡服务器、3D 打印、工业 CAD（`STEP`）、极致轻量 AI Agent |
+| **`bary`** *（正式版，默认）* | **`3.79 MiB`**（`3,969,488 B`） | **Metal / Vulkan / DX12** *（懒初始化 + CPU 回退）* | 零外部依赖 · 5 工具精简 / 78 工具全量 MCP + **WGSL Compute GPU 路径追踪器**（15 层深度 SAH TLAS + 48B 热冷 SoA + 36 深度统一栈 TLAS/BLAS、单遍透明阴影、O(1) Walker-Vose 别名表、**无偏时空 ReSTIR DI**、M=8 Equi-Angular 体积雾、256×128 天空 CDF MIS、全量 11/11 Khronos PBR Next 含色散与 glTF 2.0 骨骼蒙皮、**5×5 SVGF**、**Blender 5.3.1 AgX**、Float32 OpenEXR / `.npy` 6-AOV、OpenUSD `timeSamples`、`.barys` v3、`< 40 KB` 动态 WebGPU 单文件 HTML 导出） | **Claude Code、Cursor、Codex、Antigravity**、AI 合成数据管线、无头渲染农场 |
 | **`bary-pro`** *（专业版）* | **`53.05 MiB`** *（主程序 + OIDN）* | **Metal / Vulkan / DX12** | 包含 `bary` 全部能力 **+ 自包含打包 Apache-2.0 Intel OpenImageDenoise 2.5.1**（分辨率缓存 Metal/CPU 缓冲区、Apple Silicon 统一内存零拷贝、抗锯齿反照率/法线持续细化、未截断 HDR 输入） | 在高达 **873 万面**的 Blender 官方场景与动画上实现比肩 Cycles 的画质与 **`1.1×–14.9×`** 提速 |
 | *Blender 5.3.1（参照）* | *`~1,300 MiB`* | *Metal / CUDA / OptiX* | *完整交互式桌面 DCC 套件（约 `bary-pro` 的 24.5×、`bary` 的 354×、`bary-lite` 的 1,568×）* | *桌面交互建模、雕刻、绑定与合成制作* |
 
@@ -116,7 +116,7 @@ bary-lite eval examples/cad_bracket.bary
 bary-lite render examples/showcase_chronometer.bary -o chronometer_cpu.png --w 960 --h 540 --spp 32
 bary-lite export examples/cad_bracket.bary -o servo_flange.step
 
-# 3.67 MiB bary / 53 MiB bary-pro：Metal/Vulkan/DX12 GPU 电影级光追 + ReSTIR DI + OIDN
+# 3.79 MiB bary / 53 MiB bary-pro：Metal/Vulkan/DX12 GPU 电影级光追 + ReSTIR DI + OIDN
 bary-pro run -f examples/showcase_chronometer.bary
 ```
 
@@ -188,7 +188,7 @@ Bary 的目标是成为 **3D、CAD 与路径追踪领域的无头基础设施**�
 1. **电影级 GPU Compute 路径追踪器（`wgpu` WGSL Compute）**：
    - **高吞吐跨平台光追**：15 层深度 SAH TLAS + **48B 热冷分离 SoA 三角缓冲** + **36 深度单循环统一栈 TLAS/BLAS** 遍历 + `std::thread::scope` 多核并行 BLAS（冷构建提速 `4×`）、**单遍 Any-Hit 透明阴影**、O(1) Walker-Vose 别名表与**实例轮廓自适应采样**。
    - **完整 glTF 2.0 与 Blender 5.3.1 光学对齐**：线性显示域 **Blender 5.3.1 OCIO AgX**（RMSE `0.0118`）、`KHR_materials_volume`（Beer-Lambert）、`KHR_materials_dispersion`、`KHR_materials_anisotropy`、`KHR_materials_iridescence`、`KHR_materials_specular` + F82-Tint、`KHR_materials_sheen`、`KHR_lights_punctual`、`EXT_mesh_gpu_instancing`、骨骼蒙皮 LBS + `anim_time`、Random-Walk SSS、物理相机 `near`/`far` 与建筑移轴 `shift_x`/`shift_y`、**无偏时空 ReSTIR DI**、M=8 Equi-Angular 体积雾与 256×128 天空 CDF MIS。
-   - **双轨降噪架构**：`bary`（`3.67 MiB`）内置零依赖 **5×5 B3-Spline SVGF + 时序重投影**；`bary-pro`（`53.05 MiB`）内置 **Apache-2.0 Intel OpenImageDenoise 2.5.1**。
+   - **双轨降噪架构**：`bary`（`3.79 MiB`）内置零依赖 **5×5 B3-Spline SVGF + 时序重投影**；`bary-pro`（`53.05 MiB`）内置 **Apache-2.0 Intel OpenImageDenoise 2.5.1**。
 2. **亚 850 KiB 零 GPU 纯 Rust CAD + CPU 光追引擎（`bary-lite`，`849 KiB`）**：
    - **多核 `CpuTlas` SAH-BVH2 CPU 路径追踪器**：内置 Heitz GGX VNDF、面积光 MIS、自适应采样、Tent AA、并行 À-Trous 降噪与 Blender 5.3.1 AgX。
    - **工业级 CAD、DFM 质检与计量级 SVG 蓝图**：流形保护 `f64` CSG（7 亏格水密验证）、Bishop 标架 `tube()`/`pipe()`、凹多边形倒角 `extrude2d()`、5 大机械原语、确定性 DFM/3D 打印质检（`eval`），原生导出 **ISO-10303-21 STEP AP214**、STL、3MF 与 **自动 Ø 孔径/分度圆 PCD 四视图 SVG 工程蓝图**。
@@ -232,7 +232,7 @@ cargo clippy -p bary-mcp --no-default-features --bin bary-lite -- -D warnings -A
 
 ## 隶属 [Bary Lab](https://github.com/bary-lab) 纯 Rust AI 视觉工具链
 
-- **[`bary`](https://github.com/bary-lab/bary)** *（本仓库）* — 无头 3D、CAD 与 GPU 路径追踪引擎（`849 KiB` / `3.67 MiB` / `53 MiB`）。
+- **[`bary`](https://github.com/bary-lab/bary)** *（本仓库）* — 无头 3D、CAD 与 GPU 路径追踪引擎（`849 KiB` / `3.79 MiB` / `53 MiB`）。
 - **[`bary-web`](https://github.com/bary-lab/bary-web)** — `78 KB` Rust WASM + WebGPU 浏览器运行时、`bary/three` 一行兼容 Three.js、`verify-3d` 穿模自愈与 `35 KB` 零 CDN 单文件 HTML 交付（[在线演示](https://bary-lab.github.io/bary-web/)）。
 - 同系纯 Rust 引擎：[`kyne`](https://github.com/bary-lab/kyne) *（GPU 编程视频与 `bary` 电影级后期合成）* · [`kyrn`](https://github.com/bary-lab/kyrn) *（真 B-Rep/NURBS 机械 CAD 与 URDF）* · [`vernis`](https://github.com/bary-lab/vernis) *（无头海报与印刷级 PDF）* · [`rulen`](https://github.com/bary-lab/rulen) *（亚 1MB 架构图与 Mermaid 引擎）* · [`kerndeck`](https://github.com/bary-lab/kerndeck) *（亚 1MB PPTX/PDF 排版引擎）*。
 

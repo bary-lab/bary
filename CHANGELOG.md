@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.40] - 2026-12-28
+
+### Added — Official 40th-Patch Release: `BarySceneIR v1` `environment.toneMapping` & Standalone HTML 4-Mode Tone-Mapper Parity (`v2.5.36 → v2.5.40` Milestone)
+- **`BarySceneIR v1` `environment.toneMapping` & Zero-CDN HTML 4-Mode Tone-Mapper (`crates/bary-io/src/{bary_ir.rs,web_viewer.html}`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Added lossless `environment.toneMapping` (`agx-punchy` / `agx` / `aces` / `neutral`) serialization and import (accepting both canonical kebab-case and snake_case aliases) for 1:1 cross-repo color-management interop with `bary-web v2.4.40`.
+  - Upgraded the build-time-deflated standalone zero-CDN HTML 3D viewer (`web_viewer.html`, `< 40 KB` `killer_demo_30s`) with an interactive `btnTm` 4-mode tone-mapper switcher (`AgX Punchy` / `AgX` / `ACES` / `Neutral`) packed into the free `u.env.z` uniform float across both WebGPU GGX·AgX and Canvas3D fallback.
+- **Cumulative `v2.5.36 → v2.5.40` Official Release Highlights**:
+  - **Real-Time PBR Viewport `SkyModel` Procedural IBL & Skybox Parity (`v2.5.36`)**: Added `StudioSoftboxDome`, `NightCityGlow`, `NishitaPhysical`, and `BlackStudio` procedural IBL & skybox matching the GPU path tracer and `bary-web` (`0 B` extra uniforms) + zero-HashMap OpenUSD diet.
+  - **Pixar OpenUSD `.usda` Production Pipeline Parity (`v2.5.37`)**: Added `primvars:displayColor`/`displayOpacity` (`COLOR_0` 4-format round-trip), orthographic `UsdGeomCamera`, aperture lens shift, gridded `RectLight`/`DiskLight` `ShapingAPI`, and prefix-safe `parse_scalar`.
+  - **Unified 4-Mode Tone-Mapper Across PBR Viewport & Skybox (`v2.5.38`)**: Synced `AgxPunchy` / `AgxBase` / `AcesFilmic` / `Neutral` + IEC sRGB across `pbr.wgsl` and `sky.wgsl` (`0 B` extra uniforms) + 8-HashMap `pathtracer.rs` SwissTable diet.
+  - **Real-Time PBR Viewport Perspective Spot-Light Shadow Maps (`v2.5.39`)**: Lazy `1024×1024 Depth32Float` perspective spot shadow pass, uniform-control-flow 8-tap IGN Vogel Disk PCF (`42/42` live Metal GPU tests), and zero-HashMap `BaryRenderer` cache diet.
+  - **End-to-End `BarySceneIR v1` & HTML 4-Mode Tone-Mapper Parity (`v2.5.40`)**: Verified across all 3 binaries (`bary-lite <= 850 KiB`, `bary <= 3.80 MiB`, `bary-pro` with OIDN 2.5.1), `42/42` live Metal GPU tests, and live Metal visual inspection.
+
 ## [2.5.39] - 2026-12-28
 
 ### Added & Optimized — Real-Time PBR Viewport Perspective Spot-Light Shadow Maps & Zero-HashMap Renderer Cache Diet (`gpu` gated — 0 B in `bary-lite`)

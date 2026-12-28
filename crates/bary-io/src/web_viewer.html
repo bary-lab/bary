@@ -43,6 +43,7 @@ pre#irView{font:11px/1.4 ui-monospace,monospace;white-space:pre-wrap;word-break:
 <div class="ctrls">
 <button id="btnAnim" class="on" style="display:none">Pause</button>
 <button id="btnProj">Persp</button>
+<button id="btnTm">AgX Punchy</button>
 <button id="btnOrbit">Auto-Orbit</button>
 <button id="btnWire">Wireframe</button>
 <button id="btnGrid" class="on">Grid</button>
@@ -154,6 +155,10 @@ const c=l.color||[1,1,1],isA=l.kind==='rectArea'||l.kind==='diskArea',sz=l.size|
 return{pos:l.position||[0,3,0],range:l.range>0?l.range:25,ci:[c[0]*it,c[1]*it,c[2]*it],dir:vNorm(l.direction||[0,-1,0]),inCos:sp?cos(inD*PI/180):-2,outCos:sp?cos(outD*PI/180):-2};
 });
 const bg=IR.environment.background||[.06,.08,.11],amb=IR.environment.ambientIntensity??.35,exp=IR.environment.exposure??1;
+const tmModes=['agx-punchy','agx','aces','neutral'],tmLabels=['AgX Punchy','AgX','ACES','Neutral'],btnTm=$('btnTm');
+let tmIdx=M.max(0,tmModes.indexOf(IR.environment.toneMapping||'agx-punchy'));
+const syncTm=()=>{if(btnTm){btnTm.textContent=tmLabels[tmIdx];btnTm.classList.toggle('on',tmIdx!==0);}};
+syncTm();if(btnTm)btnTm.onclick=()=>{tmIdx=(tmIdx+1)%4;syncTm();};
 const resize=()=>{const dpr=M.min(window.devicePixelRatio||1,2),w=M.max(1,M.floor(cv.clientWidth*dpr)),h=M.max(1,M.floor(cv.clientHeight*dpr));if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}};
 let drag=null;
 cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,pan:e.button===2||e.shiftKey};};
@@ -169,7 +174,9 @@ struct LO{@builtin(position) pos:vec4f,@location(0) col:vec4f};
 @vertex fn vsL(@location(0) p:vec3f,@location(1) c:vec4f)->LO{return LO(u.vp*vec4f(p,1.),c);}
 @fragment fn fsL(i:LO)->@location(0) vec4f{return i.col;}
 fn agxC(x:f32)->f32{var t=array<f32,23>(0.,.00814,.01773,.02914,.04354,.0609,.07903,.10555,.13984,.18287,.23837,.31058,.40412,.51161,.61686,.70833,.78577,.84625,.89479,.9362,.96856,.9979,1.);let s=clamp(x*32.,0.,22.);let k=min(u32(s),21u);return mix(t[k],t[k+1u],s-f32(k));}
-fn agxPunchy(c:vec3f)->vec3f{let mI=mat3x3f(vec3f(.6285,.1105,.0885),vec3f(.2785,.7785,.188),vec3f(.093,.111,.7235));let mO=mat3x3f(vec3f(1.6095,-.1755,-.156),vec3f(-.451,1.2025,-.2915),vec3f(-.1585,-.027,1.4475));var v=max(mI*max(c,vec3f(1e-6)),vec3f(1e-6));var x=clamp((log2(v)+12.47393)/25.,vec3f(0.),vec3f(1.));let sh=clamp((vec3f(.393)-x)/.393,vec3f(0.),vec3f(1.));x=pow(clamp(x-1.7115*pow(sh,vec3f(2.195))*x,vec3f(0.),vec3f(1.)),vec3f(1.0937));return clamp(mO*pow(vec3f(agxC(x.r),agxC(x.g),agxC(x.b)),vec3f(2.4)),vec3f(0.),vec3f(1.));}
+fn agxT(c:vec3f,p:bool)->vec3f{let mI=mat3x3f(vec3f(.6285,.1105,.0885),vec3f(.2785,.7785,.188),vec3f(.093,.111,.7235));let mO=mat3x3f(vec3f(1.6095,-.1755,-.156),vec3f(-.451,1.2025,-.2915),vec3f(-.1585,-.027,1.4475));var v=max(mI*max(c,vec3f(1e-6)),vec3f(1e-6));var x=clamp((log2(v)+12.47393)/25.,vec3f(0.),vec3f(1.));if(p){let sh=clamp((vec3f(.393)-x)/.393,vec3f(0.),vec3f(1.));x=pow(clamp(x-1.7115*pow(sh,vec3f(2.195))*x,vec3f(0.),vec3f(1.)),vec3f(1.0937));}return clamp(mO*pow(vec3f(agxC(x.r),agxC(x.g),agxC(x.b)),vec3f(2.4)),vec3f(0.),vec3f(1.));}
+fn agxPunchy(c:vec3f)->vec3f{return agxT(c,true);}
+fn toneMap(c:vec3f,m:u32)->vec3f{if(m==0u){return agxPunchy(c);}if(m==1u){return agxT(c,false);}let x=max(c,vec3f(0.));if(m==2u){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),vec3f(0.),vec3f(1.));}return clamp(x/(x+vec3f(1.)),vec3f(0.),vec3f(1.));}
 fn srgb(c:vec3f)->vec3f{let v=clamp(c,vec3f(0.),vec3f(1.));return select(1.055*pow(v,vec3f(1./2.4))-.055,12.92*v,v<=vec3f(.0031308));}
 fn envD(R:vec3f,r:f32)->vec3f{let h=clamp(R.y*.5+.5,0.,1.);return mix(max(u.bg.rgb*.7,vec3f(.06,.07,.09)),mix(vec3f(.42,.5,.62),vec3f(.75,.86,1.),h),smoothstep(.15,.85,h))+vec3f(pow(max(R.y,0.),mix(14.,1.5,r))*mix(1.15,.25,r));}
 fn evalPbr(N:vec3f,V:vec3f,L:vec3f,lc:vec3f,bs:vec3f,met:f32,r:f32,F0:vec3f,F90:f32,cc:f32,ccR:f32,shC:vec3f,shR:f32,ms:vec3f)->vec3f{
@@ -188,7 +195,7 @@ let packed=u32(i.cc.w+.5);let fl=packed&3u;let nIdx=(packed>>2u)&4095u;let disp 
 if(!ff&&(fl&2u)==0u){discard;}if(i.cc.z>=0.&&i.col.a<i.cc.z){discard;}
 let N=select(-normalize(i.wn),normalize(i.wn),ff);let V=normalize(u.eye.xyz-i.wp);let ndv=max(dot(N,V),1e-4);let omn=clamp(1.-ndv,0.,1.);
 let sId=u32(u.bg.w+.5);let sG=select(vec3f(0.),vec3f(.18,.52,.98)*(.22+.65*pow(omn,2.2)),sId>0u&&nIdx==sId);
-if((fl&1u)!=0u){return vec4f(srgb(agxPunchy((i.col.rgb+i.ems.xyz+sG)*u.env.y)),i.col.a);}
+if((fl&1u)!=0u){return vec4f(srgb(toneMap((i.col.rgb+i.ems.xyz+sG)*u.env.y,u32(u.env.z+.5))),i.col.a);}
 let met=clamp(i.mr.x,0.,1.);let r=clamp(i.mr.y,.045,1.);let ior=max(i.mr.z,0.);let tr=clamp(i.mr.w,0.,1.);
 let r0=(ior-1.)/max(ior+1.,1e-4);let dF0=select(0.,r0*r0,ior>.001)*i.ems.w;let F0=mix(vec3f(dF0),i.col.rgb,met);let F90=mix(i.ems.w,1.,met);
 let ms=vec3f(1.)+F0*(1./max(1.-r*.45,.4)-1.);let bs=i.col.rgb*(1.-tr*(1.-met));
@@ -200,7 +207,7 @@ var ibl=envD(N,.92)*(.25+u.env.x*1.25)*bs*(1.-Fv)*(1.-met)+envD(R,r)*(.35+u.env.
 if(i.cc.x>.001){let cFv=.04+.96*o5;ibl=ibl*(1.-i.cc.x*cFv)+envD(R,i.cc.y)*(.35+u.env.x*1.45)*i.cc.x*cFv;}
 var outA=i.col.a;
 if(tr>.01){let rf=refract(-V,N,1./max(ior,1.));let tD=select(R,normalize(rf),dot(rf,rf)>1e-4);let fGl=dF0+(1.-dF0)*o5;var vA=vec3f(1.);if(i.vol.w>1e-4){vA=exp(log(clamp(i.vol.rgb,vec3f(1e-4),vec3f(1.)))*min(i.vol.w/max(ndv,.35),24.));}var eT=envD(tD,r*.7);if(disp>.001){let hs=(max(ior,1.)-1.)*.025*disp;let rR=refract(-V,N,1./max(1.001,ior-hs));let rB=refract(-V,N,1./max(1.001,ior+hs));eT=vec3f(envD(select(R,normalize(rR),dot(rR,rR)>1e-4),r*.7).r,eT.g,envD(select(R,normalize(rB),dot(rB,rB)>1e-4),r*.7).b);}ibl+=eT*i.col.rgb*vA*tr*(1.-fGl)*(.55+u.env.x);outA=clamp(fGl+(1.-tr)*(1.-fGl),.14,1.);}
-return vec4f(srgb(agxPunchy((col+ibl+i.ems.xyz+sG)*u.env.y)),outA);}`;
+return vec4f(srgb(toneMap((col+ibl+i.ems.xyz+sG)*u.env.y,u32(u.env.z+.5))),outA);}`;
 async function tryWebGPU(){
 if(!navigator.gpu)return false;
 const ad=await navigator.gpu.requestAdapter();if(!ad)return false;
@@ -235,7 +242,7 @@ if(stepAnim(dt)){const nv=buildV();if(nv.opV.length)dev.queue.writeBuffer(opM.b,
 resize();
 if(!dT||dT.width!==cv.width||dT.height!==cv.height){dT?.destroy();dT=dev.createTexture({size:[cv.width,cv.height],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT});}
 const eye=getEye(),vp=mulM(getProj(cv.width/cv.height),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
-const u=new Float32Array(132);u.set(vp,0);u.set([eye[0],eye[1],eye[2],localLights.length],16);u.set([keyDir[0],keyDir[1],keyDir[2],0],20);u.set([dirL.color[0],dirL.color[1],dirL.color[2],dirL.intensity],24);u.set([amb,exp,0,0],28);u.set([bg[0],bg[1],bg[2],selId?nodeIdxMap[selId]:0],32);
+const u=new Float32Array(132);u.set(vp,0);u.set([eye[0],eye[1],eye[2],localLights.length],16);u.set([keyDir[0],keyDir[1],keyDir[2],0],20);u.set([dirL.color[0],dirL.color[1],dirL.color[2],dirL.intensity],24);u.set([amb,exp,tmIdx,0],28);u.set([bg[0],bg[1],bg[2],selId?nodeIdxMap[selId]:0],32);
 for(let li=0;li<localLights.length;li++){const lg=localLights[li],o=36+li*12;u.set([lg.pos[0],lg.pos[1],lg.pos[2],lg.range],o);u.set([lg.ci[0],lg.ci[1],lg.ci[2],lg.inCos],o+4);u.set([lg.dir[0],lg.dir[1],lg.dir[2],lg.outCos],o+8);}
 dev.queue.writeBuffer(uB,0,u);
 const enc=dev.createCommandEncoder(),pass=enc.beginRenderPass({colorAttachments:[{view:ctx.getCurrentTexture().createView(),clearValue:{r:bg[0],g:bg[1],b:bg[2],a:1},loadOp:'clear',storeOp:'store'}],depthStencilAttachment:{view:dT.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
@@ -249,7 +256,7 @@ requestAnimationFrame(frame);return true;
 function startCanvas2D(){
 modeBadge.textContent='Canvas3D Fallback';const ctx=cv.getContext('2d');
 const srgb=v=>{const c=M.min(1,M.max(0,v));return M.round(M.min(1,M.max(0,c<=.0031308?12.92*c:1.055*M.pow(c,1/2.4)-.055))*255);};
-const tone=v=>{const x=M.max(0,v*exp),l=M.min(1,M.max(0,(M.log2(M.max(x,1e-6))+12.47393)/25)),m=M.pow(l,1.0937);return srgb(m*m*(3-2*m));};
+const tone=v=>{const x=M.max(0,v*exp);if(tmIdx===2)return srgb((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14));if(tmIdx===3)return srgb(x/(x+1));const l=M.min(1,M.max(0,(M.log2(M.max(x,1e-6))+12.47393)/25)),m=tmIdx===0?M.pow(l,1.0937):l;return srgb(m*m*(3-2*m));};
 const bgHex=`rgb(${srgb(bg[0])},${srgb(bg[1])},${srgb(bg[2])})`;let lastTs=performance.now();
 function frame(now){
 const dt=M.min(.05,(now-lastTs)/1000);lastTs=now;if(autoOrbit)cam.yaw+=dt*.45;stepAnim(dt);

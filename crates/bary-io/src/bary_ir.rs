@@ -13,7 +13,7 @@ use bary_scene::TextureData;
 use bary_scene::{
     AlphaMode, Camera, CameraId, Entity, EntityId, EnvironmentSettings, InterpolationMode, Keyframe,
     Light, LightId, LightKind, LightUnit, MaterialId, PbrMaterial, Scene, SkyModel, TextureId,
-    TrackTarget,
+    ToneMapper, TrackTarget,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -111,6 +111,8 @@ pub struct BaryEnvironment {
     pub exposure: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdri_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_mapping: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -450,6 +452,25 @@ fn sky_model_to_preset(env: &EnvironmentSettings) -> Option<String> {
         SkyModel::BlackStudio => "black_studio",
     };
     Some(name.to_string())
+}
+
+fn tone_mapper_to_ir(tm: ToneMapper) -> Option<String> {
+    let name = match tm {
+        ToneMapper::AgxPunchy => "agx-punchy",
+        ToneMapper::AgxBase => "agx",
+        ToneMapper::AcesFilmic => "aces",
+        ToneMapper::Neutral => "neutral",
+    };
+    Some(name.to_string())
+}
+
+fn apply_tone_mapping(env: &mut EnvironmentSettings, tm: Option<&str>) {
+    env.tone_mapper = match tm {
+        Some("agx" | "agx_base") => ToneMapper::AgxBase,
+        Some("aces" | "aces_filmic") => ToneMapper::AcesFilmic,
+        Some("neutral") => ToneMapper::Neutral,
+        _ => ToneMapper::AgxPunchy,
+    };
 }
 
 fn apply_hdri_preset(env: &mut EnvironmentSettings, preset: Option<&str>) {
@@ -1041,6 +1062,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
             ambient_intensity: clean_f32(scene.environment.ambient_intensity),
             exposure: clean_f32(scene.environment.exposure),
             hdri_preset: sky_model_to_preset(&scene.environment),
+            tone_mapping: tone_mapper_to_ir(scene.environment.tone_mapper),
         },
         cameras,
         lights,
@@ -1332,6 +1354,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
     scene.environment.ambient_intensity = ir.environment.ambient_intensity.max(0.0);
     scene.environment.exposure = ir.environment.exposure.clamp(0.05, 10.0);
     apply_hdri_preset(&mut scene.environment, ir.environment.hdri_preset.as_deref());
+    apply_tone_mapping(&mut scene.environment, ir.environment.tone_mapping.as_deref());
 
     // 2. Cameras
     let mut active_cam: Option<CameraId> = None;
@@ -2164,5 +2187,34 @@ mod tests {
         assert!(html.len() < 40_960, "expected < 40 KB, got {} B", html.len());
         assert!(html.contains("\"colors\""));
         assert!(html.contains("bc[0]*(vc?vc[0]:1)"));
+    }
+
+    #[test]
+    fn bary_ir_v1_and_html_preserve_environment_tone_mapping() {
+        for (tm, expected_str) in [
+            (ToneMapper::AgxPunchy, "agx-punchy"),
+            (ToneMapper::AgxBase, "agx"),
+            (ToneMapper::AcesFilmic, "aces"),
+            (ToneMapper::Neutral, "neutral"),
+        ] {
+            let mut scene = Scene::new_empty("ToneMapIR");
+            scene.environment.tone_mapper = tm;
+            let json = export_bary_ir_json(&scene).expect("export tone_mapper IR");
+            assert!(
+                json.contains(&format!("\"toneMapping\": \"{expected_str}\"")),
+                "missing toneMapping {expected_str} in {json}"
+            );
+            let restored = import_bary_ir_json(&json).expect("import tone_mapper IR");
+            assert_eq!(restored.environment.tone_mapper, tm);
+        }
+
+        let mut scene = Scene::new_empty("HtmlToneMap");
+        scene.environment.tone_mapper = ToneMapper::AcesFilmic;
+        let html = crate::web_export::export_scene_to_bary_web_html(&scene, "ToneMap HTML")
+            .expect("export html");
+        assert!(html.len() < 40_960, "expected < 40 KB, got {} B", html.len());
+        assert!(html.contains("id=\"btnTm\""));
+        assert!(html.contains("fn toneMap("));
+        assert!(html.contains("\"toneMapping\":\"aces\""));
     }
 }
