@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.47] - 2026-12-28
+
+### Added — Focus-Aware Closest SpotLight Shadow Selection & Analytical Sky Horizon Height Fog (`gpu` gated — 0 B in `bary-lite`)
+- **Focus-Aware Closest-Active SpotLight Shadow Selection (`crates/bary-render/src/{types,renderer,lib}.rs`)**:
+  - Added `compute_spot_shadow_matrix_for_focus(scene, camera.target)` (and updated `compute_spot_shadow_matrix(scene)` to default to `scene.active_camera().target`) so multi-room / multi-hero scenes dynamically shift the 1024×1024 perspective PCF8 spotlight shadow map to the active shadow-casting spotlight closest to the viewer's focus (1:1 cross-repo parity with `bary-web 2.4.47`).
+- **Seamless Analytical Infinite-Distance Sky Horizon Height Fog (`crates/bary-render/src/shaders/sky.wgsl`)**:
+  - Integrated closed-form exponential height-fog optical depth ($\tau_\infty = d \cdot e^{-k y_0} / (k y)$) + Henyey-Greenstein sun forward scattering directly into `sky.wgsl`, eliminating the sharp horizon seam between foggy terrain (`pbr.wgsl`) and background sky while keeping high zenith skies clear (`46/46` live Metal GPU tests, **0 B in `bary-lite`**).
+
 ## [2.5.46] - 2026-12-28
 
 ### Added & Fixed — Real-Time PBR Viewport 12-Mode Procedural Micro-Surfaces & Transmissive Glass Height Fog (`gpu` gated — 0 B in `bary-lite`)

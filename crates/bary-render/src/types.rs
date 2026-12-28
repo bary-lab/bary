@@ -483,9 +483,12 @@ pub const SHADOW_NEAR_CASCADE_RATIO: f32 = 0.28;
 /// Perspective spotlight depth shadow-map resolution (lazily allocated only when a shadow-casting spot exists).
 pub const SPOT_SHADOW_MAP_SIZE: u32 = 1024;
 
-/// Computes a tight WebGPU `[0, 1]` perspective shadow matrix for the first enabled shadow-casting
-/// `LightKind::Spot` in `scene.lights` (matching `build_gpu_lights` iteration order 1:1).
-pub fn compute_spot_shadow_matrix(scene: &Scene) -> Option<(usize, Mat4)> {
+/// Computes a tight WebGPU `[0, 1]` perspective shadow matrix for the active shadow-casting
+/// `LightKind::Spot` closest to `focus` (matching `build_gpu_lights` iteration order 1:1,
+/// breaking ties by lowest index).
+pub fn compute_spot_shadow_matrix_for_focus(scene: &Scene, focus: Vec3) -> Option<(usize, Mat4)> {
+    let use_focus = focus.is_finite();
+    let mut best: Option<(usize, f32, &bary_scene::Light)> = None;
     for (idx, l) in scene.lights.values().take(64).enumerate() {
         if !l.enabled
             || l.kind != LightKind::Spot
@@ -495,17 +498,34 @@ pub fn compute_spot_shadow_matrix(scene: &Scene) -> Option<(usize, Mat4)> {
         {
             continue;
         }
-        let dir = l.direction.normalize_or(Vec3::NEG_Y);
-        let up = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
-        let outer_half = l.outer_cone_deg.to_radians().clamp(0.04, 1.44);
-        let fov_y = (outer_half * 2.04).min(2.89);
-        let far = l.range.max(1.0);
-        let near = (far * 0.005).clamp(0.05, 0.5);
-        let view = bary_math::look_at_rh(l.position, l.position + dir, up);
-        let proj = bary_math::perspective_rh(fov_y, 1.0, near, far);
-        return Some((idx, proj * view));
+        let d2 = if use_focus {
+            l.position.distance_squared(focus)
+        } else {
+            0.0
+        };
+        if best.is_none_or(|(_, best_d2, _)| use_focus && d2 < best_d2) {
+            best = Some((idx, d2, l));
+            if !use_focus {
+                break;
+            }
+        }
     }
-    None
+    let (idx, _, l) = best?;
+    let dir = l.direction.normalize_or(Vec3::NEG_Y);
+    let up = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+    let outer_half = l.outer_cone_deg.to_radians().clamp(0.04, 1.44);
+    let fov_y = (outer_half * 2.04).min(2.89);
+    let far = l.range.max(1.0);
+    let near = (far * 0.005).clamp(0.05, 0.5);
+    let view = bary_math::look_at_rh(l.position, l.position + dir, up);
+    let proj = bary_math::perspective_rh(fov_y, 1.0, near, far);
+    Some((idx, proj * view))
+}
+
+/// Computes a tight WebGPU `[0, 1]` perspective shadow matrix for the active shadow-casting
+/// `LightKind::Spot` closest to `scene.active_camera().target`.
+pub fn compute_spot_shadow_matrix(scene: &Scene) -> Option<(usize, Mat4)> {
+    compute_spot_shadow_matrix_for_focus(scene, scene.active_camera().target)
 }
 
 /// Compute tight 2-cascade orthographic directional shadow matrices (Near Hero + Far World)

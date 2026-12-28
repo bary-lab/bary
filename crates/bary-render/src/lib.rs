@@ -4297,4 +4297,94 @@ mod tests {
             "transmissive glass must receive height fog scatter: clear_b={glass_clear_b:.1}, foggy_b={glass_foggy_b:.1}"
         );
     }
+
+    #[test]
+    fn headless_metal_viewport_focus_spot_shadow_and_sky_horizon_fog() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+        let mut scene = Scene::new_empty("FocusSpotAndSkyFogTest");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+        scene.environment.sky_zenith = [0.03, 0.03, 0.06];
+        scene.environment.sky_horizon = [0.28, 0.14, 0.08];
+        scene.environment.ground_color = [0.04, 0.04, 0.05];
+        scene.environment.sun_direction = bary_math::Vec3::new(0.0, -0.15, 1.0).normalize();
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.2;
+
+        // 1. Two shadow-casting spotlights in Room A (x = -20) and Room B (x = +20)
+        let mut spot_a = bary_scene::Light::point(
+            bary_scene::LightId(1),
+            "SpotA",
+            bary_math::Vec3::new(-20.0, 5.0, 0.0),
+            [1.0, 0.95, 0.9],
+            80.0,
+            25.0,
+        );
+        spot_a.kind = bary_scene::LightKind::Spot;
+        spot_a.direction = bary_math::Vec3::NEG_Y;
+        spot_a.inner_cone_deg = 25.0;
+        spot_a.outer_cone_deg = 40.0;
+        spot_a.cast_shadows = true;
+        let mut spot_b = bary_scene::Light::point(
+            bary_scene::LightId(2),
+            "SpotB",
+            bary_math::Vec3::new(20.0, 5.0, 0.0),
+            [1.0, 0.95, 0.9],
+            80.0,
+            25.0,
+        );
+        spot_b.kind = bary_scene::LightKind::Spot;
+        spot_b.direction = bary_math::Vec3::NEG_Y;
+        spot_b.inner_cone_deg = 25.0;
+        spot_b.outer_cone_deg = 40.0;
+        spot_b.cast_shadows = true;
+        scene.lights.insert(spot_a.id, spot_a);
+        scene.lights.insert(spot_b.id, spot_b);
+
+        // Focus near Room A -> selects index 0; focus near Room B -> selects index 1
+        let sel_a = crate::types::compute_spot_shadow_matrix_for_focus(&scene, bary_math::Vec3::new(-19.0, 0.0, 0.0));
+        let sel_b = crate::types::compute_spot_shadow_matrix_for_focus(&scene, bary_math::Vec3::new(19.0, 0.0, 0.0));
+        assert_eq!(sel_a.map(|(i, _)| i), Some(0));
+        assert_eq!(sel_b.map(|(i, _)| i), Some(1));
+
+        // 2. Analytical infinite-distance horizon height fog in sky.wgsl:
+        // Look slightly upward so bottom/mid-frame sees the horizon (y ~ 0) and top sees high sky (y > 0.4)
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 1.5, 0.0);
+        scene.active_camera_mut().target = bary_math::Vec3::new(0.0, 3.0, -6.0);
+
+        let req = OffscreenRenderRequest {
+            width: 96,
+            height: 64,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+
+        scene.environment.fog_density = 0.0;
+        let clear_sky = renderer.render_offscreen(&scene, &req).expect("clear sky render");
+
+        scene.environment.fog_density = 0.08;
+        scene.environment.fog_height_falloff = 0.25;
+        scene.environment.fog_anisotropy = 0.55;
+        scene.environment.fog_albedo = [0.15, 0.95, 1.0];
+        scene.bump_version();
+        let foggy_sky = renderer.render_offscreen(&scene, &req).expect("foggy sky render");
+
+        // Near-horizon pixel (row 50) must brighten and tint strongly cyan under height fog
+        let hi = (50 * 96 + 48) * 4;
+        // High-elevation zenith pixel (row 6) must remain darker/clearer than the fogged horizon
+        let zi = (6 * 96 + 48) * 4;
+        let clear_h_b = f32::from(clear_sky.rgba[hi + 2]);
+        let foggy_h_b = f32::from(foggy_sky.rgba[hi + 2]);
+        let foggy_z_b = f32::from(foggy_sky.rgba[zi + 2]);
+        assert!(
+            foggy_h_b > clear_h_b + 25.0,
+            "sky horizon must blend into cyan height fog: clear_h_b={clear_h_b:.1}, foggy_h_b={foggy_h_b:.1}"
+        );
+        assert!(
+            foggy_h_b > foggy_z_b + 30.0,
+            "height fog must attenuate faster toward zenith than horizon: horizon_b={foggy_h_b:.1}, zenith_b={foggy_z_b:.1}"
+        );
+    }
 }

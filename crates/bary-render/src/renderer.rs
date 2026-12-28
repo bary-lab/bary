@@ -2,7 +2,7 @@ use crate::gizmo::{build_aabb_wireframe, build_gizmo_lines, build_mesh_wireframe
 use crate::types::{
     CameraUniform, GizmoAxis, GizmoMode, GpuLight, LineVertex, MaterialUniform, ModelUniform,
     OffscreenRenderRequest, RenderFrameOutput, RenderStats, SPOT_SHADOW_MAP_SIZE, ShadingMode,
-    ShadowUniform, build_gpu_lights, compute_shadow_cascades, compute_spot_shadow_matrix,
+    ShadowUniform, build_gpu_lights, compute_shadow_cascades, compute_spot_shadow_matrix_for_focus,
     entity_id_to_rgb,
 };
 use bary_geo::Vertex;
@@ -1472,7 +1472,7 @@ impl BaryRenderer {
         let (light_vp_near, light_vp, sun_to_light, _, _) =
             compute_shadow_cascades(scene, camera.target, SHADOW_MAP_SIZE);
         let spot_shadow = if options.shading == ShadingMode::Pbr {
-            compute_spot_shadow_matrix(scene)
+            compute_spot_shadow_matrix_for_focus(scene, camera.target)
         } else {
             None
         };

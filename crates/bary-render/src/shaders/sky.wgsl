@@ -138,6 +138,32 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         col += vec3<f32>(1.0, 0.95, 0.85) * (pow(sun_cos, 600.0) * 3.0 + pow(sun_cos, 24.0) * 0.25);
     }
 
+    // Seamless analytical infinite-distance height fog + Henyey-Greenstein sun aureole on sky horizon
+    let fog_density = max(cam.fog_params.x, 0.0);
+    if (fog_density > 1e-5) {
+        let k = max(cam.fog_params.y, 0.0);
+        let y0 = max(cam.camera_pos.y, 0.0);
+        let base_exp = exp(-k * y0);
+        var tau: f32;
+        if (k > 1e-4 && y > 1e-4) {
+            tau = clamp(fog_density * base_exp / max(k * y, 1e-4), 0.0, 12.0);
+        } else {
+            tau = clamp(fog_density * 120.0 * base_exp, 0.0, 12.0);
+        }
+        let transmittance = exp(-tau);
+        let g = clamp(cam.fog_params.z, -0.9, 0.9);
+        let sun_dir = normalize(cam.sun_dir_color.xyz);
+        let cos_t = clamp(dot(world_dir, sun_dir), -1.0, 1.0);
+        let denom = max(1.0 + g * g - 2.0 * g * cos_t, 0.05);
+        let hg = min((1.0 - g * g) / (12.5663706144 * pow(denom, 1.5)), 4.0);
+        let fog_alb = max(cam.fog_albedo.rgb, vec3<f32>(0.0));
+        let amb_lum = max(dot(max(cam.sky_horizon.rgb, col), vec3<f32>(0.2126, 0.7152, 0.0722)), 0.25);
+        let horizon_scatter = mix(vec3<f32>(amb_lum), max(cam.sky_horizon.rgb, col * 0.5), 0.5) * max(cam.params.y, 0.25);
+        let sun_scatter = vec3<f32>(1.0, 0.95, 0.88) * hg * 0.65;
+        let in_scatter = max((horizon_scatter + sun_scatter) * fog_alb, vec3<f32>(0.0));
+        col = col * transmittance + in_scatter * (1.0 - transmittance);
+    }
+
     let tm_mode = u32(max(cam.ground_color.w, 0.0) + 0.5);
     let mapped = apply_tone_map(col * max(cam.camera_pos.w, 0.0), tm_mode);
     let srgb = vec3<f32>(linear_to_srgb_ch(mapped.r), linear_to_srgb_ch(mapped.g), linear_to_srgb_ch(mapped.b));
