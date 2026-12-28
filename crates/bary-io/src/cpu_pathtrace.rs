@@ -10,7 +10,7 @@
 
 use bary_geo::{BvhNode, MeshBvh, TriMesh};
 use bary_math::{Aabb, Ray, Vec3};
-use bary_scene::{Camera, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel, TextureData};
+use bary_scene::{Camera, LightKind, PbrMaterial, ProceduralSurface, Scene, SkyModel, TextureData, ToneMapper};
 use std::f32::consts::{PI, TAU};
 
 const INV_PI: f32 = 1.0 / PI;
@@ -386,6 +386,24 @@ pub(crate) fn agx_punchy_tonemap(hdr: Vec3) -> Vec3 {
     )
 }
 
+#[inline(never)]
+fn apply_cpu_tonemap(hdr: Vec3, mode: ToneMapper) -> Vec3 {
+    let x = hdr.max(Vec3::ZERO);
+    match mode {
+        ToneMapper::AgxPunchy => agx_punchy_tonemap(x),
+        ToneMapper::AgxBase => {
+            let p = agx_punchy_tonemap(x);
+            Vec3::new(p.x.powf(0.88), p.y.powf(0.88), p.z.powf(0.88))
+        }
+        ToneMapper::AcesFilmic => {
+            let num = x * (x * 2.51 + Vec3::splat(0.03));
+            let den = x * (x * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14);
+            (num / den.max(Vec3::splat(1e-5))).clamp(Vec3::ZERO, Vec3::ONE)
+        }
+        ToneMapper::Neutral => (x / (x + Vec3::ONE)).clamp(Vec3::ZERO, Vec3::ONE),
+    }
+}
+
 fn hash3_f(ix: i32, iy: i32, iz: i32) -> f32 {
     let mut h = (ix as u32)
         .wrapping_mul(374_761_393)
@@ -429,6 +447,10 @@ struct CpuEnv {
     sun: Vec3,
     bg_rot: f32,
     hdri: Option<(usize, usize, Vec<[f32; 4]>)>,
+    fog_density: f32,
+    fog_falloff: f32,
+    fog_g: f32,
+    fog_albedo: Vec3,
 }
 
 impl CpuEnv {
@@ -453,7 +475,46 @@ impl CpuEnv {
             sun: Vec3::new(-elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()).normalize_or(Vec3::Y),
             bg_rot: if env.background_rotation.is_finite() { env.background_rotation } else { 0.0 },
             hdri,
+            fog_density: if env.fog_density.is_finite() { env.fog_density.max(0.0) } else { 0.0 },
+            fog_falloff: if env.fog_height_falloff.is_finite() { env.fog_height_falloff.max(0.0) } else { 0.0 },
+            fog_g: if env.fog_anisotropy.is_finite() { env.fog_anisotropy.clamp(-0.9, 0.9) } else { 0.0 },
+            fog_albedo: srgb3(env.fog_albedo),
         }
+    }
+
+    #[inline(never)]
+    fn apply_fog(&self, ro: Vec3, rd: Vec3, dist_opt: Option<f32>, col: Vec3) -> Vec3 {
+        if self.fog_density <= 1e-5 {
+            return col;
+        }
+        let k = self.fog_falloff;
+        let base = (-k * ro.y.max(0.0)).exp();
+        let tau = match dist_opt {
+            Some(d) => {
+                let kdy = k * d * rd.y;
+                if k > 1e-4 && kdy.abs() > 1e-4 {
+                    self.fog_density * d * base * (1.0 - (-kdy).exp()) / kdy
+                } else {
+                    self.fog_density * d * base
+                }
+            }
+            None => {
+                if k > 1e-4 && rd.y > 1e-4 {
+                    self.fog_density * base / (k * rd.y).max(1e-4)
+                } else {
+                    self.fog_density * 120.0 * base
+                }
+            }
+        }
+        .clamp(0.0, 12.0);
+        let tr = (-tau).exp();
+        let cos_t = rd.dot(self.sun).clamp(-1.0, 1.0);
+        let g = self.fog_g;
+        let denom = (1.0 + g * g - 2.0 * g * cos_t).max(0.05);
+        let hg = ((1.0 - g * g) / (4.0 * PI * denom * denom.sqrt())).min(4.0);
+        let in_scatter = (self.hor * (self.amb * 0.65) + Vec3::new(1.0, 0.95, 0.88) * (hg * 0.65))
+            * self.fog_albedo;
+        col * tr + in_scatter * (1.0 - tr)
     }
 
     fn eval(&self, dir: Vec3) -> Vec3 {
@@ -1137,6 +1198,9 @@ pub fn render_cpu_pathtrace(
                             let near_t = if cam_near > 0.001 { cam_near / d_ray.dot(fwd).max(1e-4) } else { 0.0 };
                             (o_base + d_ray * near_t, d_ray)
                         };
+                        let prim_ro = ro;
+                        let prim_rd = rd;
+                        let mut prim_t: Option<f32> = None;
                         let mut throughput = Vec3::ONE;
                         let mut rad = Vec3::ZERO;
                         let mut prev_spec = true;
@@ -1175,6 +1239,7 @@ pub fn render_cpu_pathtrace(
                             let (albedo, metallic, roughness, emissive, shade_n) = eval_cpu_surface(m, insts_ref, tex_ref, &hit);
 
                             if b == 0 {
+                                prim_t = Some(hit.t);
                                 let is_sharp = m.transmission > 0.4 || (metallic > 0.5 && roughness < 0.08);
                                 let eid_tag = hit.entity_id | if is_sharp { 0x8000_0000 } else { 0 };
                                 sum_alb += if m.transmission > 0.4 { Vec3::ONE } else { albedo.max(Vec3::splat(0.05)) };
@@ -1373,6 +1438,9 @@ pub fn render_cpu_pathtrace(
                                 throughput /= p_rr;
                             }
                         }
+                        if env_ref.fog_density > 1e-5 {
+                            rad = env_ref.apply_fog(prim_ro, prim_rd, prim_t, rad);
+                        }
                         sum += soft_clamp_fireflies(rad, 96.0);
                         if s == 7 {
                             half_l = luma(sum) * 0.125;
@@ -1470,10 +1538,25 @@ pub fn render_cpu_pathtrace(
         }
     }
 
-    // 3. Blender 5.3.1 Calibrated AgX Punchy + sRGB encode
+    // 3. Cinema Vignette + Calibrated Display Tone Mapper (AgX Punchy / AgX Base / ACES / Neutral) + sRGB
+    let tone_mode = scene.environment.tone_mapper;
+    let vig = if scene.environment.vignette.is_finite() {
+        scene.environment.vignette.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
     let mut out = vec![0u8; w * h * 4];
     for (i, p) in gbuf.iter().enumerate() {
-        let mapped = agx_punchy_tonemap(p.hdr * exposure);
+        let vig_mul = if vig > 1e-4 {
+            let dx = ((i % w) as f32 + 0.5) * inv_w - 0.5;
+            let dy = ((i / w) as f32 + 0.5) * inv_h - 0.5;
+            (1.0 - vig * (dx * dx + dy * dy) * 2.4).clamp(0.15, 1.0)
+        } else {
+            1.0
+        };
+        let mapped = apply_cpu_tonemap(p.hdr * (exposure * vig_mul), tone_mode);
         let q = i * 4;
         out[q] = lin_to_srgb_u8(mapped.x);
         out[q + 1] = lin_to_srgb_u8(mapped.y);
@@ -2005,5 +2088,69 @@ mod tests {
         assert!(sph0_b > sph0_r + 60, "CPU chrome at rot=0 must reflect cobalt: r={sph0_r}, b={sph0_b}");
         assert!(sky1_b > sky1_r + 80, "CPU sky at rot=PI must flip to cobalt: r={sky1_r}, b={sky1_b}");
         assert!(sph1_r > sph1_b + 60, "CPU chrome at rot=PI must flip to crimson: r={sph1_r}, b={sph1_b}");
+    }
+
+    #[test]
+    fn cpu_pathtracer_height_fog_tonemappers_and_vignette_parity() {
+        let mut scene = Scene::new_empty("CpuFogToneVig");
+        scene.lights.clear();
+        scene.environment.sky_model = SkyModel::StudioGradient;
+        scene.environment.sky_horizon = [0.95, 0.85, 0.70];
+        scene.environment.sky_zenith = [0.35, 0.50, 0.80];
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.0;
+        scene.environment.vignette = 0.0;
+
+        // Dark charcoal wall at z = -12 m so height fog clearly washes it into atmospheric mist
+        let mut dark = PbrMaterial::default_clay(bary_scene::MaterialId(0), "DarkWall");
+        dark.base_color = [0.02, 0.02, 0.02, 1.0];
+        dark.unlit = true;
+        let dmid = scene.add_material(dark);
+        scene.create_primitive_entity(
+            "FarWall",
+            PrimitiveSpec::Cube { size: [40.0, 20.0, 0.5] },
+            Transform::from_translation(Vec3::new(0.0, 2.0, -12.0)),
+            Some(dmid),
+            vec![],
+        );
+
+        let mut cam = Camera::default_perspective(bary_scene::CameraId(0));
+        cam.position = Vec3::new(0.0, 1.0, 2.0);
+        cam.target = Vec3::new(0.0, 1.0, -12.0);
+
+        scene.environment.fog_density = 0.0;
+        let clear = render_cpu_pathtrace(&scene, &cam, 32, 32, 4, 1, false);
+        scene.environment.fog_density = 0.25;
+        scene.environment.fog_height_falloff = 0.05;
+        scene.environment.fog_albedo = [0.95, 0.80, 0.55];
+        let foggy = render_cpu_pathtrace(&scene, &cam, 32, 32, 4, 1, false);
+        let c_idx = (16 * 32 + 16) * 4;
+        assert!(
+            foggy[c_idx] > clear[c_idx].saturating_add(40),
+            "CPU height fog must brighten dark far wall into warm mist: clear={}, foggy={}",
+            clear[c_idx],
+            foggy[c_idx]
+        );
+
+        // Cinema vignette darkens corners relative to image center
+        scene.environment.vignette = 0.85;
+        let vig_img = render_cpu_pathtrace(&scene, &cam, 32, 32, 4, 1, false);
+        assert!(
+            vig_img[c_idx] > vig_img[0].saturating_add(25),
+            "cinema vignette must darken corner ({}) below center ({})",
+            vig_img[0],
+            vig_img[c_idx]
+        );
+
+        // All 4 ToneMapper modes produce finite distinct curves on bright HDR radiance
+        let hdr = Vec3::new(3.5, 1.2, 0.4);
+        let p = apply_cpu_tonemap(hdr, ToneMapper::AgxPunchy);
+        let b = apply_cpu_tonemap(hdr, ToneMapper::AgxBase);
+        let a = apply_cpu_tonemap(hdr, ToneMapper::AcesFilmic);
+        let n = apply_cpu_tonemap(hdr, ToneMapper::Neutral);
+        for v in [p, b, a, n] {
+            assert!(v.is_finite() && v.min_element() >= 0.0 && v.max_element() <= 1.0);
+        }
+        assert!((p - a).length() > 0.01 && (p - n).length() > 0.01 && (p - b).length() > 0.01);
     }
 }

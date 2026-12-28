@@ -16,7 +16,9 @@ use bary_scene::{
     ShaderNodeGraph, SkyModel, SpatialRelation, ToneMapper, TrackTarget,
 };
 use bary_scene::{Camera, EntityId};
-use serde_json::{Value, json};
+#[cfg(feature = "full-tools")]
+use serde_json::json;
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// Deserialize a typed MCP argument from a JSON `Value` by routing through the single shared
@@ -1303,10 +1305,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .entities
                 .get(&eid)
                 .ok_or_else(|| format!("entity {eid} not found"))?;
-            Ok(ToolCallOutput::text(json!({
-                "entity_id": eid,
-                "geo_node_graph": ent.geo_node_graph,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("entity_id", Value::from(eid.0)),
+                ("geo_node_graph", serde_json::to_value(&ent.geo_node_graph).unwrap_or(Value::Null)),
+            ])))
         }
         "pathtrace_render" => {
             let width = args
@@ -1365,17 +1367,17 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     .unwrap_or(false),
             };
             let frame = shared.viewport.render_pathtrace(&scene_snapshot, &cfg)?;
-            let meta = json!({
-                "renderer": shared.viewport.renderer_label(),
-                "width": frame.width,
-                "height": frame.height,
-                "samples": samples,
-                "max_bounces": max_bounces,
-                "denoise": denoise,
-                "render_ms": frame.render_ms,
-                "triangles": frame.triangles,
-                "mean_luminance": frame.mean_luminance(),
-            });
+            let meta = t_obj(&[
+                ("renderer", Value::from(shared.viewport.renderer_label())),
+                ("width", Value::from(frame.width)),
+                ("height", Value::from(frame.height)),
+                ("samples", Value::from(samples)),
+                ("max_bounces", Value::from(max_bounces)),
+                ("denoise", Value::from(denoise)),
+                ("render_ms", Value::from(frame.render_ms)),
+                ("triangles", Value::from(frame.triangles)),
+                ("mean_luminance", Value::from(frame.mean_luminance())),
+            ]);
             finalize_render_output(&frame, save_path, include_image, meta)
         }
         #[cfg(feature = "full-tools")]
@@ -1696,19 +1698,19 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 }
                 std::fs::write(path, &ir_json).map_err(|e| e.to_string())?;
             }
-            let mut out = json!({
-                "schema": ir.schema,
-                "version": ir.version,
-                "node_count": ir.nodes.len(),
-                "material_count": ir.materials.len(),
-                "light_count": ir.lights.len(),
-                "camera_count": ir.cameras.len(),
-                "bytes": ir_json.len(),
-                "saved_path": save_path.map(|p| p.display().to_string()),
-            });
+            let mut out = t_obj(&[
+                ("schema", Value::from(ir.schema.as_str())),
+                ("version", Value::from(ir.version.as_str())),
+                ("node_count", Value::from(ir.nodes.len())),
+                ("material_count", Value::from(ir.materials.len())),
+                ("light_count", Value::from(ir.lights.len())),
+                ("camera_count", Value::from(ir.cameras.len())),
+                ("bytes", Value::from(ir_json.len())),
+                ("saved_path", save_path.map(|p| Value::from(p.display().to_string())).unwrap_or(Value::Null)),
+            ]);
             if include_ir {
-                out["ir_json"] = json!(ir_json);
-                out["ir"] = json!(ir);
+                out["ir_json"] = Value::from(ir_json);
+                out["ir"] = serde_json::to_value(&ir).unwrap_or(Value::Null);
             }
             Ok(ToolCallOutput::text(out))
         }
@@ -1727,15 +1729,15 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
             };
             let imported_scene =
                 bary_io::import_bary_ir_to_scene(&ir).map_err(|e| e.to_string())?;
-            let summary = json!({
-                "schema": ir.schema,
-                "scene_name": imported_scene.name,
-                "entity_count": imported_scene.entities.len(),
-                "material_count": imported_scene.materials.len(),
-                "light_count": imported_scene.lights.len(),
-                "camera_count": imported_scene.cameras.len(),
-                "undoable": true,
-            });
+            let summary = t_obj(&[
+                ("schema", Value::from(ir.schema.as_str())),
+                ("scene_name", Value::from(imported_scene.name.as_str())),
+                ("entity_count", Value::from(imported_scene.entities.len())),
+                ("material_count", Value::from(imported_scene.materials.len())),
+                ("light_count", Value::from(imported_scene.lights.len())),
+                ("camera_count", Value::from(imported_scene.cameras.len())),
+                ("undoable", Value::from(true)),
+            ]);
             {
                 let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 eng.commit_external_mutation(
@@ -1779,14 +1781,14 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 std::fs::write(path, &html).map_err(|e| e.to_string())?;
             }
             let bytes = html.len();
-            let mut out = json!({
-                "title": title,
-                "bytes": bytes,
-                "within_40kb_budget": bytes < 40_960,
-                "saved_path": save_path.map(|p| p.display().to_string()),
-            });
+            let mut out = t_obj(&[
+                ("title", Value::from(title)),
+                ("bytes", Value::from(bytes)),
+                ("within_40kb_budget", Value::from(bytes < 40_960)),
+                ("saved_path", save_path.map(|p| Value::from(p.display().to_string())).unwrap_or(Value::Null)),
+            ]);
             if include_html {
-                out["html"] = json!(html);
+                out["html"] = Value::from(html);
             }
             Ok(ToolCallOutput::text(out))
         }
@@ -2435,11 +2437,11 @@ fn finalize_render_output(
         std::fs::write(path, &png_bytes).map_err(|e| e.to_string())?;
     }
     if let Some(obj) = meta.as_object_mut() {
-        obj.insert("png_bytes".into(), json!(png_bytes.len()));
+        obj.insert("png_bytes".into(), Value::from(png_bytes.len()));
         obj.insert(
             "saved_path".into(),
             match save_path {
-                Some(p) => json!(p.display().to_string()),
+                Some(p) => Value::from(p.display().to_string()),
                 None => Value::Null,
             },
         );

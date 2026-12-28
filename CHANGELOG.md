@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.62] - 2026-12-28
+
+### Added — Pure-CPU Path Tracer Analytical Height Fog, All 4 Display Tone Mappers & Cinema Vignette Parity (`bary-lite` & `bary`)
+- **CPU Path Tracer Atmospheric & Display Parity (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Implemented closed-form analytical exponential height fog with Henyey-Greenstein sun aureole (`fog_density`, `fog_height_falloff`, `fog_anisotropy`, `fog_albedo`) on primary geometry and sky rays matching GPU `pbr.wgsl`/`sky.wgsl` 1:1.
+  - Added full 4-mode `ToneMapper` support (`AgxPunchy`, `AgxBase`, `AcesFilmic`, `Neutral`) and radial cinema `vignette` so zero-GPU `bary-lite` (`849 KiB`) matches GPU color management and mood (`73/73` `bary-io` tests).
+- **Binary Size Slimming (`crates/bary-mcp/src/tools.rs`)**:
+  - Replaced 6 additional `json!()` macros in `tools.rs` to keep both stripped binaries comfortably below budget (`bary-lite <= 850 KiB`, `bary <= 3.80 MiB`).
+
 ## [2.5.61] - 2026-12-28
 
 ### Added & Hardened — Shared Bounds-Checked Radiance `.hdr` Decoder, Pure-CPU HDRI Equirectangular IBL + Yaw (`bary-lite` & `bary`) & OpenUSD `DomeLight` `xformOp:rotateY`
