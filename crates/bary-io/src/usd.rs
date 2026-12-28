@@ -344,10 +344,44 @@ pub fn export_usda_string(scene: &Scene) -> String {
             );
         }
         let _ = writeln!(out, "] (interpolation = \"vertex\")");
+
+        // Per-vertex COLOR_0 (`primvars:displayColor` & optional `primvars:displayOpacity`)
+        let has_rgb = mesh.vertices.iter().any(|v| {
+            (v.color[0] - 1.0).abs() > 1e-4
+                || (v.color[1] - 1.0).abs() > 1e-4
+                || (v.color[2] - 1.0).abs() > 1e-4
+        });
+        let has_alpha = mesh.vertices.iter().any(|v| (v.color[3] - 1.0).abs() > 1e-4);
+        if has_rgb {
+            let _ = write!(out, "        color3f[] primvars:displayColor = [");
+            for (i, v) in mesh.vertices.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(
+                    out,
+                    "({:.5}, {:.5}, {:.5})",
+                    finite_or(v.color[0], 1.0).clamp(0.0, 1.0),
+                    finite_or(v.color[1], 1.0).clamp(0.0, 1.0),
+                    finite_or(v.color[2], 1.0).clamp(0.0, 1.0),
+                );
+            }
+            let _ = writeln!(out, "] (interpolation = \"vertex\")");
+        }
+        if has_alpha {
+            let _ = write!(out, "        float[] primvars:displayOpacity = [");
+            for (i, v) in mesh.vertices.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{:.5}", finite_or(v.color[3], 1.0).clamp(0.0, 1.0));
+            }
+            let _ = writeln!(out, "] (interpolation = \"vertex\")");
+        }
         let _ = writeln!(out, "    }}\n");
     }
 
-    // 3. Lights (UsdLux with full aim rotation, area geometry & ShapingAPI spotlights)
+    // 3. Lights (UsdLux with full aim rotation, area geometry & ShapingAPI spotlights/gridded softboxes)
     for (&lid, light) in &scene.lights {
         if !light.enabled {
             continue;
@@ -360,7 +394,9 @@ pub fn export_usda_string(scene: &Scene) -> String {
             LightKind::DiskArea => "DiskLight",
         };
         let is_spot = light.kind == LightKind::Spot;
-        if is_spot {
+        let is_gridded_area =
+            matches!(light.kind, LightKind::RectArea | LightKind::DiskArea) && light.spread_deg < 179.9;
+        if is_spot || is_gridded_area {
             let _ = writeln!(
                 out,
                 "    def {usd_type} \"{lname}\" (\n        prepend apiSchemas = [\"ShapingAPI\"]\n    )"
@@ -393,6 +429,13 @@ pub fn export_usda_string(scene: &Scene) -> String {
                     "        float inputs:height = {:.4}",
                     finite_or(light.size[1], 1.0).max(0.01)
                 );
+                if is_gridded_area {
+                    let _ = writeln!(
+                        out,
+                        "        float inputs:shaping:cone:angle = {:.4}",
+                        (finite_or(light.spread_deg, 180.0).clamp(5.0, 180.0) * 0.5)
+                    );
+                }
             }
             LightKind::DiskArea => {
                 let _ = writeln!(
@@ -400,6 +443,13 @@ pub fn export_usda_string(scene: &Scene) -> String {
                     "        float inputs:radius = {:.4}",
                     (finite_or(light.size[0], 1.0) * 0.5).max(0.01)
                 );
+                if is_gridded_area {
+                    let _ = writeln!(
+                        out,
+                        "        float inputs:shaping:cone:angle = {:.4}",
+                        (finite_or(light.spread_deg, 180.0).clamp(5.0, 180.0) * 0.5)
+                    );
+                }
             }
             LightKind::Point | LightKind::Spot => {
                 let _ = writeln!(
@@ -447,7 +497,7 @@ pub fn export_usda_string(scene: &Scene) -> String {
         let _ = writeln!(out, "    }}\n");
     }
 
-    // 4. Active Camera (OpenUSD right-handed Y-up, local -Z forward, 35mm full-frame aperture)
+    // 4. Active Camera (OpenUSD right-handed Y-up, local -Z forward, perspective or orthographic + aperture offset)
     if let Some(cam) = scene.cameras.get(&scene.active_camera) {
         let cname = sanitize_usd_ident(&cam.name);
         let fwd = (cam.target - cam.position).normalize_or(Vec3::NEG_Z);
@@ -458,17 +508,36 @@ pub fn export_usda_string(scene: &Scene) -> String {
             scale: Vec3::ONE,
         }
         .euler_deg();
+        let is_ortho = cam.is_orthographic();
         let fov_rad = finite_or(cam.fov_y_deg, 45.0).clamp(5.0, 150.0).to_radians();
-        let vert_ap = 24.0f32;
-        let horiz_ap = 36.0f32;
-        let focal_len = (vert_ap * 0.5) / (fov_rad * 0.5).tan().max(1e-4);
+        // OpenUSD UsdGeomCamera apertures are expressed in tenths of scene units (0.1 m)
+        let vert_ap = if is_ortho {
+            (finite_or(cam.ortho_half_height, 5.0).max(1e-3)) * 20.0
+        } else {
+            24.0f32
+        };
+        let horiz_ap = vert_ap * 1.5;
+        let focal_len = (24.0 * 0.5) / (fov_rad * 0.5).tan().max(1e-4);
         let near = finite_or(cam.near, 0.01).max(1e-4);
         let far = finite_or(cam.far, 500.0).max(near + 0.1);
         let _ = writeln!(out, "    def Camera \"{cname}\"");
         let _ = writeln!(out, "    {{");
+        let _ = writeln!(
+            out,
+            "        token projection = \"{}\"",
+            if is_ortho { "orthographic" } else { "perspective" }
+        );
         let _ = writeln!(out, "        float focalLength = {:.4}", focal_len);
         let _ = writeln!(out, "        float horizontalAperture = {:.4}", horiz_ap);
         let _ = writeln!(out, "        float verticalAperture = {:.4}", vert_ap);
+        let sx = finite_or(cam.shift_x, 0.0).clamp(-2.0, 2.0);
+        let sy = finite_or(cam.shift_y, 0.0).clamp(-2.0, 2.0);
+        if sx.abs() > 1e-6 {
+            let _ = writeln!(out, "        float horizontalApertureOffset = {:.5}", sx * horiz_ap);
+        }
+        if sy.abs() > 1e-6 {
+            let _ = writeln!(out, "        float verticalApertureOffset = {:.5}", sy * vert_ap);
+        }
         let _ = writeln!(out, "        float2 clippingRange = ({:.5}, {:.4})", near, far);
         let _ = writeln!(
             out,
@@ -620,6 +689,8 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
             let points = parse_vec3_array(block, "points");
             let normals = parse_vec3_array(block, "normals");
             let uvs = parse_vec2_array(block, "primvars:st");
+            let display_colors = parse_vec3_array(block, "primvars:displayColor");
+            let display_opacities = parse_float_array(block, "primvars:displayOpacity");
 
             if !points.is_empty() && !indices_raw.is_empty() && !counts.is_empty() {
                 let mut tri_indices: Vec<u32> = Vec::new();
@@ -661,11 +732,20 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                 if !tri_indices.is_empty() {
                     let verts: Vec<Vertex> = (0..points.len())
                         .map(|i| {
-                            Vertex::new(
+                            let mut v = Vertex::new(
                                 points[i],
                                 normals.get(i).copied().unwrap_or(Vec3::Y),
                                 uvs.get(i).copied().unwrap_or(Vec2::ZERO),
-                            )
+                            );
+                            if let Some(&dc) = display_colors.get(i) {
+                                v.color[0] = finite_or(dc.x, 1.0).clamp(0.0, 1.0);
+                                v.color[1] = finite_or(dc.y, 1.0).clamp(0.0, 1.0);
+                                v.color[2] = finite_or(dc.z, 1.0).clamp(0.0, 1.0);
+                            }
+                            if let Some(&op) = display_opacities.get(i) {
+                                v.color[3] = finite_or(op, 1.0).clamp(0.0, 1.0);
+                            }
+                            v
                         })
                         .collect();
                     let mut mesh = TriMesh::from_parts(verts, tri_indices);
@@ -775,15 +855,18 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                 let mut kind = base_kind;
                 let mut inner_cone_deg = 25.0f32;
                 let mut outer_cone_deg = 45.0f32;
-                if base_kind == LightKind::Point
-                    && let Some(cone) = parse_scalar(block, "inputs:shaping:cone:angle")
-                {
-                    kind = LightKind::Spot;
-                    outer_cone_deg = finite_or(cone, 45.0).clamp(1.0, 89.0);
-                    let softness = parse_scalar(block, "inputs:shaping:cone:softness")
-                        .map(|s| finite_or(s, 0.25).clamp(0.0, 1.0))
-                        .unwrap_or(0.25);
-                    inner_cone_deg = (outer_cone_deg * (1.0 - softness)).clamp(0.0, outer_cone_deg);
+                let mut spread_deg = 180.0f32;
+                if let Some(cone) = parse_scalar(block, "inputs:shaping:cone:angle") {
+                    if base_kind == LightKind::Point {
+                        kind = LightKind::Spot;
+                        outer_cone_deg = finite_or(cone, 45.0).clamp(1.0, 89.0);
+                        let softness = parse_scalar(block, "inputs:shaping:cone:softness")
+                            .map(|s| finite_or(s, 0.25).clamp(0.0, 1.0))
+                            .unwrap_or(0.25);
+                        inner_cone_deg = (outer_cone_deg * (1.0 - softness)).clamp(0.0, outer_cone_deg);
+                    } else if matches!(base_kind, LightKind::RectArea | LightKind::DiskArea) {
+                        spread_deg = (finite_or(cone, 90.0) * 2.0).clamp(5.0, 180.0);
+                    }
                 }
                 let size = match kind {
                     LightKind::RectArea => [
@@ -817,7 +900,7 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                     enabled: true,
                     size,
                     up,
-                    spread_deg: 180.0,
+                    spread_deg,
                     visible_to_camera: false,
                 });
                 lcur = end_idx;
@@ -840,7 +923,10 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                 let fwd = (tf.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
                 let up = (tf.rotation * Vec3::Y).normalize_or(Vec3::Y);
                 let focal = parse_scalar(block, "focalLength").unwrap_or(28.97).max(1.0);
-                let vert_ap = parse_scalar(block, "verticalAperture").unwrap_or(24.0).max(1.0);
+                let horiz_ap = parse_scalar(block, "horizontalAperture").unwrap_or(36.0).max(0.01);
+                let vert_ap = parse_scalar(block, "verticalAperture").unwrap_or(24.0).max(0.01);
+                let is_ortho = parse_quoted_token(block, "projection")
+                    .is_some_and(|p| p.eq_ignore_ascii_case("orthographic"));
                 let fov_y_deg = (2.0 * (vert_ap * 0.5 / focal).atan()).to_degrees().clamp(5.0, 150.0);
                 let cam = scene.active_camera_mut();
                 cam.name = cname;
@@ -848,6 +934,13 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                 cam.target = cam.position + fwd * 5.0;
                 cam.up = up;
                 cam.fov_y_deg = fov_y_deg;
+                cam.ortho_half_height = if is_ortho { (vert_ap / 20.0).max(1e-3) } else { 0.0 };
+                cam.shift_x = parse_scalar(block, "horizontalApertureOffset")
+                    .map(|v| (v / horiz_ap).clamp(-2.0, 2.0))
+                    .unwrap_or(0.0);
+                cam.shift_y = parse_scalar(block, "verticalApertureOffset")
+                    .map(|v| (v / vert_ap).clamp(-2.0, 2.0))
+                    .unwrap_or(0.0);
                 if let Some((near, far)) = parse_tuple2(block, "clippingRange") {
                     cam.near = near.clamp(1e-4, 100.0);
                     cam.far = far.max(cam.near + 0.1);
@@ -887,12 +980,45 @@ fn extract_brace_block(s: &str, from: usize) -> Option<(&str, usize)> {
 }
 
 fn parse_scalar(block: &str, key: &str) -> Option<f32> {
-    let idx = block.find(key)?;
-    let after = &block[idx + key.len()..];
-    let eq = after.find('=')?;
-    let line = after[eq + 1..].lines().next()?.trim();
-    let v: f32 = line.split_whitespace().next()?.parse().ok()?;
-    v.is_finite().then_some(v)
+    let mut search = block;
+    while let Some(idx) = search.find(key) {
+        let after = &search[idx + key.len()..];
+        if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '=') {
+            let eq = after.find('=')?;
+            let line = after[eq + 1..].lines().next()?.trim();
+            let v: f32 = line.split_whitespace().next()?.parse().ok()?;
+            return v.is_finite().then_some(v);
+        }
+        search = after;
+    }
+    None
+}
+
+fn parse_quoted_token<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    let mut search = block;
+    while let Some(idx) = search.find(key) {
+        let after = &search[idx + key.len()..];
+        if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '=') {
+            let eq = after.find('=')?;
+            let line = after[eq + 1..].lines().next()?;
+            let q0 = line.find('"')?;
+            let rest = &line[q0 + 1..];
+            let q1 = rest.find('"')?;
+            return Some(&rest[..q1]);
+        }
+        search = after;
+    }
+    None
+}
+
+fn parse_float_array(block: &str, key: &str) -> Vec<f32> {
+    let Some(inner) = parse_bracket_slice(block, key) else {
+        return Vec::new();
+    };
+    inner
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect()
 }
 
 fn parse_bool(block: &str, key: &str) -> Option<bool> {
@@ -1087,5 +1213,91 @@ mod tests {
         assert!((ent.transform.translation.x - 2.0).abs() < 1e-3);
         assert!((ent.transform.translation.y - 1.5).abs() < 1e-3);
         assert!((ent.transform.euler_deg().y - 90.0).abs() < 0.25);
+    }
+
+    #[test]
+    fn usda_vertex_colors_orthographic_lens_shift_and_gridded_softbox_roundtrip() {
+        let mut scene = Scene::new_empty("UsdProductionParity");
+        scene.lights.clear();
+
+        // 1. Vertex-colored triangle (`primvars:displayColor` & `primvars:displayOpacity`)
+        let mut v0 = Vertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, Vec2::ZERO);
+        v0.color = [1.0, 0.15, 0.1, 1.0];
+        let mut v1 = Vertex::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Z, Vec2::X);
+        v1.color = [0.1, 0.95, 0.2, 0.65];
+        let mut v2 = Vertex::new(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, Vec2::Y);
+        v2.color = [0.2, 0.25, 1.0, 0.4];
+        let mesh = TriMesh::from_parts(vec![v0, v1, v2], vec![0, 1, 2]);
+        let mid = scene.add_mesh("ColorTri_Mesh", mesh);
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            Entity {
+                id: eid,
+                name: "ColorTri".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(mid),
+                material_id: None,
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: serde_json::Value::Null,
+            },
+        );
+
+        // 2. Gridded studio RectArea softbox (`spread_deg = 95`)
+        let mut rect = Light::rect_area(
+            bary_scene::LightId(1),
+            "KeyGridSoftbox",
+            Vec3::new(2.0, 3.0, 2.0),
+            Vec3::ZERO,
+            [2.4, 1.6],
+            [1.0, 0.96, 0.9],
+            14.0,
+            false,
+        );
+        rect.spread_deg = 95.0;
+        scene.lights.insert(rect.id, rect);
+
+        // 3. CAD orthographic camera with architectural lens shift
+        let cam = scene.active_camera_mut();
+        cam.ortho_half_height = 4.25;
+        cam.shift_x = 0.12;
+        cam.shift_y = -0.18;
+
+        let usda = export_usda_string(&scene);
+        assert!(usda.contains("primvars:displayColor"));
+        assert!(usda.contains("primvars:displayOpacity"));
+        assert!(usda.contains("token projection = \"orthographic\""));
+        assert!(usda.contains("horizontalApertureOffset"));
+        assert!(usda.contains("verticalApertureOffset"));
+        assert!(usda.contains("inputs:shaping:cone:angle = 47.5000"));
+
+        let mut restored = Scene::new_empty("UsdRestored");
+        restored.lights.clear();
+        let ids = import_usda_str(&mut restored, &usda).expect("import usda parity");
+        assert_eq!(ids.len(), 1);
+        let rm = &restored.meshes[&restored.entities[&ids[0]].mesh_id.unwrap()].mesh;
+        assert!((rm.vertices[0].color[0] - 1.0).abs() < 1e-3);
+        assert!((rm.vertices[1].color[1] - 0.95).abs() < 1e-3);
+        assert!((rm.vertices[1].color[3] - 0.65).abs() < 1e-3);
+        assert!((rm.vertices[2].color[2] - 1.0).abs() < 1e-3);
+        assert!((rm.vertices[2].color[3] - 0.4).abs() < 1e-3);
+
+        let r_rect = restored.lights.values().find(|l| l.kind == LightKind::RectArea).expect("rect light");
+        assert!((r_rect.size[0] - 2.4).abs() < 1e-3 && (r_rect.size[1] - 1.6).abs() < 1e-3);
+        assert!((r_rect.spread_deg - 95.0).abs() < 1e-2);
+
+        let r_cam = restored.active_camera();
+        assert!(r_cam.is_orthographic());
+        assert!((r_cam.ortho_half_height - 4.25).abs() < 1e-3);
+        assert!((r_cam.shift_x - 0.12).abs() < 1e-3);
+        assert!((r_cam.shift_y - (-0.18)).abs() < 1e-3);
     }
 }

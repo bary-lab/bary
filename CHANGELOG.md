@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.37] - 2026-12-28
+
+### Added — Pixar OpenUSD `.usda` Production Interop: `primvars:displayColor`/`displayOpacity` (`COLOR_0`), Orthographic Camera, Lens Shift & Gridded Softboxes (`full-io` gated — 0 B in `bary-lite`)
+- **OpenUSD `.usda` Studio Pipeline Parity (`crates/bary-io/src/usd.rs`)**:
+  - **Per-Vertex Colors (`primvars:displayColor` & `primvars:displayOpacity`)**: Exports and imports linear per-vertex RGBA colors (`interpolation = "vertex"`) with zero extra output for unpainted meshes, achieving 4-format lossless `COLOR_0` round-trip across `.glb`, `BarySceneIR v1`, Standalone HTML, and Pixar OpenUSD `.usda`.
+  - **CAD Orthographic Camera & Architectural Lens Shift (`UsdGeomCamera`)**: Exports and recovers `token projection = "orthographic"` (`verticalAperture = 20 × ortho_half_height`) alongside `horizontalApertureOffset` / `verticalApertureOffset` (`shift_x` / `shift_y`).
+  - **Gridded Studio Softbox Beam Shaping (`UsdLux` `ShapingAPI`)**: Preserves `spread_deg` on `RectLight` and `DiskLight` via `inputs:shaping:cone:angle = spread_deg / 2`.
+  - **Fixed USD Scalar Prefix Collision Bug (`parse_scalar`)**: Required whitespace/`=` delimiter after key names so attributes sharing a prefix (e.g. `horizontalAperture` vs `horizontalApertureOffset`, `inputs:opacity` vs `inputs:opacityThreshold`) never collide regardless of attribute ordering.
+  - Added round-trip unit test `usda_vertex_colors_orthographic_lens_shift_and_gridded_softbox_roundtrip` (`58/58` `bary-io` tests).
+
 ## [2.5.36] - 2026-12-28
 
 ### Added — Real-Time PBR Viewport `SkyModel` Procedural IBL & Skybox Parity (`StudioSoftboxDome`, `NightCityGlow`, `NishitaPhysical`, `BlackStudio`) & Zero-HashMap OpenUSD Diet
