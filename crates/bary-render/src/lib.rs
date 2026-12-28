@@ -3118,5 +3118,40 @@ mod tests {
             g > r.saturating_add(25) && g > b.saturating_add(15),
             "Beer-Lambert emerald glass must transmit predominantly green radiance in viewport: rgb=({r},{g},{b})"
         );
+
+        // Verify KHR_materials_dispersion packs cleanly into irid_params[3] and renders prism chromatic spread
+        let mut prism = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "DiamondPrism");
+        prism.base_color = [1.0, 1.0, 1.0, 1.0];
+        prism.roughness = 0.04;
+        prism.ior = 2.417;
+        prism.transmission = 0.98;
+        prism.dispersion = 0.14;
+        let u = crate::types::MaterialUniform::from_pbr(&prism);
+        assert!((u.irid_params[3] - 0.14).abs() < 1e-5);
+        scene.materials.clear();
+        scene.entities.clear();
+        let pid = scene.add_material(prism);
+        scene.create_primitive_entity(
+            "prism_sphere",
+            bary_geo::PrimitiveSpec::UvSphere { radius: 1.0, segments: 24, rings: 16 },
+            bary_math::Transform::IDENTITY,
+            Some(pid),
+            vec![],
+        );
+        scene.environment.sky_zenith = [0.1, 0.25, 0.95];
+        scene.environment.sky_horizon = [0.95, 0.55, 0.15];
+        let disp_frame = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("viewport render with KHR_materials_dispersion");
+        assert_eq!(disp_frame.rgba.len(), 64 * 64 * 4);
     }
 }

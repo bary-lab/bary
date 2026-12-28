@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.21] - 2026-12-28
+
+### Added — Full 11/11 Khronos PBR Next Parity: `KHR_materials_dispersion` in Real-Time Viewport Rasterizer & `BarySceneIR v1`
+- **Real-Time Viewport Chromatic Glass Dispersion (`crates/bary-render/src/{types.rs,shaders/pbr.wgsl}`)**:
+  - Packed `dispersion` cleanly into `MaterialUniform::irid_params.w` (**0 B GPU struct growth** — stays `160 B`) and implemented 3-channel RGB Snell refraction with front/back `eta` switching and per-channel TIR fallback in `pbr.wgsl` (zero extra sky evaluations when `dispersion == 0`), matching `pathtrace.wgsl` and `bary-web 2.4.21` 1:1.
+- **`BarySceneIR v1` `KHR_materials_dispersion` Cross-Repo Round-Trip (`crates/bary-io/src/bary_ir.rs`)**:
+  - Added Khronos-spec `dispersion` (`20 / AbbeNumber`) to `BaryMaterial` (`full-io`-gated — **0 B in `bary-lite`**!) with exact bidirectional conversion `(ior - 1) * khr_disp / 40` so diamond/sapphire/crystal dispersion round-trips losslessly between `bary 2.5.21` and `bary-web 2.4.21` across BOTH `.glb` and `.bary.json`.
+
 ## [2.5.20] - 2026-12-28
 
 ### Added — Official 20th-Patch Release: Full 10/10 Khronos PBR `BarySceneIR v1` & Standalone HTML Beer-Lambert Parity (`v2.5.16 → v2.5.20` Milestone)

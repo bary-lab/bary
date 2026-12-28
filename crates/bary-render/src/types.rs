@@ -277,7 +277,11 @@ impl MaterialUniform {
                 mat.iridescence.clamp(0.0, 1.0),
                 mat.iridescence_ior.clamp(1.0, 3.0),
                 mat.iridescence_thickness_nm.clamp(0.0, 1200.0),
-                0.0,
+                if mat.dispersion.is_finite() {
+                    mat.dispersion.clamp(0.0, 0.20)
+                } else {
+                    0.0
+                },
             ],
             aniso_params: {
                 let rot = if mat.anisotropy_rotation.is_finite() {

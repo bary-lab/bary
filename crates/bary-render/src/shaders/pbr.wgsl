@@ -557,26 +557,44 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let env_cc = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, cc_rough) * (clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x), clearcoat > 0.01);
     var ambient = sanitize_radiance((((env_diffuse + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y);
 
-    // Glass / transmission refraction with exact front/back eta switching, TIR & Beer-Lambert volume absorption
+    // Glass / transmission refraction with exact front/back eta switching, TIR, chromatic dispersion & Beer-Lambert absorption
     let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0);
     if (transmission > 0.01) {
-        let eta = select(ior, 1.0 / ior, front_facing);
         let cos_i = clamp(dot(n, v), 0.0, 1.0);
-        let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
-        var refr_dir: vec3<f32>;
-        if (sin2_t >= 1.0) {
-            // Total Internal Reflection (TIR): reflect cleanly without sqrt NaN
-            refr_dir = r_iso;
-        } else {
-            let cos_t = sqrt(max(0.0, 1.0 - sin2_t));
-            refr_dir = safe_normalize(-eta * v + (eta * cos_i - cos_t) * n, r_iso);
-        }
+        let disp = clamp(sanitize_f32(mat.irid_params.w, 0.0), 0.0, 0.20);
+        let refr_rough = roughness * 0.4;
         var vol_atten = vec3<f32>(1.0);
         if (mat.volume_params.w > 1e-5) {
             let safe_abs = clamp(mat.volume_params.rgb, vec3<f32>(1e-4), vec3<f32>(1.0));
             vol_atten = exp(log(safe_abs) * min(mat.volume_params.w / max(ndotv, 0.35), 24.0));
         }
-        let refr_col = sample_sky_ibl(refr_dir, roughness * 0.4) * albedo * vol_atten;
+        var refr_sky: vec3<f32>;
+        if (disp > 1e-4) {
+            let eta_r = select(max(ior - disp, 1.01), 1.0 / max(ior - disp, 1.01), front_facing);
+            let eta_g = select(ior, 1.0 / ior, front_facing);
+            let eta_b = select(ior + disp, 1.0 / (ior + disp), front_facing);
+            let s2_r = eta_r * eta_r * max(0.0, 1.0 - cos_i * cos_i);
+            let s2_g = eta_g * eta_g * max(0.0, 1.0 - cos_i * cos_i);
+            let s2_b = eta_b * eta_b * max(0.0, 1.0 - cos_i * cos_i);
+            let d_r = select(safe_normalize(-eta_r * v + (eta_r * cos_i - sqrt(max(0.0, 1.0 - s2_r))) * n, r_iso), r_iso, s2_r >= 1.0);
+            let d_g = select(safe_normalize(-eta_g * v + (eta_g * cos_i - sqrt(max(0.0, 1.0 - s2_g))) * n, r_iso), r_iso, s2_g >= 1.0);
+            let d_b = select(safe_normalize(-eta_b * v + (eta_b * cos_i - sqrt(max(0.0, 1.0 - s2_b))) * n, r_iso), r_iso, s2_b >= 1.0);
+            refr_sky = vec3<f32>(
+                sample_sky_ibl(d_r, refr_rough).r,
+                sample_sky_ibl(d_g, refr_rough).g,
+                sample_sky_ibl(d_b, refr_rough).b
+            );
+        } else {
+            let eta = select(ior, 1.0 / ior, front_facing);
+            let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
+            let refr_dir = select(
+                safe_normalize(-eta * v + (eta * cos_i - sqrt(max(0.0, 1.0 - sin2_t))) * n, r_iso),
+                r_iso,
+                sin2_t >= 1.0
+            );
+            refr_sky = sample_sky_ibl(refr_dir, refr_rough);
+        }
+        let refr_col = refr_sky * albedo * vol_atten;
         ambient = mix(ambient, refr_col * 0.9 + env_spec * 1.4, transmission * 0.8);
     }
 

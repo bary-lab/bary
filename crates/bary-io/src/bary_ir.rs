@@ -199,6 +199,8 @@ pub struct BaryMaterial {
     pub attenuation_distance: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attenuation_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispersion: Option<f32>,
     pub alpha_mode: BaryAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -750,6 +752,12 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                     && m.absorption_distance < 50.0
                 {
                     Some(clean_arr3(m.absorption_color))
+                } else {
+                    None
+                },
+                dispersion: if m.dispersion > 1e-5 {
+                    let khr_disp = (40.0 * m.dispersion / (m.ior - 1.0).max(0.05)).clamp(0.0, 20.0);
+                    Some(clean_f32(khr_disp))
                 } else {
                     None
                 },
@@ -1362,6 +1370,12 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 .unwrap_or(1.0);
             pbr.absorption_distance = (ad / thick).clamp(0.001, 1000.0);
         }
+        if let Some(khr_disp) = m.dispersion
+            && khr_disp.is_finite()
+            && khr_disp > 0.0
+        {
+            pbr.dispersion = (((pbr.ior - 1.0).max(0.05) * khr_disp) / 40.0).clamp(0.0, 0.20);
+        }
         scene.materials.insert(mid, pbr);
         mat_map.insert(m.id.clone(), mid);
     }
@@ -1548,6 +1562,7 @@ mod tests {
         glass.transmission = 0.96;
         glass.absorption_color = [0.16, 0.86, 0.44];
         glass.absorption_distance = 0.35;
+        glass.dispersion = 0.045;
         scene.add_material(glass);
 
         let json = export_bary_ir_json(&scene).expect("export ir json");
@@ -1557,6 +1572,7 @@ mod tests {
         assert!(json.contains("\"thicknessFactor\""));
         assert!(json.contains("\"attenuationDistance\""));
         assert!(json.contains("\"attenuationColor\""));
+        assert!(json.contains("\"dispersion\""));
 
         let imported = import_bary_ir_json(&json).expect("import ir json");
         let v = imported.materials.values().find(|m| m.name == "VelvetAniso").unwrap();
@@ -1580,5 +1596,6 @@ mod tests {
         assert!((g.absorption_color[0] - 0.16).abs() < 1e-3);
         assert!((g.absorption_color[1] - 0.86).abs() < 1e-3);
         assert!((g.absorption_distance - 0.35).abs() < 1e-3);
+        assert!((g.dispersion - 0.045).abs() < 1e-3);
     }
 }
