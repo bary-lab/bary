@@ -157,6 +157,10 @@ pub struct BaryCamera {
     pub shift_x: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub shift_y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof_focus_distance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof_f_stop: Option<f32>,
     pub active: bool,
 }
 
@@ -711,20 +715,38 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
     let cameras: Vec<BaryCamera> = scene
         .cameras
         .values()
-        .map(|c| BaryCamera {
-            id: fmt_camera_id(c.id),
-            name: c.name.clone(),
-            position: clean_arr3(c.position.to_array()),
-            target: clean_arr3(c.target.to_array()),
-            up: clean_arr3(c.up.to_array()),
-            fov_deg: clean_f32(c.fov_y_deg),
-            near: clean_f32(c.near),
-            far: clean_f32(c.far),
-            projection: c.is_orthographic().then(|| "orthographic".to_string()),
-            ortho_half_height: c.is_orthographic().then(|| clean_f32(c.ortho_half_height)),
-            shift_x: clean_f32(c.shift_x),
-            shift_y: clean_f32(c.shift_y),
-            active: c.id == scene.active_camera,
+        .map(|c| {
+            let focal_mm =
+                12.0 / (c.fov_y_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan().max(1e-4);
+            let has_dof = c.dof_aperture.is_finite() && c.dof_aperture > 1e-5;
+            let dof_f_stop = has_dof.then(|| {
+                clean_f32(
+                    Camera::aperture_radius_to_f_stop(c.dof_aperture, focal_mm).clamp(0.5, 64.0),
+                )
+            });
+            let dof_focus_distance = if has_dof {
+                Some(clean_f32(c.effective_focus_distance()))
+            } else {
+                (c.dof_focus_distance.is_finite() && c.dof_focus_distance > 1e-3)
+                    .then(|| clean_f32(c.dof_focus_distance))
+            };
+            BaryCamera {
+                id: fmt_camera_id(c.id),
+                name: c.name.clone(),
+                position: clean_arr3(c.position.to_array()),
+                target: clean_arr3(c.target.to_array()),
+                up: clean_arr3(c.up.to_array()),
+                fov_deg: clean_f32(c.fov_y_deg),
+                near: clean_f32(c.near),
+                far: clean_f32(c.far),
+                projection: c.is_orthographic().then(|| "orthographic".to_string()),
+                ortho_half_height: c.is_orthographic().then(|| clean_f32(c.ortho_half_height)),
+                shift_x: clean_f32(c.shift_x),
+                shift_y: clean_f32(c.shift_y),
+                dof_focus_distance,
+                dof_f_stop,
+                active: c.id == scene.active_camera,
+            }
         })
         .collect();
 
@@ -1499,6 +1521,17 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 c.id
             )));
         }
+        let fov_clamped = c.fov_deg.clamp(5.0, 140.0);
+        let dof_focus_distance =
+            check_env_range(c.dof_focus_distance, 1e-6, f32::MAX, "dofFocusDistance")?
+                .unwrap_or(0.0);
+        let dof_aperture = match check_env_range(c.dof_f_stop, 0.5, 64.0, "dofFStop")? {
+            Some(f_stop) => {
+                let focal_mm = 12.0 / (fov_clamped.to_radians() * 0.5).tan().max(1e-4);
+                Camera::f_stop_to_aperture_radius(f_stop, focal_mm)
+            }
+            None => 0.0,
+        };
         scene.cameras.insert(
             cid,
             Camera {
@@ -1507,7 +1540,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 position: pos,
                 target,
                 up: up.normalize_or(Vec3::Y),
-                fov_y_deg: c.fov_deg.clamp(5.0, 140.0),
+                fov_y_deg: fov_clamped,
                 near: c.near.max(1e-4),
                 far: c.far.max(c.near + 1.0),
                 shift_x: c.shift_x.clamp(-2.0, 2.0),
@@ -1519,8 +1552,8 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 } else {
                     0.0
                 },
-                dof_focus_distance: 0.0,
-                dof_aperture: 0.0,
+                dof_focus_distance,
+                dof_aperture,
             },
         );
         if c.active || active_cam.is_none() {
@@ -2451,5 +2484,39 @@ mod tests {
         let mut bad_az = ir;
         bad_az.environment.sun_azimuth_deg = Some(400.0);
         assert!(import_bary_ir_to_scene(&bad_az).is_err());
+    }
+
+    #[test]
+    fn bary_ir_v1_roundtrips_camera_thin_lens_dof_and_validates_bounds() {
+        let mut scene = Scene::new_empty("CameraDofIrParity");
+        {
+            let cam = scene.active_camera_mut();
+            cam.fov_y_deg = 40.0;
+            cam.dof_focus_distance = 4.5;
+            let focal_mm = 12.0 / (20.0f32.to_radians()).tan();
+            cam.dof_aperture = Camera::f_stop_to_aperture_radius(2.0, focal_mm);
+        }
+        let json = export_bary_ir_json(&scene).expect("export camera DoF IR");
+        assert!(json.contains("\"dofFocusDistance\""));
+        assert!(json.contains("\"dofFStop\""));
+
+        let restored = import_bary_ir_json(&json).expect("import camera DoF IR");
+        let rc = restored.active_camera();
+        assert!((rc.dof_focus_distance - 4.5).abs() < 1e-4);
+        let focal_mm = 12.0 / (rc.fov_y_deg.to_radians() * 0.5).tan();
+        let f_stop = Camera::aperture_radius_to_f_stop(rc.dof_aperture, focal_mm);
+        assert!((f_stop - 2.0).abs() < 1e-3, "expected f/2.0 round-trip, got {f_stop}");
+
+        // Reject invalid DoF ranges
+        let mut bad_focus = export_scene_to_bary_ir(&scene);
+        bad_focus.cameras[0].dof_focus_distance = Some(0.0);
+        assert!(import_bary_ir_to_scene(&bad_focus).is_err());
+
+        let mut bad_fstop = export_scene_to_bary_ir(&scene);
+        bad_fstop.cameras[0].dof_f_stop = Some(0.2);
+        assert!(import_bary_ir_to_scene(&bad_fstop).is_err());
+
+        bad_fstop.cameras[0].dof_f_stop = Some(128.0);
+        assert!(import_bary_ir_to_scene(&bad_fstop).is_err());
     }
 }

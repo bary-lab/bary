@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.60] - 2026-12-28
+
+### Added — Official 60th-Patch Release: `BarySceneIR v1` Camera Thin-Lens DoF Parity (`v2.5.56 → v2.5.60` Milestone)
+- **`BarySceneIR v1` Camera Thin-Lens Depth-of-Field Interop (`crates/bary-io/src/bary_ir.rs`)**:
+  - Added validated optional `dofFocusDistance` (`> 0` m) and `dofFStop` (`[0.5, 64]` photography / OpenUSD f-stop) on `BaryCamera`, converting losslessly with `Camera::{f_stop_to_aperture_radius, aperture_radius_to_f_stop, effective_focus_distance}` for 1:1 cross-engine camera DoF parity with `bary-web v2.4.60` (`71/71` `bary-io` tests).
+- **Cumulative `v2.5.56 → v2.5.60` Official 60th-Patch Release Highlights**:
+  - **Real-Time PBR Viewport Cinema Vignette & Film Grain Parity (`v2.5.56`)**: Unified `apply_cinema_vignette()` & `apply_cinema_grain()` across `pbr.wgsl`, `sky.wgsl`, and `postprocess.wgsl` + serialized macOS CI Metal GPU tests.
+  - **Scene Camera Thin-Lens DoF, OpenUSD `focusDistance`/`fStop` Round-Trip & GPU Path Tracer Auto-Inheritance (`v2.5.57`)**: Added `Camera.{dof_focus_distance, dof_aperture}`, Pixar OpenUSD `UsdGeomCamera` bidirectional DoF round-trip, and automatic GPU path-tracer inheritance.
+  - **Pure-CPU Path Tracer Thin-Lens DoF (`bary-lite` & `bary`) + Bary-Pipe `cam()` DoF Authoring (`v2.5.58`)**: Added planar-focus thin-lens bokeh to the zero-GPU CPU path tracer (`bary-lite = 849 KiB`) and `focus=`/`fstop=`/`aperture=` to Bary-Pipe `cam(...)`.
+  - **Synchronized HDRI Yaw (`background_rotation`) Across GPU Path Tracer, PBR Viewport & `BarySceneIR v1` (`v2.5.59`)**: Wired `EnvironmentSettings.background_rotation` across `pathtrace.wgsl` (including sky-CDF MIS), `sky.wgsl`, `pbr.wgsl` IBL, Bary-Pipe `env(hdri_rot=...)`, and `BarySceneIR v1` (`51/51` live Metal GPU tests).
+
 ## [2.5.59] - 2026-12-28
 
 ### Fixed & Added — Synchronized HDRI Yaw Rotation (`background_rotation`) Across GPU Path Tracer, Real-Time PBR Viewport & `BarySceneIR v1`
