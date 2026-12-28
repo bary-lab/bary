@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.48] - 2026-12-28
+
+### Added — Pixar OpenUSD `UsdUVTexture` 2D PBR Texture Round-Trip (`full-io` gated — 0 B in `bary-lite`)
+- **OpenUSD `UsdUVTexture` + `UsdPrimvarReader_float2` Material Graph (`crates/bary-io/src/usd.rs`)**:
+  - Extended `export_usda_string` and `export_usda` to emit full standard OpenUSD `UsdPrimvarReader_float2` (`st`) + `UsdUVTexture` shader networks (`DiffuseTex` sRGB, `NormalTex` raw with `(2,2,2,1)` scale / `(-1,-1,-1,0)` bias, `MetalRoughTex` ORM `outputs:g`/`outputs:b`, `EmissiveTex` sRGB) and write sidecar PNG maps (`textures/tex_*.png`) using the built-in zero-bloat PNG encoder.
+  - Extended `import_usda` to parse connected `UsdUVTexture` channels, load relative PNG/JPEG assets with deduplication into `Scene.textures`, and hardened `parse_paren_nums` / `parse_rel_path` against `.connect` token collisions (`63/63` `bary-io` tests, **0 B in `bary-lite`**).
+
 ## [2.5.47] - 2026-12-28
 
 ### Added — Focus-Aware Closest SpotLight Shadow Selection & Analytical Sky Horizon Height Fog (`gpu` gated — 0 B in `bary-lite`)

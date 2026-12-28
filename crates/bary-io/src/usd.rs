@@ -9,7 +9,7 @@ use bary_geo::{TriMesh, Vertex};
 use bary_math::{Mat3, Quat, Transform, Vec2, Vec3};
 use bary_scene::{
     AlphaMode, Entity, EntityId, InterpolationMode, Keyframe, Light, LightKind, MaterialId,
-    PbrMaterial, Scene, TrackTarget,
+    PbrMaterial, Scene, TextureData, TextureId, TrackTarget,
 };
 use std::fmt::Write as _;
 use std::path::Path;
@@ -73,6 +73,10 @@ pub fn sanitize_usd_ident(name: &str) -> String {
 #[inline]
 fn finite_or(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
+}
+
+fn usd_tex_rel_path(tid: TextureId, tex: &TextureData) -> String {
+    format!("textures/tex_{}_{}.png", tid.0, sanitize_usd_ident(&tex.name))
 }
 
 /// Build an orthonormal orientation quaternion whose local `-Z` points along `dir`
@@ -170,9 +174,55 @@ pub fn export_usda_string(scene: &Scene) -> String {
             finite_or(mat.emissive[1] * mat.emissive_strength, 0.0).max(0.0),
             finite_or(mat.emissive[2] * mat.emissive_strength, 0.0).max(0.0),
         );
-        let _ = writeln!(out, "                token outputs:surface");
-        let _ = writeln!(out, "            }}");
-        let _ = writeln!(out, "        }}");
+        let alb_tex = mat.albedo_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
+        let nrm_tex = mat.normal_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
+        let mr_tex = mat.metallic_roughness_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
+        let em_tex = mat.emissive_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
+        if alb_tex.is_some() {
+            let _ = writeln!(out, "                color3f inputs:diffuseColor.connect = </World/Materials/{mname}/DiffuseTex.outputs:rgb>");
+        }
+        if nrm_tex.is_some() {
+            let _ = writeln!(out, "                normal3f inputs:normal.connect = </World/Materials/{mname}/NormalTex.outputs:rgb>");
+        }
+        if mr_tex.is_some() {
+            let _ = writeln!(
+                out,
+                "                float inputs:roughness.connect = </World/Materials/{mname}/MetalRoughTex.outputs:g>\n                float inputs:metallic.connect = </World/Materials/{mname}/MetalRoughTex.outputs:b>"
+            );
+        }
+        if em_tex.is_some() {
+            let _ = writeln!(out, "                color3f inputs:emissiveColor.connect = </World/Materials/{mname}/EmissiveTex.outputs:rgb>");
+        }
+        out.push_str("                token outputs:surface\n            }\n");
+        if alb_tex.is_some() || nrm_tex.is_some() || mr_tex.is_some() || em_tex.is_some() {
+            let _ = writeln!(
+                out,
+                "            def Shader \"PrimvarSt\"\n            {{\n                uniform token info:id = \"UsdPrimvarReader_float2\"\n                string inputs:varname = \"st\"\n                float2 outputs:result\n            }}"
+            );
+            for (sname, slot, cs, is_nrm, is_mr) in [
+                ("DiffuseTex", alb_tex, "sRGB", false, false),
+                ("NormalTex", nrm_tex, "raw", true, false),
+                ("MetalRoughTex", mr_tex, "raw", false, true),
+                ("EmissiveTex", em_tex, "sRGB", false, false),
+            ] {
+                if let Some((tid, tex)) = slot {
+                    let rel = usd_tex_rel_path(tid, tex);
+                    let _ = writeln!(
+                        out,
+                        "            def Shader \"{sname}\"\n            {{\n                uniform token info:id = \"UsdUVTexture\"\n                asset inputs:file = @{rel}@\n                token inputs:sourceColorSpace = \"{cs}\"\n                float2 inputs:st.connect = </World/Materials/{mname}/PrimvarSt.outputs:result>"
+                    );
+                    if is_nrm {
+                        out.push_str("                float4 inputs:scale = (2, 2, 2, 1)\n                float4 inputs:bias = (-1, -1, -1, 0)\n");
+                    }
+                    if is_mr {
+                        out.push_str("                float outputs:g\n                float outputs:b\n            }\n");
+                    } else {
+                        out.push_str("                float3 outputs:rgb\n            }\n");
+                    }
+                }
+            }
+        }
+        out.push_str("        }\n");
     }
     let _ = writeln!(out, "    }}\n");
 
@@ -509,15 +559,46 @@ pub fn export_usda_string(scene: &Scene) -> String {
     out
 }
 
-/// Export the visible `Scene` into Pixar OpenUSD ASCII (`.usda`) format on disk.
+/// Export the visible `Scene` into Pixar OpenUSD ASCII (`.usda`) format on disk,
+/// writing sidecar PNG texture maps (`textures/tex_*.png`) for any bound `UsdUVTexture` channels.
 pub fn export_usda(scene: &Scene, path: &Path) -> Result<(), IoError> {
     let out = export_usda_string(scene);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, out)?;
+
+    let mut written: Vec<TextureId> = Vec::new();
+    for mat in scene.materials.values() {
+        for tid in [
+            mat.albedo_texture,
+            mat.normal_texture,
+            mat.metallic_roughness_texture,
+            mat.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if written.contains(&tid) {
+                continue;
+            }
+            if let Some(tex) = scene.textures.get(&tid)
+                && let Ok(png) = crate::png_enc::encode_rgba8_png(tex.width, tex.height, &tex.pixels)
+            {
+                let dst = if parent.as_os_str().is_empty() {
+                    Path::new(&usd_tex_rel_path(tid, tex)).to_path_buf()
+                } else {
+                    parent.join(usd_tex_rel_path(tid, tex))
+                };
+                if let Some(tp) = dst.parent() {
+                    let _ = std::fs::create_dir_all(tp);
+                }
+                std::fs::write(dst, png)?;
+                written.push(tid);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -525,8 +606,17 @@ pub fn export_usda(scene: &Scene, path: &Path) -> Result<(), IoError> {
 /// triangulation for concave/convex N-gons), transforms, and `UsdPreviewSurface` materials.
 /// Guaranteed zero panics on empty, non-manifold, or malformed `.usda` inputs.
 pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, IoError> {
+    import_usda_inner(scene, text, None)
+}
+
+fn import_usda_inner(
+    scene: &mut Scene,
+    text: &str,
+    base_dir: Option<&Path>,
+) -> Result<Vec<EntityId>, IoError> {
     let mut created = Vec::new();
     let mut mat_by_path: Vec<(String, MaterialId)> = Vec::new();
+    let mut loaded_tex: Vec<(String, bool, TextureId)> = Vec::new();
     let header_slice = text.split("def ").next().unwrap_or(text);
     let usd_fps = parse_scalar(header_slice, "timeCodesPerSecond")
         .or_else(|| parse_scalar(header_slice, "framesPerSecond"))
@@ -605,6 +695,71 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
                         mat.emissive = [er, eg, eb];
                         mat.emissive_strength = 1.0;
                     }
+                }
+            }
+            // Parse child `UsdUVTexture` shaders and wire connected 2D PBR maps when on-disk assets resolve
+            if let Some(dir) = base_dir {
+                let mut uv_tex: Vec<(String, String, bool)> = Vec::new();
+                let mut sc = 0usize;
+                while let Some(rest) = block.get(sc..)
+                    && let Some(pos) = rest.find("def Shader \"")
+                {
+                    let ns = sc + pos + "def Shader \"".len();
+                    let Some(ntail) = block.get(ns..) else { break };
+                    let Some(ne_rel) = ntail.find('"') else { break };
+                    let sname = ntail.get(..ne_rel).unwrap_or("").to_string();
+                    if let Some((sblock, send)) = extract_brace_block(block, ns + ne_rel) {
+                        if parse_quoted_token(sblock, "info:id") == Some("UsdUVTexture")
+                            && let Some(file_ref) = parse_asset_path(sblock, "inputs:file")
+                        {
+                            let is_srgb = parse_quoted_token(sblock, "inputs:sourceColorSpace")
+                                .is_none_or(|cs| cs.eq_ignore_ascii_case("srgb"));
+                            uv_tex.push((sname, file_ref.to_string(), is_srgb));
+                        }
+                        sc = send;
+                    } else {
+                        break;
+                    }
+                }
+                if !uv_tex.is_empty() {
+                    let mut bind_chan = |connect_key: &str, default_srgb: bool| -> Option<TextureId> {
+                        let rel = parse_rel_path(block, connect_key)?;
+                        let shader_part = rel.rsplit('/').next()?.split('.').next()?;
+                        let (_, file_ref, cs_srgb) = uv_tex.iter().find(|(n, _, _)| n == shader_part)?;
+                        let full = if Path::new(file_ref).is_relative() {
+                            dir.join(file_ref)
+                        } else {
+                            Path::new(file_ref).to_path_buf()
+                        };
+                        let key = full.to_string_lossy().into_owned();
+                        let srgb = default_srgb && *cs_srgb;
+                        if let Some(&(_, _, tid)) = loaded_tex.iter().find(|(k, s, _)| k == &key && *s == srgb) {
+                            return Some(tid);
+                        }
+                        let img = image::open(&full).ok()?.to_rgba8();
+                        let (w, h) = img.dimensions();
+                        let tname = full
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(shader_part)
+                            .to_string();
+                        let tid = scene.add_texture(TextureData {
+                            id: TextureId(0),
+                            name: tname,
+                            width: w,
+                            height: h,
+                            srgb,
+                            pixels: img.into_raw(),
+                            generation: 1,
+                        });
+                        loaded_tex.push((key, srgb, tid));
+                        Some(tid)
+                    };
+                    mat.albedo_texture = bind_chan("inputs:diffuseColor.connect", true);
+                    mat.normal_texture = bind_chan("inputs:normal.connect", false);
+                    mat.metallic_roughness_texture = bind_chan("inputs:roughness.connect", false)
+                        .or_else(|| bind_chan("inputs:metallic.connect", false));
+                    mat.emissive_texture = bind_chan("inputs:emissiveColor.connect", true);
                 }
             }
             let mid = scene.add_material(mat);
@@ -931,10 +1086,10 @@ pub fn import_usda_str(scene: &mut Scene, text: &str) -> Result<Vec<EntityId>, I
 }
 
 /// Import an OpenUSD ASCII (`.usda`) file from disk into `scene`, resolving relative
-/// `UsdLuxDomeLight` `@env.hdr@` asset references against the `.usda` directory when present.
+/// `UsdUVTexture` 2D PBR maps and `UsdLuxDomeLight` `@env.hdr@` references against the `.usda` directory.
 pub fn import_usda(scene: &mut Scene, path: &Path) -> Result<Vec<EntityId>, IoError> {
     let text = std::fs::read_to_string(path)?;
-    let ids = import_usda_str(scene, &text)?;
+    let ids = import_usda_inner(scene, &text, path.parent())?;
     if let Some(ref rel) = scene.environment.hdri_path {
         let p = Path::new(rel);
         if p.is_relative()
@@ -1034,18 +1189,25 @@ fn parse_bool(block: &str, key: &str) -> Option<bool> {
 }
 
 fn parse_paren_nums(block: &str, key: &str) -> Option<Vec<f32>> {
-    let idx = block.find(key)?;
-    let after = block.get(idx + key.len()..)?;
-    let p0 = after.find('(')?;
-    let tail = after.get(p0 + 1..)?;
-    let p1 = tail.find(')')?;
-    let inner = tail.get(..p1)?;
-    Some(
-        inner
-            .split(',')
-            .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
-            .collect(),
-    )
+    let mut search = block;
+    while let Some(idx) = search.find(key) {
+        let after = search.get(idx + key.len()..)?;
+        if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '=') {
+            let line = after.lines().next()?;
+            let p0 = line.find('(')?;
+            let tail = line.get(p0 + 1..)?;
+            let p1 = tail.find(')')?;
+            let inner = tail.get(..p1)?;
+            return Some(
+                inner
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect(),
+            );
+        }
+        search = after;
+    }
+    None
 }
 
 fn parse_tuple2(block: &str, key: &str) -> Option<(f32, f32)> {
@@ -1059,12 +1221,19 @@ fn parse_tuple3(block: &str, key: &str) -> Option<[f32; 3]> {
 }
 
 fn parse_rel_path(block: &str, key: &str) -> Option<String> {
-    let idx = block.find(key)?;
-    let after = block.get(idx + key.len()..)?;
-    let a = after.find('<')?;
-    let tail = after.get(a + 1..)?;
-    let b = tail.find('>')?;
-    Some(tail.get(..b)?.to_string())
+    let mut search = block;
+    while let Some(idx) = search.find(key) {
+        let after = search.get(idx + key.len()..)?;
+        if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '=') {
+            let line = after.lines().next()?;
+            let a = line.find('<')?;
+            let tail = line.get(a + 1..)?;
+            let b = tail.find('>')?;
+            return Some(tail.get(..b)?.to_string());
+        }
+        search = after;
+    }
+    None
 }
 
 fn parse_bracket_slice<'a>(block: &'a str, key: &str) -> Option<&'a str> {
@@ -1342,5 +1511,94 @@ def Xform "World" {
         assert!((ev_scene.environment.sky_horizon[2] - 0.9).abs() < 1e-3);
         let key = ev_scene.lights.values().find(|l| l.kind == LightKind::RectArea).expect("rect light");
         assert!((key.intensity - 16.0).abs() < 1e-3, "2.0 * 2^3 must equal 16.0, got {}", key.intensity);
+    }
+
+    #[test]
+    fn usda_uv_texture_2d_pbr_roundtrip() {
+        let mut scene = Scene::new_empty("UsdPbrTex");
+        let alb_id = scene.add_texture(TextureData {
+            id: TextureId(0),
+            name: "CheckerAlbedo".into(),
+            width: 2,
+            height: 2,
+            srgb: true,
+            pixels: vec![
+                240, 40, 40, 255, 40, 220, 60, 255,
+                40, 80, 240, 255, 250, 230, 50, 255,
+            ],
+            generation: 1,
+        });
+        let nrm_id = scene.add_texture(TextureData {
+            id: TextureId(0),
+            name: "BumpNormal".into(),
+            width: 2,
+            height: 2,
+            srgb: false,
+            pixels: [128, 128, 255, 255].repeat(4),
+            generation: 1,
+        });
+        let mr_id = scene.add_texture(TextureData {
+            id: TextureId(0),
+            name: "PackedORM".into(),
+            width: 2,
+            height: 2,
+            srgb: false,
+            pixels: [255, 90, 210, 255].repeat(4),
+            generation: 1,
+        });
+        let em_id = scene.add_texture(TextureData {
+            id: TextureId(0),
+            name: "NeonEmissive".into(),
+            width: 2,
+            height: 2,
+            srgb: true,
+            pixels: [10, 240, 255, 255].repeat(4),
+            generation: 1,
+        });
+
+        let mut mat = PbrMaterial::default_clay(MaterialId(0), "TexturedMetal");
+        mat.base_color = [0.9, 0.85, 0.8, 1.0];
+        mat.albedo_texture = Some(alb_id);
+        mat.normal_texture = Some(nrm_id);
+        mat.metallic_roughness_texture = Some(mr_id);
+        mat.emissive_texture = Some(em_id);
+        let mid = scene.add_material(mat);
+        scene.create_primitive_entity(
+            "TexturedCube",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+
+        let dir = std::env::temp_dir().join("bary_usd_uvtex_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let usda_path = dir.join("scene.usda");
+        export_usda(&scene, &usda_path).expect("export usda with UsdUVTexture");
+
+        let usda_txt = std::fs::read_to_string(&usda_path).expect("read exported usda");
+        assert!(usda_txt.contains("UsdPrimvarReader_float2"));
+        assert!(usda_txt.contains("inputs:diffuseColor.connect"));
+        assert!(usda_txt.contains("inputs:normal.connect"));
+        assert!(usda_txt.contains("inputs:roughness.connect"));
+        assert!(usda_txt.contains("inputs:emissiveColor.connect"));
+
+        let mut restored = Scene::new_empty("UsdPbrTexRestored");
+        let ids = import_usda(&mut restored, &usda_path).expect("import usda with textures");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(ids.len(), 1);
+        let rmat_id = restored.entities[&ids[0]].material_id.expect("material bound");
+        let rmat = &restored.materials[&rmat_id];
+        assert!((rmat.base_color[0] - 0.9).abs() < 1e-3, "scalar fallback must not be clobbered by .connect");
+        let r_alb = &restored.textures[&rmat.albedo_texture.expect("albedo texture restored")];
+        assert_eq!((r_alb.width, r_alb.height, r_alb.srgb), (2, 2, true));
+        assert_eq!(&r_alb.pixels[0..4], &[240, 40, 40, 255]);
+        let r_nrm = &restored.textures[&rmat.normal_texture.expect("normal texture restored")];
+        assert!(!r_nrm.srgb);
+        let r_mr = &restored.textures[&rmat.metallic_roughness_texture.expect("MR texture restored")];
+        assert_eq!((r_mr.pixels[1], r_mr.pixels[2], r_mr.srgb), (90, 210, false));
+        let r_em = &restored.textures[&rmat.emissive_texture.expect("emissive texture restored")];
+        assert_eq!((r_em.pixels[2], r_em.srgb), (255, true));
     }
 }
