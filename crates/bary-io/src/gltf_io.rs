@@ -275,7 +275,7 @@ pub fn import_gltf_bytes_at_time(
 
     for mat in gltf_doc.materials() {
         let pbr = mat.pbr_metallic_roughness();
-        let albedo_texture = pbr
+        let mut albedo_texture = pbr
             .base_color_texture()
             .and_then(|info| resolve_tex(scene, info.texture().source().index(), true));
         let normal_texture = mat
@@ -285,7 +285,7 @@ pub fn import_gltf_bytes_at_time(
             .metallic_roughness_texture()
             .map(|info| info.texture().source().index());
         let occ_info = mat.occlusion_texture();
-        let mr_texture = match (mr_img_idx, occ_info) {
+        let mut mr_texture = match (mr_img_idx, occ_info) {
             (Some(mi), Some(oi))
                 if mi == oi.texture().source().index()
                     && (oi.strength().clamp(0.0, 1.0) - 1.0).abs() < 1e-4 =>
@@ -375,6 +375,7 @@ pub fn import_gltf_bytes_at_time(
         let mut absorption_distance = 100.0f32;
         let mut dispersion = 0.0f32;
         let mut unlit = false;
+        let mut sg_override: Option<([f32; 4], f32, f32)> = None;
         let lin_to_srgb = |c: f32| -> f32 {
             let x = c.clamp(0.0, 1.0);
             if x <= 0.0031308 {
@@ -397,95 +398,48 @@ pub fn import_gltf_bytes_at_time(
                 if exts.contains_key("KHR_materials_unlit") {
                     unlit = true;
                 }
-                if let Some(es) = exts
-                    .get("KHR_materials_emissive_strength")
-                    .and_then(|e| e.get("emissiveStrength"))
-                    .and_then(|v| v.as_f64())
-                    && es.is_finite()
+                if let Some(es) = exts.get("KHR_materials_emissive_strength").and_then(|v| v.as_object()).and_then(|o| json_f32(o, "emissiveStrength"))
                     && es >= 0.0
                 {
-                    emissive_strength = es as f32;
+                    emissive_strength = es;
                 }
-                if let Some(tf) = exts
-                    .get("KHR_materials_transmission")
-                    .and_then(|e| e.get("transmissionFactor"))
-                    .and_then(|v| v.as_f64())
-                    && tf.is_finite()
-                {
-                    transmission = (tf as f32).clamp(0.0, 1.0);
+                if let Some(tf) = exts.get("KHR_materials_transmission").and_then(|v| v.as_object()).and_then(|o| json_f32(o, "transmissionFactor")) {
+                    transmission = tf.clamp(0.0, 1.0);
                 }
-                if let Some(v_ior) = exts
-                    .get("KHR_materials_ior")
-                    .and_then(|e| e.get("ior"))
-                    .and_then(|v| v.as_f64())
-                    && v_ior.is_finite()
+                if let Some(v_ior) = exts.get("KHR_materials_ior").and_then(|v| v.as_object()).and_then(|o| json_f32(o, "ior"))
                     && v_ior >= 1.0
                 {
-                    ior = (v_ior as f32).clamp(1.0, 4.0);
+                    ior = v_ior.clamp(1.0, 4.0);
                 }
-                if let Some(cc_ext) = exts.get("KHR_materials_clearcoat").and_then(|v| v.as_object())
-                {
-                    if let Some(cf) = cc_ext.get("clearcoatFactor").and_then(|v| v.as_f64())
-                        && cf.is_finite()
-                    {
-                        clearcoat = (cf as f32).clamp(0.0, 1.0);
+                if let Some(cc_ext) = exts.get("KHR_materials_clearcoat").and_then(|v| v.as_object()) {
+                    if let Some(cf) = json_f32(cc_ext, "clearcoatFactor") {
+                        clearcoat = cf.clamp(0.0, 1.0);
                     }
-                    clearcoat_roughness = cc_ext
-                        .get("clearcoatRoughnessFactor")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite())
-                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                    clearcoat_roughness = json_f32(cc_ext, "clearcoatRoughnessFactor")
+                        .map(|v| v.clamp(0.0, 1.0))
                         .unwrap_or(0.0);
                 }
-                if let Some(aniso_ext) = exts
-                    .get("KHR_materials_anisotropy")
-                    .and_then(|v| v.as_object())
-                {
-                    if let Some(a) = aniso_ext.get("anisotropyStrength").and_then(|v| v.as_f64())
-                        && a.is_finite()
-                    {
-                        anisotropy = (a as f32).clamp(0.0, 1.0);
+                if let Some(aniso_ext) = exts.get("KHR_materials_anisotropy").and_then(|v| v.as_object()) {
+                    if let Some(a) = json_f32(aniso_ext, "anisotropyStrength") {
+                        anisotropy = a.clamp(0.0, 1.0);
                     }
-                    if let Some(rot) = aniso_ext.get("anisotropyRotation").and_then(|v| v.as_f64())
-                        && rot.is_finite()
-                    {
-                        anisotropy_rotation = rot as f32;
+                    if let Some(rot) = json_f32(aniso_ext, "anisotropyRotation") {
+                        anisotropy_rotation = rot;
                     }
-                    if let Some(tex_idx) = aniso_ext
-                        .get("anisotropyTexture")
-                        .and_then(|t| t.get("index"))
-                        .and_then(|v| v.as_u64())
-                        && let Some(tex) = gltf_doc.textures().nth(tex_idx as usize)
-                    {
-                        anisotropy_texture = resolve_tex(scene, tex.source().index(), false);
+                    if let Some(src) = json_tex_src(aniso_ext, "anisotropyTexture", &gltf_doc) {
+                        anisotropy_texture = resolve_tex(scene, src, false);
                     }
                 }
-                if let Some(irid_ext) = exts
-                    .get("KHR_materials_iridescence")
-                    .and_then(|v| v.as_object())
-                {
-                    if let Some(f) = irid_ext.get("iridescenceFactor").and_then(|v| v.as_f64())
-                        && f.is_finite()
-                    {
-                        iridescence = (f as f32).clamp(0.0, 1.0);
+                if let Some(irid_ext) = exts.get("KHR_materials_iridescence").and_then(|v| v.as_object()) {
+                    if let Some(f) = json_f32(irid_ext, "iridescenceFactor") {
+                        iridescence = f.clamp(0.0, 1.0);
                     }
-                    if let Some(ii) = irid_ext.get("iridescenceIor").and_then(|v| v.as_f64())
-                        && ii.is_finite()
-                    {
-                        iridescence_ior = (ii as f32).clamp(1.0, 2.5);
+                    if let Some(ii) = json_f32(irid_ext, "iridescenceIor") {
+                        iridescence_ior = ii.clamp(1.0, 2.5);
                     }
-                    let t_min = irid_ext
-                        .get("iridescenceThicknessMinimum")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(100.0) as f32;
-                    let t_max = irid_ext
-                        .get("iridescenceThicknessMaximum")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(400.0) as f32;
-                    let has_thick_tex = irid_ext.get("iridescenceThicknessTexture").is_some();
-                    iridescence_thickness_nm = if has_thick_tex {
+                    let t_min = json_f32(irid_ext, "iridescenceThicknessMinimum").unwrap_or(100.0);
+                    let t_max = json_f32(irid_ext, "iridescenceThicknessMaximum").unwrap_or(400.0);
+                    iridescence_thickness_nm = if irid_ext.contains_key("iridescenceThicknessTexture") {
                         0.5 * (t_min + t_max)
                     } else {
                         t_max
@@ -493,80 +447,81 @@ pub fn import_gltf_bytes_at_time(
                     .clamp(0.0, 1200.0);
                 }
                 if let Some(sheen_ext) = exts.get("KHR_materials_sheen").and_then(|v| v.as_object()) {
-                    if let Some(sheen_arr) = sheen_ext.get("sheenColorFactor").and_then(|v| v.as_array())
-                        && sheen_arr.len() >= 3
-                    {
-                        let r = sheen_arr[0].as_f64().unwrap_or(0.0) as f32;
-                        let g = sheen_arr[1].as_f64().unwrap_or(0.0) as f32;
-                        let b = sheen_arr[2].as_f64().unwrap_or(0.0) as f32;
-                        if r.is_finite() && g.is_finite() && b.is_finite() {
-                            let max_c = r.max(g).max(b).clamp(0.0, 1.0);
-                            if max_c > 1e-5 {
-                                sheen = max_c;
-                                sheen_tint = [
-                                    lin_to_srgb((r / max_c).clamp(0.0, 1.0)),
-                                    lin_to_srgb((g / max_c).clamp(0.0, 1.0)),
-                                    lin_to_srgb((b / max_c).clamp(0.0, 1.0)),
-                                ];
-                            }
+                    let mut sc = [0.0f32; 3];
+                    if json_f32_arr(sheen_ext, "sheenColorFactor", &mut sc) {
+                        let max_c = sc[0].max(sc[1]).max(sc[2]).clamp(0.0, 1.0);
+                        if max_c > 1e-5 {
+                            sheen = max_c;
+                            sheen_tint = [
+                                lin_to_srgb((sc[0] / max_c).clamp(0.0, 1.0)),
+                                lin_to_srgb((sc[1] / max_c).clamp(0.0, 1.0)),
+                                lin_to_srgb((sc[2] / max_c).clamp(0.0, 1.0)),
+                            ];
                         }
                     }
-                    // Khronos KHR_materials_sheen specifies default sheenRoughnessFactor = 0.0
-                    sheen_roughness = sheen_ext
-                        .get("sheenRoughnessFactor")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite())
-                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                    sheen_roughness = json_f32(sheen_ext, "sheenRoughnessFactor")
+                        .map(|v| v.clamp(0.0, 1.0))
                         .unwrap_or(0.0);
                 }
                 if let Some(vol_ext) = exts.get("KHR_materials_volume").and_then(|v| v.as_object()) {
-                    if let Some(att_arr) = vol_ext.get("attenuationColor").and_then(|v| v.as_array())
-                        && att_arr.len() >= 3
-                    {
-                        let r = att_arr[0].as_f64().unwrap_or(1.0) as f32;
-                        let g = att_arr[1].as_f64().unwrap_or(1.0) as f32;
-                        let b = att_arr[2].as_f64().unwrap_or(1.0) as f32;
-                        if r.is_finite() && g.is_finite() && b.is_finite() {
-                            absorption_color = [lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b)];
-                        }
+                    let mut ac = [1.0f32; 3];
+                    if json_f32_arr(vol_ext, "attenuationColor", &mut ac) {
+                        absorption_color = [lin_to_srgb(ac[0]), lin_to_srgb(ac[1]), lin_to_srgb(ac[2])];
                     }
-                    if let Some(ad) = vol_ext.get("attenuationDistance").and_then(|v| v.as_f64())
-                        && ad.is_finite()
+                    if let Some(ad) = json_f32(vol_ext, "attenuationDistance")
                         && ad > 0.0
                     {
-                        absorption_distance = (ad as f32).clamp(0.001, 1000.0);
+                        absorption_distance = ad.clamp(0.001, 1000.0);
                     }
                 }
-                if let Some(spec_ext) = exts
-                    .get("KHR_materials_specular")
-                    .and_then(|v| v.as_object())
-                {
-                    if let Some(sf) = spec_ext.get("specularFactor").and_then(|v| v.as_f64())
-                        && sf.is_finite()
-                    {
-                        specular_factor = (sf as f32).clamp(0.0, 1.0);
+                if let Some(spec_ext) = exts.get("KHR_materials_specular").and_then(|v| v.as_object()) {
+                    if let Some(sf) = json_f32(spec_ext, "specularFactor") {
+                        specular_factor = sf.clamp(0.0, 1.0);
                     }
-                    if let Some(sc_arr) =
-                        spec_ext.get("specularColorFactor").and_then(|v| v.as_array())
-                        && sc_arr.len() >= 3
-                    {
-                        let r = sc_arr[0].as_f64().unwrap_or(1.0) as f32;
-                        let g = sc_arr[1].as_f64().unwrap_or(1.0) as f32;
-                        let b = sc_arr[2].as_f64().unwrap_or(1.0) as f32;
-                        if r.is_finite() && g.is_finite() && b.is_finite() {
-                            specular_color = [lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b)];
-                        }
+                    let mut sc = [1.0f32; 3];
+                    if json_f32_arr(spec_ext, "specularColorFactor", &mut sc) {
+                        specular_color = [lin_to_srgb(sc[0]), lin_to_srgb(sc[1]), lin_to_srgb(sc[2])];
                     }
                 }
-                if let Some(disp) = exts
-                    .get("KHR_materials_dispersion")
-                    .and_then(|e| e.get("dispersion"))
-                    .and_then(|v| v.as_f64())
-                    && disp.is_finite()
+                if let Some(disp) = exts.get("KHR_materials_dispersion").and_then(|v| v.as_object()).and_then(|o| json_f32(o, "dispersion"))
                     && disp > 0.0
                 {
-                    // Khronos KHR_materials_dispersion: dispersion = 20 / V_d, delta_ior = (ior - 1) * dispersion / 40
-                    dispersion = (((ior - 1.0).max(0.05) * (disp as f32)) / 40.0).clamp(0.0, 0.20);
+                    dispersion = (((ior - 1.0).max(0.05) * disp) / 40.0).clamp(0.0, 0.20);
+                }
+                if let Some(sg_ext) = exts.get("KHR_materials_pbrSpecularGlossiness").and_then(|v| v.as_object()) {
+                    let mut df = [1.0f32; 4];
+                    json_f32_arr(sg_ext, "diffuseFactor", &mut df);
+                    let mut sf = [1.0f32; 3];
+                    json_f32_arr(sg_ext, "specularFactor", &mut sf);
+                    let gf = json_f32(sg_ext, "glossinessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
+                    let diff_src = json_tex_src(sg_ext, "diffuseTexture", &gltf_doc);
+                    let sg_src = json_tex_src(sg_ext, "specularGlossinessTexture", &gltf_doc);
+                    let df = [df[0].clamp(0.0, 1.0), df[1].clamp(0.0, 1.0), df[2].clamp(0.0, 1.0), df[3].clamp(0.0, 1.0)];
+                    let sf = [sf[0].clamp(0.0, 1.0), sf[1].clamp(0.0, 1.0), sf[2].clamp(0.0, 1.0)];
+
+                    if let Some(sg_img_idx) = sg_src
+                        && let Some(sg_dec) = decoded_images.get(sg_img_idx).and_then(|o| o.as_ref())
+                    {
+                        let diff_dec = diff_src.and_then(|di| decoded_images.get(di).and_then(|o| o.as_ref()));
+                        let (alb_id, mr_id) = synthesize_spec_gloss_textures(
+                            scene,
+                            mat.name().unwrap_or("SpecGloss"),
+                            sg_dec,
+                            diff_dec,
+                            df,
+                            sf,
+                            gf,
+                        );
+                        albedo_texture = Some(alb_id);
+                        mr_texture = Some(mr_id);
+                        sg_override = Some(([1.0, 1.0, 1.0, df[3]], 1.0, 1.0));
+                    } else {
+                        if let Some(di) = diff_src {
+                            albedo_texture = resolve_tex(scene, di, true);
+                        }
+                        let (base_l, met, rough) = spec_gloss_to_metal_rough([df[0], df[1], df[2]], sf, gf);
+                        sg_override = Some(([base_l[0], base_l[1], base_l[2], df[3]], met, rough));
+                    }
                 }
             }
         }
@@ -582,7 +537,9 @@ pub fn import_gltf_bytes_at_time(
             .unwrap_or(0.5)
             .clamp(0.0, 1.0);
 
-        let base_c = pbr.base_color_factor();
+        let (base_c, met_f, rough_f) = sg_override.unwrap_or_else(|| {
+            (pbr.base_color_factor(), pbr.metallic_factor(), pbr.roughness_factor())
+        });
         let sanitize_c = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
 
         let pbr_mat = PbrMaterial {
@@ -597,8 +554,8 @@ pub fn import_gltf_bytes_at_time(
                 lin_to_srgb(sanitize_c(base_c[2], 1.0)),
                 sanitize_c(base_c[3], 1.0),
             ],
-            metallic: sanitize_c(pbr.metallic_factor(), 0.0),
-            roughness: sanitize_c(pbr.roughness_factor(), 0.5),
+            metallic: sanitize_c(met_f, 0.0),
+            roughness: sanitize_c(rough_f, 0.5),
             emissive: [
                 lin_to_srgb(sanitize_c(emissive[0], 0.0)),
                 lin_to_srgb(sanitize_c(emissive[1], 0.0)),
@@ -754,10 +711,166 @@ fn parse_uv_transform_from_tex_info(tex_info: &Value) -> Option<GltfUvTransform>
     None
 }
 
+#[inline(never)]
+fn json_f32(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f32> {
+    obj.get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32)
+}
+
+#[inline(never)]
+fn json_f32_arr(obj: &serde_json::Map<String, Value>, key: &str, dst: &mut [f32]) -> bool {
+    let Some(arr) = obj.get(key).and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if arr.len() < dst.len() {
+        return false;
+    }
+    let mut tmp = [0.0f32; 4];
+    for i in 0..dst.len() {
+        let Some(v) = arr[i].as_f64().filter(|v| v.is_finite()) else {
+            return false;
+        };
+        tmp[i] = v as f32;
+    }
+    dst.copy_from_slice(&tmp[..dst.len()]);
+    true
+}
+
+#[inline(never)]
+fn json_tex_src(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    gltf_doc: &gltf::Document,
+) -> Option<usize> {
+    let ti = obj.get(key)?.get("index")?.as_u64()? as usize;
+    gltf_doc.textures().nth(ti).map(|t| t.source().index())
+}
+
+#[inline(never)]
+fn synthesize_spec_gloss_textures(
+    scene: &mut Scene,
+    mname: &str,
+    sg_dec: &DecodedImage,
+    diff_dec: Option<&DecodedImage>,
+    df: [f32; 4],
+    sf: [f32; 3],
+    gf: f32,
+) -> (TextureId, TextureId) {
+    let srgb_to_lin = |u: u8| -> f32 {
+        let x = f32::from(u) / 255.0;
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    };
+    let lin_to_srgb_u8 = |c: f32| -> u8 {
+        let x = c.clamp(0.0, 1.0);
+        let s = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    let (sw, sh) = (sg_dec.width.max(1), sg_dec.height.max(1));
+    let (w, h) = diff_dec.map(|d| (d.width.max(sw), d.height.max(sh))).unwrap_or((sw, sh));
+    let total = (w as usize) * (h as usize);
+    let mut alb_px = Vec::with_capacity(total * 4);
+    let mut mr_px = Vec::with_capacity(total * 4);
+    for py in 0..h {
+        let sy = ((py as u64 * sh as u64) / h as u64).min(sh as u64 - 1) as usize;
+        for px in 0..w {
+            let sx = ((px as u64 * sw as u64) / w as u64).min(sw as u64 - 1) as usize;
+            let si = (sy * sw as usize + sx) * 4;
+            let spec_l = [
+                srgb_to_lin(sg_dec.pixels[si]) * sf[0],
+                srgb_to_lin(sg_dec.pixels[si + 1]) * sf[1],
+                srgb_to_lin(sg_dec.pixels[si + 2]) * sf[2],
+            ];
+            let gloss = (f32::from(sg_dec.pixels[si + 3]) / 255.0) * gf;
+            let (diff_l, alpha) = if let Some(d) = diff_dec {
+                let (dw, dh) = (d.width.max(1), d.height.max(1));
+                let dx = ((px as u64 * dw as u64) / w as u64).min(dw as u64 - 1) as usize;
+                let dy = ((py as u64 * dh as u64) / h as u64).min(dh as u64 - 1) as usize;
+                let di = (dy * dw as usize + dx) * 4;
+                (
+                    [
+                        srgb_to_lin(d.pixels[di]) * df[0],
+                        srgb_to_lin(d.pixels[di + 1]) * df[1],
+                        srgb_to_lin(d.pixels[di + 2]) * df[2],
+                    ],
+                    (f32::from(d.pixels[di + 3]) / 255.0) * df[3],
+                )
+            } else {
+                ([df[0], df[1], df[2]], df[3])
+            };
+            let (base_l, met, rough) = spec_gloss_to_metal_rough(diff_l, spec_l, gloss);
+            alb_px.extend_from_slice(&[
+                lin_to_srgb_u8(base_l[0]),
+                lin_to_srgb_u8(base_l[1]),
+                lin_to_srgb_u8(base_l[2]),
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]);
+            mr_px.extend_from_slice(&[
+                255,
+                (rough * 255.0).round().clamp(0.0, 255.0) as u8,
+                (met * 255.0).round().clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    let alb_id = scene.add_texture(TextureData {
+        id: TextureId(0),
+        name: format!("{mname}_SG_Albedo"),
+        width: w,
+        height: h,
+        srgb: true,
+        pixels: alb_px,
+        generation: 1,
+    });
+    let mr_id = scene.add_texture(TextureData {
+        id: TextureId(0),
+        name: format!("{mname}_SG_MR"),
+        width: w,
+        height: h,
+        srgb: false,
+        pixels: mr_px,
+        generation: 1,
+    });
+    (alb_id, mr_id)
+}
+
+/// Official Khronos `KHR_materials_pbrSpecularGlossiness` -> Metallic-Roughness PBR conversion.
+fn spec_gloss_to_metal_rough(diff: [f32; 3], spec: [f32; 3], gloss: f32) -> ([f32; 3], f32, f32) {
+    const F0: f32 = 0.04;
+    let perceived = |c: [f32; 3]| (0.299 * c[0] * c[0] + 0.587 * c[1] * c[1] + 0.114 * c[2] * c[2]).sqrt();
+    let one_minus_spec = (1.0 - spec[0].max(spec[1]).max(spec[2])).clamp(0.0, 1.0);
+    let diff_p = perceived(diff);
+    let spec_p = perceived(spec);
+    let metallic = if spec_p < F0 {
+        0.0
+    } else {
+        let b = diff_p * one_minus_spec / (1.0 - F0) + spec_p - 2.0 * F0;
+        let c = F0 - spec_p;
+        let disc = (b * b - 4.0 * F0 * c).max(0.0);
+        ((-b + disc.sqrt()) / (2.0 * F0)).clamp(0.0, 1.0)
+    };
+    let inv_om = 1.0 / (1.0 - metallic).max(1e-6);
+    let inv_m = 1.0 / metallic.max(1e-6);
+    let m2 = metallic * metallic;
+    let mut base = [0.0f32; 3];
+    for i in 0..3 {
+        let from_diff = diff[i] * (one_minus_spec / (1.0 - F0)) * inv_om;
+        let from_spec = (spec[i] - F0 * (1.0 - metallic)) * inv_m;
+        base[i] = (from_diff * (1.0 - m2) + from_spec * m2).clamp(0.0, 1.0);
+    }
+    (base, metallic, (1.0 - gloss).clamp(0.04, 1.0))
+}
+
 fn extract_material_uv_transform(raw_mat: &Value) -> Option<GltfUvTransform> {
     let pbr = raw_mat.get("pbrMetallicRoughness");
+    let sg = raw_mat
+        .get("extensions")
+        .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"));
     let candidates = [
         pbr.and_then(|p| p.get("baseColorTexture")),
+        sg.and_then(|s| s.get("diffuseTexture")),
+        sg.and_then(|s| s.get("specularGlossinessTexture")),
         raw_mat.get("normalTexture"),
         pbr.and_then(|p| p.get("metallicRoughnessTexture")),
         raw_mat.get("emissiveTexture"),
@@ -2658,19 +2771,19 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             let byte_offset = bin.len();
             bin.extend_from_slice(&png_bytes);
             let bv_idx = buffer_views.len();
-            buffer_views.push(json!({
-                "buffer": 0,
-                "byteOffset": byte_offset,
-                "byteLength": png_bytes.len(),
-            }));
+            buffer_views.push(json_kv(&[
+                ("buffer", Value::from(0u32)),
+                ("byteOffset", Value::from(byte_offset)),
+                ("byteLength", Value::from(png_bytes.len())),
+            ]));
             let img_idx = gltf_images.len();
-            gltf_images.push(json!({
-                "name": tex.name,
-                "mimeType": "image/png",
-                "bufferView": bv_idx,
-            }));
+            gltf_images.push(json_kv(&[
+                ("name", Value::from(tex.name.as_str())),
+                ("mimeType", Value::from("image/png")),
+                ("bufferView", Value::from(bv_idx)),
+            ]));
             let t_idx = gltf_textures.len();
-            gltf_textures.push(json!({ "source": img_idx }));
+            gltf_textures.push(json_kv(&[("source", Value::from(img_idx))]));
             tex_idx_map.push((tid, t_idx));
             packed_tex_dedup.push((tex.name.clone(), tex.width, tex.height, tid, t_idx));
         }
@@ -2684,11 +2797,11 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     for (&mid, mat) in &scene.materials {
         let bc3 = gltf_srgb3_to_lin([mat.base_color[0], mat.base_color[1], mat.base_color[2]], 1.0);
         let base_color_linear = [bc3[0], bc3[1], bc3[2], mat.base_color[3].clamp(0.0, 1.0)];
-        let mut pbr = json!({
-            "baseColorFactor": base_color_linear,
-            "metallicFactor": mat.metallic.clamp(0.0, 1.0),
-            "roughnessFactor": mat.roughness.clamp(0.0, 1.0),
-        });
+        let mut pbr = json_kv(&[
+            ("baseColorFactor", json_f32s(&base_color_linear)),
+            ("metallicFactor", Value::from(mat.metallic.clamp(0.0, 1.0))),
+            ("roughnessFactor", Value::from(mat.roughness.clamp(0.0, 1.0))),
+        ]);
         if let Some(tid) = mat.albedo_texture
             && let Some(t_idx) = find_tex(tid)
         {
@@ -2718,21 +2831,21 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             AlphaMode::Blend => "BLEND",
         };
 
-        let mut mat_obj = json!({
-            "name": mat.name,
-            "pbrMetallicRoughness": pbr,
-            "emissiveFactor": emissive_factor,
-            "alphaMode": alpha_mode_str,
-            "doubleSided": mat.double_sided,
-        });
+        let mut mat_obj = json_kv(&[
+            ("name", Value::from(mat.name.as_str())),
+            ("pbrMetallicRoughness", pbr),
+            ("emissiveFactor", json_f32s(&emissive_factor)),
+            ("alphaMode", Value::from(alpha_mode_str)),
+            ("doubleSided", Value::from(mat.double_sided)),
+        ]);
         if mat.alpha_mode == AlphaMode::Mask {
-            mat_obj["alphaCutoff"] = json!(mat.alpha_cutoff.clamp(0.0, 1.0));
+            mat_obj["alphaCutoff"] = Value::from(mat.alpha_cutoff.clamp(0.0, 1.0));
         }
         if let Some(tid) = mat.normal_texture
             && let Some(t_idx) = find_tex(tid)
         {
             mat_obj["normalTexture"] = if (mat.normal_scale - 1.0).abs() > 1e-4 {
-                json!({ "index": t_idx, "scale": mat.normal_scale })
+                json_kv(&[("index", Value::from(t_idx)), ("scale", Value::from(mat.normal_scale))])
             } else {
                 gltf_tex_ref(t_idx)
             };
@@ -2753,7 +2866,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
 
         let mut ext_map = serde_json::Map::new();
         if mat.unlit {
-            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_unlit", json!({}));
+            push_gltf_ext(&mut extensions_used, &mut ext_map, "KHR_materials_unlit", Value::Object(serde_json::Map::new()));
         }
         if has_emissive && (mat.emissive_strength - 1.0).abs() > 1e-4 {
             push_gltf_ext_f32(&mut extensions_used, &mut ext_map, "KHR_materials_emissive_strength", "emissiveStrength", mat.emissive_strength.max(0.0));
@@ -3041,39 +3154,43 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
 
     align4(&mut bin);
 
-    let mut gltf_doc = json!({
-        "asset": {
-            "version": "2.0",
-            "generator": "Bary Studio glTF 2.0 Exporter",
-        },
-        "scene": 0,
-        "scenes": [{ "name": scene.name, "nodes": root_nodes }],
-        "nodes": gltf_nodes,
-        "meshes": gltf_meshes,
-        "materials": gltf_materials,
-        "accessors": accessors,
-        "bufferViews": buffer_views,
-        "buffers": [{ "byteLength": bin.len() }],
-    });
+    let mut gltf_doc = json_kv(&[
+        ("asset", json_kv(&[
+            ("version", Value::from("2.0")),
+            ("generator", Value::from("Bary Studio glTF 2.0 Exporter")),
+        ])),
+        ("scene", Value::from(0u32)),
+        ("scenes", Value::Array(vec![json_kv(&[
+            ("name", Value::from(scene.name.as_str())),
+            ("nodes", Value::Array(root_nodes.into_iter().map(Value::from).collect())),
+        ])])),
+        ("nodes", Value::Array(gltf_nodes)),
+        ("meshes", Value::Array(gltf_meshes)),
+        ("materials", Value::Array(gltf_materials)),
+        ("accessors", Value::Array(accessors)),
+        ("bufferViews", Value::Array(buffer_views)),
+        ("buffers", Value::Array(vec![json_kv(&[("byteLength", Value::from(bin.len()))])])),
+    ]);
     if !gltf_cameras.is_empty() {
-        gltf_doc["cameras"] = json!(gltf_cameras);
+        gltf_doc["cameras"] = Value::Array(gltf_cameras);
     }
     #[cfg(feature = "full-io")]
     if !gltf_animations.is_empty() {
-        gltf_doc["animations"] = json!(gltf_animations);
+        gltf_doc["animations"] = Value::Array(gltf_animations);
     }
     if !gltf_images.is_empty() {
-        gltf_doc["images"] = json!(gltf_images);
-        gltf_doc["textures"] = json!(gltf_textures);
+        gltf_doc["images"] = Value::Array(gltf_images);
+        gltf_doc["textures"] = Value::Array(gltf_textures);
     }
     if !khr_lights.is_empty() {
-        gltf_doc["extensions"] = json!({
-            "KHR_lights_punctual": { "lights": khr_lights }
-        });
+        gltf_doc["extensions"] = json_kv(&[(
+            "KHR_lights_punctual",
+            json_kv(&[("lights", Value::Array(khr_lights))]),
+        )]);
     }
     if !extensions_used.is_empty() {
         extensions_used.sort_unstable();
-        gltf_doc["extensionsUsed"] = json!(extensions_used);
+        gltf_doc["extensionsUsed"] = Value::Array(extensions_used.into_iter().map(Value::from).collect());
     }
 
     let mut json_bytes = serde_json::to_vec(&gltf_doc)?;
@@ -4196,5 +4313,128 @@ mod anim_export_tests {
                 .any(|m| m["name"] == "SeparateOccMR" && m.get("occlusionTexture").is_some()),
             "exported packed-ORM material must emit occlusionTexture"
         );
+    }
+
+    #[test]
+    fn glb_khr_materials_pbr_specular_glossiness_scalar_and_textured_conversion() {
+        let mut bin: Vec<u8> = Vec::new();
+        let mut push_view = |bytes: &[u8]| -> (usize, usize) {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            bin.extend_from_slice(bytes);
+            (off, bytes.len())
+        };
+        let pos: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut pos_bytes = Vec::with_capacity(36);
+        for v in pos {
+            pos_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let (p_off, p_len) = push_view(&pos_bytes);
+
+        let diff_png = crate::png_enc::encode_rgba8_png(2, 1, &[230, 30, 30, 255, 0, 0, 0, 255]).unwrap();
+        let sg_png = crate::png_enc::encode_rgba8_png(2, 1, &[56, 56, 56, 64, 245, 245, 245, 235]).unwrap();
+        let (d_off, d_len) = push_view(&diff_png);
+        let (s_off, s_len) = push_view(&sg_png);
+
+        let gltf = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_materials_pbrSpecularGlossiness"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 2] }],
+            "nodes": [
+                { "name": "GoldTri", "mesh": 0 },
+                { "name": "RedPlasticTri", "mesh": 1 },
+                { "name": "SplitTexTri", "mesh": 2 }
+            ],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] },
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 1 }] },
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 2 }] }
+            ],
+            "materials": [
+                {
+                    "name": "SpecGold",
+                    "extensions": {
+                        "KHR_materials_pbrSpecularGlossiness": {
+                            "diffuseFactor": [0.0, 0.0, 0.0, 1.0],
+                            "specularFactor": [1.0, 0.78, 0.34],
+                            "glossinessFactor": 0.85
+                        }
+                    }
+                },
+                {
+                    "name": "SpecPlastic",
+                    "extensions": {
+                        "KHR_materials_pbrSpecularGlossiness": {
+                            "diffuseFactor": [0.8, 0.05, 0.05, 1.0],
+                            "specularFactor": [0.04, 0.04, 0.04],
+                            "glossinessFactor": 0.30
+                        }
+                    }
+                },
+                {
+                    "name": "SpecTextured",
+                    "extensions": {
+                        "KHR_materials_pbrSpecularGlossiness": {
+                            "diffuseTexture": { "index": 0 },
+                            "specularGlossinessTexture": { "index": 1 },
+                            "glossinessFactor": 1.0
+                        }
+                    }
+                }
+            ],
+            "textures": [{ "source": 0 }, { "source": 1 }],
+            "images": [
+                { "bufferView": 1, "mimeType": "image/png" },
+                { "bufferView": 2, "mimeType": "image/png" }
+            ],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+                { "buffer": 0, "byteOffset": d_off, "byteLength": d_len },
+                { "buffer": 0, "byteOffset": s_off, "byteLength": s_len }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut json_bytes = serde_json::to_vec(&gltf).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let mut scene = Scene::new_empty("SpecGlossTest");
+        let ids = import_gltf_bytes(&mut scene, &glb, None).expect("import KHR_materials_pbrSpecularGlossiness");
+        assert_eq!(ids.len(), 3);
+
+        let gold = &scene.materials[&scene.entities[&ids[0]].material_id.unwrap()];
+        assert!(gold.metallic > 0.95, "gold must convert to metallic, got {}", gold.metallic);
+        assert!((gold.roughness - 0.15).abs() < 0.02);
+        assert!(gold.base_color[0] > 0.95 && gold.base_color[2] < 0.68);
+
+        let plastic = &scene.materials[&scene.entities[&ids[1]].material_id.unwrap()];
+        assert!(plastic.metallic < 0.05, "red plastic must stay dielectric, got {}", plastic.metallic);
+        assert!((plastic.roughness - 0.70).abs() < 0.02);
+        assert!(plastic.base_color[0] > 0.85 && plastic.base_color[1] < 0.35);
+
+        let tex_mat = &scene.materials[&scene.entities[&ids[2]].material_id.unwrap()];
+        let alb = &scene.textures[&tex_mat.albedo_texture.expect("synthesized albedo")];
+        let mr = &scene.textures[&tex_mat.metallic_roughness_texture.expect("synthesized MR")];
+        assert!(mr.pixels[2] < 25 && mr.pixels[1] > 160 && alb.pixels[0] > 200 && alb.pixels[1] < 60);
+        assert!(mr.pixels[6] > 235 && mr.pixels[5] < 35 && alb.pixels[4] > 220 && alb.pixels[6] > 220);
     }
 }

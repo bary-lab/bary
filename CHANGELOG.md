@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.53] - 2026-12-28
+
+### Added — Full Khronos `KHR_materials_pbrSpecularGlossiness` -> Metallic-Roughness PBR Conversion (`full-io` gated — 0 B in `bary-lite`)
+- **Official Khronos Specular-Glossiness Converter (`crates/bary-io/src/gltf_io.rs`)**:
+  - Added full analytical conversion (`spec_gloss_to_metal_rough`) from legacy Sketchfab/Khronos `KHR_materials_pbrSpecularGlossiness` (`diffuseFactor`, `specularFactor`, `glossinessFactor`, `diffuseTexture`, `specularGlossinessTexture`) into Metallic-Roughness PBR (`base_color`, `metallic`, `roughness`) with per-pixel `albedo_texture` + packed linear `metallic_roughness_texture` synthesis and `KHR_texture_transform` support (`66/66` `bary-io` tests, **0 B in `bary-lite`**).
+
 ## [2.5.52] - 2026-12-28
 
 ### Added — Real-Time PBR Viewport Multiple-Scattering Nishita Physical Sky, IBL & Auto-Sun Parity (`gpu` gated — 0 B in `bary-lite`)
