@@ -17,13 +17,13 @@ struct U { vp: mat4x4f, eye: vec4f, ldir: vec4f, lcol: vec4f, env: vec4f, bg: ve
 struct VSOut {
   @builtin(position) pos: vec4f, @location(0) wp: vec3f, @location(1) wn: vec3f,
   @location(2) col: vec4f, @location(3) ems: vec4f, @location(4) mr: vec4f,
-  @location(5) cc: vec4f, @location(6) sh: vec4f
+  @location(5) cc: vec4f, @location(6) sh: vec4f, @location(7) vol: vec4f
 };
 @vertex fn vs(
   @location(0) p: vec3f, @location(1) n: vec3f, @location(2) c: vec4f, @location(3) e: vec4f,
-  @location(4) mr: vec4f, @location(5) cc: vec4f, @location(6) sh: vec4f
+  @location(4) mr: vec4f, @location(5) cc: vec4f, @location(6) sh: vec4f, @location(7) vol: vec4f
 ) -> VSOut {
-  var o: VSOut; o.pos = u.vp * vec4f(p, 1.0); o.wp = p; o.wn = n; o.col = c; o.ems = e; o.mr = mr; o.cc = cc; o.sh = sh; return o;
+  var o: VSOut; o.pos = u.vp * vec4f(p, 1.0); o.wp = p; o.wn = n; o.col = c; o.ems = e; o.mr = mr; o.cc = cc; o.sh = sh; o.vol = vol; return o;
 }
 struct LOut { @builtin(position) pos: vec4f, @location(0) col: vec4f };
 @vertex fn vsL(@location(0) p: vec3f, @location(1) c: vec4f) -> LOut {
@@ -156,7 +156,12 @@ fn evalPbr(N: vec3f, V: vec3f, L: vec3f, lc: vec3f, base: vec3f, met: f32, r: f3
     let refr = refract(-V, N, eta);
     let tDir = select(R, normalize(refr), dot(refr, refr) > 1e-4);
     let fGl = dF0 + (1.0 - dF0) * omn5;
-    ibl += envDome(tDir, r * 0.7) * i.col.rgb * tr * (1.0 - fGl) * (0.55 + u.env.x);
+    var volAtt = vec3f(1.0);
+    if (i.vol.w > 1e-4) {
+      let ac = clamp(i.vol.rgb, vec3f(1e-4), vec3f(1.0));
+      volAtt = exp(log(ac) * min(i.vol.w / max(ndv, 0.35), 24.0));
+    }
+    ibl += envDome(tDir, r * 0.7) * i.col.rgb * volAtt * tr * (1.0 - fGl) * (0.55 + u.env.x);
     outA = clamp(fGl + (1.0 - tr) * (1.0 - fGl), 0.14, 1.0);
   }
   col += ibl + i.ems.xyz + selGlow;
@@ -348,6 +353,7 @@ async function tryWebGPU(){
   for(const d of drawables){
     const m=d.mat,bc=m.baseColor||[.8,.8,.8,1],em=m.emissive||[0,0,0],es=m.emissiveStrength??1;
     const shAmt=m.sheen??0,shC=m.sheenColor||(shAmt>0?[shAmt,shAmt,shAmt]:[0,0,0]);
+    const ac=m.attenuationColor||[1,1,1],th=m.thicknessFactor??0,ad=m.attenuationDistance??0,optD=th>0&&ad>0?th/ad:0;
     const pk=(d.nodeIdx<<2)|(m.unlit?1:0)|(m.doubleSided?2:0);
     const dst=(m.alphaMode==='blend'||(m.transmission??0)>.01||bc[3]<.999)?trV:opV;
     const cut=m.alphaMode==='mask'?(m.alphaCutoff??.5):-1;
@@ -355,17 +361,17 @@ async function tryWebGPU(){
       const ids=[d.idx[i],d.idx[i+1],d.idx[i+2]];
       for(const vi of ids){
         const p=d.wp[vi],nr=d.wn[vi];
-        dst.push(p[0],p[1],p[2],nr[0],nr[1],nr[2],bc[0],bc[1],bc[2],bc[3],em[0]*es,em[1]*es,em[2]*es,m.specularFactor??1,m.metallic??.15,Math.max(.045,m.roughness??.5),m.ior??1.5,m.transmission??0,m.clearcoat??0,Math.max(.04,m.clearcoatRoughness??.08),cut,pk,shC[0],shC[1],shC[2],Math.max(.08,m.sheenRoughness??.5));
+        dst.push(p[0],p[1],p[2],nr[0],nr[1],nr[2],bc[0],bc[1],bc[2],bc[3],em[0]*es,em[1]*es,em[2]*es,m.specularFactor??1,m.metallic??.15,Math.max(.045,m.roughness??.5),m.ior??1.5,m.transmission??0,m.clearcoat??0,Math.max(.04,m.clearcoatRoughness??.08),cut,pk,shC[0],shC[1],shC[2],Math.max(.08,m.sheenRoughness??.5),ac[0],ac[1],ac[2],optD);
       }
       const p0=d.wp[ids[0]],p1=d.wp[ids[1]],p2=d.wp[ids[2]];
       wV.push(p0[0],p0[1],p0[2],.35,.65,1,.65,p1[0],p1[1],p1[2],.35,.65,1,.65,p1[0],p1[1],p1[2],.35,.65,1,.65,p2[0],p2[1],p2[2],.35,.65,1,.65,p2[0],p2[1],p2[2],.35,.65,1,.65,p0[0],p0[1],p0[2],.35,.65,1,.65);
     }
   }
   const mk=(a,st)=>{const f=new Float32Array(a),b=dev.createBuffer({size:Math.max(st*4,f.byteLength),usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});if(f.byteLength)dev.queue.writeBuffer(b,0,f);return{b,n:a.length/st};};
-  const opM=mk(opV,26),trM=mk(trV,26),wM=mk(wV,7),gM=mk(gV,7);
+  const opM=mk(opV,30),trM=mk(trV,30),wM=mk(wV,7),gM=mk(gV,7);
   const uB=dev.createBuffer({size:528,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
   const mod=dev.createShaderModule({code:WGSL});
-  const vL=[{arrayStride:104,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},{shaderLocation:1,offset:12,format:'float32x3'},{shaderLocation:2,offset:24,format:'float32x4'},{shaderLocation:3,offset:40,format:'float32x4'},{shaderLocation:4,offset:56,format:'float32x4'},{shaderLocation:5,offset:72,format:'float32x4'},{shaderLocation:6,offset:88,format:'float32x4'}]}];
+  const vL=[{arrayStride:120,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},{shaderLocation:1,offset:12,format:'float32x3'},{shaderLocation:2,offset:24,format:'float32x4'},{shaderLocation:3,offset:40,format:'float32x4'},{shaderLocation:4,offset:56,format:'float32x4'},{shaderLocation:5,offset:72,format:'float32x4'},{shaderLocation:6,offset:88,format:'float32x4'},{shaderLocation:7,offset:104,format:'float32x4'}]}];
   const lL=[{arrayStride:28,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},{shaderLocation:1,offset:12,format:'float32x4'}]}];
   const blend={color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha',operation:'add'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha',operation:'add'}};
   const opP=dev.createRenderPipeline({layout:'auto',vertex:{module:mod,entryPoint:'vs',buffers:vL},fragment:{module:mod,entryPoint:'fs',targets:[{format:fmt}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});
@@ -425,6 +431,7 @@ function startCanvas2D(){
         }
         if(isSel){r+=.18;g+=.35;b+=.65;}
         const alpha=(m.transmission??0)>.01?Math.max(.22,1-m.transmission*.72):bc[3];
+        if((m.transmission??0)>.01&&m.thicknessFactor>0&&m.attenuationDistance>0&&m.attenuationColor){const od=Math.min(m.thicknessFactor/m.attenuationDistance,24);r*=Math.exp(Math.log(Math.max(1e-4,m.attenuationColor[0]))*od);g*=Math.exp(Math.log(Math.max(1e-4,m.attenuationColor[1]))*od);b*=Math.exp(Math.log(Math.max(1e-4,m.attenuationColor[2]))*od);}
         const col=alpha<.99?`rgba(${tone(r)},${tone(g)},${tone(b)},${alpha.toFixed(2)})`:`rgb(${tone(r)},${tone(g)},${tone(b)})`;
         tris.push({z:(s0[2]+s1[2]+s2[2])/3,s0,s1,s2,col,sel:isSel});
       }
@@ -447,7 +454,7 @@ function selectNode(id){
   selId=selId===id?null:id;
   for(const el of nodesEl.children)el.classList.toggle('sel',el.dataset.id===selId);
   const n=selId?nodeMap[selId]:null,m=n&&matMap[n.materialId];
-  detEl.textContent=n?JSON.stringify({id:n.id,name:n.name,parentId:n.parentId,position:n.position,scale:n.scale,grounded:n.grounded,geometry:n.geometry?.kind,bounds:[n.geometry?.boundsMin,n.geometry?.boundsMax],material:m?{name:m.name,metallic:m.metallic,roughness:m.roughness,clearcoat:m.clearcoat,transmission:m.transmission,unlit:m.unlit}:null,tags:n.tags},null,2):'Select a node to inspect transform, bounds, and PBR material.';
+  detEl.textContent=n?JSON.stringify({id:n.id,name:n.name,parentId:n.parentId,position:n.position,scale:n.scale,grounded:n.grounded,geometry:n.geometry?.kind,bounds:[n.geometry?.boundsMin,n.geometry?.boundsMax],material:m?{name:m.name,metallic:m.metallic,roughness:m.roughness,clearcoat:m.clearcoat,transmission:m.transmission,attenuationColor:m.attenuationColor,attenuationDistance:m.attenuationDistance,unlit:m.unlit}:null,tags:n.tags},null,2):'Select a node to inspect transform, bounds, and PBR material.';
 }
 IR.nodes.forEach(n=>{
   const d=document.createElement('div');d.className='node';d.dataset.id=n.id;

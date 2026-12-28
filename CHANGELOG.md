@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.20] - 2026-12-28
+
+### Added — Official 20th-Patch Release: Full 10/10 Khronos PBR `BarySceneIR v1` & Standalone HTML Beer-Lambert Parity (`v2.5.16 → v2.5.20` Milestone)
+- **Lossless `BarySceneIR v1` `KHR_materials_volume` Round-Trip (`crates/bary-io/src/bary_ir.rs`)**:
+  - Added `thicknessFactor`, `attenuationDistance`, and `attenuationColor` to `BaryMaterial` (`#[serde(rename_all = "camelCase")]`, `full-io`-gated — **0 B added to `bary-lite`**!) with lossless export/import round-trip matching `bary-web v2.4.20` 1:1 across **all 10/10 core Khronos PBR extensions** in both `.glb` and `.bary.json`.
+- **Standalone HTML Beer-Lambert Colored Glass (`crates/bary-io/src/web_export.rs`)**:
+  - Extended `BARY_WEB_PBR_WGSL` (`@location(7) vol: vec4f`, `120 B` vertex stride) and the Canvas3D fallback with physical Beer-Lambert volumetric glass absorption (`exp(log(attenuationColor) * min(opticalDepth / max(ndv, 0.35), 24.0))`) and surfaced volume properties in the sidebar material inspector.
+- **Cumulative `v2.5.16 → v2.5.20` Release Highlights**:
+  - **Standalone HTML Cinema Upgrade (`v2.5.16`)**: Real WebGPU Cook-Torrance GGX + Blender 5.3.1 25-Stop AgX Punchy + 8 local Point/Spot lights + GPU grid/wireframe + Fresnel selection highlight + DOM XSS fix (`< 40 KB` single-file HTML).
+  - **3MF Core Spec 1.2.3 Resource Instancing & Exact IEC sRGB (`v2.5.17`)**: Shared `<object>` deduplication + positive-determinant mirrored `<item transform>` + exact linear-to-sRGB `displaycolor`, plus intrusive-chain zero-bucket `weld_vertices`.
+  - **Viewport Rasterizer Full 10/10 Khronos PBR Parity (`v2.5.18`)**: `160 B` `MaterialUniform` adding Belcour–Barla `KHR_materials_iridescence`, Heitz/Burley `KHR_materials_anisotropy` + Filament bent-normal IBL, and Beer-Lambert volume glass (`34/34` live Metal GPU tests PASS).
+  - **Zero-GPU CPU Path Tracer KHR Parity (`v2.5.19`)**: Exact Khronos dielectric `KHR_materials_ior` / `KHR_materials_specular` `F0`/`F90` + Estevez–Kulla Charlie microfiber sheen in `bary-lite` while keeping stripped macOS arm64 `bary-lite` at **`848.95 KiB`** (`<= 850 KiB`) and `bary` at **`3.74 MiB`** (`<= 3.80 MiB`).
+  - **Full 10/10 Khronos `BarySceneIR v1` & HTML Beer-Lambert Parity (`v2.5.20`)**: End-to-end headless-to-browser pipeline parity with `bary-web v2.4.20`.
+
 ## [2.5.19] - 2026-12-28
 
 ### Fixed & Added — Zero-GPU CPU Path Tracer `KHR_materials_ior`, `KHR_materials_specular` & Charlie `KHR_materials_sheen` Parity

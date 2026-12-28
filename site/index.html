@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Bary v2.5.15 — Headless Pure-Rust 3D, CAD &amp; GPU Path-Tracing Engine</title>
-<meta name="description" content="849 KiB pure-CPU CAD/STEP/OBJ-MTL + 3.72 MiB zero-dep GPU Path Tracer + 53 MiB Cinema Pro (OIDN 2.5.1). Faster than Blender 5.3.1 Cycles across 4K enterprise landmarks, 974K-tri cities &amp; commercial product films." />
+<title>Bary v2.5.20 — Headless Pure-Rust 3D, CAD &amp; GPU Path-Tracing Engine</title>
+<meta name="description" content="849 KiB pure-CPU CAD/STEP/OBJ-MTL + 3.74 MiB zero-dep GPU Path Tracer + 53 MiB Cinema Pro (OIDN 2.5.1). Faster than Blender 5.3.1 Cycles across 4K enterprise landmarks, 974K-tri cities &amp; commercial product films." />
 <style>
   :root {
     --bg: #07090d; --surface: #0e121a; --surface2: #151b26; --border: rgba(255,255,255,0.09);
@@ -80,7 +80,7 @@
 <body>
 <nav>
   <div class="wrap nav-in">
-    <div class="brand">◆ Bary <span class="brand-pill">v2.5.15</span></div>
+    <div class="brand">◆ Bary <span class="brand-pill">v2.5.20</span></div>
     <div class="nav-right">
       <div class="nav-links">
         <a href="#showcase" data-i18n="nav_trilogy">4K Trilogy</a>
@@ -216,7 +216,7 @@
     <p class="sec-sub" data-i18n="sec_tiers_sub">Ship the exact footprint your container, CI runner, or GPU render farm needs — from sub-1 MiB pure-CPU CAD to self-contained neural-denoised cinema path tracing.</p>
     <div class="card" style="padding:26px;">
       <div class="bar-row"><div class="bar-meta"><strong data-i18n="tier_lite">bary-lite (Pure CPU CAD + CPU Path Tracer + STEP + Slim MCP)</strong><span style="color:var(--accent);font-weight:700;">849 KiB (0.83 MiB)</span></div><div class="bar-track"><div class="bar-fill" style="width:1.2%;background:var(--accent);"></div></div></div>
-      <div class="bar-row"><div class="bar-meta"><strong data-i18n="tier_std">bary (Zero-Dep Metal/Vulkan/DX12 GPU Path Tracer + ReSTIR DI + 5-Level Bloom)</strong><span style="color:var(--accent2);font-weight:700;">3.69 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:3.5%;background:var(--accent2);"></div></div></div>
+      <div class="bar-row"><div class="bar-meta"><strong data-i18n="tier_std">bary (Zero-Dep Metal/Vulkan/DX12 GPU Path Tracer + ReSTIR DI + 5-Level Bloom)</strong><span style="color:var(--accent2);font-weight:700;">3.74 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:3.5%;background:var(--accent2);"></div></div></div>
       <div class="bar-row"><div class="bar-meta"><strong data-i18n="tier_pro">bary-pro (Self-Contained Cinema Pro + Apache-2.0 Intel OIDN 2.5.1)</strong><span style="color:#a78bfa;font-weight:700;">53.05 MiB</span></div><div class="bar-track"><div class="bar-fill" style="width:11%;background:#a78bfa;"></div></div></div>
       <div class="bar-row" style="margin-bottom:0;"><div class="bar-meta"><strong data-i18n="tier_bl">Blender 5.3.1 (Full Desktop GUI DCC Reference)</strong><span style="color:#fbbf24;font-weight:700;" data-i18n="tier_bl_sz">~1,300 MiB (1,568× bary-lite)</span></div><div class="bar-track"><div class="bar-fill" style="width:100%;background:linear-gradient(90deg,#f59e0b,#ef4444);"></div></div></div>
     </div>
@@ -234,7 +234,7 @@
       <button class="tab" data-target="i-mcp">AI Agent MCP</button>
     </div>
     <div class="panel active" id="i-curl">
-      <div class="code-box"><button class="copy-btn" data-copy data-i18n="copy_btn">Copy</button># Default: 3.69 MiB zero-dep GPU Path Tracer + Slim MCP
+      <div class="code-box"><button class="copy-btn" data-copy data-i18n="copy_btn">Copy</button># Default: 3.74 MiB zero-dep GPU Path Tracer + Slim MCP
 curl -fsSL https://raw.githubusercontent.com/bary-lab/bary/main/install.sh | sh
 
 # Or pick 849 KiB pure-CPU CAD/STEP (lite) or 53 MiB Cinema Pro (pro):
@@ -279,7 +279,7 @@ claude mcp add bary-lite -- ~/.local/bin/bary-lite mcp</div>
 <script>
 const I18N = {
   en: {
-    _title: 'Bary v2.5.15 — Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine',
+    _title: 'Bary v2.5.20 — Headless Pure-Rust 3D, CAD & GPU Path-Tracing Engine',
     nav_trilogy: '4K Trilogy', nav_sliders: 'Clay ↔ PBR', nav_tiers: '849 KiB Tiers', nav_install: 'Quick Start', nav_webgpu: '▶ Live WebGPU Demo',
     eyebrow: 'Pure-Rust Headless 3D, Parametric CAD & GPU Path Tracer · Zero Python · Zero GUI',
     hero_h1_a: '849 KiB to Cinema 4K.', hero_h1_b: 'Faster Than Cycles on Every Track.',
@@ -325,7 +325,7 @@ const I18N = {
     footer_webgpu: 'WebGPU Demo', footer_gallery: 'Full 4K Gallery'
   },
   zh: {
-    _title: 'Bary v2.5.15 — 纯 Rust 无头 3D 建模、参数化 CAD 与 GPU 路径追踪引擎',
+    _title: 'Bary v2.5.20 — 纯 Rust 无头 3D 建模、参数化 CAD 与 GPU 路径追踪引擎',
     nav_trilogy: '4K 三部曲', nav_sliders: '白模 ↔ PBR', nav_tiers: '849 KiB 分级', nav_install: '快速安装', nav_webgpu: '▶ 在线 WebGPU 演示',
     eyebrow: '纯 Rust 无头 3D、参数化 CAD 与 GPU 物理光追引擎 · 零 Python · 零桌面 GUI',
     hero_h1_a: '849 KiB 到影院级 4K。', hero_h1_b: '全赛道速度超越 Cycles。',
