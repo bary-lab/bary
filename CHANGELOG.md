@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.29] - 2026-12-28
+
+### Added — CAD / Architectural Orthographic Camera Projection Across Real-Time Viewport, GPU Compute Path Tracer, ReSTIR DI, glTF 2.0 & `BarySceneIR v1`
+- **Zero-Overhead Orthographic Projection (`crates/bary-scene/src/camera.rs`, `bary-render/src/{pathtracer.rs,shaders/pathtrace.wgsl}`)**:
+  - Added compact `ortho_half_height: f32` (`0.0` = perspective, `> 0.0` = orthographic) on `Camera` with `is_orthographic()` and exact `orthographic_rh` + optical lens-shift (`shift_x`/`shift_y`) projection matrices, upgrading the real-time PBR viewport and UV picking automatically.
+  - Added parallel orthographic primary ray generation to BOTH `cs_pathtrace` and `cs_restir_di_initial` in `pathtrace.wgsl` (packed into free bit `0x40000` of `PtParams.counts.w` — **0 extra GPU uniform bytes**!) with sub-pixel Tent AA jitter and exact near-plane clipping.
+- **glTF 2.0 & `BarySceneIR v1` Orthographic Camera Interop (`crates/bary-io/src/{gltf_io,bary_ir}.rs`)**:
+  - Added symmetric glTF 2.0 `orthographic` (`xmag`/`ymag`/`znear`/`zfar`) import & export and `BarySceneIR v1` `projection: "orthographic"` + `orthoHalfHeight` round-trip — 1:1 cross-repo parity with `bary-web 2.4.29`!
+
 ## [2.5.28] - 2026-12-28
 
 ### Added — Lossless `RectArea` / `DiskArea` Studio Softboxes Across `BarySceneIR v1`, glTF 2.0 `.glb` & Standalone HTML Viewer

@@ -3315,4 +3315,89 @@ mod tests {
         let disk_luma = disk_frame.rgba[cidx] as u32 + disk_frame.rgba[cidx + 1] as u32 + disk_frame.rgba[cidx + 2] as u32;
         assert!(disk_luma > 250, "DiskArea beauty dish must brightly illuminate wall: luma={disk_luma}");
     }
+
+    #[test]
+    fn headless_metal_orthographic_viewport_and_pathtracer_render_parallel_projection() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx.clone());
+        let mut pt = GpuPathTracer::new(ctx);
+
+        // Two identical cubes at different depths (z = 0 vs z = -6): in orthographic projection
+        // they must project to the EXACT same screen pixel height with zero perspective foreshortening!
+        let mut scene = Scene::new_empty("OrthoParity");
+        scene.environment.ambient_intensity = 0.0;
+        let mut em = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "BrightWhite");
+        em.base_color = [0.0, 0.0, 0.0, 1.0];
+        em.emissive = [1.0, 1.0, 1.0];
+        em.emissive_strength = 2.0;
+        let mid = scene.add_material(em);
+        scene.create_primitive_entity(
+            "near_cube",
+            bary_geo::PrimitiveSpec::Cube { size: [1.0, 1.0, 0.2] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(-1.0, 0.0, 0.0)),
+            Some(mid),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "far_cube",
+            bary_geo::PrimitiveSpec::Cube { size: [1.0, 1.0, 0.2] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(1.0, 0.0, -6.0)),
+            Some(mid),
+            vec![],
+        );
+
+        let cam = scene.active_camera_mut();
+        cam.position = bary_math::Vec3::new(0.0, 0.0, 5.0);
+        cam.target = bary_math::Vec3::ZERO;
+        cam.ortho_half_height = 2.0;
+        assert!(cam.is_orthographic());
+
+        let vp = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 64,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("ortho viewport render");
+        let pt_frame = pt
+            .render_offline(
+                &scene,
+                &PathTraceConfig {
+                    width: 64,
+                    height: 64,
+                    samples: 4,
+                    max_bounces: 2,
+                    denoise: false,
+                    ..Default::default()
+                },
+            )
+            .expect("ortho pathtracer render");
+
+        let count_bright_col = |rgba: &[u8], x: usize| -> usize {
+            (0..64)
+                .filter(|&y| {
+                    let i = (y * 64 + x) * 4;
+                    rgba[i] > 120 && rgba[i + 1] > 120 && rgba[i + 2] > 120
+                })
+                .count()
+        };
+        // x = 16 hits near_cube (x = -1.0), x = 48 hits far_cube (x = +1.0); both must span ~16 px!
+        let vp_near = count_bright_col(&vp.rgba, 16);
+        let vp_far = count_bright_col(&vp.rgba, 48);
+        let pt_near = count_bright_col(&pt_frame.rgba, 16);
+        let pt_far = count_bright_col(&pt_frame.rgba, 48);
+        assert!(
+            vp_near >= 14 && (vp_near as i32 - vp_far as i32).abs() <= 2,
+            "ortho viewport must preserve identical height across depths: near={vp_near}, far={vp_far}"
+        );
+        assert!(
+            pt_near >= 14 && (pt_near as i32 - pt_far as i32).abs() <= 2,
+            "ortho pathtracer must preserve identical height across depths: near={pt_near}, far={pt_far}"
+        );
+    }
 }

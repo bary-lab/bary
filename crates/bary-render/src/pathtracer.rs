@@ -1724,7 +1724,8 @@ impl GpuPathTracer {
                 accel.mat_count,
                 spp_step
                     | if use_restir_di { 0x10000 } else { 0 }
-                    | if accel.has_area_lights { 0x20000 } else { 0 },
+                    | if accel.has_area_lights { 0x20000 } else { 0 }
+                    | if camera.is_orthographic() { 0x40000 } else { 0 },
             ],
             extra: [accel.light_count, frame_index, accel.inst_count, accel.tlas_node_count],
         };
@@ -2447,8 +2448,12 @@ fn camera_basis(camera: &Camera, aspect: f32) -> (Vec3, Vec3, Vec3) {
     };
     let right = forward.cross(up_hint).normalize_or(Vec3::X);
     let cam_up = right.cross(forward).normalize_or(Vec3::Y);
-    let tan_half = (camera.fov_y_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan();
-    (forward, right * tan_half * aspect, cam_up * tan_half)
+    let half_scale = if camera.is_orthographic() {
+        camera.ortho_half_height
+    } else {
+        (camera.fov_y_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan()
+    };
+    (forward, right * half_scale * aspect, cam_up * half_scale)
 }
 
 fn resolve_sun(scene: &Scene) -> (Vec3, [f32; 3], f32) {

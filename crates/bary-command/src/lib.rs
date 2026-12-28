@@ -1742,6 +1742,7 @@ fn apply_command(scene: &mut Scene, cmd: Command) -> Result<CommandResult, Scene
                     far: 500.0,
                     shift_x: 0.0,
                     shift_y: 0.0,
+                    ortho_half_height: 0.0,
                 },
             );
             if set_active {

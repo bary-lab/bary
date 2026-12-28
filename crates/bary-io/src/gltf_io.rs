@@ -1940,9 +1940,7 @@ fn import_node(
         raw_punctual_lights,
         imported_light_nodes,
     );
-    if let Some(gltf_cam) = node.camera()
-        && let gltf::camera::Projection::Perspective(persp) = gltf_cam.projection()
-    {
+    if let Some(gltf_cam) = node.camera() {
         let cam_tf = Transform::from_mat4(node_world).sanitized();
         let fwd = (cam_tf.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
         let up = (cam_tf.rotation * Vec3::Y).normalize_or(Vec3::Y);
@@ -1953,19 +1951,36 @@ fn import_node(
         cam.position = cam_tf.translation;
         cam.target = cam_tf.translation + fwd * 5.0;
         cam.up = up;
-        let yfov = persp.yfov();
-        if yfov.is_finite() && yfov > 0.05 {
-            cam.fov_y_deg = yfov.to_degrees().clamp(5.0, 150.0);
-        }
-        let zn = persp.znear();
-        if zn.is_finite() && zn > 0.0 {
-            cam.near = zn.clamp(1e-4, 100.0);
-        }
-        if let Some(zf) = persp.zfar()
-            && zf.is_finite()
-            && zf > cam.near
-        {
-            cam.far = zf;
+        match gltf_cam.projection() {
+            gltf::camera::Projection::Perspective(persp) => {
+                cam.ortho_half_height = 0.0;
+                let yfov = persp.yfov();
+                if yfov.is_finite() && yfov > 0.05 {
+                    cam.fov_y_deg = yfov.to_degrees().clamp(5.0, 150.0);
+                }
+                let zn = persp.znear();
+                if zn.is_finite() && zn > 0.0 {
+                    cam.near = zn.clamp(1e-4, 100.0);
+                }
+                if let Some(zf) = persp.zfar()
+                    && zf.is_finite()
+                    && zf > cam.near
+                {
+                    cam.far = zf;
+                }
+            }
+            gltf::camera::Projection::Orthographic(ortho) => {
+                let ymag = ortho.ymag();
+                cam.ortho_half_height = if ymag.is_finite() && ymag > 1e-4 { ymag } else { 5.0 };
+                let zn = ortho.znear();
+                if zn.is_finite() && zn > 0.0 {
+                    cam.near = zn.clamp(1e-4, 100.0);
+                }
+                let zf = ortho.zfar();
+                if zf.is_finite() && zf > cam.near {
+                    cam.far = zf;
+                }
+            }
         }
     }
 
@@ -2753,7 +2768,32 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         .normalize();
         let znear = cam.near.max(1e-4);
         let zfar = cam.far.max(znear + 0.1);
-        gltf_cameras.push(json_kv(&[
+        #[cfg(feature = "full-io")]
+        let cam_obj = if cam.is_orthographic() {
+            let ymag = cam.ortho_half_height;
+            json_kv(&[
+                ("name", Value::from(cam.name.as_str())),
+                ("type", Value::from("orthographic")),
+                ("orthographic", json_kv(&[
+                    ("xmag", Value::from(ymag * (16.0 / 9.0))),
+                    ("ymag", Value::from(ymag)),
+                    ("znear", Value::from(znear)),
+                    ("zfar", Value::from(zfar)),
+                ])),
+            ])
+        } else {
+            json_kv(&[
+                ("name", Value::from(cam.name.as_str())),
+                ("type", Value::from("perspective")),
+                ("perspective", json_kv(&[
+                    ("yfov", Value::from(cam.fov_y_deg.clamp(5.0, 150.0).to_radians())),
+                    ("znear", Value::from(znear)),
+                    ("zfar", Value::from(zfar)),
+                ])),
+            ])
+        };
+        #[cfg(not(feature = "full-io"))]
+        let cam_obj = json_kv(&[
             ("name", Value::from(cam.name.as_str())),
             ("type", Value::from("perspective")),
             ("perspective", json_kv(&[
@@ -2761,7 +2801,8 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                 ("znear", Value::from(znear)),
                 ("zfar", Value::from(zfar)),
             ])),
-        ]));
+        ]);
+        gltf_cameras.push(cam_obj);
         let c_node = gltf_nodes.len();
         gltf_nodes.push(json_kv(&[
             ("name", Value::from(cam.name.as_str())),

@@ -124,6 +124,10 @@ pub struct BaryCamera {
     pub fov_deg: f32,
     pub near: f32,
     pub far: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ortho_half_height: Option<f32>,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub shift_x: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -663,6 +667,8 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
             fov_deg: clean_f32(c.fov_y_deg),
             near: clean_f32(c.near),
             far: clean_f32(c.far),
+            projection: c.is_orthographic().then(|| "orthographic".to_string()),
+            ortho_half_height: c.is_orthographic().then(|| clean_f32(c.ortho_half_height)),
             shift_x: clean_f32(c.shift_x),
             shift_y: clean_f32(c.shift_y),
             active: c.id == scene.active_camera,
@@ -1315,6 +1321,13 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 far: c.far.max(c.near + 1.0),
                 shift_x: c.shift_x.clamp(-2.0, 2.0),
                 shift_y: c.shift_y.clamp(-2.0, 2.0),
+                ortho_half_height: if c.projection.as_deref() == Some("orthographic") {
+                    c.ortho_half_height
+                        .filter(|v| v.is_finite() && *v > 1e-4)
+                        .unwrap_or(5.0)
+                } else {
+                    0.0
+                },
             },
         );
         if c.active || active_cam.is_none() {
@@ -2020,6 +2033,26 @@ mod tests {
             let g_disk = glb_scene.lights.values().find(|l| l.name == "BeautyDish").expect("glb disk light");
             assert_eq!(g_disk.kind, LightKind::DiskArea);
             assert!((g_disk.size[0] - 1.3).abs() < 1e-3);
+        }
+
+        // 3. Orthographic camera BarySceneIR + glTF 2.0 round-trip
+        scene.active_camera_mut().ortho_half_height = 6.25;
+        let o_ir = export_scene_to_bary_ir(&scene);
+        let o_json = o_ir.to_canonical_json().expect("serialize ortho ir");
+        assert!(o_json.contains("\"projection\": \"orthographic\""));
+        assert!(o_json.contains("\"orthoHalfHeight\": 6.25"));
+        let o_imp = import_bary_ir_json(&o_json).expect("import ortho ir");
+        assert!(o_imp.active_camera().is_orthographic());
+        assert!((o_imp.active_camera().ortho_half_height - 6.25).abs() < 1e-3);
+
+        #[cfg(feature = "full-io")]
+        {
+            let o_glb = crate::gltf_io::export_glb_bytes(&scene).expect("export ortho glb");
+            let mut o_glb_scene = Scene::new_empty("GlbOrthoImport");
+            crate::gltf_io::import_gltf_bytes(&mut o_glb_scene, &o_glb, None)
+                .expect("import ortho glb");
+            assert!(o_glb_scene.active_camera().is_orthographic());
+            assert!((o_glb_scene.active_camera().ortho_half_height - 6.25).abs() < 1e-3);
         }
     }
 }

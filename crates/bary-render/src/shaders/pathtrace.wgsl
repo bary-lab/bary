@@ -2605,10 +2605,11 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c_right = mix(pt.prev_cam_right.xyz, pt.cam_right.xyz, shutter_t);
         let c_up = mix(pt.prev_cam_up.xyz, pt.cam_up.xyz, shutter_t);
 
-        var ro = c_pos;
-        var rd = normalize(c_fwd + c_right * ndc_x + c_up * ndc_y);
+        let is_ortho = (pt.counts.w & 0x40000u) != 0u;
+        var ro = select(c_pos, c_pos + c_right * ndc_x + c_up * ndc_y, is_ortho);
+        var rd = select(normalize(c_fwd + c_right * ndc_x + c_up * ndc_y), c_fwd, is_ortho);
 
-        if (pt.cam_pos.w > 0.0001) {
+        if (!is_ortho && pt.cam_pos.w > 0.0001) {
             let focus_pt = ro + rd * pt.cam_forward.w;
             let lens_u = qmc_r2(sample_idx, cp_lens);
             let disk = sample_polygonal_aperture_qmc(blades, lens_u, &seed) * pt.cam_pos.w;
@@ -3747,9 +3748,10 @@ fn cs_restir_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndc_y = 1.0 - ((f32(gid.y) + jy) / f32(h)) * 2.0 + pt.cam_clip.w * shift_scale.y;
 
     let blades = u32(pt.cam_up.w + 0.5);
-    var ro = pt.cam_pos.xyz;
-    var rd = normalize(pt.cam_forward.xyz + pt.cam_right.xyz * ndc_x + pt.cam_up.xyz * ndc_y);
-    if (pt.cam_pos.w > 0.0001) {
+    let is_ortho = (pt.counts.w & 0x40000u) != 0u;
+    var ro = select(pt.cam_pos.xyz, pt.cam_pos.xyz + pt.cam_right.xyz * ndc_x + pt.cam_up.xyz * ndc_y, is_ortho);
+    var rd = select(normalize(pt.cam_forward.xyz + pt.cam_right.xyz * ndc_x + pt.cam_up.xyz * ndc_y), pt.cam_forward.xyz, is_ortho);
+    if (!is_ortho && pt.cam_pos.w > 0.0001) {
         let focus_pt = ro + rd * pt.cam_forward.w;
         let lens_u = qmc_r2(sample_idx, cp_lens);
         let disk = sample_polygonal_aperture_qmc(blades, lens_u, &seed) * pt.cam_pos.w;
