@@ -250,10 +250,7 @@ fn cs_tonemap_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         hdr += (streak / max(sw_sum, 1e-4)) * vec3<f32>(0.88, 0.94, 1.08) * (bi * 1.15);
     }
 
-    if (pp.vignette > 0.0005) {
-        let vig = clamp(1.0 - r2 * pp.vignette * 1.05, 0.50, 1.0);
-        hdr *= vig;
-    }
+    hdr = apply_cinema_vignette(hdr, uv, pp.vignette);
 
     var mapped: vec3<f32>;
     if (pp.mode == 0u) {

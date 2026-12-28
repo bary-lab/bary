@@ -13,6 +13,7 @@ struct CameraUniform {
     spot_shadow_params: vec4<f32>,
     fog_params: vec4<f32>,
     fog_albedo: vec4<f32>,
+    post_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -125,7 +126,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let tm_mode = u32(max(cam.ground_color.w, 0.0) + 0.5);
-    let mapped = apply_tone_map(col * max(cam.camera_pos.w, 0.0), tm_mode);
-    let srgb = vec3<f32>(linear_to_srgb_ch(mapped.r), linear_to_srgb_ch(mapped.g), linear_to_srgb_ch(mapped.b));
+    let screen_uv = in.clip_pos.xy * cam.post_params.zw;
+    var hdr = col * max(cam.camera_pos.w, 0.0);
+    if (mode == 0u) {
+        hdr = apply_cinema_vignette(hdr, screen_uv, cam.post_params.x);
+    }
+    var srgb = linear_to_srgb(apply_tone_map(hdr, tm_mode));
+    if (mode == 0u) {
+        srgb = apply_cinema_grain(srgb, in.clip_pos.xy, cam.post_params.y);
+    }
     return vec4<f32>(srgb, 1.0);
 }

@@ -11,8 +11,9 @@ struct CameraUniform {
     light_view_proj_near: mat4x4<f32>,
     spot_shadow_view_proj: mat4x4<f32>,
     spot_shadow_params: vec4<f32>, // x = spot_idx, y = depth_bias, z = inv_spot_size, w = enabled (>0.5)
-    fog_params: vec4<f32>,         // x = fog_density, y = fog_height_falloff, z = fog_anisotropy_g, w = pad
-    fog_albedo: vec4<f32>,         // rgb = linear fog_albedo, w = pad
+    fog_params: vec4<f32>,         // x = fog_density, y = fog_height_falloff, z = fog_anisotropy_g, w = turbidity
+    fog_albedo: vec4<f32>,         // rgb = linear fog_albedo, w = ozone
+    post_params: vec4<f32>,        // x = vignette, y = film_grain, z = 1/width, w = 1/height
 };
 
 struct GpuLight {
@@ -954,7 +955,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
                 final_lin = clamp(mix(fog_lin, final_lin, fog.w), vec3<f32>(0.0), vec3<f32>(1.0));
             }
             let out_a = select(1.0, albedo_alpha, alpha_mode == 2u && albedo_alpha < 0.99);
-            return vec4<f32>(sanitize_radiance(linear_to_srgb(final_lin)), out_a);
+            let vig_uv = in.clip_pos.xy * cam.post_params.zw;
+            let vig_lin = apply_cinema_vignette(final_lin, vig_uv, cam.post_params.x);
+            let out_srgb = apply_cinema_grain(linear_to_srgb(vig_lin), in.clip_pos.xy, cam.post_params.y);
+            return vec4<f32>(sanitize_radiance(out_srgb), out_a);
         }
 
         var refr_sky: vec3<f32>;
@@ -994,7 +998,13 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         color = mix(color, vec3<f32>(0.32, 0.35, 0.40) * (0.4 + 0.6 * max(dot(n, normalize(vec3<f32>(0.4, 0.8, 0.5))), 0.0)), 0.55);
     }
 
-    color = apply_tone_map(color * exposure, tm_mode);
-    color = linear_to_srgb(color);
+    var hdr_exp = color * exposure;
+    if (mode == 0u) {
+        hdr_exp = apply_cinema_vignette(hdr_exp, in.clip_pos.xy * cam.post_params.zw, cam.post_params.x);
+    }
+    color = linear_to_srgb(apply_tone_map(hdr_exp, tm_mode));
+    if (mode == 0u) {
+        color = apply_cinema_grain(color, in.clip_pos.xy, cam.post_params.y);
+    }
     return vec4<f32>(sanitize_radiance(color), select(1.0, albedo_alpha, alpha_mode == 2u));
 }

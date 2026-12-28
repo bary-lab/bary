@@ -1462,6 +1462,12 @@ impl BaryRenderer {
                 let fa = scene.environment.fog_albedo;
                 [s2l(fa[0]), s2l(fa[1]), s2l(fa[2]), scene.environment.ozone.clamp(0.0, 3.0)]
             },
+            post_params: [
+                scene.environment.vignette.clamp(0.0, 1.0),
+                scene.environment.film_grain.clamp(0.0, 1.0),
+                1.0 / target.width.max(1) as f32,
+                1.0 / target.height.max(1) as f32,
+            ],
         };
         self.ctx
             .queue

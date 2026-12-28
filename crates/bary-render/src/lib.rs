@@ -4566,4 +4566,70 @@ mod tests {
             "auto-injected Nishita directional sun must brightly illuminate ground with 0 explicit lights: floor_lum={floor_lum:.1}"
         );
     }
+
+    #[test]
+    fn headless_metal_viewport_cinema_vignette_and_film_grain() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        let mut scene = Scene::new_empty("ViewportVignetteGrain");
+        scene.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+        scene.environment.sky_zenith = [0.65, 0.65, 0.65];
+        scene.environment.sky_horizon = [0.65, 0.65, 0.65];
+        scene.environment.ground_color = [0.65, 0.65, 0.65];
+        scene.environment.exposure = 1.0;
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.vignette = 0.0;
+        scene.environment.film_grain = 0.0;
+
+        let req = OffscreenRenderRequest {
+            width: 96,
+            height: 64,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+        let clean = renderer.render_offscreen(&scene, &req).expect("clean render");
+
+        scene.environment.vignette = 0.90;
+        let vig = renderer.render_offscreen(&scene, &req).expect("vignette render");
+
+        let px_lum = |buf: &[u8], x: usize, y: usize| -> f32 {
+            let i = (y * 96 + x) * 4;
+            (f32::from(buf[i]) + f32::from(buf[i + 1]) + f32::from(buf[i + 2])) / 3.0
+        };
+        let clean_corner = px_lum(&clean.rgba, 2, 2);
+        let vig_corner = px_lum(&vig.rgba, 2, 2);
+        let clean_center = px_lum(&clean.rgba, 48, 32);
+        let vig_center = px_lum(&vig.rgba, 48, 32);
+        assert!(
+            (vig_center - clean_center).abs() < 2.0,
+            "vignette must preserve center exposure: clean={clean_center:.1}, vig={vig_center:.1}"
+        );
+        assert!(
+            vig_corner + 18.0 < clean_corner,
+            "strong cinema vignette must darken corners noticeably: clean={clean_corner:.1}, vig={vig_corner:.1}"
+        );
+
+        // Film grain introduces bounded deterministic pixel variance on a flat sky
+        scene.environment.vignette = 0.0;
+        scene.environment.film_grain = 0.25;
+        let grainy = renderer.render_offscreen(&scene, &req).expect("grain render");
+        let patch_var = |buf: &[u8]| -> f32 {
+            let mut vals = Vec::with_capacity(256);
+            for y in 24..40 {
+                for x in 40..56 {
+                    vals.push(px_lum(buf, x, y));
+                }
+            }
+            let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+            vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32
+        };
+        let v_clean = patch_var(&clean.rgba);
+        let v_grain = patch_var(&grainy.rgba);
+        assert!(
+            v_grain > v_clean + 25.0,
+            "film_grain=0.25 must introduce measurable film grain variance: clean={v_clean:.2}, grain={v_grain:.2}"
+        );
+    }
 }

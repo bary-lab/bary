@@ -3,7 +3,21 @@
 
 use crate::audit::{AutofixOptions, run_scene_audit, run_scene_autofix};
 use crate::state::SharedEngine;
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
+
+#[inline(never)]
+fn ev_obj(pairs: &[(&str, Value)]) -> Value {
+    let mut m = Map::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        m.insert((*k).into(), v.clone());
+    }
+    Value::Object(m)
+}
+
+#[inline(never)]
+fn ev_f3(v: [f64; 3]) -> Value {
+    Value::Array(vec![Value::from(v[0]), Value::from(v[1]), Value::from(v[2])])
+}
 use std::time::Instant;
 
 /// Ultra-compact `Bary-Pipe` DSL specification (~850 tokens) designed to fit effortlessly
@@ -125,52 +139,52 @@ pub fn eval_scene_json(shared: &SharedEngine, autofix: bool) -> Result<Value, St
                 ([0.0; 3], [0.0; 3], [0.0; 3])
             };
 
-            parts.push(json!({
-                "id": eid.0,
-                "name": ent.name,
-                "triangles": diag.triangle_count,
-                "vertices": diag.vertex_count,
-                "watertight": wt,
-                "shells": shells,
-                "euler": chi,
-                "genus": genus,
-                "boundary_edges": diag.boundary_edges,
-                "non_manifold_edges": diag.non_manifold_edges,
-                "degenerate_triangles": diag.degenerate_triangles,
-                "volume": round4(world_vol),
-                "surface_area": round4(world_area),
-                "aabb_min": min_arr,
-                "aabb_max": max_arr,
-                "size": size_arr,
-            }));
+            parts.push(ev_obj(&[
+                ("id", Value::from(eid.0)),
+                ("name", Value::from(ent.name.as_str())),
+                ("triangles", Value::from(diag.triangle_count)),
+                ("vertices", Value::from(diag.vertex_count)),
+                ("watertight", Value::Bool(wt)),
+                ("shells", Value::from(shells)),
+                ("euler", Value::from(chi)),
+                ("genus", Value::from(genus)),
+                ("boundary_edges", Value::from(diag.boundary_edges)),
+                ("non_manifold_edges", Value::from(diag.non_manifold_edges)),
+                ("degenerate_triangles", Value::from(diag.degenerate_triangles)),
+                ("volume", Value::from(round4(world_vol))),
+                ("surface_area", Value::from(round4(world_area))),
+                ("aabb_min", ev_f3(min_arr)),
+                ("aabb_max", ev_f3(max_arr)),
+                ("size", ev_f3(size_arr)),
+            ]));
         }
     }
 
     let bounds = scene.scene_bounds(false);
     let scene_bounds = if bounds.is_valid() {
-        json!({
-            "min": round4_arr(bounds.min.to_array()),
-            "max": round4_arr(bounds.max.to_array()),
-            "size": round4_arr(bounds.size().to_array()),
-            "center": round4_arr(bounds.center().to_array()),
-        })
+        ev_obj(&[
+            ("min", ev_f3(round4_arr(bounds.min.to_array()))),
+            ("max", ev_f3(round4_arr(bounds.max.to_array()))),
+            ("size", ev_f3(round4_arr(bounds.size().to_array()))),
+            ("center", ev_f3(round4_arr(bounds.center().to_array()))),
+        ])
     } else {
         Value::Null
     };
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    Ok(json!({
-        "ok": true,
-        "elapsed_ms": round4(elapsed_ms),
-        "entity_count": parts.len(),
-        "total_triangles": total_triangles,
-        "total_vertices": total_vertices,
-        "watertight_all": watertight_all,
-        "total_volume": round4(total_volume),
-        "total_surface_area": round4(total_area),
-        "scene_bounds": scene_bounds,
-        "parts": parts,
-        "audit": audit,
-    }))
+    Ok(ev_obj(&[
+        ("ok", Value::Bool(true)),
+        ("elapsed_ms", Value::from(round4(elapsed_ms))),
+        ("entity_count", Value::from(parts.len())),
+        ("total_triangles", Value::from(total_triangles)),
+        ("total_vertices", Value::from(total_vertices)),
+        ("watertight_all", Value::Bool(watertight_all)),
+        ("total_volume", Value::from(round4(total_volume))),
+        ("total_surface_area", Value::from(round4(total_area))),
+        ("scene_bounds", scene_bounds),
+        ("parts", Value::Array(parts)),
+        ("audit", audit),
+    ]))
 }

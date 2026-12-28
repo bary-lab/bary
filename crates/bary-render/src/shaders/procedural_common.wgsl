@@ -429,3 +429,22 @@ fn linear_to_srgb_ch(c_in: f32) -> f32 {
 fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(linear_to_srgb_ch(v.r), linear_to_srgb_ch(v.g), linear_to_srgb_ch(v.b));
 }
+
+// Shared optical lens vignette & film grain (single source of truth for PBR viewport & GPU path tracer)
+fn apply_cinema_vignette(hdr: vec3<f32>, uv: vec2<f32>, vignette: f32) -> vec3<f32> {
+    if (vignette <= 0.0005) {
+        return hdr;
+    }
+    let d = uv - vec2<f32>(0.5);
+    return hdr * clamp(1.0 - dot(d, d) * vignette * 1.05, 0.50, 1.0);
+}
+
+fn apply_cinema_grain(srgb: vec3<f32>, px: vec2<f32>, film_grain: f32) -> vec3<f32> {
+    if (film_grain <= 0.0005) {
+        return srgb;
+    }
+    var p3 = fract(vec3<f32>(px.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    let g = (fract((p3.x + p3.y) * p3.z) - 0.5) * film_grain;
+    return clamp(srgb + vec3<f32>(g), vec3<f32>(0.0), vec3<f32>(1.0));
+}

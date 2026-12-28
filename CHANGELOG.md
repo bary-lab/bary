@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.56] - 2026-12-28
+
+### Added & Fixed — Real-Time PBR Viewport Cinema Vignette & Film Grain Parity + macOS CI Metal Stability (`gpu` gated — 0 B in `bary-lite`)
+- **Single-Source-of-Truth Optical Vignette & Film Grain (`crates/bary-render/src/shaders/{procedural_common,pbr,sky,postprocess}.wgsl`, `types.rs`, `renderer.rs`)**:
+  - Unified `apply_cinema_vignette()` and `apply_cinema_grain()` into `procedural_common.wgsl` and wired `scene.environment.{vignette, film_grain}` via `CameraUniform.post_params` across both opaque/transmissive PBR geometry and skybox rendering (preserving diagnostic `Normals`/`Depth`/`EntityId`/`Unlit` modes untouched), eliminating framing/grain discontinuities between real-time `--preview` and offline GPU path tracing (`49/49` live Metal GPU tests, **0 B in `bary-lite`**).
+- **Fixed macOS GitHub Actions CI Metal Queue Contention (`.github/workflows/ci.yml`)**:
+  - Serialized `bary-render` Metal GPU tests (`--test-threads=1`), separated core workspace tests, and added `timeout-minutes: 25` so macOS CI no longer stalls on parallel virtualized Metal queues.
+
 ## [2.5.55] - 2026-12-28
 
 ### Added — Official 55th-Patch Release: `BarySceneIR v1` Cinema Optics, HDRI Yaw & Nishita Sun Parity (`v2.5.51 → v2.5.55` Milestone)

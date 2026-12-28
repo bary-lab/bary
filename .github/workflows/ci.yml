@@ -63,6 +63,7 @@ jobs:
   macos:
     name: macOS (Check, Clippy, Full GPU Workspace Tests & Release Build)
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,17 +79,19 @@ jobs:
       - name: Enforce zero-warning Clippy across workspace
         run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
 
-      - name: Run zero-GPU pure-CPU bary-lite test suite
-        run: cargo test -p bary-mcp --no-default-features
+      - name: Run zero-GPU pure-CPU bary-lite & core workspace tests
+        run: |
+          cargo test -p bary-mcp --no-default-features
+          cargo test -p bary-math -p bary-geo -p bary-scene -p bary-command -p bary-io -p bary-mcp
 
-      - name: Run full workspace tests (including Metal GPU & WGSL Naga validation)
-        run: cargo test --workspace
+      - name: Run Metal GPU & WGSL Naga tests (serialized to avoid Metal queue contention)
+        run: cargo test -p bary-render --lib -- --test-threads=1
 
       - name: Build bary-lite (849 KiB) & run 30s killer demo smoke test
         run: |
           cargo build --profile release-lite -p bary-mcp --no-default-features --bin bary-lite
           ls -lh target/release-lite/bary-lite
-          cargo run --release --example killer_demo_30s -- --out "${{ runner.temp }}/bary_killer_demo_30s"
+          cargo run --example killer_demo_30s -- --out "${{ runner.temp }}/bary_killer_demo_30s"
 
   windows:
     name: Windows (Check, Clippy, Headless Core Tests & Release Build)

@@ -171,8 +171,10 @@ pub struct CameraUniform {
     pub spot_shadow_params: [f32; 4],
     /// `x`: `fog_density`, `y`: `fog_height_falloff`, `z`: `fog_anisotropy` (Henyey-Greenstein g), `w`: pad.
     pub fog_params: [f32; 4],
-    /// `rgb`: linear `fog_albedo`, `w`: pad.
+    /// `rgb`: linear `fog_albedo`, `w`: Nishita ozone.
     pub fog_albedo: [f32; 4],
+    /// `x`: cinema `vignette`, `y`: `film_grain`, `z`: `1 / width`, `w`: `1 / height`.
+    pub post_params: [f32; 4],
 }
 
 #[repr(C)]

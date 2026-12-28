@@ -9,7 +9,20 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::routing::{delete, get, post};
 #[cfg(feature = "http")]
 use axum::{Json, Router};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
+#[cfg(feature = "http")]
+use serde_json::json;
+
+#[inline(never)]
+fn res_contents(uri: &str, mime: &str, text: String) -> Value {
+    let mut item = Map::with_capacity(3);
+    item.insert("uri".into(), Value::from(uri));
+    item.insert("mimeType".into(), Value::from(mime));
+    item.insert("text".into(), Value::String(text));
+    let mut wrap = Map::with_capacity(1);
+    wrap.insert("contents".into(), Value::Array(vec![Value::Object(item)]));
+    Value::Object(wrap)
+}
 use std::io::{BufRead, Write};
 #[cfg(feature = "http")]
 use std::net::SocketAddr;
@@ -119,28 +132,29 @@ impl McpDispatcher {
         }
 
         match req.method.as_str() {
-            "initialize" => Some(JsonRpcResponse::ok(
-                id,
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false },
-                    },
-                    "serverInfo": {
-                        "name": "bary-studio-mcp",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "instructions": "Bary AI-native 3D/CAD & GPU cinema path-tracing engine. Use `bary_run` (Bary-Pipe DSL) to build, CSG-cut, bevel/shell/extrude, snap (`| place(on=\"$base.top\")`), shade, light, export (.stl/.3mf/.svg/.glb/.usda/.html), and GPU path-trace in one call. Use `bary_eval` for millisecond topology/watertight/penetration diagnostics and deterministic autofix; call `bary_spec` or read `bary://spec/pipe` for syntax."
-                }),
-            )),
-            "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
+            "initialize" => {
+                let raw = concat!(
+                    r#"{"protocolVersion":""#,
+                    "2025-03-26",
+                    r#"","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"bary-studio-mcp","version":""#,
+                    env!("CARGO_PKG_VERSION"),
+                    r#""},"instructions":"Bary AI-native 3D/CAD & GPU cinema path-tracing engine. Use `bary_run` (Bary-Pipe DSL) to build, CSG-cut, bevel/shell/extrude, snap (`| place(on=\"$base.top\")`), shade, light, export (.stl/.3mf/.svg/.glb/.usda/.html), and GPU path-trace in one call. Use `bary_eval` for millisecond topology/watertight/penetration diagnostics and deterministic autofix; call `bary_spec` or read `bary://spec/pipe` for syntax."}"#,
+                );
+                let mut val: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+                if let Value::Object(ref mut m) = val {
+                    m.insert("protocolVersion".into(), Value::from(MCP_PROTOCOL_VERSION));
+                }
+                Some(JsonRpcResponse::ok(id, val))
+            }
+            "ping" => Some(JsonRpcResponse::ok(id, Value::Object(Map::new()))),
             "tools/list" => {
                 let list = match self.profile {
                     McpToolProfile::Slim => tools::list_tools_slim(),
                     McpToolProfile::Full => tools::list_tools(),
                 };
-                Some(JsonRpcResponse::ok(id, json!({ "tools": list })))
+                let mut m = Map::with_capacity(1);
+                m.insert("tools".into(), serde_json::to_value(list).unwrap_or(Value::Null));
+                Some(JsonRpcResponse::ok(id, Value::Object(m)))
             }
             "tools/call" => {
                 let Some(params) = req.params.as_ref().and_then(|v| v.as_object()) else {
@@ -158,7 +172,7 @@ impl McpDispatcher {
                     return Some(JsonRpcResponse::err(id, -32602, "missing tool 'name'"));
                 };
                 let args = match params.get("arguments") {
-                    None | Some(Value::Null) => json!({}),
+                    None | Some(Value::Null) => Value::Object(Map::new()),
                     Some(v @ Value::Object(_)) => v.clone(),
                     Some(_) => {
                         return Some(JsonRpcResponse::err(
@@ -185,31 +199,13 @@ impl McpDispatcher {
                     }
                 }
             }
-            "resources/list" => Some(JsonRpcResponse::ok(
-                id,
-                json!({
-                    "resources": [
-                        {
-                            "uri": "bary://scene/summary",
-                            "name": "Live Scene Summary",
-                            "mimeType": "application/json",
-                            "description": "Structured JSON graph of all entities, bounds, materials, lights, and cameras."
-                        },
-                        {
-                            "uri": "bary://scene/history",
-                            "name": "Recent Command & AI Activity Log",
-                            "mimeType": "application/json",
-                            "description": "Ordered log of recent UI and MCP commands with Undo/Redo depth."
-                        },
-                        {
-                            "uri": "bary://spec/pipe",
-                            "name": "Bary-Pipe DSL Specification",
-                            "mimeType": "text/plain",
-                            "description": "Compact (~850 token) grammar, CAD modifiers, material presets, and export/render reference for Bary-Pipe."
-                        }
-                    ]
-                }),
-            )),
+            "resources/list" => {
+                const RES_LIST: &str = r#"{"resources":[{"uri":"bary://scene/summary","name":"Live Scene Summary","mimeType":"application/json","description":"Structured JSON graph of all entities, bounds, materials, lights, and cameras."},{"uri":"bary://scene/history","name":"Recent Command & AI Activity Log","mimeType":"application/json","description":"Ordered log of recent UI and MCP commands with Undo/Redo depth."},{"uri":"bary://spec/pipe","name":"Bary-Pipe DSL Specification","mimeType":"text/plain","description":"Compact (~850 token) grammar, CAD modifiers, material presets, and export/render reference for Bary-Pipe."}]}"#;
+                Some(JsonRpcResponse::ok(
+                    id,
+                    serde_json::from_str(RES_LIST).unwrap_or(Value::Null),
+                ))
+            }
             "resources/read" => {
                 let Some(params) = req.params.as_ref().and_then(|v| v.as_object()) else {
                     return Some(JsonRpcResponse::err(
@@ -231,52 +227,39 @@ impl McpDispatcher {
                 };
                 match uri {
                     "bary://scene/summary" => {
-                        let out = tools::call_tool(&shared, "scene_summary", json!({}));
+                        let out = tools::call_tool(&shared, "scene_summary", Value::Object(Map::new()));
                         let text = match out.content.first() {
                             Some(crate::protocol::ToolContent::Text { text }) => text.clone(),
                             _ => "{}".into(),
                         };
                         Some(JsonRpcResponse::ok(
                             id,
-                            json!({
-                                "contents": [{
-                                    "uri": uri,
-                                    "mimeType": "application/json",
-                                    "text": text,
-                                }]
-                            }),
+                            res_contents(uri, "application/json", text),
                         ))
                     }
                     "bary://scene/history" => {
                         let text = match shared.engine.lock() {
-                            Ok(eng) => serde_json::to_string_pretty(&json!({
-                                "undo_depth": eng.undo_depth(),
-                                "redo_depth": eng.redo_depth(),
-                                "recent_log": eng.recent_log(),
-                            }))
-                            .unwrap_or_else(|_| "{}".into()),
+                            Ok(eng) => {
+                                let mut m = Map::with_capacity(3);
+                                m.insert("undo_depth".into(), Value::from(eng.undo_depth()));
+                                m.insert("redo_depth".into(), Value::from(eng.redo_depth()));
+                                m.insert(
+                                    "recent_log".into(),
+                                    serde_json::to_value(eng.recent_log()).unwrap_or(Value::Null),
+                                );
+                                serde_json::to_string_pretty(&Value::Object(m))
+                                    .unwrap_or_else(|_| "{}".into())
+                            }
                             Err(_) => "{}".into(),
                         };
                         Some(JsonRpcResponse::ok(
                             id,
-                            json!({
-                                "contents": [{
-                                    "uri": uri,
-                                    "mimeType": "application/json",
-                                    "text": text,
-                                }]
-                            }),
+                            res_contents(uri, "application/json", text),
                         ))
                     }
                     "bary://spec/pipe" => Some(JsonRpcResponse::ok(
                         id,
-                        json!({
-                            "contents": [{
-                                "uri": uri,
-                                "mimeType": "text/plain",
-                                "text": crate::eval::BARY_PIPE_SPEC,
-                            }]
-                        }),
+                        res_contents(uri, "text/plain", crate::eval::BARY_PIPE_SPEC.to_string()),
                     )),
                     _ => Some(JsonRpcResponse::err(
                         id,

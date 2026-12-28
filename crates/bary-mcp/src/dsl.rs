@@ -13,7 +13,16 @@ use bary_command::{Command, CommandResult, CommandSource};
 use bary_geo::{BooleanOp, CinemaAssetSpec, PrimitiveSpec};
 use bary_math::Vec3;
 use bary_scene::{CameraId, EntityId, InterpolationMode, MaterialId, SkyModel, ToneMapper, TrackTarget};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
+
+#[inline(never)]
+fn dsl_obj(pairs: &[(&str, Value)]) -> Value {
+    let mut m = Map::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        m.insert((*k).into(), v.clone());
+    }
+    Value::Object(m)
+}
 use std::path::Path;
 use std::time::Instant;
 
@@ -592,9 +601,9 @@ impl ScalarVal {
 
     fn to_json(&self) -> Value {
         match self {
-            ScalarVal::Num(n) => json!(n),
-            ScalarVal::Str(s) => json!(s),
-            ScalarVal::Bool(b) => json!(b),
+            ScalarVal::Num(n) => Value::from(*n),
+            ScalarVal::Str(s) => Value::String(s.clone()),
+            ScalarVal::Bool(b) => Value::Bool(*b),
             ScalarVal::List(items) => Value::Array(items.iter().map(|i| i.to_json()).collect()),
         }
     }
@@ -984,7 +993,7 @@ fn call_json(shared: &SharedEngine, tool: &str, args: Value) -> Result<Value, St
             _ => None,
         })
         .unwrap_or("{}");
-    Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({ "raw": text })))
+    Ok(serde_json::from_str(text).unwrap_or_else(|_| dsl_obj(&[("raw", Value::from(text))])))
 }
 
 fn run_inline_chain_group(
@@ -1680,22 +1689,24 @@ fn run_creator(
                 .ok_or_else(|| "export() requires output file path".to_string())?;
             let lower = path.to_ascii_lowercase();
             let res = if lower.ends_with(".barys") {
-                call_json(shared, "scene_save", json!({ "path": path }))?
+                call_json(shared, "scene_save", dsl_obj(&[("path", Value::from(path.as_str()))]))?
             } else if lower.ends_with(".html") || lower.ends_with(".htm") {
                 call_json(
                     shared,
                     "export_bary_web_html",
-                    json!({ "path": path, "include_html": false }),
+                    dsl_obj(&[("path", Value::from(path.as_str())), ("include_html", Value::Bool(false))]),
                 )?
             } else if lower.ends_with(".bary.json") {
-                call_json(shared, "export_bary_ir", json!({ "path": path }))?
+                call_json(shared, "export_bary_ir", dsl_obj(&[("path", Value::from(path.as_str()))]))?
             } else {
-                call_json(shared, "io_export", json!({ "path": path }))?
+                call_json(shared, "io_export", dsl_obj(&[("path", Value::from(path.as_str()))]))?
             };
             let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            state
-                .exports
-                .push(json!({ "path": path, "bytes": bytes, "meta": res }));
+            state.exports.push(dsl_obj(&[
+                ("path", Value::String(path)),
+                ("bytes", Value::from(bytes)),
+                ("meta", res),
+            ]));
             Ok(None)
         }
         "render" => {
@@ -1719,35 +1730,37 @@ fn run_creator(
                 call_json(
                     shared,
                     "viewport_render",
-                    json!({
-                        "width": w,
-                        "height": h,
-                        "shading": "pbr",
-                        "quad_view": mode == "quad",
-                        "save_path": path,
-                        "include_image": false
-                    }),
+                    dsl_obj(&[
+                        ("width", Value::from(w)),
+                        ("height", Value::from(h)),
+                        ("shading", Value::from("pbr")),
+                        ("quad_view", Value::Bool(mode == "quad")),
+                        ("save_path", Value::from(path.as_str())),
+                        ("include_image", Value::Bool(false)),
+                    ]),
                 )?
             } else {
                 call_json(
                     shared,
                     "pathtrace_render",
-                    json!({
-                        "width": w,
-                        "height": h,
-                        "samples": spp,
-                        "max_bounces": bounces,
-                        "denoise": denoise,
-                        "aperture": aperture,
-                        "focus_distance": focus,
-                        "save_path": path,
-                        "include_image": false
-                    }),
+                    dsl_obj(&[
+                        ("width", Value::from(w)),
+                        ("height", Value::from(h)),
+                        ("samples", Value::from(spp)),
+                        ("max_bounces", Value::from(bounces)),
+                        ("denoise", Value::Bool(denoise)),
+                        ("aperture", Value::from(aperture)),
+                        ("focus_distance", Value::from(focus)),
+                        ("save_path", Value::from(path.as_str())),
+                        ("include_image", Value::Bool(false)),
+                    ]),
                 )?
             };
-            state
-                .renders
-                .push(json!({ "path": path, "mode": mode, "result": res }));
+            state.renders.push(dsl_obj(&[
+                ("path", Value::String(path)),
+                ("mode", Value::String(mode)),
+                ("result", res),
+            ]));
             Ok(None)
         }
         #[cfg(feature = "full-tools")]
@@ -1766,19 +1779,21 @@ fn run_creator(
             let res = call_json(
                 shared,
                 "cinema_render_sequence",
-                json!({
-                    "output_dir": dir,
-                    "frames": frames,
-                    "width": w,
-                    "height": h,
-                    "samples": spp,
-                    "max_bounces": bounces,
-                    "temporal_reuse": true
-                }),
+                dsl_obj(&[
+                    ("output_dir", Value::from(dir.as_str())),
+                    ("frames", Value::from(frames)),
+                    ("width", Value::from(w)),
+                    ("height", Value::from(h)),
+                    ("samples", Value::from(spp)),
+                    ("max_bounces", Value::from(bounces)),
+                    ("temporal_reuse", Value::Bool(true)),
+                ]),
             )?;
-            state.renders.push(
-                json!({ "output_dir": dir, "mode": "video_sequence", "result": res }),
-            );
+            state.renders.push(dsl_obj(&[
+                ("output_dir", Value::String(dir)),
+                ("mode", Value::from("video_sequence")),
+                ("result", res),
+            ]));
             Ok(None)
         }
         #[cfg(not(feature = "full-tools"))]
@@ -2499,23 +2514,25 @@ pub fn execute_bary_pipe_with_options(
         params.insert(k, v.to_json());
     }
 
-    let mut out = json!({
-        "ok": true,
-        "statements_executed": stmts.len(),
-        "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
-        "entities": entities,
-        "vertices": vertices,
-        "triangles": triangles,
-        "bindings": bindings,
-        "audit": state.audit_report,
-        "exports": state.exports,
-        "renders": state.renders,
-    });
+    let mut out_map = Map::with_capacity(12);
+    out_map.insert("ok".into(), Value::Bool(true));
+    out_map.insert("statements_executed".into(), Value::from(stmts.len()));
+    out_map.insert(
+        "elapsed_ms".into(),
+        Value::from((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
+    );
+    out_map.insert("entities".into(), Value::from(entities));
+    out_map.insert("vertices".into(), Value::from(vertices));
+    out_map.insert("triangles".into(), Value::from(triangles));
+    out_map.insert("bindings".into(), Value::Object(bindings));
+    out_map.insert("audit".into(), state.audit_report.unwrap_or(Value::Null));
+    out_map.insert("exports".into(), Value::Array(state.exports));
+    out_map.insert("renders".into(), Value::Array(state.renders));
     if !params.is_empty() {
-        out["params"] = Value::Object(params);
+        out_map.insert("params".into(), Value::Object(params));
     }
     if let Some(ev) = state.eval_report {
-        out["eval"] = ev;
+        out_map.insert("eval".into(), ev);
     }
-    Ok(out)
+    Ok(Value::Object(out_map))
 }
