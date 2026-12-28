@@ -328,18 +328,34 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
         return sanitize_radiance(col);
     }
 
-    let sky_t = pow(max(y, 0.0), select(0.55, 0.45, sky_model == 1u));
+    if (sky_model == 1u) {
+        let sun_dir = safe_normalize(cam.sun_dir_color.xyz, vec3<f32>(0.0, 1.0, 0.0));
+        let nish_d = safe_normalize(mix(d, vec3<f32>(0.0, 1.0, 0.0), r * r * 0.45), d);
+        var col = eval_nishita_sky_core(
+            nish_d,
+            sun_dir,
+            cam.fog_params.w,
+            cam.fog_albedo.w,
+            0.42,
+            vec3<f32>(1.0, 0.96, 0.90),
+            0.0046,
+            1.0,
+            false,
+        );
+        let sun_dot = max(dot(d, sun_dir), 0.0);
+        let spec_pow = mix(128.0, 4.0, r * r);
+        col += vec3<f32>(1.0, 0.94, 0.84) * pow(sun_dot, spec_pow) * mix(1.6, 0.15, r);
+        return sanitize_radiance(col);
+    }
+
+    let sky_t = pow(max(y, 0.0), 0.55);
     let upper = mix(cam.sky_horizon.rgb, cam.sky_zenith.rgb, sky_t);
     let lower = mix(cam.sky_horizon.rgb * 0.55, cam.ground_color.rgb, clamp(-y * 2.0, 0.0, 1.0));
     var col = select(lower, upper, y >= 0.0);
     let sun_dir = safe_normalize(cam.sun_dir_color.xyz, vec3<f32>(0.0, 1.0, 0.0));
     let sun_dot = max(dot(d, sun_dir), 0.0);
     let spec_pow = mix(128.0, 4.0, r * r);
-    let sun_boost = select(1.0, 1.8, sky_model == 1u);
-    if (sky_model == 1u) {
-        col += vec3<f32>(0.42, 0.24, 0.12) * exp(-abs(y) * 6.0) * pow(sun_dot, 3.0);
-    }
-    col += vec3<f32>(1.0, 0.96, 0.90) * pow(sun_dot, spec_pow) * mix(1.4, 0.15, r) * sun_boost;
+    col += vec3<f32>(1.0, 0.96, 0.90) * pow(sun_dot, spec_pow) * mix(1.4, 0.15, r);
     return sanitize_radiance(col);
 }
 
@@ -444,66 +460,6 @@ fn sample_spot_shadow_pcf8(world_pos: vec3<f32>, n: vec3<f32>, frag_xy: vec2<f32
         sum += textureSampleCompare(spot_shadow_map, shadow_sampler, suv, ref_depth);
     }
     return mix(1.0, sum * 0.125, in_bounds);
-}
-
-// Blender 5.3.1 calibrated 25-stop AgX Punchy tone mapping + exact IEC 61966-2-1 sRGB EOTF
-fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
-    var tbl = array<f32, 23>(
-        0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555,
-        0.13984, 0.18287, 0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833,
-        0.78577, 0.84625, 0.89479, 0.93620, 0.96856, 0.99790, 1.00000,
-    );
-    let u = clamp(x25_in * 32.0, 0.0, 22.0);
-    let i0 = min(u32(u), 21u);
-    let f = u - f32(i0);
-    return mix(tbl[i0], tbl[i0 + 1u], f);
-}
-
-fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.6285, 0.1105, 0.0885),
-        vec3<f32>(0.2785, 0.7785, 0.1880),
-        vec3<f32>(0.0930, 0.1110, 0.7235),
-    );
-    let agx_outset = mat3x3<f32>(
-        vec3<f32>( 1.6095, -0.1755, -0.1560),
-        vec3<f32>(-0.4510,  1.2025, -0.2915),
-        vec3<f32>(-0.1585, -0.0270,  1.4475),
-    );
-    var v = max(agx_mat * max(sanitize_radiance(val_in), vec3<f32>(1e-6)), vec3<f32>(1e-6));
-    var x25 = clamp((log2(v) + 12.47393) / 25.0, vec3<f32>(0.0), vec3<f32>(1.0));
-    if (punchy) {
-        let sh_e = 0.3930;
-        let t = clamp((vec3<f32>(sh_e) - x25) / sh_e, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
-    }
-    let y = vec3<f32>(agx_curve_1d_scalar(x25.r), agx_curve_1d_scalar(x25.g), agx_curve_1d_scalar(x25.b));
-    let y_lin = pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4));
-    return clamp(sanitize_vec3(agx_outset * y_lin), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn apply_tone_map(val_in: vec3<f32>, tm_mode: u32) -> vec3<f32> {
-    if (tm_mode == 0u) {
-        return agx_tonemap(val_in, true);
-    }
-    if (tm_mode == 1u) {
-        return agx_tonemap(val_in, false);
-    }
-    let x = sanitize_radiance(val_in);
-    if (tm_mode == 2u) {
-        return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-    return clamp(x / (x + vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn linear_to_srgb_ch(c_in: f32) -> f32 {
-    let c = clamp(sanitize_f32(c_in, 0.0), 0.0, 1.0);
-    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308);
-}
-
-fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(linear_to_srgb_ch(v.r), linear_to_srgb_ch(v.g), linear_to_srgb_ch(v.b));
 }
 
 fn srgb_to_linear_ch(c_in: f32) -> f32 {

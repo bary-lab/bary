@@ -917,41 +917,26 @@ impl BaryRenderer {
             &hdri_sampler,
         );
 
-        // Compile deflate-compressed WGSL shaders
+        // Compile solid-compressed WGSL shaders
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio PBR Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl_with_procedural(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/pbr.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader_with_common(crate::SHADER_PBR)),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio Shadow Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/shadow.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader(crate::SHADER_SHADOW)),
         });
         let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio Sky Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/sky.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader_with_common(crate::SHADER_SKY)),
         });
         let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio Grid Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/grid.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader(crate::SHADER_GRID)),
         });
         let gizmo_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio Gizmo Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/gizmo.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader(crate::SHADER_GIZMO)),
         });
 
         let mesh_vertex_layout = wgpu::VertexBufferLayout {
@@ -1488,7 +1473,7 @@ impl BaryRenderer {
         };
 
         let gpu_lights = build_gpu_lights(scene);
-        let active_light_count = scene.lights.len().min(self.light_capacity) as f32;
+        let active_light_count = gpu_lights.len().min(self.light_capacity) as f32;
         self.ctx
             .queue
             .write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&gpu_lights));
@@ -1553,7 +1538,7 @@ impl BaryRenderer {
                 scene.environment.fog_density.max(0.0),
                 scene.environment.fog_height_falloff.max(0.0),
                 scene.environment.fog_anisotropy.clamp(-0.95, 0.95),
-                0.0,
+                scene.environment.turbidity.clamp(1.2, 10.0),
             ],
             fog_albedo: {
                 let s2l = |c: f32| {
@@ -1561,7 +1546,7 @@ impl BaryRenderer {
                     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
                 };
                 let fa = scene.environment.fog_albedo;
-                [s2l(fa[0]), s2l(fa[1]), s2l(fa[2]), 0.0]
+                [s2l(fa[0]), s2l(fa[1]), s2l(fa[2]), scene.environment.ozone.clamp(0.0, 3.0)]
             },
         };
         self.ctx

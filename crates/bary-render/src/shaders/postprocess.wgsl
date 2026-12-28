@@ -62,85 +62,9 @@ fn hash12(p: vec2<f32>) -> f32 {
 // ============================================================================
 // Exact Blender 5.3.1 OCIO AgX (25-Stop Base + AgX - Punchy Log Look)
 // ============================================================================
-// Calibrated directly against Blender 5.3.1's `AgX_Base_sRGB.cube` + `AgX - Punchy`
-// OCIO config across 216 HDR/sRGB swatches (25-stop log2 range [-12.47393, +12.52607],
-// Rec.1886 gamma 2.4 -> IEC sRGB display encoding, zero over-saturation or shadow crush!).
-
-fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
-    let tbl = array<f32, 23>(
-        0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555,
-        0.13984, 0.18287, 0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833,
-        0.78577, 0.84625, 0.89479, 0.93620, 0.96856, 0.99790, 1.00000,
-    );
-    let u = clamp(x25_in * 32.0, 0.0, 22.0);
-    let i0 = min(u32(u), 21u);
-    let f = u - f32(i0);
-    return mix(tbl[i0], tbl[i0 + 1u], f);
-}
-
-fn agx_curve_1d(x25: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        agx_curve_1d_scalar(x25.r),
-        agx_curve_1d_scalar(x25.g),
-        agx_curve_1d_scalar(x25.b),
-    );
-}
-
-fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
-    // Column-major Blender 5.3.1 calibrated AgX inset & linear-display outset matrices
-    // (row-sums = 1.0000; linear outset AFTER Rec.1886 pow 2.4 cuts saturated chroma error 2.5x!)
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.6285, 0.1105, 0.0885),
-        vec3<f32>(0.2785, 0.7785, 0.1880),
-        vec3<f32>(0.0930, 0.1110, 0.7235),
-    );
-    let agx_outset = mat3x3<f32>(
-        vec3<f32>( 1.6095, -0.1755, -0.1560),
-        vec3<f32>(-0.4510,  1.2025, -0.2915),
-        vec3<f32>(-0.1585, -0.0270,  1.4475),
-    );
-
-    let min_ev = -12.47393;
-    let span_ev = 25.0;
-
-    var v = max(sanitize_radiance(val_in), vec3<f32>(1e-6));
-    v = max(agx_mat * v, vec3<f32>(1e-6));
-    var x25 = clamp((log2(v) - min_ev) / span_ev, vec3<f32>(0.0), vec3<f32>(1.0));
-
-    if (punchy) {
-        // Exact Blender 5.3.1 `AgX - Punchy` look in AgX Log space:
-        // GradingTone shadow toe + CDL power (1.0937)
-        let sh_e = 0.3930;
-        let t = clamp((vec3<f32>(sh_e) - x25) / sh_e, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
-    }
-
-    // Apply AgX 1D sigmoid -> linearize Rec.1886 (gamma 2.4) -> linear outset matrix -> IEC sRGB!
-    let y = agx_curve_1d(x25);
-    let y_lin = pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4));
-    return clamp(sanitize_vec3(agx_outset * y_lin), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
 fn aces_tonemap(x_in: vec3<f32>) -> vec3<f32> {
     let x = sanitize_radiance(x_in);
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn linear_to_srgb_channel(c_in: f32) -> f32 {
-    let c = clamp(sanitize_f32(c_in, 0.0), 0.0, 1.0);
-    if (c <= 0.0031308) {
-        return 12.92 * c;
-    }
-    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
-
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        linear_to_srgb_channel(c.r),
-        linear_to_srgb_channel(c.g),
-        linear_to_srgb_channel(c.b),
-    );
 }
 
 @compute @workgroup_size(8, 8, 1)

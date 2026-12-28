@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.52] - 2026-12-28
+
+### Added — Real-Time PBR Viewport Multiple-Scattering Nishita Physical Sky, IBL & Auto-Sun Parity (`gpu` gated — 0 B in `bary-lite`)
+- **Single-Source-of-Truth Nishita Rayleigh + Mie Physical Atmosphere (`crates/bary-render/src/shaders/{procedural_common,pathtrace,pbr,sky}.wgsl`)**:
+  - Extracted `eval_nishita_sky_core()` into `procedural_common.wgsl` shared across `pathtrace.wgsl`, `pbr.wgsl`, and `sky.wgsl`, bringing physically accurate daylight & golden-hour Rayleigh + Mie scattering, ozone absorption, turbidity, and solar disk rendering into the 60+ FPS real-time PBR viewport (`0 B` `CameraUniform` growth via `fog_params.w`/`fog_albedo.w`, **0 B in `bary-lite`**).
+- **Physical Nishita Auto-Sun Direction, Shadows & Air-Mass Attenuation (`crates/bary-render/src/{types,renderer,lib}.rs`)**:
+  - Wired `nishita_sun_to_light(scene)` into `compute_shadow_cascades()` and auto-injected the air-mass-attenuated Nishita directional sun in `build_gpu_lights()` when `SkyModel::NishitaPhysical` is active without an explicit directional light, closing the lighting/shadow gap between real-time `--preview` and GPU path tracing (`48/48` live Metal GPU tests).
+
 ## [2.5.51] - 2026-12-28
 
 ### Added — Pixar OpenUSD `UsdGeomPointInstancer` Round-Trip & macOS CI Runner Upgrade (`full-io` gated — 0 B in `bary-lite`)

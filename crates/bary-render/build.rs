@@ -88,12 +88,16 @@ fn main() {
     let dst_dir = Path::new(&out_dir).join("shaders");
     fs::create_dir_all(&dst_dir).expect("create OUT_DIR/shaders");
 
-    for &name in SHADERS {
+    let mut solid = String::with_capacity(128 * 1024);
+    for (i, &name) in SHADERS.iter().enumerate() {
         let src_path = Path::new("src/shaders").join(name);
         println!("cargo:rerun-if-changed={}", src_path.display());
         let src = fs::read_to_string(&src_path).expect("read wgsl shader");
-        let min = minify_wgsl(&src);
-        let compressed = miniz_oxide::deflate::compress_to_vec(min.as_bytes(), 10);
-        fs::write(dst_dir.join(format!("{name}.z")), compressed).expect("write compressed wgsl");
+        if i > 0 {
+            solid.push('\0');
+        }
+        solid.push_str(&minify_wgsl(&src));
     }
+    let compressed = miniz_oxide::deflate::compress_to_vec(solid.as_bytes(), 10);
+    fs::write(dst_dir.join("all_shaders.pack.z"), compressed).expect("write solid wgsl pack");
 }

@@ -38,58 +38,6 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
     return out;
 }
 
-fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
-    var tbl = array<f32, 23>(
-        0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555,
-        0.13984, 0.18287, 0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833,
-        0.78577, 0.84625, 0.89479, 0.93620, 0.96856, 0.99790, 1.00000,
-    );
-    let u = clamp(x25_in * 32.0, 0.0, 22.0);
-    let i0 = min(u32(u), 21u);
-    return mix(tbl[i0], tbl[i0 + 1u], u - f32(i0));
-}
-
-fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.6285, 0.1105, 0.0885),
-        vec3<f32>(0.2785, 0.7785, 0.1880),
-        vec3<f32>(0.0930, 0.1110, 0.7235),
-    );
-    let agx_outset = mat3x3<f32>(
-        vec3<f32>( 1.6095, -0.1755, -0.1560),
-        vec3<f32>(-0.4510,  1.2025, -0.2915),
-        vec3<f32>(-0.1585, -0.0270,  1.4475),
-    );
-    var v = max(agx_mat * max(val_in, vec3<f32>(1e-6)), vec3<f32>(1e-6));
-    var x25 = clamp((log2(v) + 12.47393) / 25.0, vec3<f32>(0.0), vec3<f32>(1.0));
-    if (punchy) {
-        let t = clamp((vec3<f32>(0.3930) - x25) / 0.3930, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
-        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
-    }
-    let y = vec3<f32>(agx_curve_1d_scalar(x25.r), agx_curve_1d_scalar(x25.g), agx_curve_1d_scalar(x25.b));
-    return clamp(agx_outset * pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4)), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn apply_tone_map(val_in: vec3<f32>, tm_mode: u32) -> vec3<f32> {
-    if (tm_mode == 0u) {
-        return agx_tonemap(val_in, true);
-    }
-    if (tm_mode == 1u) {
-        return agx_tonemap(val_in, false);
-    }
-    let x = max(val_in, vec3<f32>(0.0));
-    if (tm_mode == 2u) {
-        return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-    return clamp(x / (x + vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn linear_to_srgb_ch(c_in: f32) -> f32 {
-    let c = clamp(c_in, 0.0, 1.0);
-    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308);
-}
-
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let mode = u32(cam.params.x + 0.5);
@@ -129,6 +77,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let low = mix(cam.sky_horizon.rgb * 0.35, cam.ground_color.rgb, clamp(-y * 3.0, 0.0, 1.0));
         let haze = exp(-abs(y) * 9.0) * vec3<f32>(0.24, 0.08, 0.22);
         col = (select(low, night, y >= 0.0) + haze) * max(cam.params.y, 0.12);
+    } else if (sky_model == 1u) {
+        col = eval_nishita_sky_core(
+            world_dir,
+            cam.sun_dir_color.xyz,
+            cam.fog_params.w,
+            cam.fog_albedo.w,
+            cam.params.y * 0.42,
+            vec3<f32>(1.0, 0.96, 0.90),
+            0.0046,
+            2.2,
+            true,
+        );
     } else {
         let upper = mix(cam.sky_horizon.rgb, cam.sky_zenith.rgb, pow(max(y, 0.0), 0.5));
         let lower = mix(cam.sky_horizon.rgb * 0.45, cam.ground_color.rgb, clamp(-y * 3.0, 0.0, 1.0));

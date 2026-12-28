@@ -528,6 +528,36 @@ pub fn compute_spot_shadow_matrix(scene: &Scene) -> Option<(usize, Mat4)> {
     compute_spot_shadow_matrix_for_focus(scene, scene.active_camera().target)
 }
 
+/// Compute unit direction vector pointing *toward* the physical Nishita sun and its
+/// Rayleigh/Mie/Ozone air-mass transmittance RGB factor (shared by PBR viewport & path tracer).
+pub fn nishita_sun_to_light(scene: &Scene) -> Vec3 {
+    let elev = scene.environment.sun_elevation_deg.to_radians();
+    let azim = scene.environment.sun_azimuth_deg.to_radians();
+    Vec3::new(
+        -elev.cos() * azim.cos(),
+        elev.sin(),
+        elev.cos() * azim.sin(),
+    )
+    .normalize_or(Vec3::Y)
+}
+
+pub(crate) fn nishita_sun_transmittance(scene: &Scene, to_sun: Vec3) -> [f32; 3] {
+    let sun_y = to_sun.y.max(0.02);
+    let air_mass = 1.0 / (sun_y + 0.15 * (sun_y * 90.0 + 3.885).max(0.5).powf(-1.253));
+    let turb = scene.environment.turbidity.clamp(1.2, 10.0);
+    let oz = scene.environment.ozone.clamp(0.0, 3.0);
+    let beta = [
+        0.058 + 0.021 * turb * 0.55 + 0.006 * oz,
+        0.135 + 0.021 * turb * 0.55 + 0.018 * oz,
+        0.331 + 0.021 * turb * 0.55 + 0.001 * oz,
+    ];
+    [
+        (-beta[0] * air_mass * 0.88).exp(),
+        (-beta[1] * air_mass * 0.88).exp(),
+        (-beta[2] * air_mass * 0.88).exp(),
+    ]
+}
+
 /// Compute tight 2-cascade orthographic directional shadow matrices (Near Hero + Far World)
 /// with texel-snapping stabilization and full macro-to-city scale adaptation (`0.25 m`..`250 m`).
 pub fn compute_shadow_cascades(
@@ -540,7 +570,13 @@ pub fn compute_shadow_cascades(
         .values()
         .find(|l| l.enabled && l.kind == LightKind::Directional && l.cast_shadows)
         .map(|l| l.direction.normalize_or(Vec3::NEG_Y))
-        .unwrap_or_else(|| scene.environment.sun_direction.normalize_or(Vec3::NEG_Y));
+        .unwrap_or_else(|| {
+            if scene.environment.sky_model == bary_scene::SkyModel::NishitaPhysical {
+                -nishita_sun_to_light(scene)
+            } else {
+                scene.environment.sun_direction.normalize_or(Vec3::NEG_Y)
+            }
+        });
 
     let bounds = scene.scene_bounds(true);
     let center = if bounds.is_valid() {
@@ -666,6 +702,25 @@ pub fn build_gpu_lights(scene: &Scene) -> Vec<GpuLight> {
             ],
             area_u: [u_axis.x, u_axis.y, u_axis.z, hw],
             area_v: [v_axis.x, v_axis.y, v_axis.z, hh],
+        });
+    }
+    let has_directional = scene
+        .lights
+        .values()
+        .any(|l| l.enabled && l.effective_radiometric_intensity() > 1e-5 && l.kind == LightKind::Directional);
+    if !has_directional && scene.environment.sky_model == bary_scene::SkyModel::NishitaPhysical && out.len() < 64 {
+        let to_sun = nishita_sun_to_light(scene);
+        let dir = -to_sun;
+        let att = nishita_sun_transmittance(scene, to_sun);
+        let sc = scene.environment.sun_color;
+        let sun_int = 3.8 * scene.environment.ambient_intensity.max(0.25);
+        out.push(GpuLight {
+            pos_kind: [0.0; 4],
+            dir_range: [dir.x, dir.y, dir.z, 200.0],
+            color_int: [sc[0] * att[0], sc[1] * att[1], sc[2] * att[2], sun_int],
+            spot_params: [0.9, 0.8, 1.0, 1.0],
+            area_u: [1.0, 0.0, 0.0, 0.0],
+            area_v: [0.0, 0.0, 1.0, 0.0],
         });
     }
     if out.is_empty() {

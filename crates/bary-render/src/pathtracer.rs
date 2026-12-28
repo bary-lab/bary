@@ -418,24 +418,15 @@ impl GpuPathTracer {
 
         let pt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio v2 Cinema PathTrace Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl_with_procedural(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/pathtrace.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader_with_common(crate::SHADER_PATHTRACE)),
         });
         let svgf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio v2 SVGF Denoiser Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/svgf.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader(crate::SHADER_SVGF)),
         });
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio v2 Optical PostProcess & AgX Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/shaders/postprocess.wgsl.z"
-            )))),
+            source: wgpu::ShaderSource::Wgsl(crate::load_shader_with_common(crate::SHADER_POSTPROCESS)),
         });
 
         // PathTrace bind group 0 (Scene: Uniform + Flat SAH BVH + Instances + Tris + Mats + Lights + HDRI + 2D PBR Textures + Sky 2D CDF)
@@ -3012,30 +3003,15 @@ fn pack_pt_lights_and_emissive(
         .values()
         .any(|l| l.enabled && l.intensity > 1e-5 && l.kind == LightKind::Directional);
     if !has_directional && scene.environment.sky_model == SkyModel::NishitaPhysical {
-        let elev_rad = scene.environment.sun_elevation_deg.to_radians();
-        let azim_rad = scene.environment.sun_azimuth_deg.to_radians();
-        let to_sun = Vec3::new(
-            -elev_rad.cos() * azim_rad.cos(),
-            elev_rad.sin(),
-            elev_rad.cos() * azim_rad.sin(),
-        )
-        .normalize_or(Vec3::Y);
+        let to_sun = crate::types::nishita_sun_to_light(scene);
         let dir = -to_sun;
-        let sun_y = to_sun.y.max(0.02);
-        let air_mass = 1.0 / (sun_y + 0.15 * (sun_y * 90.0 + 3.885).max(0.5).powf(-1.253));
-        let turb = scene.environment.turbidity.clamp(1.2, 10.0);
-        let oz = scene.environment.ozone.clamp(0.0, 3.0);
-        let beta = [
-            0.058 + 0.021 * turb * 0.55 + 0.006 * oz,
-            0.135 + 0.021 * turb * 0.55 + 0.018 * oz,
-            0.331 + 0.021 * turb * 0.55 + 0.001 * oz,
-        ];
+        let att = crate::types::nishita_sun_transmittance(scene, to_sun);
         let sky_scale = scene.environment.ambient_intensity.max(0.25);
         let sun_strength = 92.0 * sky_scale;
         let col_lin = [
-            srgb_to_linear(scene.environment.sun_color[0]) * (-beta[0] * air_mass * 0.88).exp() * sun_strength,
-            srgb_to_linear(scene.environment.sun_color[1]) * (-beta[1] * air_mass * 0.88).exp() * sun_strength,
-            srgb_to_linear(scene.environment.sun_color[2]) * (-beta[2] * air_mass * 0.88).exp() * sun_strength,
+            srgb_to_linear(scene.environment.sun_color[0]) * att[0] * sun_strength,
+            srgb_to_linear(scene.environment.sun_color[1]) * att[1] * sun_strength,
+            srgb_to_linear(scene.environment.sun_color[2]) * att[2] * sun_strength,
         ];
         let lum = 0.2126 * col_lin[0] + 0.7152 * col_lin[1] + 0.0722 * col_lin[2];
         let up_hint = if dir.dot(Vec3::Y).abs() > 0.99 { Vec3::Z } else { Vec3::Y };

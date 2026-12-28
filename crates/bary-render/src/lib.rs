@@ -28,26 +28,45 @@ pub(crate) const fn dbg_label(s: &'static str) -> Option<&'static str> {
     if cfg!(debug_assertions) { Some(s) } else { None }
 }
 
-/// Inflate a build-time minified + raw-deflated WGSL shader (`build.rs`) into UTF-8 source.
-/// Cuts ~100 KiB of static ASCII WGSL out of `bary` & `bary-pro` with < 0.5 ms total init cost.
-#[inline(never)]
-pub(crate) fn load_wgsl(compressed: &[u8]) -> std::borrow::Cow<'static, str> {
-    let raw = miniz_oxide::inflate::decompress_to_vec(compressed)
-        .expect("embedded deflate WGSL shader must decompress cleanly");
-    let src = String::from_utf8(raw).expect("embedded WGSL shader must be valid UTF-8");
-    std::borrow::Cow::Owned(src)
+pub(crate) const SHADER_PROCEDURAL: usize = 0;
+pub(crate) const SHADER_PATHTRACE: usize = 1;
+pub(crate) const SHADER_SVGF: usize = 2;
+pub(crate) const SHADER_POSTPROCESS: usize = 3;
+pub(crate) const SHADER_PBR: usize = 4;
+pub(crate) const SHADER_SHADOW: usize = 5;
+pub(crate) const SHADER_SKY: usize = 6;
+pub(crate) const SHADER_GRID: usize = 7;
+pub(crate) const SHADER_GIZMO: usize = 8;
+
+fn shader_pack() -> &'static [String] {
+    static PACK: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    PACK.get_or_init(|| {
+        let raw = miniz_oxide::inflate::decompress_to_vec(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/shaders/all_shaders.pack.z"
+        )))
+        .expect("embedded solid WGSL shader pack must decompress cleanly");
+        let text = String::from_utf8(raw).expect("embedded WGSL shader pack must be valid UTF-8");
+        text.split('\0').map(str::to_owned).collect()
+    })
 }
 
-/// Inflate a shader prefixed with the shared 12-mode procedural micro-surface WGSL library.
+/// Borrow a build-time minified shader from the solid LZ77 WGSL pack (`build.rs`).
 #[inline(never)]
-pub(crate) fn load_wgsl_with_procedural(main_compressed: &[u8]) -> std::borrow::Cow<'static, str> {
-    let mut combined = load_wgsl(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/shaders/procedural_common.wgsl.z"
-    )))
-    .into_owned();
+pub(crate) fn load_shader(idx: usize) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(shader_pack()[idx].as_str())
+}
+
+/// Load a shader prefixed with the shared procedural micro-surface, Nishita sky & AgX library.
+#[inline(never)]
+pub(crate) fn load_shader_with_common(idx: usize) -> std::borrow::Cow<'static, str> {
+    let pack = shader_pack();
+    let common = &pack[SHADER_PROCEDURAL];
+    let main = &pack[idx];
+    let mut combined = String::with_capacity(common.len() + 1 + main.len());
+    combined.push_str(common);
     combined.push('\n');
-    combined.push_str(&load_wgsl(main_compressed));
+    combined.push_str(main);
     std::borrow::Cow::Owned(combined)
 }
 
@@ -139,15 +158,15 @@ mod tests {
     fn all_nine_wgsl_shaders_compile_cleanly_through_wgpu_naga() {
         let ctx = GpuContext::new_headless().expect("headless GPU context");
         let shaders: &[(&str, std::borrow::Cow<'static, str>)] = &[
-            ("pathtrace.wgsl", load_wgsl_with_procedural(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pathtrace.wgsl.z")))),
-            ("svgf.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/svgf.wgsl.z")))),
+            ("pathtrace.wgsl", load_shader_with_common(SHADER_PATHTRACE)),
+            ("svgf.wgsl", load_shader(SHADER_SVGF)),
             ("denoise.wgsl", include_str!("shaders/denoise.wgsl").into()),
-            ("pbr.wgsl", load_wgsl_with_procedural(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pbr.wgsl.z")))),
-            ("postprocess.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/postprocess.wgsl.z")))),
-            ("shadow.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/shadow.wgsl.z")))),
-            ("sky.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sky.wgsl.z")))),
-            ("grid.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/grid.wgsl.z")))),
-            ("gizmo.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/gizmo.wgsl.z")))),
+            ("pbr.wgsl", load_shader_with_common(SHADER_PBR)),
+            ("postprocess.wgsl", load_shader_with_common(SHADER_POSTPROCESS)),
+            ("shadow.wgsl", load_shader(SHADER_SHADOW)),
+            ("sky.wgsl", load_shader_with_common(SHADER_SKY)),
+            ("grid.wgsl", load_shader(SHADER_GRID)),
+            ("gizmo.wgsl", load_shader(SHADER_GIZMO)),
         ];
 
         for (name, src) in shaders {
@@ -4460,6 +4479,91 @@ mod tests {
         assert!(
             right_l > left_l + 60.0,
             "ORM R-channel AO must visibly darken left cavity vs open right half: left={left_l:.1}, right={right_l:.1}"
+        );
+    }
+
+    #[test]
+    fn headless_metal_viewport_nishita_physical_sky_golden_hour_and_auto_sun() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+
+        let mut scene = Scene::new_empty("ViewportNishitaTest");
+        scene.lights.clear(); // No explicit lights: auto-Nishita sun must illuminate ground & cast shadows
+        scene.environment.sky_model = bary_scene::SkyModel::NishitaPhysical;
+        scene.environment.sun_azimuth_deg = 180.0; // Place sun directly along +X/-Z in front of camera
+        scene.environment.turbidity = 3.2;
+        scene.environment.ozone = 1.0;
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.0;
+
+        // Ground plane below camera so bottom shows lit floor and upper half shows Nishita horizon & sky
+        scene.create_primitive_entity(
+            "ground",
+            bary_geo::PrimitiveSpec::Plane {
+                width: 20.0,
+                depth: 20.0,
+                subdivisions_x: 1,
+                subdivisions_z: 1,
+            },
+            bary_math::Transform::IDENTITY,
+            None,
+            vec![],
+        );
+        // Aim directly toward the azimuth of the sun (azim=180 deg -> to_sun = (+cos(e), sin(e), 0))
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 2.0, 0.0);
+        scene.active_camera_mut().target = bary_math::Vec3::new(10.0, 2.5, 0.0);
+
+        // 1. Golden hour (5 deg elevation): warm Rayleigh/Mie horizon (R > B)
+        scene.environment.sun_elevation_deg = 5.0;
+        let golden = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 96,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("golden-hour viewport render");
+
+        // 2. High noon (60 deg elevation): cool Rayleigh sky (higher blue ratio vs golden hour) & bright auto-sun ground
+        scene.environment.sun_elevation_deg = 60.0;
+        let noon = renderer
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 96,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("noon viewport render");
+
+        // Horizon sky pixel just above horizon (row 27, col 48)
+        let sky_i = (27 * 96 + 48) * 4;
+        let g_r = f32::from(golden.rgba[sky_i]);
+        let g_b = f32::from(golden.rgba[sky_i + 2]);
+        let n_r = f32::from(noon.rgba[sky_i]);
+        let n_b = f32::from(noon.rgba[sky_i + 2]);
+        assert!(
+            g_r > g_b + 12.0,
+            "golden-hour Nishita horizon must be distinctly warm (R > B + 12): R={g_r}, B={g_b}"
+        );
+        assert!(
+            (n_b / n_r.max(1.0)) > (g_b / g_r.max(1.0)) + 0.18,
+            "noon Nishita sky must be cooler than golden hour: noon=({n_r},{n_b}), golden=({g_r},{g_b})"
+        );
+
+        // Bottom-center ground pixel must be brightly lit by auto-injected Nishita directional sun even with 0 explicit lights
+        let fl_i = (58 * 96 + 48) * 4;
+        let floor_lum = (f32::from(noon.rgba[fl_i]) + f32::from(noon.rgba[fl_i + 1]) + f32::from(noon.rgba[fl_i + 2])) / 3.0;
+        assert!(
+            floor_lum > 110.0,
+            "auto-injected Nishita directional sun must brightly illuminate ground with 0 explicit lights: floor_lum={floor_lum:.1}"
         );
     }
 }

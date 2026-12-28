@@ -306,3 +306,126 @@ fn eval_procedural_surface_raw(
     }
     return res;
 }
+
+// ============================================================================
+// Shared Multiple-Scattering Nishita Rayleigh + Mie Physical Sky Atmosphere
+// (Single Source of Truth compiled into `pathtrace.wgsl`, `pbr.wgsl`, `sky.wgsl`)
+// ============================================================================
+fn eval_nishita_sky_core(
+    dir: vec3<f32>,
+    sun_dir_in: vec3<f32>,
+    turbidity_in: f32,
+    ozone_in: f32,
+    sky_scale_in: f32,
+    sun_rgb: vec3<f32>,
+    sun_ang_r: f32,
+    sun_int: f32,
+    include_sun_disk: bool,
+) -> vec3<f32> {
+    let sun_dir = proc_safe_norm(sun_dir_in, vec3<f32>(0.0, 1.0, 0.0));
+    let sun_elev = sun_dir.y;
+    let cos_theta = clamp(dir.y, -1.0, 1.0);
+    let cos_gamma = clamp(dot(dir, sun_dir), -1.0, 1.0);
+    let turbidity = clamp(turbidity_in, 1.2, 10.0);
+    let ozone = clamp(ozone_in, 0.0, 3.0);
+    let sky_scale = max(sky_scale_in, 0.25);
+
+    let sun_y = max(sun_elev, 0.02);
+    let sun_air_mass = 1.0 / (sun_y + 0.15 * pow(max(sun_y * 90.0 + 3.885, 0.5), -1.253));
+    let beta_r = vec3<f32>(0.058, 0.135, 0.331);
+    let beta_m = vec3<f32>(0.021) * turbidity * 0.55;
+    let beta_o = vec3<f32>(0.006, 0.018, 0.001) * ozone;
+    let tau_sun = exp(-(beta_r + beta_m + beta_o) * sun_air_mass * 0.48);
+
+    let y_clamped = max(cos_theta, 0.012);
+    let air_mass = 1.0 / (y_clamped + 0.15 * pow(max(y_clamped * 90.0 + 3.885, 0.5), -1.253));
+    let tau_view = exp(-(beta_r + beta_m + beta_o) * air_mass * 0.40);
+
+    let phase_r = (3.0 / (16.0 * PROC_PI)) * (1.0 + cos_gamma * cos_gamma);
+    let g = 0.76;
+    let phase_m = ((1.0 - g * g) / (4.0 * PROC_PI)) / pow(max(1.0 + g * g - 2.0 * g * cos_gamma, 0.003), 1.5);
+
+    let ext_total = max(beta_r + beta_m + beta_o, vec3<f32>(1e-4));
+    let inscatter_f = (vec3<f32>(1.0) - tau_view) / ext_total;
+    let direct_sky = (beta_r * phase_r * 1.45 + beta_m * phase_m * 0.95) * inscatter_f * tau_sun * 15.5;
+    let multi_scatter = vec3<f32>(0.48, 0.88, 1.62) * (0.42 + 0.58 * pow(y_clamped, 0.35)) * (0.32 + 0.68 * clamp(sun_elev * 2.4 + 0.15, 0.08, 1.0));
+    var sky = direct_sky + multi_scatter;
+
+    let sunset_factor = clamp(1.0 - sun_elev * 2.2, 0.0, 1.0);
+    let horizon_band = exp(-y_clamped * 5.8);
+    let mie_horizon = vec3<f32>(1.38, 1.22, 1.00) * horizon_band * (0.55 + 0.45 * clamp(sun_elev * 3.0, 0.15, 1.0));
+    sky += mie_horizon + vec3<f32>(1.55, 0.86, 0.40) * sunset_factor * horizon_band * (0.30 + 0.70 * max(cos_gamma, 0.0)) * 1.25;
+    sky *= sky_scale * 2.38;
+
+    if (cos_theta < 0.0) {
+        let g_fade = smoothstep(0.0, 0.065, -cos_theta);
+        let ground_base = vec3<f32>(0.085, 0.105, 0.145) * sky_scale * (0.45 + 0.55 * sun_y);
+        return mix(sky * 0.52, ground_base, g_fade);
+    }
+
+    if (include_sun_disk) {
+        let ang_r = max(sun_ang_r, 0.0046);
+        if (cos_gamma > cos(ang_r)) {
+            sky += sun_rgb * tau_sun * max(sun_int, 1.0) * 85.0;
+        }
+    }
+    return max(sky, vec3<f32>(0.0));
+}
+
+// Shared Blender 5.3.1 25-stop AgX Punchy/Base/ACES/Neutral tone mapping & IEC 61966-2-1 sRGB EOTF
+fn agx_curve_1d_scalar(x25_in: f32) -> f32 {
+    var tbl = array<f32, 23>(
+        0.00000, 0.00814, 0.01773, 0.02914, 0.04354, 0.06090, 0.07903, 0.10555,
+        0.13984, 0.18287, 0.23837, 0.31058, 0.40412, 0.51161, 0.61686, 0.70833,
+        0.78577, 0.84625, 0.89479, 0.93620, 0.96856, 0.99790, 1.00000,
+    );
+    let u = clamp(x25_in * 32.0, 0.0, 22.0);
+    let i0 = min(u32(u), 21u);
+    return mix(tbl[i0], tbl[i0 + 1u], u - f32(i0));
+}
+
+fn agx_tonemap(val_in: vec3<f32>, punchy: bool) -> vec3<f32> {
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.6285, 0.1105, 0.0885),
+        vec3<f32>(0.2785, 0.7785, 0.1880),
+        vec3<f32>(0.0930, 0.1110, 0.7235),
+    );
+    let agx_outset = mat3x3<f32>(
+        vec3<f32>( 1.6095, -0.1755, -0.1560),
+        vec3<f32>(-0.4510,  1.2025, -0.2915),
+        vec3<f32>(-0.1585, -0.0270,  1.4475),
+    );
+    let safe_in = select(vec3<f32>(0.0), clamp(val_in, vec3<f32>(0.0), vec3<f32>(256.0)), val_in == val_in);
+    var v = max(agx_mat * max(safe_in, vec3<f32>(1e-6)), vec3<f32>(1e-6));
+    var x25 = clamp((log2(v) + 12.47393) / 25.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (punchy) {
+        let t = clamp((vec3<f32>(0.3930) - x25) / 0.3930, vec3<f32>(0.0), vec3<f32>(1.0));
+        x25 = clamp(x25 - 1.7115 * pow(t, vec3<f32>(2.1950)) * x25, vec3<f32>(0.0), vec3<f32>(1.0));
+        x25 = pow(max(x25, vec3<f32>(0.0)), vec3<f32>(1.0937));
+    }
+    let y = vec3<f32>(agx_curve_1d_scalar(x25.r), agx_curve_1d_scalar(x25.g), agx_curve_1d_scalar(x25.b));
+    return clamp(agx_outset * pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn apply_tone_map(val_in: vec3<f32>, tm_mode: u32) -> vec3<f32> {
+    if (tm_mode == 0u) {
+        return agx_tonemap(val_in, true);
+    }
+    if (tm_mode == 1u) {
+        return agx_tonemap(val_in, false);
+    }
+    let x = select(vec3<f32>(0.0), clamp(val_in, vec3<f32>(0.0), vec3<f32>(256.0)), val_in == val_in);
+    if (tm_mode == 2u) {
+        return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return clamp(x / (x + vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn linear_to_srgb_ch(c_in: f32) -> f32 {
+    let c = clamp(select(0.0, c_in, c_in == c_in), 0.0, 1.0);
+    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308);
+}
+
+fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb_ch(v.r), linear_to_srgb_ch(v.g), linear_to_srgb_ch(v.b));
+}

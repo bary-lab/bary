@@ -578,59 +578,17 @@ fn eval_hdri(dir: vec3<f32>) -> vec3<f32> {
 }
 
 fn eval_nishita_sky(dir: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
-    let sun_dir = normalize(pt.sun_dir_radius.xyz);
-    let sun_elev = sun_dir.y;
-    let cos_theta = clamp(dir.y, -1.0, 1.0);
-    let cos_gamma = clamp(dot(dir, sun_dir), -1.0, 1.0);
-    let turbidity = clamp(pt.prev_cam_fwd.w, 1.2, 10.0);
-    let ozone = clamp(pt.prev_cam_right.w, 0.0, 3.0);
-    let sky_scale = max(pt.sky_zenith.w, 0.25);
-
-    let sun_y = max(sun_elev, 0.02);
-    let sun_air_mass = 1.0 / (sun_y + 0.15 * pow(max(sun_y * 90.0 + 3.885, 0.5), -1.253));
-    let beta_r = vec3<f32>(0.058, 0.135, 0.331);
-    let beta_m = vec3<f32>(0.021) * turbidity * 0.55;
-    let beta_o = vec3<f32>(0.006, 0.018, 0.001) * ozone;
-    let tau_sun = exp(-(beta_r + beta_m + beta_o) * sun_air_mass * 0.48);
-
-    let y_clamped = max(cos_theta, 0.012);
-    let air_mass = 1.0 / (y_clamped + 0.15 * pow(max(y_clamped * 90.0 + 3.885, 0.5), -1.253));
-    let tau_view = exp(-(beta_r + beta_m + beta_o) * air_mass * 0.40);
-
-    let phase_r = (3.0 / (16.0 * PI)) * (1.0 + cos_gamma * cos_gamma);
-    let g = 0.76;
-    let phase_m = ((1.0 - g * g) / (4.0 * PI)) / pow(max(1.0 + g * g - 2.0 * g * cos_gamma, 0.003), 1.5);
-
-    // Physically calibrated single + multiple-scattering Rayleigh/Mie atmospheric radiance
-    // matching Blender 5.x Multiple-Scattering Nishita Sky across daylight & golden hour!
-    let ext_total = max(beta_r + beta_m + beta_o, vec3<f32>(1e-4));
-    let inscatter_f = (vec3<f32>(1.0) - tau_view) / ext_total;
-    let direct_sky = (beta_r * phase_r * 1.45 + beta_m * phase_m * 0.95) * inscatter_f * tau_sun * 15.5;
-    let multi_scatter = vec3<f32>(0.48, 0.88, 1.62) * (0.42 + 0.58 * pow(y_clamped, 0.35)) * (0.32 + 0.68 * clamp(sun_elev * 2.4 + 0.15, 0.08, 1.0));
-    var sky = direct_sky + multi_scatter;
-
-    let sunset_factor = clamp(1.0 - sun_elev * 2.2, 0.0, 1.0);
-    let horizon_band = exp(-y_clamped * 5.8);
-    // Luminous Rayleigh+Mie silvery-warm atmospheric horizon glow matching Blender 5.3.1
-    let mie_horizon = vec3<f32>(1.38, 1.22, 1.00) * horizon_band * (0.55 + 0.45 * clamp(sun_elev * 3.0, 0.15, 1.0));
-    sky += mie_horizon + vec3<f32>(1.55, 0.86, 0.40) * sunset_factor * horizon_band * (0.30 + 0.70 * max(cos_gamma, 0.0)) * 1.25;
-    sky *= sky_scale * 2.38;
-
-    if (cos_theta < 0.0) {
-        // Crisp atmospheric horizon transitioning to physically calibrated dark earth/ocean albedo
-        // matching Blender 5.x Multiple-Scattering Nishita lower hemisphere!
-        let g_fade = smoothstep(0.0, 0.065, -cos_theta);
-        let ground_base = vec3<f32>(0.085, 0.105, 0.145) * sky_scale * (0.45 + 0.55 * sun_y);
-        return mix(sky * 0.52, ground_base, g_fade);
-    }
-
-    if (include_sun_disk) {
-        let ang_r = max(pt.sun_dir_radius.w, 0.0046);
-        if (cos_gamma > cos(ang_r)) {
-            sky += pt.sun_rgb.rgb * tau_sun * max(pt.ground_color.w, 1.0) * 85.0;
-        }
-    }
-    return max(sky, vec3<f32>(0.0));
+    return eval_nishita_sky_core(
+        dir,
+        pt.sun_dir_radius.xyz,
+        pt.prev_cam_fwd.w,
+        pt.prev_cam_right.w,
+        pt.sky_zenith.w,
+        pt.sun_rgb.rgb,
+        pt.sun_dir_radius.w,
+        pt.ground_color.w,
+        include_sun_disk,
+    );
 }
 
 fn eval_sky(dir: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
