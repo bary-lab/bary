@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.63] - 2026-12-28
+
+### Fixed — Unit-Aware Physical Light Audit, HDRI/Nishita Dome Autofix Preservation & Orthographic `Camera::frame_aabb`
+- **Fixed False `lighting_overexposed` on Physical Watts / Candela / Lux Lights (`crates/bary-mcp/src/audit.rs`)**:
+  - Updated `audit_scene_snapshot` to sum `light.effective_radiometric_intensity()` instead of raw unit-dependent `light.intensity`, eliminating false overexposure flags on Blender Watts and glTF `KHR_lights_punctual` Candela/Lux lights.
+- **Fixed HDRI Panorama & Physical Sky Dome Clobbering in `ai_autofix_scene` (`crates/bary-mcp/src/audit.rs`, `full-tools` gated — 0 B in `bary-lite`)**:
+  - Shared `env_has_physical_dome()` across both `audit_scene_snapshot` and `run_scene_autofix` so scenes illuminated by Radiance `.hdr` panoramas, `StudioSoftboxDome`, or sunlit `NishitaPhysical` skies are neither falsely flagged as unlit nor overwritten with an injected `AutofixSunKey`.
+- **Fixed Orthographic Framing in `Camera::frame_aabb` (`crates/bary-scene/src/camera.rs`)**:
+  - Updated `Camera::frame_aabb` to resize `ortho_half_height` (and clear stale `shift_x`/`shift_y`) when framing orthographic CAD cameras across `camera_frame_targets` and `ai_autofix_scene` (`24/24` `bary-mcp` tests).
+- **Unified `.barys` Compression on Shared `miniz_oxide` (`crates/bary-command/`)**:
+  - Replaced duplicate `flate2`/`crc32fast` dependency in `bary-command` with workspace-shared `miniz_oxide` (preserving 100% backward compatibility with legacy RFC 1952 gzip `.barys` v2 and binary `.barys` v3), permanently slimming `bary` (`16/16` `bary-command` tests).
+
 ## [2.5.62] - 2026-12-28
 
 ### Added — Pure-CPU Path Tracer Analytical Height Fog, All 4 Display Tone Mappers & Cinema Vignette Parity (`bary-lite` & `bary`)

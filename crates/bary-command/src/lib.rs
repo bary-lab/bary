@@ -3847,8 +3847,6 @@ mod tests {
 
     #[test]
     fn compact_barys_deduplicates_identical_meshes_and_preserves_backward_compat() {
-        use flate2::{Compression, write::GzEncoder};
-        use std::io::Write;
 
         let mut engine = CommandEngine::new(Scene::new_empty("CompactBarysTest"));
         // Create 40 separate entities with identical high-poly sphere meshes (40 distinct MeshIds!)
@@ -3883,9 +3881,11 @@ mod tests {
         // Compare plain JSON vs legacy un-deduplicated gzip(fast) vs new compact dedup gzip(default)
         let legacy_plain_json = serde_json::to_vec(engine.scene()).unwrap();
         let legacy_gzip_fast = {
-            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-            enc.write_all(&legacy_plain_json).unwrap();
-            enc.finish().unwrap()
+            let mut gz = vec![0x1F, 0x8B, 0x08, 0, 0, 0, 0, 0, 0, 0xFF];
+            gz.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&legacy_plain_json, 1));
+            gz.extend_from_slice(&0u32.to_le_bytes());
+            gz.extend_from_slice(&(legacy_plain_json.len() as u32).to_le_bytes());
+            gz
         };
 
         let tmp = std::env::temp_dir().join("bary_studio_compact_dedup_test.barys");

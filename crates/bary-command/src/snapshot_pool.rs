@@ -11,14 +11,44 @@ use bary_scene::{
     AnimationState, Camera, CameraId, Entity, EntityId, EnvironmentSettings, Light, LightId,
     MaterialId, MeshAsset, MeshId, PbrMaterial, Scene, TextureData, TextureId, TrackTarget,
 };
-use flate2::read::{DeflateDecoder, GzDecoder};
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::{Arc, Weak};
+
+/// Decompress a legacy RFC 1952 gzip payload using shared `miniz_oxide` (zero `flate2`/`crc32fast` bloat).
+fn decode_legacy_gzip(raw: &[u8]) -> Result<Vec<u8>, CommandError> {
+    if raw.len() < 18 || raw[0] != 0x1F || raw[1] != 0x8B || raw[2] != 8 {
+        return Err(invalid_barys("invalid legacy gzip header"));
+    }
+    let flg = raw[3];
+    let mut pos = 10usize;
+    if flg & 0x04 != 0 {
+        if pos + 2 > raw.len() {
+            return Err(invalid_barys("truncated gzip FEXTRA"));
+        }
+        let xlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+        pos = pos.checked_add(2 + xlen).ok_or_else(|| invalid_barys("bad gzip FEXTRA"))?;
+    }
+    if flg & 0x08 != 0 {
+        let end = raw.get(pos..).and_then(|s| s.iter().position(|&b| b == 0)).ok_or_else(|| invalid_barys("truncated gzip FNAME"))?;
+        pos += end + 1;
+    }
+    if flg & 0x10 != 0 {
+        let end = raw.get(pos..).and_then(|s| s.iter().position(|&b| b == 0)).ok_or_else(|| invalid_barys("truncated gzip FCOMMENT"))?;
+        pos += end + 1;
+    }
+    if flg & 0x02 != 0 {
+        pos += 2;
+    }
+    if pos + 8 > raw.len() {
+        return Err(invalid_barys("truncated gzip payload"));
+    }
+    let deflate_slice = &raw[pos..raw.len() - 8];
+    miniz_oxide::inflate::decompress_to_vec(deflate_slice)
+        .map_err(|_| invalid_barys("gzip inflate failed"))
+}
 
 /// Binary `.barys` v3 magic header: compact JSON metadata + packed binary mesh/texture blobs.
 pub const BARYS_V3_MAGIC: &[u8; 8] = b"BARYS3\0\0";
@@ -664,20 +694,18 @@ pub(crate) fn serialize_compact_barys(scene: &Scene) -> Result<Vec<u8>, CommandE
         version: scene.version,
     };
 
-    let mut meta_enc = DeflateEncoder::new(Vec::new(), Compression::fast());
     let meta_json_raw = serde_json::to_vec(&meta)?;
-    meta_enc.write_all(&meta_json_raw)?;
-    let meta_bytes = meta_enc.finish()?;
+    let meta_bytes = miniz_oxide::deflate::compress_to_vec(&meta_json_raw, 1);
 
-    let mut blob_enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+    let mut blob_buf = Vec::new();
     for (_, asset) in &compact_meshes {
-        write_vertices_le(&mut blob_enc, &asset.mesh.vertices)?;
-        write_indices_le(&mut blob_enc, &asset.mesh.indices)?;
+        write_vertices_le(&mut blob_buf, &asset.mesh.vertices)?;
+        write_indices_le(&mut blob_buf, &asset.mesh.indices)?;
     }
     for (_, tex) in &compact_textures {
-        blob_enc.write_all(&tex.pixels)?;
+        blob_buf.extend_from_slice(&tex.pixels);
     }
-    let blob_bytes = blob_enc.finish()?;
+    let blob_bytes = miniz_oxide::deflate::compress_to_vec(&blob_buf, 1);
 
     let flags = BARYS_V3_FLAG_DEFLATE_BLOB | BARYS_V3_FLAG_DEFLATE_META;
     let mut out = Vec::with_capacity(8 + 4 + 4 + meta_bytes.len() + 8 + blob_bytes.len());
@@ -702,10 +730,8 @@ fn deserialize_barys_v3(raw: &[u8]) -> Result<Scene, CommandError> {
         .ok_or_else(|| invalid_barys("truncated .barys v3 metadata"))?;
     let meta_slice = &raw[16..meta_end];
     let meta_json = if flags & BARYS_V3_FLAG_DEFLATE_META != 0 {
-        let mut dec = DeflateDecoder::new(meta_slice);
-        let mut buf = Vec::new();
-        dec.read_to_end(&mut buf)?;
-        buf
+        miniz_oxide::inflate::decompress_to_vec(meta_slice)
+            .map_err(|_| invalid_barys("corrupt .barys v3 metadata"))?
     } else {
         meta_slice.to_vec()
     };
@@ -728,10 +754,8 @@ fn deserialize_barys_v3(raw: &[u8]) -> Result<Scene, CommandError> {
         .ok_or_else(|| invalid_barys("truncated .barys v3 binary blob"))?;
     let blob_slice = &raw[blob_start..blob_end];
     let blob_raw = if flags & BARYS_V3_FLAG_DEFLATE_BLOB != 0 {
-        let mut dec = DeflateDecoder::new(blob_slice);
-        let mut buf = Vec::new();
-        dec.read_to_end(&mut buf)?;
-        buf
+        miniz_oxide::inflate::decompress_to_vec(blob_slice)
+            .map_err(|_| invalid_barys("corrupt .barys v3 binary blob"))?
     } else {
         blob_slice.to_vec()
     };
@@ -820,9 +844,7 @@ pub(crate) fn deserialize_barys(raw: &[u8]) -> Result<Scene, CommandError> {
     if raw.len() >= 8 && &raw[..8] == BARYS_V3_MAGIC {
         deserialize_barys_v3(raw)
     } else if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
-        let mut decoder = GzDecoder::new(raw);
-        let mut decoded = Vec::new();
-        decoder.read_to_end(&mut decoded)?;
+        let decoded = decode_legacy_gzip(raw)?;
         Ok(serde_json::from_slice(&decoded)?)
     } else {
         Ok(serde_json::from_slice(raw)?)

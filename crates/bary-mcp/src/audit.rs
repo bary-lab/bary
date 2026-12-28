@@ -555,6 +555,20 @@ fn j_f3(v: [f32; 3]) -> Value {
     Value::Array(vec![Value::from(v[0]), Value::from(v[1]), Value::from(v[2])])
 }
 
+fn env_has_physical_dome(env: &bary_scene::EnvironmentSettings) -> bool {
+    if env.ambient_intensity < 0.15 {
+        return false;
+    }
+    if env.hdri_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return true;
+    }
+    match env.sky_model {
+        bary_scene::SkyModel::StudioSoftboxDome => true,
+        bary_scene::SkyModel::NishitaPhysical => env.sun_elevation_deg >= -4.0,
+        _ => false,
+    }
+}
+
 pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
     let mut issues: Vec<AuditIssue> = Vec::new();
     let mut score: i32 = 100;
@@ -835,17 +849,17 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
         }
     }
 
-    // 6. Lighting presence & exposure sanity check
+    // 6. Lighting presence & exposure sanity check (unit-aware physical radiometric energy!)
     let active_lights: Vec<&Light> = scene
         .lights
         .values()
         .filter(|l| l.enabled && l.intensity > 0.0)
         .collect();
-    let total_light_intensity: f32 = active_lights.iter().map(|l| l.intensity).sum();
-    let has_physical_dome = matches!(
-        scene.environment.sky_model,
-        bary_scene::SkyModel::StudioSoftboxDome | bary_scene::SkyModel::NishitaPhysical
-    ) && scene.environment.ambient_intensity >= 0.15;
+    let total_light_intensity: f32 = active_lights
+        .iter()
+        .map(|l| l.effective_radiometric_intensity())
+        .sum();
+    let has_physical_dome = env_has_physical_dome(&scene.environment);
     if active_lights.is_empty() && !has_physical_dome {
         score -= 15;
         push_issue(
@@ -1229,14 +1243,14 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
             }
         }
 
-        // 5. Restore balanced lighting if dark/missing or overexposed
+        // 5. Restore balanced lighting if dark/missing or overexposed (preserve HDRI & physical sky domes!)
         if opts.fix_lighting {
             let active_lights = staged
                 .lights
                 .values()
                 .filter(|l| l.enabled && l.intensity > 0.0)
                 .count();
-            if active_lights == 0 {
+            if active_lights == 0 && !env_has_physical_dome(&staged.environment) {
                 let lid = staged.alloc_light_id();
                 staged.lights.insert(
                     lid,
@@ -1493,5 +1507,58 @@ mod dfm_tests {
         assert!(cats.contains(&"dfm_overhang_45deg"), "missing dfm_overhang_45deg in {cats:?}");
         assert!(cats.contains(&"dfm_disconnected_shells"), "missing dfm_disconnected_shells in {cats:?}");
         assert!(cats.contains(&"dfm_tall_unstable"), "missing dfm_tall_unstable in {cats:?}");
+    }
+
+    #[test]
+    fn audit_and_autofix_respect_physical_light_units_hdri_dome_and_ortho_reframe() {
+        // 1. Physical Watts / Candela lights (> 500 raw) must NOT trigger false lighting_overexposed!
+        let mut scene = Scene::new_empty("PhysicalUnitsAudit");
+        scene.lights.clear();
+        scene.create_primitive_entity(
+            "Hero",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            None,
+            vec![],
+        );
+        let lid = scene.alloc_light_id();
+        let mut bulb = Light::point(lid, "Bulb800cd", Vec3::new(2.0, 3.0, 2.0), [1.0, 0.98, 0.95], 800.0, 25.0);
+        bulb.unit = bary_scene::LightUnit::Candela; // radiometric = 800 / 683 ≈ 1.17 W/sr
+        scene.lights.insert(lid, bulb);
+        let rep = audit_scene_snapshot(&scene, None);
+        let cats: Vec<&str> = rep["issues"].as_array().unwrap().iter().filter_map(|i| i["category"].as_str()).collect();
+        assert!(!cats.contains(&"lighting_overexposed"), "800 cd bulb must not trigger lighting_overexposed: {cats:?}");
+
+        // 2. Pure HDRI panorama scene (0 analytic lights) must NOT trigger lighting warning or AutofixSunKey injection
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.hdri_path = Some("studio_4k.hdr".into());
+        let hdri_rep = audit_scene_snapshot(&scene, None);
+        let h_cats: Vec<&str> = hdri_rep["issues"].as_array().unwrap().iter().filter_map(|i| i["category"].as_str()).collect();
+        assert!(!h_cats.contains(&"lighting"), "HDRI panorama must not trigger missing light warning: {h_cats:?}");
+
+        // 3. Orthographic camera with tiny ortho_half_height clipping an off-center hero gets reframed cleanly by ai_autofix_scene!
+        scene.create_primitive_entity(
+            "SideTower",
+            PrimitiveSpec::Cube { size: [1.0, 2.0, 1.0] },
+            Transform::from_translation(Vec3::new(3.5, 1.0, 0.0)),
+            None,
+            vec![],
+        );
+        scene.active_camera_mut().ortho_half_height = 0.15;
+        let shared = SharedEngine::new(
+            Arc::new(Mutex::new(CommandEngine::new(scene))),
+            Arc::new(NullViewportBackend),
+            None,
+        );
+        let _ = run_scene_autofix(&shared, AutofixOptions::default()).expect("autofix");
+        let eng = shared.engine.lock().unwrap();
+        assert_eq!(eng.scene().lights.len(), 0, "autofix must not inject AutofixSunKey over HDRI panorama");
+        assert!(
+            eng.scene().active_camera().ortho_half_height > 2.5,
+            "autofix must enlarge ortho_half_height when reframing orthographic camera, got {}",
+            eng.scene().active_camera().ortho_half_height
+        );
     }
 }

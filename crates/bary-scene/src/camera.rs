@@ -181,5 +181,10 @@ impl Camera {
         let dir = view_dir.normalize_or(Vec3::new(0.6, 0.45, 0.7).normalize());
         self.target = center;
         self.position = center + dir * dist;
+        if self.is_orthographic() {
+            self.ortho_half_height = (radius * padding.max(1.05)).max(0.1);
+            self.shift_x = 0.0;
+            self.shift_y = 0.0;
+        }
     }
 }
