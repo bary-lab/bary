@@ -723,6 +723,16 @@ impl BaryRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1539,6 +1549,20 @@ impl BaryRenderer {
             light_view_proj_near: light_vp_near.to_cols_array_2d(),
             spot_shadow_view_proj: spot_vp,
             spot_shadow_params: spot_params,
+            fog_params: [
+                scene.environment.fog_density.max(0.0),
+                scene.environment.fog_height_falloff.max(0.0),
+                scene.environment.fog_anisotropy.clamp(-0.95, 0.95),
+                0.0,
+            ],
+            fog_albedo: {
+                let s2l = |c: f32| {
+                    let x = c.clamp(0.0, 1.0);
+                    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+                };
+                let fa = scene.environment.fog_albedo;
+                [s2l(fa[0]), s2l(fa[1]), s2l(fa[2]), 0.0]
+            },
         };
         self.ctx
             .queue
@@ -1660,6 +1684,11 @@ impl BaryRenderer {
                 .and_then(|t| self.get_cached_texture(t))
                 .map(|g| &g.view)
                 .unwrap_or(&self.white_texture.view);
+            let aniso_view = mat
+                .anisotropy_texture
+                .and_then(|t| self.get_cached_texture(t))
+                .map(|g| &g.view)
+                .unwrap_or(&self.white_texture.view);
 
             let mat_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: crate::dbg_label("MaterialBG"),
@@ -1688,6 +1717,10 @@ impl BaryRenderer {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(emissive_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(aniso_view),
                     },
                 ],
             });

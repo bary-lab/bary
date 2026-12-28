@@ -11,6 +11,8 @@ struct CameraUniform {
     light_view_proj_near: mat4x4<f32>,
     spot_shadow_view_proj: mat4x4<f32>,
     spot_shadow_params: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_albedo: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;

@@ -169,6 +169,10 @@ pub struct CameraUniform {
     pub spot_shadow_view_proj: [[f32; 4]; 4],
     /// `x`: spotlight index in `lights[]`, `y`: depth bias, `z`: `1 / SPOT_SHADOW_MAP_SIZE`, `w`: enabled (`> 0.5`).
     pub spot_shadow_params: [f32; 4],
+    /// `x`: `fog_density`, `y`: `fog_height_falloff`, `z`: `fog_anisotropy` (Henyey-Greenstein g), `w`: pad.
+    pub fog_params: [f32; 4],
+    /// `rgb`: linear `fog_albedo`, `w`: pad.
+    pub fog_albedo: [f32; 4],
 }
 
 #[repr(C)]
@@ -302,11 +306,13 @@ impl MaterialUniform {
                     0.0
                 };
                 let (s, c) = rot.sin_cos();
+                let tex_flags = u32::from(mat.emissive_texture.is_some())
+                    | (u32::from(mat.anisotropy_texture.is_some()) << 1);
                 [
                     mat.anisotropy.clamp(0.0, 1.0),
                     c,
                     s,
-                    if mat.emissive_texture.is_some() { 1.0 } else { 0.0 },
+                    tex_flags as f32,
                 ]
             },
             volume_params: {

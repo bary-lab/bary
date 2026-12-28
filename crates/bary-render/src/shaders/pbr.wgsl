@@ -11,6 +11,8 @@ struct CameraUniform {
     light_view_proj_near: mat4x4<f32>,
     spot_shadow_view_proj: mat4x4<f32>,
     spot_shadow_params: vec4<f32>, // x = spot_idx, y = depth_bias, z = inv_spot_size, w = enabled (>0.5)
+    fog_params: vec4<f32>,         // x = fog_density, y = fog_height_falloff, z = fog_anisotropy_g, w = pad
+    fog_albedo: vec4<f32>,         // rgb = linear fog_albedo, w = pad
 };
 
 struct GpuLight {
@@ -59,6 +61,7 @@ struct MaterialUniform {
 @group(2) @binding(3) var mr_tex: texture_2d<f32>;
 @group(2) @binding(4) var mat_sampler: sampler;
 @group(2) @binding(5) var emissive_tex: texture_2d<f32>;
+@group(2) @binding(6) var aniso_tex: texture_2d<f32>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -507,6 +510,42 @@ fn srgb_to_linear(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(srgb_to_linear_ch(v.r), srgb_to_linear_ch(v.g), srgb_to_linear_ch(v.b));
 }
 
+fn apply_height_fog(hdr_in: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    let density = max(sanitize_f32(cam.fog_params.x, 0.0), 0.0);
+    if (density <= 1e-5) {
+        return hdr_in;
+    }
+    let to_surf = world_pos - cam.camera_pos.xyz;
+    let dist = length(to_surf);
+    if (dist <= 1e-4) {
+        return hdr_in;
+    }
+    let ray_dir = to_surf / dist;
+    let k = max(sanitize_f32(cam.fog_params.y, 0.0), 0.0);
+    let y0 = max(cam.camera_pos.y, 0.0);
+    let y1 = max(world_pos.y, 0.0);
+    let kdy = k * (y1 - y0);
+    let avg_exp = select(
+        exp(-k * 0.5 * (y0 + y1)),
+        (exp(-k * y0) - exp(-k * y1)) / select(1e-4, kdy, abs(kdy) > 1e-4),
+        abs(kdy) > 1e-3,
+    );
+    let tau = clamp(density * dist * max(avg_exp, 0.0), 0.0, 12.0);
+    let transmittance = exp(-tau);
+
+    // Henyey-Greenstein forward sun in-scattering + ambient sky horizon haze
+    let g = clamp(sanitize_f32(cam.fog_params.z, 0.5), -0.9, 0.9);
+    let sun_dir = safe_normalize(cam.sun_dir_color.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    let cos_t = clamp(dot(ray_dir, sun_dir), -1.0, 1.0);
+    let denom = max(1.0 + g * g - 2.0 * g * cos_t, 0.05);
+    let hg = min((1.0 - g * g) / (4.0 * PI * pow(denom, 1.5)), 4.0);
+    let fog_alb = max(sanitize_vec3(cam.fog_albedo.rgb), vec3<f32>(0.0));
+    let sky_scatter = sample_sky_ibl(ray_dir, 0.85) * max(cam.params.y, 0.15);
+    let sun_scatter = vec3<f32>(1.0, 0.95, 0.88) * hg * 0.65;
+    let in_scatter = sanitize_radiance((sky_scatter + sun_scatter) * fog_alb);
+    return sanitize_radiance(hdr_in * transmittance + in_scatter * (1.0 - transmittance));
+}
+
 fn project_refracted_uv(world_pos: vec3<f32>, refr_dir: vec3<f32>, v: vec3<f32>, refr_dist: f32) -> vec3<f32> {
     let refr_pt = world_pos + (refr_dir + v) * refr_dist;
     let clip = cam.view_proj * vec4<f32>(refr_pt, 1.0);
@@ -563,7 +602,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 
     let vc_lin = clamp(sanitize_vec3(in.vert_color.rgb), vec3<f32>(0.0), vec3<f32>(1.0));
     var albedo_alpha = clamp(sanitize_f32(mat.base_color.a, 1.0) * sanitize_f32(in.vert_color.a, 1.0), 0.0, 1.0);
-    var albedo = pow(max(sanitize_vec3(mat.base_color.rgb), vec3<f32>(0.0)), vec3<f32>(2.2)) * vc_lin;
+    var albedo = srgb_to_linear(max(sanitize_vec3(mat.base_color.rgb), vec3<f32>(0.0))) * vc_lin;
     if (mat.extra.y > 0.5) {
         let tex_s = textureSample(albedo_tex, mat_sampler, in.uv);
         albedo *= sanitize_radiance(tex_s.rgb);
@@ -596,8 +635,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         return vec4<f32>(d, d, d, 1.0);
     }
 
+    let aniso_tex_flags = u32(max(sanitize_f32(mat.aniso_params.w, 0.0), 0.0) + 0.5);
     var emissive_col = sanitize_radiance(mat.emissive.rgb);
-    if (mat.aniso_params.w > 0.5) {
+    if ((aniso_tex_flags & 1u) != 0u) {
         emissive_col *= sanitize_radiance(textureSample(emissive_tex, mat_sampler, in.uv).rgb);
     }
 
@@ -617,8 +657,22 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 
     let v = safe_normalize(cam.camera_pos.xyz - in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
     let ndotv = max(dot(n, v), 0.001);
-    let anisotropy = clamp(sanitize_f32(mat.aniso_params.x, 0.0), 0.0, 1.0);
-    let a_t = safe_normalize(t_frame * mat.aniso_params.y + b_frame * mat.aniso_params.z, t_frame);
+    var anisotropy = clamp(sanitize_f32(mat.aniso_params.x, 0.0), 0.0, 1.0);
+    var ax_dir = vec2<f32>(mat.aniso_params.y, mat.aniso_params.z);
+    if ((aniso_tex_flags & 2u) != 0u) {
+        let aniso_s = textureSample(aniso_tex, mat_sampler, in.uv);
+        anisotropy = clamp(anisotropy * sanitize_f32(aniso_s.b, 1.0), 0.0, 1.0);
+        let tv = aniso_s.rg * 2.0 - vec2<f32>(1.0);
+        let tv_len = length(tv);
+        if (tv_len > 1e-4) {
+            let td = tv / tv_len;
+            ax_dir = vec2<f32>(
+                td.x * ax_dir.x - td.y * ax_dir.y,
+                td.x * ax_dir.y + td.y * ax_dir.x,
+            );
+        }
+    }
+    let a_t = safe_normalize(t_frame * ax_dir.x + b_frame * ax_dir.y, t_frame);
     let a_b = safe_normalize(cross(n, a_t), b_frame);
     let r_vec = aniso_bent_reflect(v, n, a_b, anisotropy, roughness);
     let r_iso = safe_normalize(reflect(-v, n), n);
@@ -938,7 +992,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         ambient = mix(ambient, refr_col * 0.9 + env_spec * 1.4, transmission * 0.8);
     }
 
-    var color = sanitize_radiance(lo + ambient + emissive_col + rim_add);
+    var color = apply_height_fog(sanitize_radiance(lo + ambient + emissive_col + rim_add), in.world_pos);
 
     // Mode 1: Wireframe overlay mode uses clean neutral shading base
     if (mode == 1u) {

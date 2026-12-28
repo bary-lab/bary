@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.43] - 2026-12-28
+
+### Added & Fixed — Real-Time PBR Viewport Analytical Height Fog, `KHR_materials_anisotropy` Texture & Exact IEC sRGB EOTF (`gpu` gated — 0 B in `bary-lite`)
+- **Real-Time Viewport Analytical Exponential Height Fog (`crates/bary-render/src/{types.rs,renderer.rs,shaders/pbr.wgsl,shaders/sky.wgsl,lib.rs}`)**:
+  - Wired `scene.environment.{fog_density, fog_height_falloff, fog_anisotropy, fog_albedo}` into `CameraUniform` (`fog_params` + linear `fog_albedo`, 16-byte aligned) and added closed-form analytical height-fog transmittance (`exp(-density * dist * avg_exp)`) with Henyey-Greenstein forward sun in-scattering + ambient horizon glow in linear HDR before tone mapping (`0` runtime overhead when `fog_density == 0`).
+- **Real-Time Viewport `KHR_materials_anisotropy` Texture Map (`crates/bary-render/src/{types.rs,renderer.rs,shaders/pbr.wgsl}`)**:
+  - Bound `@group(2) @binding(6) aniso_tex` and packed `has_emissive_tex | (has_aniso_tex << 1)` into `MaterialUniform.aniso_params.w` (**0 B uniform struct growth**), sampling RG tangent direction + B strength mask rotated by `anisotropy_rotation` to match `pathtrace.wgsl` 1:1.
+- **Exact IEC 61966-2-1 `srgb_to_linear` Base-Color Fix (`crates/bary-render/src/shaders/pbr.wgsl`)**:
+  - Replaced approximate `pow(base_color.rgb, 2.2)` with exact IEC 61966-2-1 `srgb_to_linear()` in `pbr.wgsl`, eliminating up to 3.7× dark-material luminance discrepancies on obsidian/anodized-black/dark-leather surfaces relative to the GPU path tracer and `bary-web`.
+  - Added live Metal GPU regression test `headless_metal_viewport_height_fog_and_anisotropy_texture` (`44/44` Metal GPU tests).
+
 ## [2.5.42] - 2026-12-28
 
 ### Added — Full Khronos glTF 2.0 Morph Targets (`POSITION` / `NORMAL` Deltas, Sparse Targets & Animated `weights` Channels, `full-io` gated — 0 B in `bary-lite`)

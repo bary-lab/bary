@@ -4085,4 +4085,91 @@ mod tests {
             without_hdri.mean_luminance()
         );
     }
+
+    #[test]
+    fn headless_metal_viewport_height_fog_and_anisotropy_texture() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+        let mut scene = Scene::new_empty("ViewportFogAnisoTest");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::StudioGradient;
+        scene.environment.sky_horizon = [0.6, 0.75, 0.9];
+        scene.environment.sky_zenith = [0.25, 0.4, 0.7];
+        scene.environment.ambient_intensity = 1.0;
+        scene.environment.exposure = 1.0;
+
+        // Near dark cube at z = 0 vs distant dark cube at z = -14
+        let mut dark = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "DarkMat");
+        dark.base_color = [0.02, 0.02, 0.02, 1.0];
+        dark.roughness = 0.95;
+        let dark_id = scene.add_material(dark);
+
+        // Anisotropic metal with custom RG/B anisotropy_texture (pure +Y tangent direction, 100% strength)
+        let aniso_tex = scene.add_texture(bary_scene::TextureData::solid_color(
+            bary_scene::TextureId(0),
+            "AnisoY",
+            [128, 255, 255, 255],
+            false,
+        ));
+        let mut metal = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "BrushedAniso");
+        metal.base_color = [0.9, 0.88, 0.85, 1.0];
+        metal.metallic = 1.0;
+        metal.roughness = 0.25;
+        metal.anisotropy = 0.85;
+        metal.anisotropy_texture = Some(aniso_tex);
+        let metal_id = scene.add_material(metal);
+
+        scene.create_primitive_entity(
+            "far_dark_wall",
+            bary_geo::PrimitiveSpec::Cube { size: [12.0, 12.0, 0.5] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(0.0, 1.0, -14.0)),
+            Some(dark_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "near_aniso_box",
+            bary_geo::PrimitiveSpec::Cube { size: [0.8, 0.8, 0.8] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(-1.2, 0.8, 0.0)),
+            Some(metal_id),
+            vec![],
+        );
+
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 1.0, 4.0);
+        scene.active_camera_mut().target = bary_math::Vec3::new(0.0, 1.0, -4.0);
+
+        let req = OffscreenRenderRequest {
+            width: 96,
+            height: 64,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+
+        // 1. No fog: distant dark wall at center (64, 32) stays dark
+        scene.environment.fog_density = 0.0;
+        let clear = renderer.render_offscreen(&scene, &req).expect("clear viewport render");
+
+        // 2. Dense bright cyan atmospheric height fog: distant dark wall blends strongly into teal mist
+        scene.environment.fog_density = 0.18;
+        scene.environment.fog_height_falloff = 0.05;
+        scene.environment.fog_anisotropy = 0.65;
+        scene.environment.fog_albedo = [0.25, 0.92, 1.0];
+        scene.bump_version();
+        let foggy = renderer.render_offscreen(&scene, &req).expect("foggy viewport render");
+
+        let idx = (32 * 96 + 68) * 4;
+        let clear_lum = f32::from(clear.rgba[idx]) + f32::from(clear.rgba[idx + 1]) + f32::from(clear.rgba[idx + 2]);
+        let foggy_lum = f32::from(foggy.rgba[idx]) + f32::from(foggy.rgba[idx + 1]) + f32::from(foggy.rgba[idx + 2]);
+        assert!(
+            foggy_lum > clear_lum + 120.0,
+            "height fog must visibly scatter into distant dark wall: clear={clear_lum:.1}, foggy={foggy_lum:.1}"
+        );
+        assert!(
+            foggy.rgba[idx + 2] > foggy.rgba[idx].saturating_add(30),
+            "cyan fog_albedo must tint distant in-scattered mist blue-cyan: rgb=({},{},{})",
+            foggy.rgba[idx],
+            foggy.rgba[idx + 1],
+            foggy.rgba[idx + 2]
+        );
+    }
 }
