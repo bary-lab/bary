@@ -38,6 +38,19 @@ pub(crate) fn load_wgsl(compressed: &[u8]) -> std::borrow::Cow<'static, str> {
     std::borrow::Cow::Owned(src)
 }
 
+/// Inflate a shader prefixed with the shared 12-mode procedural micro-surface WGSL library.
+#[inline(never)]
+pub(crate) fn load_wgsl_with_procedural(main_compressed: &[u8]) -> std::borrow::Cow<'static, str> {
+    let mut combined = load_wgsl(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/shaders/procedural_common.wgsl.z"
+    )))
+    .into_owned();
+    combined.push('\n');
+    combined.push_str(&load_wgsl(main_compressed));
+    std::borrow::Cow::Owned(combined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,10 +139,10 @@ mod tests {
     fn all_nine_wgsl_shaders_compile_cleanly_through_wgpu_naga() {
         let ctx = GpuContext::new_headless().expect("headless GPU context");
         let shaders: &[(&str, std::borrow::Cow<'static, str>)] = &[
-            ("pathtrace.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pathtrace.wgsl.z")))),
+            ("pathtrace.wgsl", load_wgsl_with_procedural(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pathtrace.wgsl.z")))),
             ("svgf.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/svgf.wgsl.z")))),
             ("denoise.wgsl", include_str!("shaders/denoise.wgsl").into()),
-            ("pbr.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pbr.wgsl.z")))),
+            ("pbr.wgsl", load_wgsl_with_procedural(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/pbr.wgsl.z")))),
             ("postprocess.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/postprocess.wgsl.z")))),
             ("shadow.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/shadow.wgsl.z")))),
             ("sky.wgsl", load_wgsl(include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sky.wgsl.z")))),
@@ -3058,7 +3071,7 @@ mod tests {
             return;
         };
         let mut renderer = BaryRenderer::new(ctx);
-        assert_eq!(std::mem::size_of::<crate::types::MaterialUniform>(), 160);
+        assert_eq!(std::mem::size_of::<crate::types::MaterialUniform>(), 208);
 
         let mut scene = bary_scene::Scene::new_empty("ViewportVolumeIridAniso");
         scene.environment.ambient_intensity = 1.0;
@@ -4170,6 +4183,118 @@ mod tests {
             foggy.rgba[idx],
             foggy.rgba[idx + 1],
             foggy.rgba[idx + 2]
+        );
+    }
+
+    #[test]
+    fn headless_metal_viewport_procedural_surfaces_and_glass_height_fog() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut renderer = BaryRenderer::new(ctx);
+        let mut scene = Scene::new_empty("ProcGlassTest");
+        scene.lights.clear();
+        scene.environment.ambient_intensity = 0.65;
+        scene.environment.exposure = 1.1;
+
+        let mut sun = bary_scene::Light::directional(
+            bary_scene::LightId(1),
+            "Sun",
+            bary_math::Vec3::new(-0.3, -1.0, -0.4),
+            [1.0, 0.98, 0.95],
+            2.6,
+        );
+        sun.cast_shadows = false;
+        scene.lights.insert(sun.id, sun);
+
+        // 1. Procedural Nero Marquina veined marble panel (black base + vivid gold veins)
+        let mut marble = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "NeroGold");
+        marble.base_color = [0.04, 0.04, 0.05, 1.0];
+        marble.roughness = 0.22;
+        marble.procedural_surface = bary_scene::ProceduralSurface::MarbleVeins {
+            secondary_color: [0.95, 0.78, 0.25],
+            scale: 2.8,
+            detail: 4.5,
+            bump_strength: 0.25,
+            roughness_variation: 0.15,
+        };
+        let marble_id = scene.add_material(marble);
+
+        // 2. Transmissive sapphire glass box positioned mid-range in front of a dark background
+        let mut glass = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "Glass");
+        glass.base_color = [0.95, 0.98, 1.0, 1.0];
+        glass.roughness = 0.04;
+        glass.transmission = 0.96;
+        glass.ior = 1.52;
+        let glass_id = scene.add_material(glass);
+
+        let mut dark = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "DarkBack");
+        dark.base_color = [0.02, 0.02, 0.03, 1.0];
+        dark.roughness = 0.9;
+        let dark_id = scene.add_material(dark);
+
+        scene.create_primitive_entity(
+            "marble_panel",
+            bary_geo::PrimitiveSpec::Cube { size: [3.2, 3.2, 0.2] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(-1.8, 1.0, -3.5)),
+            Some(marble_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "dark_backdrop",
+            bary_geo::PrimitiveSpec::Cube { size: [8.0, 8.0, 0.2] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(2.2, 1.0, -14.0)),
+            Some(dark_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "glass_block",
+            bary_geo::PrimitiveSpec::Cube { size: [2.8, 2.8, 0.4] },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(1.8, 1.0, -7.5)),
+            Some(glass_id),
+            vec![],
+        );
+
+        scene.active_camera_mut().position = bary_math::Vec3::new(0.0, 1.0, 3.0);
+        scene.active_camera_mut().target = bary_math::Vec3::new(0.0, 1.0, -4.0);
+
+        let req = OffscreenRenderRequest {
+            width: 128,
+            height: 80,
+            shading: ShadingMode::Pbr,
+            show_grid: false,
+            ..Default::default()
+        };
+
+        scene.environment.fog_density = 0.0;
+        let clear = renderer.render_offscreen(&scene, &req).expect("procedural clear render");
+
+        // Verify procedural MarbleVeins produces high spatial RGB contrast (dark slate + bright gold veins)
+        let mut min_r = 255u8;
+        let mut max_r = 0u8;
+        for y in 20..60 {
+            for x in 14..52 {
+                let i = (y * 128 + x) * 4;
+                min_r = min_r.min(clear.rgba[i]);
+                max_r = max_r.max(clear.rgba[i]);
+            }
+        }
+        assert!(
+            max_r.saturating_sub(min_r) >= 45,
+            "viewport MarbleVeins must show clear gold veining over dark marble: min_r={min_r}, max_r={max_r}"
+        );
+
+        // Verify transmissive glass receives height fog instead of bypassing fog on early return
+        scene.environment.fog_density = 0.22;
+        scene.environment.fog_height_falloff = 0.02;
+        scene.environment.fog_albedo = [0.20, 0.90, 1.0];
+        scene.bump_version();
+        let foggy = renderer.render_offscreen(&scene, &req).expect("procedural foggy render");
+
+        let gi = (40 * 128 + 94) * 4;
+        let glass_clear_b = f32::from(clear.rgba[gi + 2]);
+        let glass_foggy_b = f32::from(foggy.rgba[gi + 2]);
+        assert!(
+            glass_foggy_b > glass_clear_b + 35.0,
+            "transmissive glass must receive height fog scatter: clear_b={glass_clear_b:.1}, foggy_b={glass_foggy_b:.1}"
         );
     }
 }

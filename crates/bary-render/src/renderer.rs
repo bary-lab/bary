@@ -920,7 +920,7 @@ impl BaryRenderer {
         // Compile deflate-compressed WGSL shaders
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio PBR Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl_with_procedural(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/pbr.wgsl.z"
             )))),

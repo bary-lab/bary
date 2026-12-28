@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 
 const SHADERS: &[&str] = &[
+    "procedural_common.wgsl",
     "pathtrace.wgsl",
     "svgf.wgsl",
     "postprocess.wgsl",

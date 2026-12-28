@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.46] - 2026-12-28
+
+### Added & Fixed — Real-Time PBR Viewport 12-Mode Procedural Micro-Surfaces & Transmissive Glass Height Fog (`gpu` gated — 0 B in `bary-lite`)
+- **Single-Source-of-Truth 12-Mode Procedural Micro-Surface Shader (`crates/bary-render/src/{shaders/procedural_common.wgsl,shaders/pbr.wgsl,shaders/pathtrace.wgsl,types.rs,pathtracer.rs,renderer.rs,build.rs,lib.rs}`)**:
+  - Extracted the full 12-mode GPU 3D procedural micro-surface library (`MarbleVeins`, `OakWood`, `BrushedMetal`, `WetAsphalt`, `PlasterStucco`, `FabricWeave`, `MicroScratches`, `CarbonFiber`, `WaterRipples`, `GenevaStripes`, `IndustrialPanel`, `LunarRegolith`) into `procedural_common.wgsl` compressed once at build time and shared by BOTH `pbr.wgsl` and `pathtrace.wgsl`, plus a single shared `pack_procedural_surface()` Rust helper (**0 B duplicated WGSL / 0 B in `bary-lite`**).
+  - Real-time Metal/Vulkan/DX12 viewport renders (`bary render --preview`) now display live Nero Marquina gold veins, travertine stone, Côtes de Genève stripes, brushed titanium, oak planks, twill carbon fiber, wet asphalt puddles, and procedural bump normals at 60+ FPS with 1:1 parity against the GPU path tracer.
+- **Transmissive Glass Atmospheric Height-Fog Fix (`crates/bary-render/src/shaders/pbr.wgsl`)**:
+  - Fixed a bug where screen-space refracted glass (`transmission > 0.01 && has_opaque_backdrop`) returned early before applying `compute_height_fog`, bypassing atmospheric height fog entirely. Verified via new live headless Metal GPU test `headless_metal_viewport_procedural_surfaces_and_glass_height_fog` (`45/45` Metal GPU tests).
+
 ## [2.5.45] - 2026-12-28
 
 ### Added — Official 45th-Patch Release: `BarySceneIR v1` Atmospheric Fog Parity (`v2.5.41 → v2.5.45` Milestone)

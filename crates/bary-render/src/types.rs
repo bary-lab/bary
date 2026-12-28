@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use bary_math::{Mat4, Vec3};
-use bary_scene::{Camera, EntityId, LightKind, PbrMaterial, Scene};
+use bary_scene::{Camera, EntityId, LightKind, PbrMaterial, ProceduralSurface, Scene};
 use serde::{Deserialize, Serialize};
 
 /// Viewport & offscreen shading modes (shared between Desktop UI & AI MCP `viewport_render`).
@@ -219,6 +219,141 @@ pub struct MaterialUniform {
     pub irid_params: [f32; 4],
     pub aniso_params: [f32; 4],
     pub volume_params: [f32; 4],
+    pub proc_meta: [f32; 4],
+    pub proc_extra: [f32; 4],
+    pub proc_extra2: [f32; 4],
+}
+
+/// Shared procedural micro-surface packer (single source of truth for both Real-Time PBR & GPU Path Tracer).
+pub(crate) fn pack_procedural_surface(m: &PbrMaterial) -> (f32, f32, f32, f32, [f32; 3], f32, f32) {
+    match &m.procedural_surface {
+        ProceduralSurface::None => (
+            0.0,
+            m.normal_scale.clamp(0.0, 10.0),
+            m.specular_factor.clamp(0.0, 1.0),
+            0.0,
+            m.specular_color,
+            0.0,
+            0.0,
+        ),
+        ProceduralSurface::MarbleVeins {
+            secondary_color,
+            scale,
+            detail,
+            bump_strength,
+            roughness_variation,
+        } => (1.0, *scale, *detail, *bump_strength, *secondary_color, *roughness_variation, 0.0),
+        ProceduralSurface::OakWood {
+            secondary_color,
+            scale,
+            ring_stretch,
+            bump_strength,
+            roughness_variation,
+        } => (2.0, *scale, *ring_stretch, *bump_strength, *secondary_color, *roughness_variation, 0.0),
+        ProceduralSurface::BrushedMetal {
+            direction_angle,
+            streak_scale,
+            bump_strength,
+            roughness_variation,
+        } => (3.0, *streak_scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, *direction_angle),
+        ProceduralSurface::WetAsphalt {
+            puddle_threshold,
+            puddle_roughness,
+            grain_scale,
+            bump_strength,
+        } => (4.0, *grain_scale, 1.0, *bump_strength, [0.05; 3], *puddle_threshold, *puddle_roughness),
+        ProceduralSurface::PlasterStucco {
+            secondary_color,
+            scale,
+            bump_strength,
+            roughness_variation,
+        } => {
+            let is_default_plaster = (secondary_color[0] - 0.76).abs() < 1e-3
+                && (secondary_color[1] - 0.73).abs() < 1e-3
+                && (secondary_color[2] - 0.68).abs() < 1e-3;
+            let base_l = 0.2126 * m.base_color[0] + 0.7152 * m.base_color[1] + 0.0722 * m.base_color[2];
+            let eff_sec = if is_default_plaster && base_l < 0.45 {
+                [
+                    (m.base_color[0] * 1.18 + 0.008).min(1.0),
+                    (m.base_color[1] * 1.18 + 0.008).min(1.0),
+                    (m.base_color[2] * 1.18 + 0.008).min(1.0),
+                ]
+            } else {
+                *secondary_color
+            };
+            (5.0, *scale, 1.0, *bump_strength, eff_sec, *roughness_variation, 0.0)
+        }
+        ProceduralSurface::FabricWeave {
+            secondary_color,
+            scale,
+            bump_strength,
+        } => {
+            let is_default_fabric = (secondary_color[0] - 0.22).abs() < 1e-3
+                && (secondary_color[1] - 0.18).abs() < 1e-3
+                && (secondary_color[2] - 0.16).abs() < 1e-3;
+            let base_l = 0.2126 * m.base_color[0] + 0.7152 * m.base_color[1] + 0.0722 * m.base_color[2];
+            let eff_sec = if is_default_fabric && (base_l < 0.10 || base_l > 0.55) {
+                let k = if base_l < 0.10 { 1.25 } else { 0.82 };
+                [
+                    (m.base_color[0] * k).min(1.0),
+                    (m.base_color[1] * k).min(1.0),
+                    (m.base_color[2] * k).min(1.0),
+                ]
+            } else {
+                *secondary_color
+            };
+            (6.0, *scale, 1.0, *bump_strength, eff_sec, 0.0, 0.0)
+        }
+        ProceduralSurface::MicroScratches {
+            scale,
+            roughness_variation,
+            bump_strength,
+        } => (7.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
+        ProceduralSurface::CarbonFiber {
+            scale,
+            bump_strength,
+            roughness_variation,
+        } => (8.0, *scale, 1.0, *bump_strength, [0.12; 3], *roughness_variation, 0.0),
+        ProceduralSurface::WaterRipples {
+            scale,
+            bump_strength,
+            choppiness,
+        } => (9.0, *scale, *choppiness, *bump_strength, [0.5; 3], 0.0, 0.0),
+        ProceduralSurface::GenevaStripes {
+            scale,
+            bump_strength,
+            roughness_variation,
+        } => (10.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
+        ProceduralSurface::IndustrialPanel {
+            panel_size,
+            seam_width,
+            grime_strength,
+            bump_strength,
+            roughness_variation,
+        } => (
+            11.0,
+            1.0 / panel_size.max(0.1),
+            seam_width.clamp(0.005, 0.25),
+            *bump_strength,
+            [grime_strength.clamp(0.0, 1.0); 3],
+            *roughness_variation,
+            0.0,
+        ),
+        ProceduralSurface::LunarRegolith {
+            scale,
+            crater_density,
+            bump_strength,
+            roughness_variation,
+        } => (
+            12.0,
+            scale.max(0.02),
+            crater_density.clamp(0.0, 1.5),
+            *bump_strength,
+            [0.5; 3],
+            *roughness_variation,
+            0.0,
+        ),
+    }
 }
 
 #[repr(C)]
@@ -326,6 +461,18 @@ impl MaterialUniform {
                     0.0
                 };
                 [ar, ag, ab, opt_depth]
+            },
+            proc_meta: {
+                let (k, s, d, b, _, _, _) = pack_procedural_surface(mat);
+                [k, s, d, b]
+            },
+            proc_extra: {
+                let (_, _, _, _, sec, rv, _) = pack_procedural_surface(mat);
+                [srgb_lin(sec[0]), srgb_lin(sec[1]), srgb_lin(sec[2]), rv]
+            },
+            proc_extra2: {
+                let (_, _, _, _, _, _, ex2) = pack_procedural_surface(mat);
+                [ex2, 0.0, 0.0, 0.0]
             },
         }
     }

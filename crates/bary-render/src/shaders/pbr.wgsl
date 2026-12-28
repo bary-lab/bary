@@ -39,8 +39,11 @@ struct MaterialUniform {
     spec_params: vec4<f32>,   // rgb = linear specular_color, w = specular_factor
     sheen_params: vec4<f32>,  // rgb = linear sheen_color (tint * weight), w = sheen_roughness
     irid_params: vec4<f32>,   // x = iridescence, y = iridescence_ior, z = thickness_nm, w = dispersion
-    aniso_params: vec4<f32>,  // x = anisotropy, y = cos(rot), z = sin(rot), w = has_emissive_tex
+    aniso_params: vec4<f32>,  // x = anisotropy, y = cos(rot), z = sin(rot), w = tex_flags (bit0: emissive, bit1: aniso)
     volume_params: vec4<f32>, // rgb = linear absorption_color, w = optical_depth
+    proc_meta: vec4<f32>,     // x = proc_kind (0..12), y = scale, z = detail_or_stretch, w = bump_strength
+    proc_extra: vec4<f32>,    // rgb = linear secondary_color, w = roughness_variation / puddle_threshold
+    proc_extra2: vec4<f32>,   // x = direction_angle / puddle_roughness, yzw = pad
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -80,6 +83,7 @@ struct VertexOutput {
     @location(4) vert_color: vec4<f32>,
     @location(5) shadow_pos: vec4<f32>,
     @location(6) shadow_pos_near: vec4<f32>,
+    @location(7) local_pos: vec3<f32>,
 };
 
 const PI: f32 = 3.14159265359;
@@ -126,6 +130,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.vert_color = in.color;
     out.shadow_pos = cam.light_view_proj * vec4<f32>(world_p.xyz + out.world_normal * 0.012, 1.0);
     out.shadow_pos_near = cam.light_view_proj_near * vec4<f32>(world_p.xyz + out.world_normal * 0.0035, 1.0);
+    out.local_pos = in.position;
     return out;
 }
 
@@ -510,15 +515,16 @@ fn srgb_to_linear(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(srgb_to_linear_ch(v.r), srgb_to_linear_ch(v.g), srgb_to_linear_ch(v.b));
 }
 
-fn apply_height_fog(hdr_in: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+// Returns vec4(in_scatter_hdr.rgb, transmittance) for analytical height fog + Henyey-Greenstein sun scatter.
+fn compute_height_fog(world_pos: vec3<f32>) -> vec4<f32> {
     let density = max(sanitize_f32(cam.fog_params.x, 0.0), 0.0);
     if (density <= 1e-5) {
-        return hdr_in;
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let to_surf = world_pos - cam.camera_pos.xyz;
     let dist = length(to_surf);
     if (dist <= 1e-4) {
-        return hdr_in;
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let ray_dir = to_surf / dist;
     let k = max(sanitize_f32(cam.fog_params.y, 0.0), 0.0);
@@ -533,7 +539,6 @@ fn apply_height_fog(hdr_in: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let tau = clamp(density * dist * max(avg_exp, 0.0), 0.0, 12.0);
     let transmittance = exp(-tau);
 
-    // Henyey-Greenstein forward sun in-scattering + ambient sky horizon haze
     let g = clamp(sanitize_f32(cam.fog_params.z, 0.5), -0.9, 0.9);
     let sun_dir = safe_normalize(cam.sun_dir_color.xyz, vec3<f32>(0.0, 1.0, 0.0));
     let cos_t = clamp(dot(ray_dir, sun_dir), -1.0, 1.0);
@@ -543,7 +548,12 @@ fn apply_height_fog(hdr_in: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let sky_scatter = sample_sky_ibl(ray_dir, 0.85) * max(cam.params.y, 0.15);
     let sun_scatter = vec3<f32>(1.0, 0.95, 0.88) * hg * 0.65;
     let in_scatter = sanitize_radiance((sky_scatter + sun_scatter) * fog_alb);
-    return sanitize_radiance(hdr_in * transmittance + in_scatter * (1.0 - transmittance));
+    return vec4<f32>(in_scatter, transmittance);
+}
+
+fn apply_height_fog(hdr_in: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    let fog = compute_height_fog(world_pos);
+    return sanitize_radiance(hdr_in * fog.w + fog.xyz * (1.0 - fog.w));
 }
 
 fn project_refracted_uv(world_pos: vec3<f32>, refr_dir: vec3<f32>, v: vec3<f32>, refr_dist: f32) -> vec3<f32> {
@@ -649,6 +659,27 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 
     var metallic = clamp(sanitize_f32(mat.pbr_params.x, 0.0), 0.0, 1.0);
     var roughness = clamp(sanitize_f32(mat.pbr_params.y, 0.5), 0.04, 1.0);
+    var clearcoat = clamp(sanitize_f32(mat.pbr_params.z, 0.0), 0.0, 1.0);
+    if (mat.proc_meta.x > 0.5) {
+        let ps = eval_procedural_surface_raw(
+            albedo,
+            roughness,
+            clearcoat,
+            mat.proc_meta,
+            mat.proc_extra,
+            mat.proc_extra2.x,
+            in.world_pos,
+            in.local_pos,
+            n,
+            true,
+        );
+        albedo = sanitize_radiance(ps.albedo);
+        roughness = clamp(ps.roughness, 0.04, 1.0);
+        clearcoat = clamp(ps.clearcoat, 0.0, 1.0);
+        n = safe_normalize(ps.normal, n);
+        t_frame = safe_normalize(t_frame - n * dot(n, t_frame), fallback_t);
+        b_frame = safe_normalize(cross(n, t_frame), vec3<f32>(0.0, 0.0, 1.0)) * in.world_tangent.w;
+    }
     if (mat.extra.w > 0.5) {
         let mr = textureSample(mr_tex, mat_sampler, in.uv);
         roughness = clamp(roughness * sanitize_f32(mr.g, 1.0), 0.04, 1.0);
@@ -689,7 +720,6 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let eff_f0 = select(f0, mix(f0, eval_iridescence(1.0, irid_ior, ndotv, irid_thick, f0), irid_fac), irid_fac > 0.001);
     let ms_comp = ggx_multiscatter_comp(ndotv, roughness, eff_f0);
 
-    let clearcoat = clamp(sanitize_f32(mat.pbr_params.z, 0.0), 0.0, 1.0);
     let cc_rough = clamp(sanitize_f32(mat.pbr_params.w, 0.1), 0.04, 1.0);
     let coat_atten = 1.0 - clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x;
 
@@ -957,7 +987,12 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             let spec_lin = apply_tone_map(sanitize_radiance(lo_spec + spec_amb + emissive_col + rim_add) * exposure, tm_mode);
             let f_trans = clamp(vec3<f32>(1.0) - f_ibl, vec3<f32>(0.0), vec3<f32>(1.0));
             let glass_lin = clamp(refr_bg_lin * f_trans + spec_lin, vec3<f32>(0.0), vec3<f32>(1.0));
-            let final_lin = clamp(mix(opaque_lin, glass_lin, transmission), vec3<f32>(0.0), vec3<f32>(1.0));
+            var final_lin = clamp(mix(opaque_lin, glass_lin, transmission), vec3<f32>(0.0), vec3<f32>(1.0));
+            let fog = compute_height_fog(in.world_pos);
+            if (fog.w < 0.9999) {
+                let fog_lin = apply_tone_map(fog.xyz * exposure, tm_mode);
+                final_lin = clamp(mix(fog_lin, final_lin, fog.w), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
             let out_a = select(1.0, albedo_alpha, alpha_mode == 2u && albedo_alpha < 0.99);
             return vec4<f32>(sanitize_radiance(linear_to_srgb(final_lin)), out_a);
         }

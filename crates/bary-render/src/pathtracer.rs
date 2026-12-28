@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use bary_geo::{BvhNode, MeshBvh, TriMesh, transform_aabb};
 use bary_math::{Aabb, Mat4, Vec3};
 use bary_scene::{
-    AlphaMode, Camera, EntityId, LightKind, MeshId, PbrMaterial, ProceduralSurface, Scene,
+    AlphaMode, Camera, EntityId, LightKind, MeshId, PbrMaterial, Scene,
     SkyModel, TextureId, ToneMapper,
 };
 use serde::{Deserialize, Serialize};
@@ -418,7 +418,7 @@ impl GpuPathTracer {
 
         let pt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: crate::dbg_label("Bary Studio v2 Cinema PathTrace Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl(include_bytes!(concat!(
+            source: wgpu::ShaderSource::Wgsl(crate::load_wgsl_with_procedural(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/shaders/pathtrace.wgsl.z"
             )))),
@@ -3390,136 +3390,8 @@ fn pack_pt_textures(
 }
 
 fn pack_pt_material(m: &PbrMaterial, tex_map: &[(TextureId, u32)]) -> GpuPtMaterial {
-    let (proc_kind, scale, detail, bump, sec_col, r_var, extra2) = match &m.procedural_surface {
-        ProceduralSurface::None => (
-            0.0,
-            m.normal_scale.clamp(0.0, 10.0),
-            m.specular_factor.clamp(0.0, 1.0),
-            0.0,
-            m.specular_color,
-            0.0,
-            0.0,
-        ),
-        ProceduralSurface::MarbleVeins {
-            secondary_color,
-            scale,
-            detail,
-            bump_strength,
-            roughness_variation,
-        } => (1.0, *scale, *detail, *bump_strength, *secondary_color, *roughness_variation, 0.0),
-        ProceduralSurface::OakWood {
-            secondary_color,
-            scale,
-            ring_stretch,
-            bump_strength,
-            roughness_variation,
-        } => (2.0, *scale, *ring_stretch, *bump_strength, *secondary_color, *roughness_variation, 0.0),
-        ProceduralSurface::BrushedMetal {
-            direction_angle,
-            streak_scale,
-            bump_strength,
-            roughness_variation,
-        } => (3.0, *streak_scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, *direction_angle),
-        ProceduralSurface::WetAsphalt {
-            puddle_threshold,
-            puddle_roughness,
-            grain_scale,
-            bump_strength,
-        } => (4.0, *grain_scale, 1.0, *bump_strength, [0.05; 3], *puddle_threshold, *puddle_roughness),
-        ProceduralSurface::PlasterStucco {
-            secondary_color,
-            scale,
-            bump_strength,
-            roughness_variation,
-        } => {
-            // If secondary_color was left at the default light plaster beige on a much darker
-            // material (e.g. TireRubber or dark basalt), derive harmonious tonal modulation from base_color!
-            let is_default_plaster = (secondary_color[0] - 0.76).abs() < 1e-3
-                && (secondary_color[1] - 0.73).abs() < 1e-3
-                && (secondary_color[2] - 0.68).abs() < 1e-3;
-            let base_l = 0.2126 * m.base_color[0] + 0.7152 * m.base_color[1] + 0.0722 * m.base_color[2];
-            let eff_sec = if is_default_plaster && base_l < 0.45 {
-                [
-                    (m.base_color[0] * 1.18 + 0.008).min(1.0),
-                    (m.base_color[1] * 1.18 + 0.008).min(1.0),
-                    (m.base_color[2] * 1.18 + 0.008).min(1.0),
-                ]
-            } else {
-                *secondary_color
-            };
-            (5.0, *scale, 1.0, *bump_strength, eff_sec, *roughness_variation, 0.0)
-        }
-        ProceduralSurface::FabricWeave {
-            secondary_color,
-            scale,
-            bump_strength,
-        } => {
-            let is_default_fabric = (secondary_color[0] - 0.22).abs() < 1e-3
-                && (secondary_color[1] - 0.18).abs() < 1e-3
-                && (secondary_color[2] - 0.16).abs() < 1e-3;
-            let base_l = 0.2126 * m.base_color[0] + 0.7152 * m.base_color[1] + 0.0722 * m.base_color[2];
-            let eff_sec = if is_default_fabric && (base_l < 0.10 || base_l > 0.55) {
-                let k = if base_l < 0.10 { 1.25 } else { 0.82 };
-                [
-                    (m.base_color[0] * k).min(1.0),
-                    (m.base_color[1] * k).min(1.0),
-                    (m.base_color[2] * k).min(1.0),
-                ]
-            } else {
-                *secondary_color
-            };
-            (6.0, *scale, 1.0, *bump_strength, eff_sec, 0.0, 0.0)
-        }
-        ProceduralSurface::MicroScratches {
-            scale,
-            roughness_variation,
-            bump_strength,
-        } => (7.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
-        ProceduralSurface::CarbonFiber {
-            scale,
-            bump_strength,
-            roughness_variation,
-        } => (8.0, *scale, 1.0, *bump_strength, [0.12; 3], *roughness_variation, 0.0),
-        ProceduralSurface::WaterRipples {
-            scale,
-            bump_strength,
-            choppiness,
-        } => (9.0, *scale, *choppiness, *bump_strength, [0.5; 3], 0.0, 0.0),
-        ProceduralSurface::GenevaStripes {
-            scale,
-            bump_strength,
-            roughness_variation,
-        } => (10.0, *scale, 1.0, *bump_strength, [0.5; 3], *roughness_variation, 0.0),
-        ProceduralSurface::IndustrialPanel {
-            panel_size,
-            seam_width,
-            grime_strength,
-            bump_strength,
-            roughness_variation,
-        } => (
-            11.0,
-            1.0 / panel_size.max(0.1),
-            seam_width.clamp(0.005, 0.25),
-            *bump_strength,
-            [grime_strength.clamp(0.0, 1.0); 3],
-            *roughness_variation,
-            0.0,
-        ),
-        ProceduralSurface::LunarRegolith {
-            scale,
-            crater_density,
-            bump_strength,
-            roughness_variation,
-        } => (
-            12.0,
-            scale.max(0.02),
-            crater_density.clamp(0.0, 1.5),
-            *bump_strength,
-            [0.5; 3],
-            *roughness_variation,
-            0.0,
-        ),
-    };
+    let (proc_kind, scale, detail, bump, sec_col, r_var, extra2) =
+        crate::types::pack_procedural_surface(m);
 
     let resolve_tex = |tid: Option<TextureId>| -> u32 {
         tid.and_then(|id| tex_map.binary_search_by_key(&id, |&(k, _)| k).ok().map(|i| tex_map[i].1))
