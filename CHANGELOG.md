@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.65] - 2026-12-28
+
+### Fixed & Added — Official 65th-Patch Release: Strict `BarySceneIR v1` Physical Light Unit Validation & Standalone HTML Radiometric Parity (`v2.5.61 → v2.5.65` Milestone)
+- **Strict `BarySceneIR v1` Physical Light Unit Validation & Standalone HTML Radiometric Parity (`crates/bary-io/src/{bary_ir.rs,web_viewer.html,web_export.rs}`)**:
+  - Updated `import_bary_ir_to_scene` to strictly reject unknown `BaryLight.unit` strings with `IoError::InvalidSceneIr` (matching `bary-web v2.4.65` `INVALID_LIGHT_UNIT` 1:1) instead of silently falling back to `LightUnit::Legacy`.
+  - Added exact physical unit conversion (`lRad` supporting `watts`, `candela`, `lux`, and `legacy` across all 5 light kinds) to the `< 40 KB` zero-CDN standalone HTML exporter (`web_viewer.html`, `full-io` gated — `0 B` in `bary-lite`), ensuring Blender Watts and glTF `KHR_lights_punctual` Candela/Lux scenes render with exact radiometric exposure across both WebGPU WGSL and Canvas2D (`74/74` `bary-io` tests).
+- **Cumulative `v2.5.61 → v2.5.65` Official 65th-Patch Release Highlights**:
+  - **Shared Hardened Radiance `.hdr` Decoder, Pure-CPU HDRI IBL + Yaw (`bary-lite` & `bary`) & OpenUSD `DomeLight` `xformOp:rotateY` (`v2.5.61`)**: Hoisted bounds-checked `.hdr` decoding (`<= 16384×8192`) into `bary-scene`, enabled real equirectangular `.hdr` skybox/IBL + yaw in zero-GPU `bary-lite`, and added OpenUSD `DomeLight` yaw round-trip.
+  - **Pure-CPU Path Tracer Analytical Height Fog, All 4 Tone Mappers & Cinema Vignette (`v2.5.62`)**: Brought closed-form exponential height fog + Henyey-Greenstein sun aureole, all 4 `ToneMapper` display modes, and radial vignette to pure-CPU path tracing (`bary-lite` & `bary`).
+  - **Unit-Aware Physical Light Audit, HDRI/Nishita Dome Autofix Preservation, Ortho `Camera::frame_aabb` & Shared `miniz_oxide` `.barys` (`v2.5.63`)**: Eliminated false `lighting_overexposed` on Watts/Candela/Lux lights, stopped `ai_autofix_scene` from clobbering HDRI/Nishita domes, fixed orthographic camera framing, and unified `.barys` compression on `miniz_oxide` (reclaiming a full 16 KiB Mach-O page on `bary`).
+  - **Standalone HTML Analytical Height Fog & Nishita Auto-Sun (`v2.5.64`)**: Added closed-form exponential height fog and Nishita directional sun transmittance inside `web_viewer.html` while staying `< 40 KB`.
+
 ## [2.5.64] - 2026-12-28
 
 ### Added — Analytical Exponential Height Fog & Nishita Physical Auto-Sun in Zero-CDN `< 40 KB` Standalone HTML Exporter (`full-io` gated — `0 B` in `bary-lite`)

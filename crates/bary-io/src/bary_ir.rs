@@ -1604,6 +1604,12 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(5.0, 180.0))
             .unwrap_or(180.0);
+        let unit = match l.unit.as_deref() {
+            None => LightUnit::Legacy,
+            Some(s) => LightUnit::from_str_opt(s).ok_or_else(|| {
+                IoError::InvalidSceneIr(format!("light '{}' invalid unit '{s}'", l.id))
+            })?,
+        };
         scene.lights.insert(
             lid,
             Light {
@@ -1614,7 +1620,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 direction: dir.normalize_or(Vec3::NEG_Y),
                 color: l.color,
                 intensity: l.intensity.max(0.0),
-                unit: l.unit.as_deref().and_then(LightUnit::from_str_opt).unwrap_or(LightUnit::Legacy),
+                unit,
                 range: l.range.max(0.1),
                 inner_cone_deg: l.inner_cone_deg.unwrap_or(25.0),
                 outer_cone_deg: l.outer_cone_deg.unwrap_or(42.0),
@@ -2518,5 +2524,44 @@ mod tests {
 
         bad_fstop.cameras[0].dof_f_stop = Some(128.0);
         assert!(import_bary_ir_to_scene(&bad_fstop).is_err());
+    }
+
+    #[test]
+    fn bary_ir_v1_roundtrips_physical_light_units_and_rejects_invalid() {
+        let mut scene = Scene::new_empty("PhysicalLightUnitsIR");
+        let mut sun = Light::directional(LightId(1), "GltfSun", Vec3::new(-0.4, -0.8, -0.4), [1.0; 3], 2049.0);
+        sun.unit = LightUnit::Lux;
+        scene.lights.insert(sun.id, sun);
+        let mut bulb = Light::point(LightId(2), "GltfBulb", Vec3::new(2.0, 3.0, 2.0), [1.0, 0.95, 0.9], 800.0, 25.0);
+        bulb.unit = LightUnit::Candela;
+        scene.lights.insert(bulb.id, bulb);
+        let mut softbox = Light::rect_area(
+            LightId(3),
+            "StudioSoftbox",
+            Vec3::new(-2.0, 3.0, 2.0),
+            Vec3::ZERO,
+            [2.0, 1.5],
+            [1.0; 3],
+            150.0,
+            false,
+        );
+        softbox.unit = LightUnit::Watts;
+        scene.lights.insert(softbox.id, softbox);
+
+        let json = export_bary_ir_json(&scene).expect("export physical light units IR");
+        assert!(json.contains("\"unit\":\"lux\"") || json.contains("\"unit\": \"lux\""));
+        assert!(json.contains("\"unit\":\"candela\"") || json.contains("\"unit\": \"candela\""));
+        assert!(json.contains("\"unit\":\"watts\"") || json.contains("\"unit\": \"watts\""));
+
+        let restored = import_bary_ir_json(&json).expect("import physical light units IR");
+        assert_eq!(restored.lights.len(), 3);
+        let units: Vec<LightUnit> = restored.lights.values().map(|l| l.unit).collect();
+        assert!(units.contains(&LightUnit::Lux));
+        assert!(units.contains(&LightUnit::Candela));
+        assert!(units.contains(&LightUnit::Watts));
+
+        let mut bad_ir = export_scene_to_bary_ir(&scene);
+        bad_ir.lights[0].unit = Some("lumens".to_string());
+        assert!(import_bary_ir_to_scene(&bad_ir).is_err());
     }
 }
