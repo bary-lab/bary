@@ -25,7 +25,7 @@ use bary_geo::{TriMesh, Vertex};
 use bary_math::{Mat3, Quat, Vec2, Vec4};
 use bary_math::{Mat4, Transform, Vec3};
 #[cfg(feature = "full-io")]
-use bary_scene::{Entity, Light, LightId, PbrMaterial, TextureData};
+use bary_scene::{Entity, InterpolationMode, Keyframe, Light, LightId, PbrMaterial, TextureData, TrackTarget};
 use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, TextureId};
 use serde_json::{Value, json};
 #[cfg(feature = "full-io")]
@@ -2551,6 +2551,24 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
 
     let mut exportable_yes: Vec<EntityId> = Vec::new();
     let mut exportable_no: Vec<EntityId> = Vec::new();
+    #[cfg(feature = "full-io")]
+    let mut animated_entities: Vec<EntityId> = Vec::new();
+    #[cfg(feature = "full-io")]
+    for track in &scene.animation.tracks {
+        if track.keyframes.is_empty() {
+            continue;
+        }
+        let eid = match track.target {
+            TrackTarget::EntityTranslation { entity_id }
+            | TrackTarget::EntityRotationEuler { entity_id }
+            | TrackTarget::EntityScale { entity_id } => entity_id,
+            _ => continue,
+        };
+        if !animated_entities.contains(&eid) {
+            animated_entities.push(eid);
+        }
+    }
+
     let mut export_ctx = GlbExportContext {
         scene,
         bin: &mut bin,
@@ -2562,6 +2580,10 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         mesh_cache: Vec::new(),
         children_map: &children_map,
         used_gpu_instancing: false,
+        #[cfg(feature = "full-io")]
+        animated_entities,
+        #[cfg(feature = "full-io")]
+        entity_node_map: Vec::new(),
     };
 
     let mut visited_export: Vec<EntityId> = Vec::new();
@@ -2575,6 +2597,9 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     if export_ctx.used_gpu_instancing && !extensions_used.contains(&"EXT_mesh_gpu_instancing") {
         extensions_used.push("EXT_mesh_gpu_instancing");
     }
+
+    #[cfg(feature = "full-io")]
+    let gltf_animations = export_ctx.export_animations();
 
     // 4. Export enabled punctual lights (Directional / Point / Spot) via KHR_lights_punctual
     let mut khr_lights: Vec<Value> = Vec::new();
@@ -2675,6 +2700,10 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
     if !gltf_cameras.is_empty() {
         gltf_doc["cameras"] = json!(gltf_cameras);
     }
+    #[cfg(feature = "full-io")]
+    if !gltf_animations.is_empty() {
+        gltf_doc["animations"] = json!(gltf_animations);
+    }
     if !gltf_images.is_empty() {
         gltf_doc["images"] = json!(gltf_images);
         gltf_doc["textures"] = json!(gltf_textures);
@@ -2772,6 +2801,10 @@ struct GlbExportContext<'a> {
     mesh_cache: Vec<(ExportMeshKey, usize)>,
     children_map: &'a BTreeMap<EntityId, Vec<EntityId>>,
     used_gpu_instancing: bool,
+    #[cfg(feature = "full-io")]
+    animated_entities: Vec<EntityId>,
+    #[cfg(feature = "full-io")]
+    entity_node_map: Vec<(EntityId, usize)>,
 }
 
 impl GlbExportContext<'_> {
@@ -2994,7 +3027,11 @@ impl GlbExportContext<'_> {
             let Some(ent) = self.scene.entities.get(&eid) else {
                 continue;
             };
-            if !has_exportable_child && let Some(mid) = ent.mesh_id {
+            #[cfg(feature = "full-io")]
+            let is_animated = self.animated_entities.contains(&eid);
+            #[cfg(not(feature = "full-io"))]
+            let is_animated = false;
+            if !has_exportable_child && !is_animated && let Some(mid) = ent.mesh_id {
                 let eff = parent_reflection * ent.transform.to_mat4();
                 let det = eff.determinant();
                 let neg_det = det.is_finite() && det < 0.0;
@@ -3161,8 +3198,144 @@ impl GlbExportContext<'_> {
             node_obj["children"] = json!(child_node_indices);
         }
         self.gltf_nodes[node_idx] = node_obj;
+        #[cfg(feature = "full-io")]
+        self.entity_node_map.push((eid, node_idx));
         visited.pop();
         Some(node_idx)
+    }
+
+    /// Pack `scene.animation.tracks` (Translation, Rotation, Scale) into a spec-compliant
+    /// glTF 2.0 `animations` clip (`STEP`, `LINEAR`, and zero-tangent Hermite `CUBICSPLINE`).
+    #[cfg(feature = "full-io")]
+    fn export_animations(&mut self) -> Vec<Value> {
+        let mut samplers: Vec<Value> = Vec::new();
+        let mut channels: Vec<Value> = Vec::new();
+
+        for track in &self.scene.animation.tracks {
+            if track.keyframes.is_empty() {
+                continue;
+            }
+            let (eid, path_str, is_rot) = match track.target {
+                TrackTarget::EntityTranslation { entity_id } => (entity_id, "translation", false),
+                TrackTarget::EntityRotationEuler { entity_id } => (entity_id, "rotation", true),
+                TrackTarget::EntityScale { entity_id } => (entity_id, "scale", false),
+                _ => continue,
+            };
+            let Some(&(_, node_idx)) = self.entity_node_map.iter().find(|&&(id, _)| id == eid) else {
+                continue;
+            };
+            let mut kfs: Vec<&Keyframe> = track
+                .keyframes
+                .iter()
+                .filter(|k| k.time.is_finite() && k.time >= 0.0)
+                .collect();
+            if kfs.is_empty() {
+                continue;
+            }
+            kfs.sort_by(|a, b| a.time.total_cmp(&b.time));
+
+            let interp = kfs[0].interpolation;
+            let interp_str = match interp {
+                InterpolationMode::Step => "STEP",
+                InterpolationMode::Linear => "LINEAR",
+                InterpolationMode::CubicBezier => "CUBICSPLINE",
+            };
+            let is_cubic = interp == InterpolationMode::CubicBezier;
+
+            // Input SCALAR timestamps accessor (glTF 2.0 requires `min` and `max`)
+            self.align4();
+            let t_off = self.bin.len();
+            let mut t_min = f32::INFINITY;
+            let mut t_max = f32::NEG_INFINITY;
+            for kf in &kfs {
+                let t = kf.time.max(0.0);
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+                self.bin.extend_from_slice(bytemuck::bytes_of(&t));
+            }
+            let in_acc = self.push_bv_accessor(t_off, kfs.len() * 4, 0, 5126, kfs.len(), "SCALAR", None);
+            self.accessors[in_acc]["min"] = json!([t_min]);
+            self.accessors[in_acc]["max"] = json!([t_max]);
+
+            // Output VEC3 / VEC4 accessor (3x elements for CUBICSPLINE: [inTangent=0, value, outTangent=0])
+            self.align4();
+            let v_off = self.bin.len();
+            let out_count = if is_cubic { kfs.len() * 3 } else { kfs.len() };
+            let (acc_type, elem_bytes) = if is_rot { ("VEC4", 16usize) } else { ("VEC3", 12usize) };
+            let mut prev_q: Option<Quat> = None;
+            for kf in &kfs {
+                if is_rot {
+                    let rx = if kf.value[0].is_finite() { kf.value[0] } else { 0.0 };
+                    let ry = if kf.value[1].is_finite() { kf.value[1] } else { 0.0 };
+                    let rz = if kf.value[2].is_finite() { kf.value[2] } else { 0.0 };
+                    let mut q = Transform::from_euler_deg(Vec3::ZERO, Vec3::new(rx, ry, rz), Vec3::ONE)
+                        .rotation
+                        .normalize();
+                    if let Some(pq) = prev_q
+                        && pq.dot(q) < 0.0
+                    {
+                        q = -q;
+                    }
+                    prev_q = Some(q);
+                    let arr = [q.x, q.y, q.z, q.w];
+                    let zero = [0.0f32; 4];
+                    if is_cubic {
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&zero));
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&arr));
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&zero));
+                    } else {
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&arr));
+                    }
+                } else {
+                    let arr = [
+                        if kf.value[0].is_finite() { kf.value[0] } else { 0.0 },
+                        if kf.value[1].is_finite() { kf.value[1] } else { 0.0 },
+                        if kf.value[2].is_finite() { kf.value[2] } else { 0.0 },
+                    ];
+                    let zero = [0.0f32; 3];
+                    if is_cubic {
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&zero));
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&arr));
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&zero));
+                    } else {
+                        self.bin.extend_from_slice(bytemuck::bytes_of(&arr));
+                    }
+                }
+            }
+            let out_acc = self.push_bv_accessor(
+                v_off,
+                out_count * elem_bytes,
+                0,
+                5126,
+                out_count,
+                acc_type,
+                None,
+            );
+
+            let samp_idx = samplers.len();
+            samplers.push(json!({
+                "input": in_acc,
+                "interpolation": interp_str,
+                "output": out_acc,
+            }));
+            channels.push(json!({
+                "sampler": samp_idx,
+                "target": {
+                    "node": node_idx,
+                    "path": path_str,
+                }
+            }));
+        }
+
+        if channels.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({
+                "name": "MainTimeline",
+                "channels": channels,
+                "samplers": samplers,
+            })]
+        }
     }
 }
 
@@ -3237,4 +3410,86 @@ fn deduplicate_gltf_mesh(mesh: &TriMesh) -> (Vec<Vertex>, Vec<u32>) {
 pub fn export_glb(scene: &Scene, path: &Path) -> Result<(), IoError> {
     let glb = export_glb_bytes(scene)?;
     crate::write_file_ensuring_parent(path, &glb)
+}
+
+#[cfg(all(test, feature = "full-io"))]
+mod anim_export_tests {
+    use super::*;
+    use bary_geo::PrimitiveSpec;
+
+    #[test]
+    fn glb_keyframe_animation_export_roundtrips_cubic_linear_step_and_preserves_animated_nodes() {
+        let mut scene = Scene::new_empty("GlbAnimTest");
+        let spec = PrimitiveSpec::Cube { size: [0.5, 0.5, 0.5] };
+        let mesh_id = scene.add_mesh("SharedCube", spec.build());
+        let mut eids = Vec::new();
+        for i in 0..5 {
+            let id = scene.alloc_entity_id();
+            scene.entities.insert(
+                id,
+                Entity {
+                    id,
+                    name: format!("Bolt_{i}"),
+                    parent: None,
+                    transform: Transform::from_translation(Vec3::new(i as f32, 0.0, 0.0)),
+                    mesh_id: Some(mesh_id),
+                    material_id: None,
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: vec![],
+                    metadata: Value::Null,
+                },
+            );
+            eids.push(id);
+        }
+        // Animate Bolt_0 while Bolt_1..4 remain static (4 static siblings still compact via EXT_mesh_gpu_instancing!)
+        let animated_id = eids[0];
+        scene.animation.duration = 2.0;
+        scene.animation.add_keyframe(
+            TrackTarget::EntityTranslation { entity_id: animated_id },
+            Keyframe { time: 0.0, value: [0.0, 0.0, 0.0, 0.0], interpolation: InterpolationMode::CubicBezier },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityTranslation { entity_id: animated_id },
+            Keyframe { time: 2.0, value: [4.0, 2.0, 0.0, 0.0], interpolation: InterpolationMode::CubicBezier },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: animated_id },
+            Keyframe { time: 0.0, value: [0.0, 0.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityRotationEuler { entity_id: animated_id },
+            Keyframe { time: 2.0, value: [0.0, 90.0, 0.0, 0.0], interpolation: InterpolationMode::Linear },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityScale { entity_id: animated_id },
+            Keyframe { time: 0.0, value: [1.0, 1.0, 1.0, 0.0], interpolation: InterpolationMode::Step },
+        );
+        scene.animation.add_keyframe(
+            TrackTarget::EntityScale { entity_id: animated_id },
+            Keyframe { time: 1.0, value: [2.0, 2.0, 2.0, 0.0], interpolation: InterpolationMode::Step },
+        );
+
+        let glb = export_glb_bytes(&scene).expect("export animated glb");
+        let parsed = gltf::Gltf::from_slice(&glb).expect("valid glTF 2.0 binary");
+        assert_eq!(parsed.animations().count(), 1);
+        assert_eq!(parsed.animations().next().unwrap().channels().count(), 3);
+
+        assert!(parsed.extensions_used().any(|e| e == "EXT_mesh_gpu_instancing"));
+        // Re-import at t = 1.0s and verify exact CubicSpline midpoint, Linear SLERP 45 deg, and Step scale 2.0
+        let mut reimported = Scene::new_empty("AtT1");
+        let _imported_ids = import_gltf_bytes_at_time(&mut reimported, &glb, None, Some(1.0)).expect("import at t=1");
+        let mesh_entities = reimported.entities.values().filter(|e| e.mesh_id.is_some()).count();
+        assert_eq!(mesh_entities, 5);
+        let bolt0 = reimported.entities.values().find(|e| e.name == "Bolt_0").unwrap();
+        assert!((bolt0.transform.translation.x - 2.0).abs() < 1e-3);
+        assert!((bolt0.transform.translation.y - 1.0).abs() < 1e-3);
+        assert!((bolt0.transform.euler_deg().y - 45.0).abs() < 0.25);
+        assert!((bolt0.transform.scale.x - 2.0).abs() < 1e-3);
+    }
 }

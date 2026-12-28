@@ -164,7 +164,7 @@ const vNorm=a=>{const l=Math.hypot(a[0],a[1],a[2])||1;return[a[0]/l,a[1]/l,a[2]/
 const mulM=(a,b)=>{const o=new Float32Array(16);for(let c=0;c<4;c++){const b0=b[c*4],b1=b[c*4+1],b2=b[c*4+2],b3=b[c*4+3];o[c*4]=a[0]*b0+a[4]*b1+a[8]*b2+a[12]*b3;o[c*4+1]=a[1]*b0+a[5]*b1+a[9]*b2+a[13]*b3;o[c*4+2]=a[2]*b0+a[6]*b1+a[10]*b2+a[14]*b3;o[c*4+3]=a[3]*b0+a[7]*b1+a[11]*b2+a[15]*b3;}return o;};
 const trsMat=(p,q,s)=>{const ql=Math.hypot(q[0],q[1],q[2],q[3])||1,x=q[0]/ql,y=q[1]/ql,z=q[2]/ql,w=q[3]/ql,x2=x+x,y2=y+y,z2=z+z,xx=x*x2,xy=x*y2,xz=x*z2,yy=y*y2,yz=y*z2,zz=z*z2,wx=w*x2,wy=w*y2,wz=w*z2;return new Float32Array([(1-(yy+zz))*s[0],(xy+wz)*s[0],(xz-wy)*s[0],0,(xy-wz)*s[1],(1-(xx+zz))*s[1],(yz+wx)*s[1],0,(xz+wy)*s[2],(yz-wx)*s[2],(1-(xx+yy))*s[2],0,p[0],p[1],p[2],1]);};
 const lookAt=(eye,t,up)=>{const f=vNorm(vSub(t,eye)),s=vNorm(vCross(f,up)),u=vCross(s,f);return new Float32Array([s[0],u[0],-f[0],0,s[1],u[1],-f[1],0,s[2],u[2],-f[2],0,-vDot(s,eye),-vDot(u,eye),vDot(f,eye),1]);};
-const persp=(fov,asp,nr,fr)=>{const f=1/Math.tan(fov*Math.PI/360),nf=1/(nr-fr),o=new Float32Array(16);o[0]=f/Math.max(asp,1e-4);o[5]=f;o[10]=fr*nf;o[11]=-1;o[14]=fr*nr*nf;return o;};
+const persp=(fov,asp,nr,fr,sx=0,sy=0)=>{const a=Math.max(asp,1e-4),f=1/Math.tan(fov*Math.PI/360),nf=1/(nr-fr),o=new Float32Array(16);o[0]=f/a;o[5]=f;o[10]=fr*nf;o[11]=-1;o[14]=fr*nr*nf;if(Math.abs(sx)>1e-6||Math.abs(sy)>1e-6){o[8]+=a>=1?2*sx:2*sx/a;o[9]+=a>=1?2*sy*a:2*sy;}return o;};
 const xfPt=(m,v)=>[m[0]*v[0]+m[4]*v[1]+m[8]*v[2]+m[12],m[1]*v[0]+m[5]*v[1]+m[9]*v[2]+m[13],m[2]*v[0]+m[6]*v[1]+m[10]*v[2]+m[14]];
 const xfDir=(m,v)=>vNorm([m[0]*v[0]+m[4]*v[1]+m[8]*v[2],m[1]*v[0]+m[5]*v[1]+m[9]*v[2],m[2]*v[0]+m[6]*v[1]+m[10]*v[2]]);
 const wmCache=new Map();
@@ -309,7 +309,7 @@ async function tryWebGPU(){
     if(stepAnim(dt)){const nv=buildV();if(nv.opV.length)dev.queue.writeBuffer(opM.b,0,new Float32Array(nv.opV));if(nv.trV.length)dev.queue.writeBuffer(trM.b,0,new Float32Array(nv.trV));if(nv.wV.length)dev.queue.writeBuffer(wM.b,0,new Float32Array(nv.wV));}
     resize();
     if(!dT||dT.width!==cv.width||dT.height!==cv.height){dT?.destroy();dT=dev.createTexture({size:[cv.width,cv.height],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT});}
-    const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,cv.width/cv.height,activeCam.near||.05,activeCam.far||200),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
+    const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,cv.width/cv.height,activeCam.near||.05,activeCam.far||200,activeCam.shiftX||0,activeCam.shiftY||0),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
     const u=new Float32Array(132);u.set(vp,0);u.set([eye[0],eye[1],eye[2],localLights.length],16);u.set([keyDir[0],keyDir[1],keyDir[2],0],20);u.set([dirL.color[0],dirL.color[1],dirL.color[2],dirL.intensity],24);u.set([amb,exp,0,0],28);u.set([bg[0],bg[1],bg[2],selId?nodeIdxMap[selId]:0],32);
     for(let li=0;li<localLights.length;li++){const lg=localLights[li],o=36+li*12;u.set([lg.pos[0],lg.pos[1],lg.pos[2],lg.range],o);u.set([lg.ci[0],lg.ci[1],lg.ci[2],lg.inCos],o+4);u.set([lg.dir[0],lg.dir[1],lg.dir[2],lg.outCos],o+8);}
     dev.queue.writeBuffer(uB,0,u);
@@ -334,7 +334,7 @@ function startCanvas2D(){
   function frame(now){
     const dt=Math.min(.05,(now-lastTs)/1000);lastTs=now;if(autoOrbit)cam.yaw+=dt*.45;stepAnim(dt);
     resize();const W=cv.width,H=cv.height;ctx.fillStyle=bgHex;ctx.fillRect(0,0,W,H);
-    const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,W/H,activeCam.near||.05,activeCam.far||200),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
+    const eye=getEye(),vp=mulM(persp(activeCam.fovDeg||45,W/H,activeCam.near||.05,activeCam.far||200,activeCam.shiftX||0,activeCam.shiftY||0),lookAt(eye,cam.tgt,activeCam.up||[0,1,0]));
     const proj=p=>{const w=vp[3]*p[0]+vp[7]*p[1]+vp[11]*p[2]+vp[15];if(w<=.05)return null;return[((vp[0]*p[0]+vp[4]*p[1]+vp[8]*p[2]+vp[12])/w*.5+.5)*W,(.5-(vp[1]*p[0]+vp[5]*p[1]+vp[9]*p[2]+vp[13])/w*.5)*H,(vp[2]*p[0]+vp[6]*p[1]+vp[10]*p[2]+vp[14])/w];};
     if(showGrid){ctx.strokeStyle='rgba(255,255,255,.1)';ctx.lineWidth=1;ctx.beginPath();for(let i=-8;i<=8;i++){const a=proj([i,0,-8]),b=proj([i,0,8]),c=proj([-8,0,i]),d=proj([8,0,i]);if(a&&b){ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}if(c&&d){ctx.moveTo(c[0],c[1]);ctx.lineTo(d[0],d[1]);}}ctx.stroke();}
     const tris=[];
@@ -470,6 +470,7 @@ mod tests {
         assert!(html.contains("stepAnim("));
         assert!(html.contains("\"dispersion\""));
         assert!(html.contains("\"animations\""));
+        assert!(html.contains("activeCam.shiftX"));
         assert!(html.len() < 40_000, "standalone HTML grew past 40 KB: {} B", html.len());
     }
 }

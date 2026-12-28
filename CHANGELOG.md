@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.26] - 2026-12-28
+
+### Added — glTF 2.0 Keyframe `animations` Binary Export (`STEP` / `LINEAR` / `CUBICSPLINE`) & Standalone HTML Optical Lens Shift (`shiftX` / `shiftY`)
+- **Spec-Compliant glTF 2.0 Keyframe `animations` Export (`crates/bary-io/src/gltf_io.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Exported `Scene::animation` tracks (`EntityTranslation`, `EntityRotationEuler` -> hemisphere-aligned normalized `VEC4` quaternions, `EntityScale`) into standard glTF 2.0 binary `animations` (`SCALAR` timestamps with exact spec-required `min`/`max`, `STEP` / `LINEAR` / zero-tangent Hermite `CUBICSPLINE` matching `bary-scene`'s `CubicBezier` 1:1).
+  - Automatically excludes animated entities from `EXT_mesh_gpu_instancing` leaf compaction so animated nodes preserve dedicated glTF target indices while remaining static siblings (`>= 4`) still batch into a single instanced draw call — interoperates 1:1 with `bary-web`'s Rust WASM `parseGLB` + `AnimationPlayer` and Blender 5.3.1!
+- **Standalone HTML Optical Lens Shift (`crates/bary-io/src/web_export.rs`)**:
+  - Wired `activeCam.shiftX` / `activeCam.shiftY` into both WebGPU and Canvas3D off-axis perspective projection in `< 40 KB` standalone HTML exports, matching `bary-web 2.4.26` and Blender architectural framing 1:1.
+
 ## [2.5.25] - 2026-12-28
 
 ### Added & Fixed — Official 25th-Patch Release: Standalone HTML Dispersion + Live Animation, WebGPU Depth-Texture Fix & OpenUSD `timeSamples` (`v2.5.21 → v2.5.25` Milestone)
