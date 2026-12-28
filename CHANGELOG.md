@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.58] - 2026-12-28
+
+### Added — Pure-CPU Path Tracer Thin-Lens Depth of Field (`bary-lite` & `bary`) + Bary-Pipe `cam()` DoF Authoring
+- **Multi-Core CPU Path Tracer Thin-Lens Bokeh (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Implemented true planar-focus thin-lens Depth of Field (`camera.dof_aperture` & `camera.effective_focus_distance()`) inside the zero-GPU multi-core CPU path tracer powering `bary-lite` (`849 KiB`) and headless CPU renders, guarding adaptive sky early-exit when `dof_aperture > 0` so bokeh fringes never clip (`70/70` `bary-io` tests).
+- **Bary-Pipe `cam(...)` Cinema Lens Parameters (`crates/bary-mcp/src/dsl.rs`)**:
+  - Added `focus=` / `focus_distance=`, `aperture=` / `dof=`, and `fstop=` / `f_stop=` arguments to `cam(...)` so AI agents can author physical lens DoF once and share it automatically across `bary-lite` CPU path tracing, `bary` GPU path tracing, and Pixar OpenUSD `.usda` export.
+
 ## [2.5.57] - 2026-12-28
 
 ### Added — Scene Camera Thin-Lens Depth of Field, Pixar OpenUSD `focusDistance`/`fStop` Round-Trip & Path-Tracer Auto-Inheritance (`full-io`/`gpu` gated)

@@ -1601,6 +1601,9 @@ fn run_creator(
             let far = stage.opt_num(state, 99, &["far", "clip_end"]);
             let shift_x = stage.opt_num(state, 99, &["shift_x"]);
             let shift_y = stage.opt_num(state, 99, &["shift_y"]);
+            let focus_opt = stage.opt_num(state, 99, &["focus", "focus_distance"]);
+            let aperture_opt = stage.opt_num(state, 99, &["aperture", "dof"]);
+            let fstop_opt = stage.opt_num(state, 99, &["fstop", "f_stop"]);
             exec_cmd(
                 shared,
                 Command::UpdateCamera {
@@ -1615,6 +1618,21 @@ fn run_creator(
                     set_active: false,
                 },
             )?;
+            if (focus_opt.is_some() || aperture_opt.is_some() || fstop_opt.is_some())
+                && let Ok(mut eng) = shared.engine.lock()
+            {
+                let cam = eng.scene_mut().active_camera_mut();
+                if let Some(fd) = focus_opt {
+                    cam.dof_focus_distance = fd.max(0.0);
+                }
+                if let Some(ap) = aperture_opt {
+                    cam.dof_aperture = ap.clamp(0.0, 2.0);
+                } else if let Some(fs) = fstop_opt {
+                    let focal_mm = 12.0 / (cam.fov_y_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan().max(1e-4);
+                    cam.dof_aperture = bary_scene::Camera::f_stop_to_aperture_radius(fs, focal_mm);
+                }
+                eng.scene_mut().bump_version();
+            }
             Ok(None)
         }
         "audit" => {

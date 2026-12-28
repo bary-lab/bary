@@ -173,6 +173,53 @@ pub fn is_known_tool(name: &str) -> bool {
     }
 }
 
+#[inline(never)]
+fn t_obj(pairs: &[(&str, Value)]) -> Value {
+    let mut m = serde_json::Map::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        m.insert((*k).into(), v.clone());
+    }
+    Value::Object(m)
+}
+
+#[inline(never)]
+fn t_f3(v: [f32; 3]) -> Value {
+    Value::Array(vec![Value::from(v[0]), Value::from(v[1]), Value::from(v[2])])
+}
+
+#[inline(never)]
+fn t_f4(v: [f32; 4]) -> Value {
+    Value::Array(vec![
+        Value::from(v[0]),
+        Value::from(v[1]),
+        Value::from(v[2]),
+        Value::from(v[3]),
+    ])
+}
+
+#[inline(never)]
+fn t_aabb(aabb: Option<bary_math::Aabb>, with_center: bool) -> Value {
+    match aabb {
+        Some(b) if with_center => t_obj(&[
+            ("min", t_f3(b.min.to_array())),
+            ("max", t_f3(b.max.to_array())),
+            ("center", t_f3(b.center().to_array())),
+            ("size", t_f3(b.size().to_array())),
+        ]),
+        Some(b) => t_obj(&[
+            ("min", t_f3(b.min.to_array())),
+            ("max", t_f3(b.max.to_array())),
+            ("size", t_f3(b.size().to_array())),
+        ]),
+        None => Value::Null,
+    }
+}
+
+#[inline(never)]
+fn t_kv_out(k: &str, v: Value) -> ToolCallOutput {
+    ToolCallOutput::text(t_obj(&[(k, v)]))
+}
+
 fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolCallOutput, String> {
     match name {
         "bary_run" => {
@@ -216,23 +263,23 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .and_then(|v| v.as_str())
                 .unwrap_or("fast");
             let mut fwd = serde_json::Map::new();
-            fwd.insert("width".into(), json!(args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32));
-            fwd.insert("height".into(), json!(args.get("height").and_then(|v| v.as_u64()).unwrap_or(540) as u32));
-            fwd.insert("include_image".into(), json!(args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(true)));
+            fwd.insert("width".into(), Value::from(args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32));
+            fwd.insert("height".into(), Value::from(args.get("height").and_then(|v| v.as_u64()).unwrap_or(540) as u32));
+            fwd.insert("include_image".into(), Value::Bool(args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(true)));
             if let Some(p) = args.get("save_path").and_then(|v| v.as_str()) {
-                fwd.insert("save_path".into(), json!(p));
+                fwd.insert("save_path".into(), Value::from(p));
             }
             let target = match mode {
                 "quad" | "cpu" | "pbr" => {
-                    fwd.insert("shading".into(), json!("pbr"));
-                    fwd.insert("quad_view".into(), json!(mode == "quad"));
+                    fwd.insert("shading".into(), Value::from("pbr"));
+                    fwd.insert("quad_view".into(), Value::Bool(mode == "quad"));
                     "viewport_render"
                 }
                 _ => {
                     let (def_spp, def_b) = if mode == "fast" { (16, 4) } else { (64, 8) };
-                    fwd.insert("samples".into(), json!(args.get("samples").and_then(|v| v.as_u64()).unwrap_or(def_spp) as u32));
-                    fwd.insert("max_bounces".into(), json!(args.get("bounces").and_then(|v| v.as_u64()).unwrap_or(def_b) as u32));
-                    fwd.insert("denoise".into(), json!(true));
+                    fwd.insert("samples".into(), Value::from(args.get("samples").and_then(|v| v.as_u64()).unwrap_or(def_spp) as u32));
+                    fwd.insert("max_bounces".into(), Value::from(args.get("bounces").and_then(|v| v.as_u64()).unwrap_or(def_b) as u32));
+                    fwd.insert("denoise".into(), Value::Bool(true));
                     "pathtrace_render"
                 }
             };
@@ -240,33 +287,34 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
         }
         "bary_scene" => {
             let action = req_str(&args, "action")?;
+            let empty_obj = || Value::Object(serde_json::Map::new());
             match action {
-                "summary" => dispatch_tool(shared, "scene_summary", json!({})),
+                "summary" => dispatch_tool(shared, "scene_summary", empty_obj()),
                 "inspect" => dispatch_tool(shared, "scene_inspect", args),
-                "undo" => dispatch_tool(shared, "scene_undo", json!({})),
-                "redo" => dispatch_tool(shared, "scene_redo", json!({})),
+                "undo" => dispatch_tool(shared, "scene_undo", empty_obj()),
+                "redo" => dispatch_tool(shared, "scene_redo", empty_obj()),
                 "snapshot" => dispatch_tool(shared, "scene_snapshot", args),
                 "restore" => dispatch_tool(shared, "scene_restore", args),
-                "clear" => dispatch_tool(shared, "scene_clear", json!({ "reset_studio": false })),
+                "clear" => dispatch_tool(shared, "scene_clear", t_obj(&[("reset_studio", Value::Bool(false))])),
                 "export" => {
                     let path = req_str(&args, "path")?;
                     let lower = path.to_ascii_lowercase();
                     if lower.ends_with(".barys") {
-                        dispatch_tool(shared, "scene_save", json!({ "path": path }))
+                        dispatch_tool(shared, "scene_save", t_obj(&[("path", Value::from(path))]))
                     } else if lower.ends_with(".html") || lower.ends_with(".htm") {
                         dispatch_tool(
                             shared,
                             "export_bary_web_html",
-                            json!({ "path": path, "include_html": false }),
+                            t_obj(&[("path", Value::from(path)), ("include_html", Value::Bool(false))]),
                         )
                     } else if lower.ends_with(".bary.json") {
                         dispatch_tool(
                             shared,
                             "export_bary_ir",
-                            json!({ "path": path, "include_ir": false }),
+                            t_obj(&[("path", Value::from(path)), ("include_ir", Value::Bool(false))]),
                         )
                     } else {
-                        dispatch_tool(shared, "io_export", json!({ "path": path }))
+                        dispatch_tool(shared, "io_export", t_obj(&[("path", Value::from(path))]))
                     }
                 }
                 other => Err(format!("unknown bary_scene action '{other}'")),
@@ -327,84 +375,80 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 })
                 .map(|e| {
                     let aabb = scene.world_aabb(e.id);
-                    json!({
-                        "entity_id": e.id,
-                        "name": e.name,
-                        "parent": e.parent,
-                        "visible": e.visible,
-                        "translation": e.transform.translation.to_array(),
-                        "rotation_deg": e.transform.euler_deg().to_array(),
-                        "scale": e.transform.scale.to_array(),
-                        "material_id": e.material_id,
-                        "mesh_id": e.mesh_id,
-                        "tags": e.tags,
-                        "world_aabb": aabb.map(|b| json!({
-                            "min": b.min.to_array(),
-                            "max": b.max.to_array(),
-                            "size": b.size().to_array(),
-                        })),
-                    })
+                    t_obj(&[
+                        ("entity_id", Value::from(e.id.0)),
+                        ("name", Value::from(e.name.as_str())),
+                        ("parent", e.parent.map(|p| Value::from(p.0)).unwrap_or(Value::Null)),
+                        ("visible", Value::Bool(e.visible)),
+                        ("translation", t_f3(e.transform.translation.to_array())),
+                        ("rotation_deg", t_f3(e.transform.euler_deg().to_array())),
+                        ("scale", t_f3(e.transform.scale.to_array())),
+                        ("material_id", e.material_id.map(|m| Value::from(m.0)).unwrap_or(Value::Null)),
+                        ("mesh_id", e.mesh_id.map(|m| Value::from(m.0)).unwrap_or(Value::Null)),
+                        ("tags", Value::Array(e.tags.iter().map(|s| Value::from(s.as_str())).collect())),
+                        ("world_aabb", t_aabb(aabb, false)),
+                    ])
                 })
                 .collect();
             let materials: Vec<Value> = scene
                 .materials
                 .values()
                 .map(|m| {
-                    json!({
-                        "material_id": m.id,
-                        "name": m.name,
-                        "base_color": m.base_color,
-                        "metallic": m.metallic,
-                        "roughness": m.roughness,
-                        "transmission": m.transmission,
-                        "emissive": m.emissive,
-                        "emissive_strength": m.emissive_strength,
-                    })
+                    t_obj(&[
+                        ("material_id", Value::from(m.id.0)),
+                        ("name", Value::from(m.name.as_str())),
+                        ("base_color", t_f4(m.base_color)),
+                        ("metallic", Value::from(m.metallic)),
+                        ("roughness", Value::from(m.roughness)),
+                        ("transmission", Value::from(m.transmission)),
+                        ("emissive", t_f3(m.emissive)),
+                        ("emissive_strength", Value::from(m.emissive_strength)),
+                    ])
                 })
                 .collect();
             let lights: Vec<Value> = scene
                 .lights
                 .values()
                 .map(|l| {
-                    json!({
-                        "light_id": l.id,
-                        "name": l.name,
-                        "kind": l.kind,
-                        "position": l.position.to_array(),
-                        "direction": l.direction.to_array(),
-                        "color": l.color,
-                        "intensity": l.intensity,
-                        "enabled": l.enabled,
-                    })
+                    t_obj(&[
+                        ("light_id", Value::from(l.id.0)),
+                        ("name", Value::from(l.name.as_str())),
+                        ("kind", serde_json::to_value(l.kind).unwrap_or(Value::Null)),
+                        ("position", t_f3(l.position.to_array())),
+                        ("direction", t_f3(l.direction.to_array())),
+                        ("color", t_f3(l.color)),
+                        ("intensity", Value::from(l.intensity)),
+                        ("enabled", Value::Bool(l.enabled)),
+                    ])
                 })
                 .collect();
             let cameras: Vec<Value> = scene
                 .cameras
                 .values()
                 .map(|c| {
-                    json!({
-                        "camera_id": c.id,
-                        "name": c.name,
-                        "active": c.id == scene.active_camera,
-                        "position": c.position.to_array(),
-                        "target": c.target.to_array(),
-                        "fov_y_deg": c.fov_y_deg,
-                    })
+                    t_obj(&[
+                        ("camera_id", Value::from(c.id.0)),
+                        ("name", Value::from(c.name.as_str())),
+                        ("active", Value::Bool(c.id == scene.active_camera)),
+                        ("position", t_f3(c.position.to_array())),
+                        ("target", t_f3(c.target.to_array())),
+                        ("fov_y_deg", Value::from(c.fov_y_deg)),
+                    ])
                 })
                 .collect();
-            Ok(ToolCallOutput::text(json!({
-                "scene_name": scene.name,
-                "version": scene.version,
-                "total_triangles": scene.total_triangles(),
-                "total_vertices": scene.total_vertices(),
-                "undo_depth": eng.undo_depth(),
-                "redo_depth": eng.redo_depth(),
-                "snapshots": eng.snapshot_names(),
-                "entities": entities,
-                "materials": materials,
-                "lights": lights,
-                "cameras": cameras,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("scene_name", Value::from(scene.name.as_str())),
+                ("version", Value::from(scene.version)),
+                ("total_triangles", Value::from(scene.total_triangles())),
+                ("total_vertices", Value::from(scene.total_vertices())),
+                ("undo_depth", Value::from(eng.undo_depth())),
+                ("redo_depth", Value::from(eng.redo_depth())),
+                ("snapshots", Value::Array(eng.snapshot_names().into_iter().map(Value::String).collect())),
+                ("entities", Value::Array(entities)),
+                ("materials", Value::Array(materials)),
+                ("lights", Value::Array(lights)),
+                ("cameras", Value::Array(cameras)),
+            ])))
         }
         "scene_inspect" => {
             let eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -423,72 +467,72 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .get(&eid)
                 .ok_or_else(|| format!("entity {eid} not found"))?;
             let world_aabb = scene.world_aabb(eid);
-            let mesh_info = ent.mesh_id.and_then(|mid| scene.meshes.get(&mid)).map(|m| {
-                let stats = m.mesh.topology_stats();
-                json!({
-                    "mesh_id": m.id,
-                    "name": m.name,
-                    "vertices": stats.vertex_count,
-                    "triangles": stats.triangle_count,
-                    "boundary_edges": stats.boundary_edges,
-                    "non_manifold_edges": stats.non_manifold_edges,
-                    "watertight": stats.is_watertight_manifold(),
+            let mesh_info = ent
+                .mesh_id
+                .and_then(|mid| scene.meshes.get(&mid))
+                .map(|m| {
+                    let stats = m.mesh.topology_stats();
+                    t_obj(&[
+                        ("mesh_id", Value::from(m.id.0)),
+                        ("name", Value::from(m.name.as_str())),
+                        ("vertices", Value::from(stats.vertex_count)),
+                        ("triangles", Value::from(stats.triangle_count)),
+                        ("boundary_edges", Value::from(stats.boundary_edges)),
+                        ("non_manifold_edges", Value::from(stats.non_manifold_edges)),
+                        ("watertight", Value::Bool(stats.is_watertight_manifold())),
+                    ])
                 })
-            });
+                .unwrap_or(Value::Null);
             #[cfg(feature = "full-tools")]
             {
                 let material_info = ent
                     .material_id
                     .and_then(|mid| scene.materials.get(&mid))
-                    .cloned();
-                Ok(ToolCallOutput::text(json!({
-                    "entity": ent,
-                    "euler_deg": ent.transform.euler_deg().to_array(),
-                    "world_aabb": world_aabb.map(|b| json!({
-                        "min": b.min.to_array(),
-                        "max": b.max.to_array(),
-                        "center": b.center().to_array(),
-                        "size": b.size().to_array(),
-                    })),
-                    "mesh": mesh_info,
-                    "material": material_info,
-                })))
+                    .and_then(|m| serde_json::to_value(m).ok())
+                    .unwrap_or(Value::Null);
+                Ok(ToolCallOutput::text(t_obj(&[
+                    ("entity", serde_json::to_value(ent).unwrap_or(Value::Null)),
+                    ("euler_deg", t_f3(ent.transform.euler_deg().to_array())),
+                    ("world_aabb", t_aabb(world_aabb, true)),
+                    ("mesh", mesh_info),
+                    ("material", material_info),
+                ])))
             }
             #[cfg(not(feature = "full-tools"))]
             {
-                let material_info = ent.material_id.and_then(|mid| scene.materials.get(&mid)).map(|m| {
-                    json!({
-                        "id": m.id,
-                        "name": m.name,
-                        "base_color": m.base_color,
-                        "metallic": m.metallic,
-                        "roughness": m.roughness,
-                        "ior": m.ior,
-                        "transmission": m.transmission,
+                let material_info = ent
+                    .material_id
+                    .and_then(|mid| scene.materials.get(&mid))
+                    .map(|m| {
+                        t_obj(&[
+                            ("id", Value::from(m.id.0)),
+                            ("name", Value::from(m.name.as_str())),
+                            ("base_color", t_f4(m.base_color)),
+                            ("metallic", Value::from(m.metallic)),
+                            ("roughness", Value::from(m.roughness)),
+                            ("ior", Value::from(m.ior)),
+                            ("transmission", Value::from(m.transmission)),
+                        ])
                     })
-                });
-                Ok(ToolCallOutput::text(json!({
-                    "entity": {
-                        "id": ent.id,
-                        "name": ent.name,
-                        "parent": ent.parent,
-                        "visible": ent.visible,
-                        "translation": ent.transform.translation.to_array(),
-                        "scale": ent.transform.scale.to_array(),
-                        "mesh_id": ent.mesh_id,
-                        "material_id": ent.material_id,
-                        "tags": ent.tags,
-                    },
-                    "euler_deg": ent.transform.euler_deg().to_array(),
-                    "world_aabb": world_aabb.map(|b| json!({
-                        "min": b.min.to_array(),
-                        "max": b.max.to_array(),
-                        "center": b.center().to_array(),
-                        "size": b.size().to_array(),
-                    })),
-                    "mesh": mesh_info,
-                    "material": material_info,
-                })))
+                    .unwrap_or(Value::Null);
+                let ent_val = t_obj(&[
+                    ("id", Value::from(ent.id.0)),
+                    ("name", Value::from(ent.name.as_str())),
+                    ("parent", ent.parent.map(|p| Value::from(p.0)).unwrap_or(Value::Null)),
+                    ("visible", Value::Bool(ent.visible)),
+                    ("translation", t_f3(ent.transform.translation.to_array())),
+                    ("scale", t_f3(ent.transform.scale.to_array())),
+                    ("mesh_id", ent.mesh_id.map(|m| Value::from(m.0)).unwrap_or(Value::Null)),
+                    ("material_id", ent.material_id.map(|m| Value::from(m.0)).unwrap_or(Value::Null)),
+                    ("tags", Value::Array(ent.tags.iter().map(|s| Value::from(s.as_str())).collect())),
+                ]);
+                Ok(ToolCallOutput::text(t_obj(&[
+                    ("entity", ent_val),
+                    ("euler_deg", t_f3(ent.transform.euler_deg().to_array())),
+                    ("world_aabb", t_aabb(world_aabb, true)),
+                    ("mesh", mesh_info),
+                    ("material", material_info),
+                ])))
             }
         }
         #[cfg(feature = "full-tools")]
@@ -523,7 +567,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 eng.undo(CommandSource::Mcp).map_err(|e| e.to_string())?
             };
             shared.notify_changed();
-            Ok(ToolCallOutput::text(json!({ "undone": label })))
+            Ok(t_kv_out("undone", Value::String(label)))
         }
         "scene_redo" => {
             let label = {
@@ -531,13 +575,13 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 eng.redo(CommandSource::Mcp).map_err(|e| e.to_string())?
             };
             shared.notify_changed();
-            Ok(ToolCallOutput::text(json!({ "redone": label })))
+            Ok(t_kv_out("redone", Value::String(label)))
         }
         "scene_snapshot" => {
             let snap_name = req_str(&args, "name")?;
             let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
             eng.create_snapshot(snap_name);
-            Ok(ToolCallOutput::text(json!({ "snapshot": snap_name })))
+            Ok(t_kv_out("snapshot", Value::from(snap_name)))
         }
         "scene_restore" => {
             let snap_name = req_str(&args, "name")?;
@@ -547,13 +591,13 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     .map_err(|e| e.to_string())?;
             }
             shared.notify_changed();
-            Ok(ToolCallOutput::text(json!({ "restored": snap_name })))
+            Ok(t_kv_out("restored", Value::from(snap_name)))
         }
         "scene_save" => {
             let path = req_str(&args, "path")?;
             let eng = shared.engine.lock().map_err(|e| e.to_string())?;
             eng.save_project(path).map_err(|e| e.to_string())?;
-            Ok(ToolCallOutput::text(json!({ "saved": path })))
+            Ok(t_kv_out("saved", Value::from(path)))
         }
         #[cfg(feature = "full-tools")]
         "scene_load" => {
@@ -564,7 +608,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     .map_err(|e| e.to_string())?;
             }
             shared.notify_changed();
-            Ok(ToolCallOutput::text(json!({ "loaded": path })))
+            Ok(t_kv_out("loaded", Value::from(path)))
         }
         "scene_clear" => {
             let reset_studio = args

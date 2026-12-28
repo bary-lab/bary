@@ -1001,6 +1001,8 @@ pub fn render_cpu_pathtrace(
     let up_s = cam_up * half_h;
     let cam_pos = camera.position;
     let cam_near = camera.near.max(0.0);
+    let dof_aperture = if is_ortho { 0.0 } else { camera.dof_aperture.clamp(0.0, 2.0) };
+    let dof_focus = camera.effective_focus_distance().max(0.15);
     let (shift_x_ndc, shift_y_ndc) = if aspect >= 1.0 {
         (2.0 * camera.shift_x, 2.0 * camera.shift_y * aspect)
     } else {
@@ -1065,10 +1067,10 @@ pub fn render_cpu_pathtrace(
                         // Fast empty-sky & converged-matte adaptive early-exit:
                         // - Empty sky exits at 6 Tent-AA samples (5x faster on CAD studio renders!)
                         // - Smooth interior matte pixels whose 8-sample halves agree within 3% exit at 16 SPP
-                        if s == 6 && !hit_any {
+                        if s == 6 && !hit_any && dof_aperture <= 1e-5 {
                             break;
                         }
-                        if s == 16 && spp >= 24 && !edge_ent && (first_ent & 0x8000_0000) == 0 {
+                        if s == 16 && spp >= 24 && !edge_ent && dof_aperture <= 1e-5 && (first_ent & 0x8000_0000) == 0 {
                             let cur_l = luma(sum) * (1.0 / 16.0);
                             let h2_l = 2.0 * cur_l - half_l;
                             if (h2_l - half_l).abs() < 0.032 * (cur_l + 0.14) {
@@ -1091,8 +1093,18 @@ pub fn render_cpu_pathtrace(
                             (cam_pos + right_s * ndc_x + up_s * ndc_y + fwd * cam_near, fwd)
                         } else {
                             let d = (fwd + right_s * ndc_x + up_s * ndc_y).normalize_or(fwd);
-                            let near_t = if cam_near > 0.001 { cam_near / d.dot(fwd).max(1e-4) } else { 0.0 };
-                            (cam_pos + d * near_t, d)
+                            let (o_base, d_ray) = if dof_aperture > 1e-5 {
+                                let focus_t = dof_focus / d.dot(fwd).max(1e-4);
+                                let focus_pt = cam_pos + d * focus_t;
+                                let r_l = rand_f32(&mut seed).sqrt() * dof_aperture;
+                                let phi = TAU * rand_f32(&mut seed);
+                                let lens_o = cam_pos + right * (r_l * phi.cos()) + cam_up * (r_l * phi.sin());
+                                (lens_o, (focus_pt - lens_o).normalize_or(d))
+                            } else {
+                                (cam_pos, d)
+                            };
+                            let near_t = if cam_near > 0.001 { cam_near / d_ray.dot(fwd).max(1e-4) } else { 0.0 };
+                            (o_base + d_ray * near_t, d_ray)
                         };
                         let mut throughput = Vec3::ONE;
                         let mut rad = Vec3::ZERO;
@@ -1853,6 +1865,46 @@ mod tests {
         assert!(
             center_l > edge_l + 60,
             "gridded 30-deg RectArea softbox must focus beam at center vs wide edge: center={center_l}, edge={edge_l}"
+        );
+    }
+
+    #[test]
+    fn cpu_thin_lens_dof_blurs_out_of_focus_stripe_and_preserves_focus_plane() {
+        let mut scene = Scene::new_empty("CpuDofTest");
+        scene.environment.sky_model = SkyModel::BlackStudio;
+        scene.environment.exposure = 1.0;
+        let mut em = PbrMaterial::default_clay(bary_scene::MaterialId(0), "BrightBar");
+        em.base_color = [0.0, 0.0, 0.0, 1.0];
+        em.emissive = [1.0, 1.0, 1.0];
+        em.emissive_strength = 4.0;
+        let mid = scene.add_material(em);
+        scene.create_primitive_entity(
+            "BackStripe",
+            PrimitiveSpec::Cube { size: [0.35, 6.0, 0.2] },
+            Transform::from_translation(Vec3::new(0.0, 0.0, -6.0)),
+            Some(mid),
+            vec![],
+        );
+
+        let mut cam = Camera::default_perspective(bary_scene::CameraId(0));
+        cam.position = Vec3::new(0.0, 0.0, 2.0);
+        cam.target = Vec3::ZERO;
+        cam.fov_y_deg = 45.0;
+        cam.dof_focus_distance = 2.0;
+        cam.dof_aperture = 0.0;
+        let sharp = render_cpu_pathtrace(&scene, &cam, 64, 32, 24, 2, false);
+
+        cam.dof_aperture = 0.35;
+        let bokeh = render_cpu_pathtrace(&scene, &cam, 64, 32, 24, 2, false);
+
+        let count_bright = |buf: &[u8]| -> usize {
+            (0..64).filter(|&x| buf[(16 * 64 + x) * 4] > 20).count()
+        };
+        let sharp_w = count_bright(&sharp);
+        let bokeh_w = count_bright(&bokeh);
+        assert!(
+            bokeh_w > sharp_w + 4,
+            "CPU thin-lens DoF must widen out-of-focus stripe: sharp_w={sharp_w}, bokeh_w={bokeh_w}"
         );
     }
 }

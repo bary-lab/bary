@@ -938,38 +938,45 @@ fn rebuild_sanitized_gltf_bytes(orig: &[u8], sanitized_json: &Value) -> Result<V
     }
 }
 
+#[inline(never)]
+fn gltf_err(msg: &str) -> IoError {
+    IoError::Gltf(msg.to_owned())
+}
+
+#[inline(never)]
+fn gltf_err_d(prefix: &str, detail: &dyn std::fmt::Display) -> IoError {
+    IoError::Gltf(format!("{prefix}: {detail}"))
+}
+
 fn prevalidate_and_extract_json(bytes: &[u8]) -> Result<Value, IoError> {
     if bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == GLB_MAGIC
     {
         if bytes.len() < 20 {
-            return Err(IoError::Gltf("truncated GLB header".into()));
+            return Err(gltf_err("truncated GLB header"));
         }
         let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         if version != 2 {
-            return Err(IoError::Gltf(format!("unsupported GLB version {version}")));
+            return Err(gltf_err_d("unsupported GLB version", &version));
         }
         let total_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         if total_len < 20 || total_len > bytes.len() {
-            return Err(IoError::Gltf(format!(
-                "invalid GLB declared length {total_len} (actual {})",
-                bytes.len()
-            )));
+            return Err(gltf_err_d("invalid GLB declared length", &total_len));
         }
         let json_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
         let json_type = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         if json_type != CHUNK_JSON {
-            return Err(IoError::Gltf("first GLB chunk is not JSON".into()));
+            return Err(gltf_err("first GLB chunk is not JSON"));
         }
         let json_end = 20usize
             .checked_add(json_len)
-            .ok_or_else(|| IoError::Gltf("GLB JSON chunk length overflow".into()))?;
+            .ok_or_else(|| gltf_err("GLB JSON chunk length overflow"))?;
         if json_end > total_len {
-            return Err(IoError::Gltf("GLB JSON chunk exceeds container length".into()));
+            return Err(gltf_err("GLB JSON chunk exceeds container length"));
         }
         // Validate optional BIN chunk framing if present
         if json_end < total_len {
             if json_end + 8 > total_len {
-                return Err(IoError::Gltf("truncated GLB BIN chunk header".into()));
+                return Err(gltf_err("truncated GLB BIN chunk header"));
             }
             let bin_len = u32::from_le_bytes([
                 bytes[json_end],
@@ -984,23 +991,21 @@ fn prevalidate_and_extract_json(bytes: &[u8]) -> Result<Value, IoError> {
                 bytes[json_end + 7],
             ]);
             if bin_type != CHUNK_BIN {
-                return Err(IoError::Gltf("second GLB chunk is not BIN".into()));
+                return Err(gltf_err("second GLB chunk is not BIN"));
             }
             let bin_end = (json_end + 8)
                 .checked_add(bin_len)
-                .ok_or_else(|| IoError::Gltf("GLB BIN chunk length overflow".into()))?;
+                .ok_or_else(|| gltf_err("GLB BIN chunk length overflow"))?;
             if bin_end > total_len {
-                return Err(IoError::Gltf("GLB BIN chunk exceeds container length".into()));
+                return Err(gltf_err("GLB BIN chunk exceeds container length"));
             }
         }
-        let root: Value = serde_json::from_slice(&bytes[20..json_end])
-            .map_err(|e| IoError::Gltf(format!("invalid GLB JSON chunk: {e}")))?;
-        Ok(root)
+        serde_json::from_slice(&bytes[20..json_end]).map_err(|e| gltf_err_d("invalid GLB JSON chunk", &e))
     } else {
         let root: Value = serde_json::from_slice(bytes)
-            .map_err(|e| IoError::Gltf(format!("invalid glTF JSON: {e}")))?;
+            .map_err(|e| gltf_err_d("invalid glTF JSON", &e))?;
         if !root.is_object() {
-            return Err(IoError::Gltf("glTF root must be a JSON object".into()));
+            return Err(gltf_err("glTF root must be a JSON object"));
         }
         Ok(root)
     }
@@ -1008,32 +1013,23 @@ fn prevalidate_and_extract_json(bytes: &[u8]) -> Result<Value, IoError> {
 
 fn prevalidate_json_limits(root: &Value) -> Result<(), IoError> {
     if let Some(buffers) = root.get("buffers").and_then(|v| v.as_array()) {
-        for (i, b) in buffers.iter().enumerate() {
-            let blen = b
-                .get("byteLength")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
+        for b in buffers {
+            let blen = b.get("byteLength").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if blen > MAX_BUFFER_BYTES {
-                return Err(IoError::Gltf(format!(
-                    "buffer[{i}] byteLength {blen} exceeds safety limit"
-                )));
+                return Err(gltf_err_d("buffer byteLength exceeds safety limit", &blen));
             }
         }
     }
     if let Some(accessors) = root.get("accessors").and_then(|v| v.as_array()) {
-        for (i, a) in accessors.iter().enumerate() {
+        for a in accessors {
             let count = a.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if count > MAX_ACCESSOR_ELEMENTS {
-                return Err(IoError::Gltf(format!(
-                    "accessor[{i}] count {count} exceeds safety limit"
-                )));
+                return Err(gltf_err_d("accessor count exceeds safety limit", &count));
             }
             if let Some(sparse) = a.get("sparse") {
                 let scount = sparse.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if scount > count {
-                    return Err(IoError::Gltf(format!(
-                        "accessor[{i}].sparse.count ({scount}) > accessor.count ({count})"
-                    )));
+                    return Err(gltf_err_d("accessor sparse.count exceeds accessor.count", &scount));
                 }
             }
         }
@@ -1048,28 +1044,25 @@ fn load_buffers(gltf_doc: &gltf::Gltf, base_dir: Option<&Path>) -> Result<Vec<Ve
             gltf::buffer::Source::Bin => gltf_doc
                 .blob
                 .clone()
-                .ok_or_else(|| IoError::Gltf("GLB missing BIN chunk for buffer 0".into()))?,
+                .ok_or_else(|| gltf_err("GLB missing BIN chunk for buffer 0"))?,
             gltf::buffer::Source::Uri(uri) => {
                 if let Some(b64) = extract_base64_data_uri(uri) {
                     base64::engine::general_purpose::STANDARD
                         .decode(b64)
-                        .map_err(|e| IoError::Gltf(format!("invalid base64 buffer URI: {e}")))?
+                        .map_err(|e| gltf_err_d("invalid base64 buffer URI", &e))?
                 } else if let Some(dir) = base_dir {
                     if uri.contains("..") || Path::new(uri).is_absolute() {
-                        return Err(IoError::Gltf(format!("unsafe buffer URI '{uri}'")));
+                        return Err(gltf_err_d("unsafe buffer URI", &uri));
                     }
-                    let full = dir.join(uri);
-                    std::fs::read(&full)
-                        .map_err(|e| IoError::Gltf(format!("failed reading buffer '{uri}': {e}")))?
+                    std::fs::read(dir.join(uri))
+                        .map_err(|e| gltf_err_d("failed reading buffer", &e))?
                 } else {
-                    return Err(IoError::Gltf(format!(
-                        "external buffer URI '{uri}' cannot be resolved without base directory"
-                    )));
+                    return Err(gltf_err_d("external buffer URI unresolved", &uri));
                 }
             }
         };
         if data.len() > MAX_BUFFER_BYTES {
-            return Err(IoError::Gltf("decoded buffer exceeds safety limit".into()));
+            return Err(gltf_err("decoded buffer exceeds safety limit"));
         }
         buffers.push(data);
     }
@@ -1093,13 +1086,13 @@ fn load_image_safe(
         gltf::image::Source::View { view, .. } => {
             let buf = buffers
                 .get(view.buffer().index())
-                .ok_or_else(|| IoError::Gltf("image buffer index out of bounds".into()))?;
+                .ok_or_else(|| gltf_err("image buffer index out of bounds"))?;
             let start = view.offset();
             let end = start
                 .checked_add(view.length())
-                .ok_or_else(|| IoError::Gltf("image bufferView offset overflow".into()))?;
+                .ok_or_else(|| gltf_err("image bufferView offset overflow"))?;
             if end > buf.len() {
-                return Err(IoError::Gltf("image bufferView out of bounds".into()));
+                return Err(gltf_err("image bufferView out of bounds"));
             }
             buf[start..end].to_vec()
         }
@@ -1107,25 +1100,25 @@ fn load_image_safe(
             if let Some(b64) = extract_base64_data_uri(uri) {
                 base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|e| IoError::Gltf(format!("bad image base64: {e}")))?
+                    .map_err(|e| gltf_err_d("bad image base64", &e))?
             } else if let Some(dir) = base_dir {
                 if uri.contains("..") || Path::new(uri).is_absolute() {
-                    return Err(IoError::Gltf(format!("unsafe image URI '{uri}'")));
+                    return Err(gltf_err_d("unsafe image URI", &uri));
                 }
                 std::fs::read(dir.join(uri))
-                    .map_err(|e| IoError::Gltf(format!("image read error: {e}")))?
+                    .map_err(|e| gltf_err_d("image read error", &e))?
             } else {
-                return Err(IoError::Gltf("external image URI unavailable".into()));
+                return Err(gltf_err("external image URI unavailable"));
             }
         }
     };
 
     let dyn_img = image::load_from_memory(&raw_bytes)
-        .map_err(|e| IoError::Gltf(format!("image decode failed: {e}")))?;
+        .map_err(|e| gltf_err_d("image decode failed", &e))?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 || w > 16384 || h > 16384 {
-        return Err(IoError::Gltf("invalid image dimensions".into()));
+        return Err(gltf_err("invalid image dimensions"));
     }
     Ok(DecodedImage {
         name: img
