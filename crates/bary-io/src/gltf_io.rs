@@ -27,7 +27,9 @@ use bary_math::{Mat4, Transform, Vec3};
 #[cfg(feature = "full-io")]
 use bary_scene::{Entity, InterpolationMode, Keyframe, Light, LightId, PbrMaterial, TextureData, TrackTarget};
 use bary_scene::{AlphaMode, EntityId, LightKind, MaterialId, MeshId, Scene, TextureId};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::path::Path;
 
 #[cfg(feature = "full-io")]
@@ -2689,7 +2691,7 @@ fn gltf_srgb3_to_lin(rgb: [f32; 3], scale: f32) -> [f32; 3] {
 
 #[inline(never)]
 fn gltf_tex_ref(idx: usize) -> Value {
-    json!({ "index": idx })
+    json_kv(&[("index", Value::from(idx))])
 }
 
 #[inline(never)]
@@ -2714,13 +2716,25 @@ fn push_gltf_ext_f32(
     val: f32,
 ) {
     let mut obj = serde_json::Map::new();
-    obj.insert(key.into(), json!(val));
+    obj.insert(key.into(), Value::from(val));
     push_gltf_ext(exts, map, ext, Value::Object(obj));
 }
 
 #[inline(never)]
 fn json_f32s(vals: &[f32]) -> Value {
     Value::Array(vals.iter().map(|&v| Value::from(v)).collect())
+}
+
+#[inline(never)]
+fn json_usizes(vals: &[usize]) -> Value {
+    Value::Array(vals.iter().map(|&v| Value::from(v)).collect())
+}
+
+#[inline(never)]
+fn json_set(obj: &mut Value, key: &str, val: Value) {
+    if let Value::Object(m) = obj {
+        m.insert(key.into(), val);
+    }
 }
 
 #[inline(never)]
@@ -3307,25 +3321,25 @@ impl GlbExportContext<'_> {
         minmax: Option<([f32; 3], [f32; 3])>,
     ) -> usize {
         let bv = self.buffer_views.len();
-        let mut bv_obj = json!({
-            "buffer": 0,
-            "byteOffset": byte_offset,
-            "byteLength": byte_length,
-        });
+        let mut bv_obj = json_kv(&[
+            ("buffer", Value::from(0u32)),
+            ("byteOffset", Value::from(byte_offset)),
+            ("byteLength", Value::from(byte_length)),
+        ]);
         if target != 0 {
-            bv_obj["target"] = json!(target);
+            json_set(&mut bv_obj, "target", Value::from(target));
         }
         self.buffer_views.push(bv_obj);
         let acc_idx = self.accessors.len();
-        let mut acc = json!({
-            "bufferView": bv,
-            "componentType": comp_type,
-            "count": count,
-            "type": acc_type,
-        });
+        let mut acc = json_kv(&[
+            ("bufferView", Value::from(bv)),
+            ("componentType", Value::from(comp_type)),
+            ("count", Value::from(count)),
+            ("type", Value::from(acc_type)),
+        ]);
         if let Some((mn, mx)) = minmax {
-            acc["min"] = json!(mn);
-            acc["max"] = json!(mx);
+            json_set(&mut acc, "min", json_f32s(&mn));
+            json_set(&mut acc, "max", json_f32s(&mx));
         }
         self.accessors.push(acc);
         acc_idx
@@ -3449,7 +3463,7 @@ impl GlbExportContext<'_> {
                 "VEC4",
                 None,
             );
-            self.accessors[acc]["normalized"] = json!(true);
+            json_set(&mut self.accessors[acc], "normalized", Value::Bool(true));
             Some(acc)
         } else {
             None
@@ -3477,27 +3491,28 @@ impl GlbExportContext<'_> {
             None,
         );
 
-        let mut prim = json!({
-            "attributes": {
-                "POSITION": pos_acc,
-                "NORMAL": norm_acc,
-                "TEXCOORD_0": uv_acc,
-            },
-            "indices": idx_acc,
-        });
+        let mut attrs = json_kv(&[
+            ("POSITION", Value::from(pos_acc)),
+            ("NORMAL", Value::from(norm_acc)),
+            ("TEXCOORD_0", Value::from(uv_acc)),
+        ]);
         if let Some(c_acc) = color_acc {
-            prim["attributes"]["COLOR_0"] = json!(c_acc);
+            json_set(&mut attrs, "COLOR_0", Value::from(c_acc));
         }
+        let mut prim = json_kv(&[
+            ("attributes", attrs),
+            ("indices", Value::from(idx_acc)),
+        ]);
         if let Some(mat_id) = material_id
             && let Some(m_idx) = self.mat_idx_map.iter().find(|e| e.0 == mat_id).map(|e| e.1)
         {
-            prim["material"] = json!(m_idx);
+            json_set(&mut prim, "material", Value::from(m_idx));
         }
         let m_idx = self.gltf_meshes.len();
-        self.gltf_meshes.push(json!({
-            "name": asset.name,
-            "primitives": [prim],
-        }));
+        self.gltf_meshes.push(json_kv(&[
+            ("name", Value::from(asset.name.as_str())),
+            ("primitives", Value::Array(vec![prim])),
+        ]));
         self.mesh_cache.push((cache_key, m_idx));
         Some(m_idx)
     }
@@ -3603,19 +3618,20 @@ impl GlbExportContext<'_> {
                     .map(|e| format!("{}_instanced", e.name))
                     .unwrap_or_else(|| "InstancedGroup".into());
                 let node_idx = self.gltf_nodes.len();
-                self.gltf_nodes.push(json!({
-                    "name": first_name,
-                    "mesh": mesh_idx,
-                    "extensions": {
-                        "EXT_mesh_gpu_instancing": {
-                            "attributes": {
-                                "TRANSLATION": t_acc,
-                                "ROTATION": r_acc,
-                                "SCALE": s_acc,
-                            }
-                        }
-                    }
-                }));
+                let inst_attrs = json_kv(&[
+                    ("TRANSLATION", Value::from(t_acc)),
+                    ("ROTATION", Value::from(r_acc)),
+                    ("SCALE", Value::from(s_acc)),
+                ]);
+                let inst_ext = json_kv(&[(
+                    "EXT_mesh_gpu_instancing",
+                    json_kv(&[("attributes", inst_attrs)]),
+                )]);
+                self.gltf_nodes.push(json_kv(&[
+                    ("name", Value::String(first_name)),
+                    ("mesh", Value::from(mesh_idx)),
+                    ("extensions", inst_ext),
+                ]));
                 self.used_gpu_instancing = true;
                 out_nodes.push(node_idx);
             } else {
@@ -3697,22 +3713,25 @@ impl GlbExportContext<'_> {
             Vec::new()
         };
 
-        let mut node_obj = json!({
-            "name": ent.name,
-            "translation": local_tf.translation.to_array(),
-            "rotation": [
-                local_tf.rotation.x,
-                local_tf.rotation.y,
-                local_tf.rotation.z,
-                local_tf.rotation.w,
-            ],
-            "scale": local_tf.scale.to_array(),
-        });
+        let mut node_obj = json_kv(&[
+            ("name", Value::from(ent.name.as_str())),
+            ("translation", json_f32s(&local_tf.translation.to_array())),
+            (
+                "rotation",
+                json_f32s(&[
+                    local_tf.rotation.x,
+                    local_tf.rotation.y,
+                    local_tf.rotation.z,
+                    local_tf.rotation.w,
+                ]),
+            ),
+            ("scale", json_f32s(&local_tf.scale.to_array())),
+        ]);
         if let Some(m_idx) = mesh_idx {
-            node_obj["mesh"] = json!(m_idx);
+            json_set(&mut node_obj, "mesh", Value::from(m_idx));
         }
         if !child_node_indices.is_empty() {
-            node_obj["children"] = json!(child_node_indices);
+            json_set(&mut node_obj, "children", json_usizes(&child_node_indices));
         }
         self.gltf_nodes[node_idx] = node_obj;
         #[cfg(feature = "full-io")]
@@ -3771,8 +3790,8 @@ impl GlbExportContext<'_> {
                 self.bin.extend_from_slice(bytemuck::bytes_of(&t));
             }
             let in_acc = self.push_bv_accessor(t_off, kfs.len() * 4, 0, 5126, kfs.len(), "SCALAR", None);
-            self.accessors[in_acc]["min"] = json!([t_min]);
-            self.accessors[in_acc]["max"] = json!([t_max]);
+            json_set(&mut self.accessors[in_acc], "min", json_f32s(&[t_min]));
+            json_set(&mut self.accessors[in_acc], "max", json_f32s(&[t_max]));
 
             // Output VEC3 / VEC4 accessor (3x elements for CUBICSPLINE: [inTangent=0, value, outTangent=0])
             self.align4();
@@ -3830,28 +3849,31 @@ impl GlbExportContext<'_> {
             );
 
             let samp_idx = samplers.len();
-            samplers.push(json!({
-                "input": in_acc,
-                "interpolation": interp_str,
-                "output": out_acc,
-            }));
-            channels.push(json!({
-                "sampler": samp_idx,
-                "target": {
-                    "node": node_idx,
-                    "path": path_str,
-                }
-            }));
+            samplers.push(json_kv(&[
+                ("input", Value::from(in_acc)),
+                ("interpolation", Value::from(interp_str)),
+                ("output", Value::from(out_acc)),
+            ]));
+            channels.push(json_kv(&[
+                ("sampler", Value::from(samp_idx)),
+                (
+                    "target",
+                    json_kv(&[
+                        ("node", Value::from(node_idx)),
+                        ("path", Value::from(path_str)),
+                    ]),
+                ),
+            ]));
         }
 
         if channels.is_empty() {
             Vec::new()
         } else {
-            vec![json!({
-                "name": "MainTimeline",
-                "channels": channels,
-                "samplers": samplers,
-            })]
+            vec![json_kv(&[
+                ("name", Value::from("MainTimeline")),
+                ("channels", Value::Array(channels)),
+                ("samplers", Value::Array(samplers)),
+            ])]
         }
     }
 }

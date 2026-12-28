@@ -289,11 +289,27 @@ pub fn parse_mtl_str(
     let mut cur: Option<PbrMaterial> = None;
     let mut has_explicit_pr = false;
     let mut has_explicit_tf = false;
+    #[cfg(feature = "full-io")]
+    let mut cur_pr_img: Option<(u32, u32, Vec<u8>)> = None;
+    #[cfg(feature = "full-io")]
+    let mut cur_pm_img: Option<(u32, u32, Vec<u8>)> = None;
 
     let flush = |scene: &mut Scene,
                  parsed: &mut Vec<(String, MaterialId)>,
-                 cur: &mut Option<PbrMaterial>| {
-        if let Some(mat) = cur.take() {
+                 cur: &mut Option<PbrMaterial>,
+                 #[cfg(feature = "full-io")] pr_img: &mut Option<(u32, u32, Vec<u8>)>,
+                 #[cfg(feature = "full-io")] pm_img: &mut Option<(u32, u32, Vec<u8>)>| {
+        #[allow(unused_mut)]
+        if let Some(mut mat) = cur.take() {
+            #[cfg(feature = "full-io")]
+            {
+                let pr_opt = pr_img.take();
+                let pm_opt = pm_img.take();
+                if pr_opt.is_some() || pm_opt.is_some() {
+                    let tid = pack_mtl_pr_pm_texture(scene, &mat, pr_opt.as_ref(), pm_opt.as_ref());
+                    mat.metallic_roughness_texture = Some(tid);
+                }
+            }
             let name = mat.name.clone();
             let id = scene.add_material(mat);
             parsed.push((name, id));
@@ -308,7 +324,15 @@ pub fn parse_mtl_str(
         let mut parts = line.split_whitespace();
         let Some(tag) = parts.next() else { continue };
         if tag == "newmtl" {
-            flush(scene, &mut parsed, &mut cur);
+            flush(
+                scene,
+                &mut parsed,
+                &mut cur,
+                #[cfg(feature = "full-io")]
+                &mut cur_pr_img,
+                #[cfg(feature = "full-io")]
+                &mut cur_pm_img,
+            );
             has_explicit_pr = false;
             has_explicit_tf = false;
             let name = line[tag.len()..].trim();
@@ -433,23 +457,110 @@ pub fn parse_mtl_str(
                 }
             }
             #[cfg(feature = "full-io")]
-            "map_Kd" | "map_Ke" | "map_Bump" | "bump" | "norm" => {
+            "map_Kd" | "map_Ke" | "map_Bump" | "bump" | "norm" | "map_Kn" => {
+                if let Some(dir) = base_dir {
+                    let rest = line[tag.len()..].trim();
+                    if matches!(tag, "map_Bump" | "bump" | "norm" | "map_Kn")
+                        && let Some(bm) = extract_mtl_bump_scale(rest)
+                    {
+                        mat.normal_scale = bm;
+                    }
+                    if let Some(tex_rel) = extract_mtl_map_path(rest)
+                        && let Some(tid) = load_mtl_texture(scene, &dir.join(tex_rel), tag == "map_Kd" || tag == "map_Ke")
+                    {
+                        match tag {
+                            "map_Kd" => mat.albedo_texture = Some(tid),
+                            "map_Ke" => mat.emissive_texture = Some(tid),
+                            _ => mat.normal_texture = Some(tid),
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "full-io")]
+            "map_Pr" | "map_Pm" => {
                 if let Some(dir) = base_dir
                     && let Some(tex_rel) = extract_mtl_map_path(line[tag.len()..].trim())
-                    && let Some(tid) = load_mtl_texture(scene, &dir.join(tex_rel), tag == "map_Kd" || tag == "map_Ke")
+                    && let Ok(img) = image::open(dir.join(tex_rel))
                 {
-                    match tag {
-                        "map_Kd" => mat.albedo_texture = Some(tid),
-                        "map_Ke" => mat.emissive_texture = Some(tid),
-                        _ => mat.normal_texture = Some(tid),
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    if w > 0 && h > 0 {
+                        if tag == "map_Pr" {
+                            cur_pr_img = Some((w, h, rgba.into_raw()));
+                        } else {
+                            cur_pm_img = Some((w, h, rgba.into_raw()));
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    flush(scene, &mut parsed, &mut cur);
+    flush(
+        scene,
+        &mut parsed,
+        &mut cur,
+        #[cfg(feature = "full-io")]
+        &mut cur_pr_img,
+        #[cfg(feature = "full-io")]
+        &mut cur_pm_img,
+    );
     parsed
+}
+
+#[cfg(feature = "full-io")]
+fn extract_mtl_bump_scale(rest: &str) -> Option<f32> {
+    let mut it = rest.split_whitespace();
+    while let Some(tok) = it.next() {
+        if tok == "-bm"
+            && let Some(val) = it.next().and_then(|s| s.parse::<f32>().ok())
+            && val.is_finite()
+            && val >= 0.0
+        {
+            return Some(val.clamp(0.0, 10.0));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "full-io")]
+#[inline(never)]
+fn pack_mtl_pr_pm_texture(
+    scene: &mut Scene,
+    mat: &PbrMaterial,
+    pr: Option<&(u32, u32, Vec<u8>)>,
+    pm: Option<&(u32, u32, Vec<u8>)>,
+) -> bary_scene::TextureId {
+    let (w, h) = match (pr, pm) {
+        (Some(a), Some(b)) => (a.0.max(b.0), a.1.max(b.1)),
+        (Some(a), None) => (a.0, a.1),
+        (None, Some(b)) => (b.0, b.1),
+        (None, None) => (1, 1),
+    };
+    let def_r = (mat.roughness.clamp(0.02, 1.0) * 255.0).round() as u8;
+    let def_m = (mat.metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let sample_ch = |src: &(u32, u32, Vec<u8>), x: u32, y: u32, ch: usize| -> u8 {
+        let sx = ((x as u64 * src.0 as u64) / w.max(1) as u64).min(src.0 as u64 - 1) as usize;
+        let sy = ((y as u64 * src.1 as u64) / h.max(1) as u64).min(src.1 as u64 - 1) as usize;
+        src.2[(sy * src.0 as usize + sx) * 4 + ch]
+    };
+    let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let rv = pr.map(|p| sample_ch(p, x, y, 1)).unwrap_or(def_r);
+            let mv = pm.map(|p| sample_ch(p, x, y, 2)).unwrap_or(def_m);
+            pixels.extend_from_slice(&[255, rv, mv, 255]);
+        }
+    }
+    scene.add_texture(bary_scene::TextureData {
+        id: bary_scene::TextureId(0),
+        name: format!("{}_MR", mat.name),
+        width: w,
+        height: h,
+        srgb: false,
+        pixels,
+        generation: 1,
+    })
 }
 
 #[cfg(feature = "full-io")]
@@ -543,6 +654,72 @@ fn push_mtl_f3(out: &mut String, tag: &str, a: f32, b: f32, c: f32) {
     let _ = writeln!(out, "{tag} {a:.6} {b:.6} {c:.6}");
 }
 
+#[cfg(feature = "full-io")]
+#[inline(never)]
+fn write_mtl_pbr_maps(
+    scene: &Scene,
+    m: &PbrMaterial,
+    mtl_path: &Path,
+    mtl: &mut String,
+) -> Result<(), IoError> {
+    let base_dir = mtl_path.parent().unwrap_or_else(|| Path::new(""));
+    let write_png = |rel: &str, w: u32, h: u32, px: &[u8]| -> Result<(), IoError> {
+        let dst = if base_dir.as_os_str().is_empty() {
+            Path::new(rel).to_path_buf()
+        } else {
+            base_dir.join(rel)
+        };
+        if !dst.exists()
+            && let Ok(png) = crate::png_enc::encode_rgba8_png(w, h, px)
+        {
+            crate::write_file_ensuring_parent(&dst, &png)?;
+        }
+        Ok(())
+    };
+    if let Some(tid) = m.albedo_texture
+        && let Some(t) = scene.textures.get(&tid)
+    {
+        let rel = format!("textures/obj_tex_{}.png", tid.0);
+        write_png(&rel, t.width, t.height, &t.pixels)?;
+        let _ = writeln!(mtl, "map_Kd {rel}");
+    }
+    if let Some(tid) = m.normal_texture
+        && let Some(t) = scene.textures.get(&tid)
+    {
+        let rel = format!("textures/obj_tex_{}.png", tid.0);
+        write_png(&rel, t.width, t.height, &t.pixels)?;
+        if (m.normal_scale - 1.0).abs() > 1e-4 {
+            let _ = writeln!(mtl, "map_Bump -bm {:.4} {rel}", m.normal_scale.clamp(0.0, 10.0));
+        } else {
+            let _ = writeln!(mtl, "map_Bump {rel}");
+        }
+    }
+    if let Some(tid) = m.emissive_texture
+        && let Some(t) = scene.textures.get(&tid)
+    {
+        let rel = format!("textures/obj_tex_{}.png", tid.0);
+        write_png(&rel, t.width, t.height, &t.pixels)?;
+        let _ = writeln!(mtl, "map_Ke {rel}");
+    }
+    if let Some(tid) = m.metallic_roughness_texture
+        && let Some(t) = scene.textures.get(&tid)
+    {
+        let mut pr_px = Vec::with_capacity(t.pixels.len());
+        let mut pm_px = Vec::with_capacity(t.pixels.len());
+        for px in t.pixels.chunks_exact(4) {
+            pr_px.extend_from_slice(&[px[1], px[1], px[1], 255]);
+            pm_px.extend_from_slice(&[px[2], px[2], px[2], 255]);
+        }
+        let pr_rel = format!("textures/obj_pr_{}.png", tid.0);
+        let pm_rel = format!("textures/obj_pm_{}.png", tid.0);
+        write_png(&pr_rel, t.width, t.height, &pr_px)?;
+        write_png(&pm_rel, t.width, t.height, &pm_px)?;
+        let _ = writeln!(mtl, "map_Pr {pr_rel}");
+        let _ = writeln!(mtl, "map_Pm {pm_rel}");
+    }
+    Ok(())
+}
+
 /// Export all visible meshes in `scene` to a Wavefront `.obj` file + companion PBR `.mtl` library.
 #[inline(never)]
 pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
@@ -623,6 +800,8 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
                 push_mtl_f1(&mut mtl, "d", m.base_color[3].clamp(0.0, 1.0));
                 mtl.push_str("illum 2\n");
             }
+            #[cfg(feature = "full-io")]
+            write_mtl_pbr_maps(scene, m, &mtl_path, &mut mtl)?;
         }
         crate::write_file_ensuring_parent(&mtl_path, mtl.as_bytes())?;
     }
@@ -773,5 +952,88 @@ mod tests {
         let m1 = &split_scene.materials[&split_scene.entities[&split_ids[1]].material_id.unwrap()];
         assert!((m0.base_color[0] - 0.9).abs() < 1e-3 && m0.roughness < 0.25);
         assert!((m1.base_color[3] - 0.4).abs() < 1e-3 && m1.alpha_mode == AlphaMode::Blend);
+    }
+
+    #[cfg(feature = "full-io")]
+    #[test]
+    fn obj_mtl_full_pbr_texture_roundtrip_including_pr_pm_and_bump_scale() {
+        let mut scene = Scene::new_empty("ObjTexScene");
+        let alb_id = scene.add_texture(bary_scene::TextureData {
+            id: bary_scene::TextureId(0),
+            name: "WoodAlb".into(),
+            width: 2,
+            height: 2,
+            srgb: true,
+            pixels: [220, 140, 80, 255].repeat(4),
+            generation: 1,
+        });
+        let nrm_id = scene.add_texture(bary_scene::TextureData {
+            id: bary_scene::TextureId(0),
+            name: "WoodNrm".into(),
+            width: 2,
+            height: 2,
+            srgb: false,
+            pixels: [128, 128, 255, 255].repeat(4),
+            generation: 1,
+        });
+        let mr_id = scene.add_texture(bary_scene::TextureData {
+            id: bary_scene::TextureId(0),
+            name: "WoodMR".into(),
+            width: 2,
+            height: 2,
+            srgb: false,
+            pixels: [255, 64, 210, 255].repeat(4),
+            generation: 1,
+        });
+        let em_id = scene.add_texture(bary_scene::TextureData {
+            id: bary_scene::TextureId(0),
+            name: "GlowEm".into(),
+            width: 2,
+            height: 2,
+            srgb: true,
+            pixels: [30, 210, 250, 255].repeat(4),
+            generation: 1,
+        });
+        let mut mat = PbrMaterial::default_clay(MaterialId(0), "TexturedPanel");
+        mat.albedo_texture = Some(alb_id);
+        mat.normal_texture = Some(nrm_id);
+        mat.normal_scale = 1.65;
+        mat.metallic_roughness_texture = Some(mr_id);
+        mat.emissive_texture = Some(em_id);
+        let mid = scene.add_material(mat);
+        scene.create_primitive_entity(
+            "Panel",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::IDENTITY,
+            Some(mid),
+            vec![],
+        );
+
+        let dir = std::env::temp_dir().join("bary_v2554_obj_tex_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let obj_path = dir.join("panel.obj");
+        export_obj(&scene, &obj_path).expect("export textured obj+mtl");
+
+        let mtl_txt = std::fs::read_to_string(obj_path.with_extension("mtl")).unwrap();
+        assert!(mtl_txt.contains("map_Kd textures/obj_tex_"));
+        assert!(mtl_txt.contains("map_Bump -bm 1.6500 textures/obj_tex_"));
+        assert!(mtl_txt.contains("map_Pr textures/obj_pr_"));
+        assert!(mtl_txt.contains("map_Pm textures/obj_pm_"));
+        assert!(mtl_txt.contains("map_Ke textures/obj_tex_"));
+
+        let mut restored = Scene::new_empty("ObjTexRestored");
+        let ids = import_obj(&mut restored, &obj_path).expect("import textured obj+mtl");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(ids.len(), 1);
+        let rmat = &restored.materials[&restored.entities[&ids[0]].material_id.unwrap()];
+        assert!((rmat.normal_scale - 1.65).abs() < 1e-3);
+        let r_alb = &restored.textures[&rmat.albedo_texture.expect("albedo restored")];
+        assert_eq!(&r_alb.pixels[0..4], &[220, 140, 80, 255]);
+        assert!(rmat.normal_texture.is_some());
+        let r_mr = &restored.textures[&rmat.metallic_roughness_texture.expect("MR packed from map_Pr + map_Pm")];
+        assert_eq!((r_mr.pixels[1], r_mr.pixels[2], r_mr.srgb), (64, 210, false));
+        let r_em = &restored.textures[&rmat.emissive_texture.expect("emissive restored")];
+        assert_eq!(r_em.pixels[2], 250);
     }
 }

@@ -560,319 +560,316 @@ pub struct BaryRenderer {
     opaque_backdrop: Option<OpaqueBackdropCache>,
 }
 
+const fn bgl_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    }
+}
+
+const BGL_UNIFORM: wgpu::BindingType = wgpu::BindingType::Buffer {
+    ty: wgpu::BufferBindingType::Uniform,
+    has_dynamic_offset: false,
+    min_binding_size: None,
+};
+const BGL_TEX_FLOAT: wgpu::BindingType = wgpu::BindingType::Texture {
+    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+    view_dimension: wgpu::TextureViewDimension::D2,
+    multisampled: false,
+};
+const BGL_TEX_DEPTH: wgpu::BindingType = wgpu::BindingType::Texture {
+    sample_type: wgpu::TextureSampleType::Depth,
+    view_dimension: wgpu::TextureViewDimension::D2,
+    multisampled: false,
+};
+const BGL_SAMPLER_FILT: wgpu::BindingType =
+    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+
+#[inline(never)]
+fn create_buf(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages, label: &'static str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: crate::dbg_label(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+#[inline(never)]
+fn create_shadow_cam_pair(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buf_label: &'static str,
+    bg_label: &'static str,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buf = create_buf(
+        device,
+        std::mem::size_of::<ShadowUniform>() as u64,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        buf_label,
+    );
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: crate::dbg_label(bg_label),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buf.as_entire_binding(),
+        }],
+    });
+    (buf, bg)
+}
+
+#[inline(never)]
+fn create_depth_tex(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &'static str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: crate::dbg_label(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+#[inline(never)]
+fn create_lin_sampler(
+    device: &wgpu::Device,
+    u: wgpu::AddressMode,
+    v: wgpu::AddressMode,
+    compare: Option<wgpu::CompareFunction>,
+    mip_lin: bool,
+    label: &'static str,
+) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: crate::dbg_label(label),
+        address_mode_u: u,
+        address_mode_v: v,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: if mip_lin {
+            wgpu::MipmapFilterMode::Linear
+        } else {
+            wgpu::MipmapFilterMode::Nearest
+        },
+        compare,
+        ..Default::default()
+    })
+}
+
+#[inline(never)]
+fn compile_wgsl(
+    device: &wgpu::Device,
+    idx: usize,
+    with_common: bool,
+    label: &'static str,
+) -> wgpu::ShaderModule {
+    let src = if with_common {
+        crate::load_shader_with_common(idx)
+    } else {
+        crate::load_shader(idx)
+    };
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: crate::dbg_label(label),
+        source: wgpu::ShaderSource::Wgsl(src),
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_viewport_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    topology: wgpu::PrimitiveTopology,
+    cull_mode: Option<wgpu::Face>,
+    depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
+    blend: Option<wgpu::BlendState>,
+    label: &'static str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: crate::dbg_label(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: VIEWPORT_FORMAT,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl BaryRenderer {
     pub fn new(ctx: GpuContext) -> Self {
         let device = &ctx.device;
         let queue = &ctx.queue;
+        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let frag = wgpu::ShaderStages::FRAGMENT;
 
         // Bind group layouts
         let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: crate::dbg_label("Bary Studio Camera BGL"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
+                bgl_entry(0, vf, BGL_UNIFORM),
+                bgl_entry(
+                    1,
+                    frag,
+                    wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                ),
+                bgl_entry(2, frag, BGL_TEX_DEPTH),
+                bgl_entry(
+                    3,
+                    frag,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                ),
+                bgl_entry(4, frag, BGL_TEX_FLOAT),
+                bgl_entry(5, frag, BGL_SAMPLER_FILT),
+                bgl_entry(6, frag, BGL_TEX_DEPTH),
+                bgl_entry(7, frag, BGL_TEX_FLOAT),
+                bgl_entry(8, frag, BGL_SAMPLER_FILT),
             ],
         });
 
         let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: crate::dbg_label("Bary Studio Model BGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            entries: &[bgl_entry(0, vf, BGL_UNIFORM)],
         });
 
         let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: crate::dbg_label("Bary Studio Material BGL"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                bgl_entry(0, frag, BGL_UNIFORM),
+                bgl_entry(1, frag, BGL_TEX_FLOAT),
+                bgl_entry(2, frag, BGL_TEX_FLOAT),
+                bgl_entry(3, frag, BGL_TEX_FLOAT),
+                bgl_entry(4, frag, BGL_SAMPLER_FILT),
+                bgl_entry(5, frag, BGL_TEX_FLOAT),
+                bgl_entry(6, frag, BGL_TEX_FLOAT),
             ],
         });
 
         let shadow_cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: crate::dbg_label("Bary Studio Shadow Camera BGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            entries: &[bgl_entry(0, wgpu::ShaderStages::VERTEX, BGL_UNIFORM)],
         });
 
         // Persistent buffers & shadow map
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: crate::dbg_label("Bary Studio Camera Uniform"),
-            size: std::mem::size_of::<CameraUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shadow_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Uniform (Far)"),
-            size: std::mem::size_of::<ShadowUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Cam BG (Far)"),
-            layout: &shadow_cam_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: shadow_cam_buffer.as_entire_binding(),
-            }],
-        });
-        let shadow_near_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Uniform (Near)"),
-            size: std::mem::size_of::<ShadowUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shadow_near_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Cam BG (Near)"),
-            layout: &shadow_cam_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: shadow_near_cam_buffer.as_entire_binding(),
-            }],
-        });
-        let spot_shadow_cam_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Uniform (Spot)"),
-            size: std::mem::size_of::<ShadowUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let spot_shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Cam BG (Spot)"),
-            layout: &shadow_cam_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: spot_shadow_cam_buffer.as_entire_binding(),
-            }],
-        });
+        let camera_buffer = create_buf(
+            device,
+            std::mem::size_of::<CameraUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            "Bary Studio Camera Uniform",
+        );
+        let (shadow_cam_buffer, shadow_cam_bg) = create_shadow_cam_pair(
+            device,
+            &shadow_cam_bgl,
+            "Bary Studio Shadow Uniform (Far)",
+            "Bary Studio Shadow Cam BG (Far)",
+        );
+        let (shadow_near_cam_buffer, shadow_near_cam_bg) = create_shadow_cam_pair(
+            device,
+            &shadow_cam_bgl,
+            "Bary Studio Shadow Uniform (Near)",
+            "Bary Studio Shadow Cam BG (Near)",
+        );
+        let (spot_shadow_cam_buffer, spot_shadow_cam_bg) = create_shadow_cam_pair(
+            device,
+            &shadow_cam_bgl,
+            "Bary Studio Shadow Uniform (Spot)",
+            "Bary Studio Shadow Cam BG (Spot)",
+        );
 
         let light_capacity = 64usize;
-        let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: crate::dbg_label("Bary Studio Lights Storage"),
-            size: (std::mem::size_of::<GpuLight>() * light_capacity) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let light_buffer = create_buf(
+            device,
+            (std::mem::size_of::<GpuLight>() * light_capacity) as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "Bary Studio Lights Storage",
+        );
 
-        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: crate::dbg_label("Bary Studio 2-Cascade Shadow Atlas"),
-            size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE * 2,
-                height: SHADOW_MAP_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let dummy_spot_shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: crate::dbg_label("Bary Studio Dummy Spot Shadow 1x1"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let dummy_spot_shadow_view =
-            dummy_spot_shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: crate::dbg_label("Bary Studio Linear Sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let opaque_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: crate::dbg_label("Bary Studio Opaque Backdrop Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let hdri_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: None,
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let (shadow_texture, shadow_view) = create_depth_tex(
+            device,
+            SHADOW_MAP_SIZE * 2,
+            SHADOW_MAP_SIZE,
+            "Bary Studio 2-Cascade Shadow Atlas",
+        );
+        let (dummy_spot_shadow_texture, dummy_spot_shadow_view) =
+            create_depth_tex(device, 1, 1, "Bary Studio Dummy Spot Shadow 1x1");
+        let clamp = wgpu::AddressMode::ClampToEdge;
+        let repeat = wgpu::AddressMode::Repeat;
+        let shadow_sampler = create_lin_sampler(
+            device,
+            clamp,
+            clamp,
+            Some(wgpu::CompareFunction::LessEqual),
+            false,
+            "Bary Studio Shadow Sampler",
+        );
+        let linear_sampler =
+            create_lin_sampler(device, repeat, repeat, None, false, "Bary Studio Linear Sampler");
+        let opaque_sampler = create_lin_sampler(
+            device,
+            clamp,
+            clamp,
+            None,
+            false,
+            "Bary Studio Opaque Backdrop Sampler",
+        );
+        let hdri_sampler = create_lin_sampler(device, repeat, clamp, None, true, "");
         let dummy_hdri_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -918,26 +915,13 @@ impl BaryRenderer {
         );
 
         // Compile solid-compressed WGSL shaders
-        let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: crate::dbg_label("Bary Studio PBR Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_shader_with_common(crate::SHADER_PBR)),
-        });
-        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: crate::dbg_label("Bary Studio Shadow Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_shader(crate::SHADER_SHADOW)),
-        });
-        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: crate::dbg_label("Bary Studio Sky Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_shader_with_common(crate::SHADER_SKY)),
-        });
-        let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: crate::dbg_label("Bary Studio Grid Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_shader(crate::SHADER_GRID)),
-        });
-        let gizmo_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: crate::dbg_label("Bary Studio Gizmo Shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::load_shader(crate::SHADER_GIZMO)),
-        });
+        let pbr_shader = compile_wgsl(device, crate::SHADER_PBR, true, "Bary Studio PBR Shader");
+        let shadow_shader =
+            compile_wgsl(device, crate::SHADER_SHADOW, false, "Bary Studio Shadow Shader");
+        let sky_shader = compile_wgsl(device, crate::SHADER_SKY, true, "Bary Studio Sky Shader");
+        let grid_shader = compile_wgsl(device, crate::SHADER_GRID, false, "Bary Studio Grid Shader");
+        let gizmo_shader =
+            compile_wgsl(device, crate::SHADER_GIZMO, false, "Bary Studio Gizmo Shader");
 
         let mesh_vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
@@ -1031,41 +1015,20 @@ impl BaryRenderer {
             bind_group_layouts: &[Some(&camera_bgl)],
             immediate_size: 0,
         });
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: crate::dbg_label("Bary Studio Sky Pipeline"),
-            layout: Some(&cam_only_layout),
-            vertex: wgpu::VertexState {
-                module: &sky_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: MSAA_SAMPLES,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sky_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: VIEWPORT_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let tris = wgpu::PrimitiveTopology::TriangleList;
+        let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let sky_pipeline = build_viewport_pipeline(
+            device,
+            &cam_only_layout,
+            &sky_shader,
+            &[],
+            tris,
+            None,
+            false,
+            wgpu::CompareFunction::LessEqual,
+            None,
+            "Bary Studio Sky Pipeline",
+        );
 
         // 3. PBR pipelines (opaque depth-write + transparent/transmissive depth-test-only, culled & double-sided)
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1073,145 +1036,96 @@ impl BaryRenderer {
             bind_group_layouts: &[Some(&camera_bgl), Some(&model_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
-        let build_pbr_pipeline = |cull_mode: Option<wgpu::Face>, depth_write: bool, label: &'static str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: crate::dbg_label(label),
-                layout: Some(&pbr_layout),
-                vertex: wgpu::VertexState {
-                    module: &pbr_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(mesh_vertex_layout.clone())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: MSAA_SAMPLES,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pbr_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: VIEWPORT_FORMAT,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pbr_pipeline =
-            build_pbr_pipeline(Some(wgpu::Face::Back), true, "Bary Studio PBR Pipeline");
-        let pbr_double_sided_pipeline =
-            build_pbr_pipeline(None, true, "Bary Studio PBR Double-Sided Pipeline");
-        let pbr_blend_pipeline = build_pbr_pipeline(
+        let mesh_bufs = [Some(mesh_vertex_layout)];
+        let pbr_pipeline = build_viewport_pipeline(
+            device,
+            &pbr_layout,
+            &pbr_shader,
+            &mesh_bufs,
+            tris,
+            Some(wgpu::Face::Back),
+            true,
+            wgpu::CompareFunction::Less,
+            alpha,
+            "Bary Studio PBR Pipeline",
+        );
+        let pbr_double_sided_pipeline = build_viewport_pipeline(
+            device,
+            &pbr_layout,
+            &pbr_shader,
+            &mesh_bufs,
+            tris,
+            None,
+            true,
+            wgpu::CompareFunction::Less,
+            alpha,
+            "Bary Studio PBR Double-Sided Pipeline",
+        );
+        let pbr_blend_pipeline = build_viewport_pipeline(
+            device,
+            &pbr_layout,
+            &pbr_shader,
+            &mesh_bufs,
+            tris,
             Some(wgpu::Face::Back),
             false,
+            wgpu::CompareFunction::Less,
+            alpha,
             "Bary Studio PBR Transparent Pipeline",
         );
-        let pbr_blend_double_sided_pipeline = build_pbr_pipeline(
+        let pbr_blend_double_sided_pipeline = build_viewport_pipeline(
+            device,
+            &pbr_layout,
+            &pbr_shader,
+            &mesh_bufs,
+            tris,
             None,
             false,
+            wgpu::CompareFunction::Less,
+            alpha,
             "Bary Studio PBR Transparent Double-Sided Pipeline",
         );
 
         // 4. Infinite grid pipeline
-        let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: crate::dbg_label("Bary Studio Grid Pipeline"),
-            layout: Some(&cam_only_layout),
-            vertex: wgpu::VertexState {
-                module: &grid_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: MSAA_SAMPLES,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &grid_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: VIEWPORT_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let grid_pipeline = build_viewport_pipeline(
+            device,
+            &cam_only_layout,
+            &grid_shader,
+            &[],
+            tris,
+            None,
+            false,
+            wgpu::CompareFunction::LessEqual,
+            alpha,
+            "Bary Studio Grid Pipeline",
+        );
 
         // 5. Depth-tested wireframe/AABB line pipeline & Always-on-top Gizmo pipeline
-        let build_line_pipeline = |depth_cmp: wgpu::CompareFunction, label: &'static str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: crate::dbg_label(label),
-                layout: Some(&cam_only_layout),
-                vertex: wgpu::VertexState {
-                    module: &gizmo_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(line_vertex_layout.clone())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(depth_cmp),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: MSAA_SAMPLES,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &gizmo_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: VIEWPORT_FORMAT,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let line_pipeline =
-            build_line_pipeline(wgpu::CompareFunction::LessEqual, "Bary Studio Wireframe Pipeline");
-        let gizmo_pipeline =
-            build_line_pipeline(wgpu::CompareFunction::Always, "Bary Studio Gizmo Pipeline");
+        let line_bufs = [Some(line_vertex_layout)];
+        let line_pipeline = build_viewport_pipeline(
+            device,
+            &cam_only_layout,
+            &gizmo_shader,
+            &line_bufs,
+            wgpu::PrimitiveTopology::LineList,
+            None,
+            false,
+            wgpu::CompareFunction::LessEqual,
+            alpha,
+            "Bary Studio Wireframe Pipeline",
+        );
+        let gizmo_pipeline = build_viewport_pipeline(
+            device,
+            &cam_only_layout,
+            &gizmo_shader,
+            &line_bufs,
+            wgpu::PrimitiveTopology::LineList,
+            None,
+            false,
+            wgpu::CompareFunction::Always,
+            alpha,
+            "Bary Studio Gizmo Pipeline",
+        );
 
         Self {
             ctx,

@@ -16,7 +16,7 @@ use bary_scene::{
     ToneMapper, TrackTarget,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map as JsonMap, Value, json};
+use serde_json::{Map as JsonMap, Value};
 use std::path::Path;
 
 pub const BARY_SCENE_IR_SCHEMA: &str = "bary.scene.v1";
@@ -523,6 +523,26 @@ fn mesh_has_vertex_colors(mesh: &TriMesh) -> bool {
     })
 }
 
+#[inline(never)]
+fn f32_slice_val(vals: &[f32]) -> Value {
+    Value::Array(vals.iter().map(|&v| Value::from(v)).collect())
+}
+
+#[inline(never)]
+fn u32_slice_val(vals: &[u32]) -> Value {
+    Value::Array(vals.iter().map(|&v| Value::from(v)).collect())
+}
+
+#[inline(never)]
+fn put_f32(m: &mut JsonMap<String, Value>, k: &str, v: f32) {
+    m.insert(k.to_owned(), Value::from(clean_f32(v)));
+}
+
+#[inline(never)]
+fn put_u32(m: &mut JsonMap<String, Value>, k: &str, v: u32) {
+    m.insert(k.to_owned(), Value::from(v));
+}
+
 fn build_inline_mesh_params(mesh: &TriMesh) -> JsonMap<String, Value> {
     let mut params = JsonMap::new();
     let positions: Vec<f32> = mesh
@@ -546,12 +566,12 @@ fn build_inline_mesh_params(mesh: &TriMesh) -> JsonMap<String, Value> {
             .iter()
             .flat_map(|v| clean_arr4(v.color))
             .collect();
-        params.insert("colors".into(), json!(colors));
+        params.insert("colors".into(), f32_slice_val(&colors));
     }
-    params.insert("indices".into(), json!(mesh.indices));
-    params.insert("normals".into(), json!(normals));
-    params.insert("positions".into(), json!(positions));
-    params.insert("uvs".into(), json!(uvs));
+    params.insert("indices".into(), u32_slice_val(&mesh.indices));
+    params.insert("normals".into(), f32_slice_val(&normals));
+    params.insert("positions".into(), f32_slice_val(&positions));
+    params.insert("uvs".into(), f32_slice_val(&uvs));
     params
 }
 
@@ -581,67 +601,43 @@ fn export_node_geometry(scene: &Scene, ent: &Entity) -> BaryGeometry {
         };
         if matches_mesh {
             let mut params = JsonMap::new();
-            match *prim {
+            let kind = match *prim {
                 PrimitiveSpec::Cube { size } => {
                     let s = clean_arr3(size);
-                    params.insert("depth".into(), json!(s[2]));
-                    params.insert("height".into(), json!(s[1]));
-                    params.insert("size".into(), json!(s));
-                    params.insert("width".into(), json!(s[0]));
-                    return BaryGeometry {
-                        kind: BaryGeometryKind::Box,
-                        params: Some(params),
-                        uri: None,
-                        bounds_min,
-                        bounds_max,
-                    };
+                    put_f32(&mut params, "depth", s[2]);
+                    put_f32(&mut params, "height", s[1]);
+                    params.insert("size".into(), f32_slice_val(&s));
+                    put_f32(&mut params, "width", s[0]);
+                    Some(BaryGeometryKind::Box)
                 }
                 PrimitiveSpec::UvSphere {
                     radius,
                     segments,
                     rings,
                 } => {
-                    params.insert("radius".into(), json!(clean_f32(radius)));
-                    params.insert("rings".into(), json!(rings));
-                    params.insert("segments".into(), json!(segments));
-                    return BaryGeometry {
-                        kind: BaryGeometryKind::Sphere,
-                        params: Some(params),
-                        uri: None,
-                        bounds_min,
-                        bounds_max,
-                    };
+                    put_f32(&mut params, "radius", radius);
+                    put_u32(&mut params, "rings", rings);
+                    put_u32(&mut params, "segments", segments);
+                    Some(BaryGeometryKind::Sphere)
                 }
                 PrimitiveSpec::IcoSphere {
                     radius,
                     subdivisions,
                 } => {
-                    params.insert("icosphere".into(), json!(true));
-                    params.insert("radius".into(), json!(clean_f32(radius)));
-                    params.insert("subdivisions".into(), json!(subdivisions));
-                    return BaryGeometry {
-                        kind: BaryGeometryKind::Sphere,
-                        params: Some(params),
-                        uri: None,
-                        bounds_min,
-                        bounds_max,
-                    };
+                    params.insert("icosphere".into(), Value::Bool(true));
+                    put_f32(&mut params, "radius", radius);
+                    put_u32(&mut params, "subdivisions", subdivisions);
+                    Some(BaryGeometryKind::Sphere)
                 }
                 PrimitiveSpec::Cylinder {
                     radius,
                     height,
                     segments,
                 } => {
-                    params.insert("height".into(), json!(clean_f32(height)));
-                    params.insert("radius".into(), json!(clean_f32(radius)));
-                    params.insert("segments".into(), json!(segments));
-                    return BaryGeometry {
-                        kind: BaryGeometryKind::Cylinder,
-                        params: Some(params),
-                        uri: None,
-                        bounds_min,
-                        bounds_max,
-                    };
+                    put_f32(&mut params, "height", height);
+                    put_f32(&mut params, "radius", radius);
+                    put_u32(&mut params, "segments", segments);
+                    Some(BaryGeometryKind::Cylinder)
                 }
                 PrimitiveSpec::Plane {
                     width,
@@ -649,17 +645,11 @@ fn export_node_geometry(scene: &Scene, ent: &Entity) -> BaryGeometry {
                     subdivisions_x,
                     subdivisions_z,
                 } => {
-                    params.insert("depth".into(), json!(clean_f32(depth)));
-                    params.insert("subdivisionsX".into(), json!(subdivisions_x));
-                    params.insert("subdivisionsZ".into(), json!(subdivisions_z));
-                    params.insert("width".into(), json!(clean_f32(width)));
-                    return BaryGeometry {
-                        kind: BaryGeometryKind::Plane,
-                        params: Some(params),
-                        uri: None,
-                        bounds_min,
-                        bounds_max,
-                    };
+                    put_f32(&mut params, "depth", depth);
+                    put_u32(&mut params, "subdivisionsX", subdivisions_x);
+                    put_u32(&mut params, "subdivisionsZ", subdivisions_z);
+                    put_f32(&mut params, "width", width);
+                    Some(BaryGeometryKind::Plane)
                 }
                 PrimitiveSpec::Torus {
                     major_radius,
@@ -667,21 +657,22 @@ fn export_node_geometry(scene: &Scene, ent: &Entity) -> BaryGeometry {
                     major_segments,
                     minor_segments,
                 } => {
-                    params.insert("majorRadius".into(), json!(clean_f32(major_radius)));
-                    params.insert("majorSegments".into(), json!(major_segments));
-                    params.insert("minorRadius".into(), json!(clean_f32(minor_radius)));
-                    params.insert("minorSegments".into(), json!(minor_segments));
-                    return BaryGeometry {
-                        kind: BaryGeometryKind::Torus,
-                        params: Some(params),
-                        uri: None,
-                        bounds_min,
-                        bounds_max,
-                    };
+                    put_f32(&mut params, "majorRadius", major_radius);
+                    put_u32(&mut params, "majorSegments", major_segments);
+                    put_f32(&mut params, "minorRadius", minor_radius);
+                    put_u32(&mut params, "minorSegments", minor_segments);
+                    Some(BaryGeometryKind::Torus)
                 }
-                PrimitiveSpec::Cone { .. } | PrimitiveSpec::Capsule { .. } => {
-                    // Fall through to MeshInline so exact custom geometry round-trips losslessly
-                }
+                PrimitiveSpec::Cone { .. } | PrimitiveSpec::Capsule { .. } => None,
+            };
+            if let Some(kind) = kind {
+                return BaryGeometry {
+                    kind,
+                    params: Some(params),
+                    uri: None,
+                    bounds_min,
+                    bounds_max,
+                };
             }
         }
     }
@@ -1833,7 +1824,12 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 visible: n.visible,
                 locked: false,
                 tags: n.tags.clone(),
-                metadata: json!({ "baryIrNodeId": n.id, "grounded": n.grounded }),
+                metadata: {
+                    let mut meta = JsonMap::new();
+                    meta.insert("baryIrNodeId".into(), Value::String(n.id.clone()));
+                    meta.insert("grounded".into(), Value::Bool(n.grounded));
+                    Value::Object(meta)
+                },
             },
         );
         node_map.push((n.id.as_str(), eid));
@@ -2238,7 +2234,7 @@ mod tests {
                 visible: true,
                 locked: false,
                 tags: vec![],
-                metadata: json!({}),
+                metadata: serde_json::json!({}),
             },
         );
 
@@ -2260,7 +2256,10 @@ mod tests {
             .params
             .as_mut()
             .unwrap()
-            .insert("colors".into(), json!([0.9, 0.2, 0.1, 0.2, 0.8, 0.3, 0.1, 0.3, 0.95]));
+            .insert(
+                "colors".into(),
+                serde_json::json!([0.9, 0.2, 0.1, 0.2, 0.8, 0.3, 0.1, 0.3, 0.95]),
+            );
         let rgb_restored = import_bary_ir_to_scene(&rgb_ir).expect("import RGB vertex colors");
         let rgb_eid = rgb_restored.find_entity_by_name("ColoredTri").unwrap();
         let rgb_mesh = &rgb_restored.meshes[&rgb_restored.entities[&rgb_eid].mesh_id.unwrap()].mesh;

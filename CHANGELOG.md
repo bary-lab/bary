@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.54] - 2026-12-28
+
+### Added — Wavefront OBJ/MTL Full 4-Channel PBR Texture Round-Trip (`map_Kd`, `map_Bump -bm`, `map_Pr`, `map_Pm`, `map_Ke`, `full-io` gated — 0 B in `bary-lite`)
+- **Full PBR `.mtl` Texture Export & Import (`crates/bary-io/src/obj.rs`)**:
+  - Extended `parse_mtl_str` to import Blender/Maya/Substance `map_Pr` (roughness) and `map_Pm` (metallic) textures and automatically pack them (with resolution resampling and scalar fallback) into `bary`'s linear ORM `metallic_roughness_texture`, plus `map_Kn` normal-map alias and `-bm <scale>` normal-strength parsing.
+  - Extended `export_obj` to persist sidecar PNG texture maps (`textures/obj_tex_*.png`, `obj_pr_*.png`, `obj_pm_*.png`) via the built-in PNG encoder and emit `map_Kd`, `map_Bump -bm`, `map_Pr`, `map_Pm`, and `map_Ke` in the companion `.mtl` library (`67/67` `bary-io` tests, **0 B in `bary-lite`**).
+
 ## [2.5.53] - 2026-12-28
 
 ### Added — Full Khronos `KHR_materials_pbrSpecularGlossiness` -> Metallic-Roughness PBR Conversion (`full-io` gated — 0 B in `bary-lite`)
