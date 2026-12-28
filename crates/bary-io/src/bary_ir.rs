@@ -116,6 +116,16 @@ pub struct BaryEnvironment {
     pub fog_color: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog_density: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog_height_falloff: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog_anisotropy: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_intensity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1070,6 +1080,15 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 .then(|| clean_arr3(scene.environment.fog_albedo)),
             fog_density: (scene.environment.fog_density > 1e-6)
                 .then(|| clean_f32(scene.environment.fog_density)),
+            fog_height_falloff: (scene.environment.fog_density > 1e-6
+                && scene.environment.fog_height_falloff > 1e-6)
+                .then(|| clean_f32(scene.environment.fog_height_falloff)),
+            fog_anisotropy: (scene.environment.fog_density > 1e-6
+                && scene.environment.fog_anisotropy.abs() > 1e-4)
+                .then(|| clean_f32(scene.environment.fog_anisotropy)),
+            bloom_intensity: Some(clean_f32(scene.environment.bloom_intensity.max(0.0))),
+            bloom_threshold: Some(clean_f32(scene.environment.bloom_threshold.max(0.0))),
+            vignette: Some(clean_f32(scene.environment.vignette.clamp(0.0, 1.0))),
         },
         cameras,
         lights,
@@ -1381,6 +1400,46 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             ));
         }
         scene.environment.fog_density = fd.clamp(0.0, 10.0);
+    }
+    if let Some(fh) = ir.environment.fog_height_falloff {
+        if !fh.is_finite() || fh < 0.0 {
+            return Err(IoError::InvalidSceneIr(
+                "environment.fogHeightFalloff must be finite and >= 0".into(),
+            ));
+        }
+        scene.environment.fog_height_falloff = fh.clamp(0.0, 20.0);
+    }
+    if let Some(fa) = ir.environment.fog_anisotropy {
+        if !fa.is_finite() || !(-0.95..=0.95).contains(&fa) {
+            return Err(IoError::InvalidSceneIr(
+                "environment.fogAnisotropy must be finite in [-0.95, 0.95]".into(),
+            ));
+        }
+        scene.environment.fog_anisotropy = fa.clamp(-0.9, 0.9);
+    }
+    if let Some(bi) = ir.environment.bloom_intensity {
+        if !bi.is_finite() || bi < 0.0 {
+            return Err(IoError::InvalidSceneIr(
+                "environment.bloomIntensity must be finite and >= 0".into(),
+            ));
+        }
+        scene.environment.bloom_intensity = bi.clamp(0.0, 5.0);
+    }
+    if let Some(bt) = ir.environment.bloom_threshold {
+        if !bt.is_finite() || bt < 0.0 {
+            return Err(IoError::InvalidSceneIr(
+                "environment.bloomThreshold must be finite and >= 0".into(),
+            ));
+        }
+        scene.environment.bloom_threshold = bt.clamp(0.0, 100.0);
+    }
+    if let Some(vig) = ir.environment.vignette {
+        if !vig.is_finite() || !(0.0..=1.0).contains(&vig) {
+            return Err(IoError::InvalidSceneIr(
+                "environment.vignette must be finite in [0, 1]".into(),
+            ));
+        }
+        scene.environment.vignette = vig;
     }
 
     // 2. Cameras
@@ -2268,5 +2327,26 @@ mod tests {
         // Negative fogDensity is rejected cleanly
         let bad = json.replace("0.045", "-0.1");
         assert!(import_bary_ir_json(&bad).is_err());
+
+        // Height-fog & post-process optics fields round-trip bidirectionally (v2.5.50 parity)
+        scene.environment.fog_height_falloff = 0.18;
+        scene.environment.fog_anisotropy = 0.66;
+        scene.environment.bloom_intensity = 0.24;
+        scene.environment.bloom_threshold = 1.25;
+        scene.environment.vignette = 0.16;
+        let opt_json = export_bary_ir_json(&scene).expect("export optics IR");
+        assert!(opt_json.contains("\"fogHeightFalloff\""));
+        assert!(opt_json.contains("\"fogAnisotropy\""));
+        assert!(opt_json.contains("\"bloomIntensity\""));
+        assert!(opt_json.contains("\"bloomThreshold\""));
+        assert!(opt_json.contains("\"vignette\""));
+        let opt_restored = import_bary_ir_json(&opt_json).expect("import optics IR");
+        assert!((opt_restored.environment.fog_height_falloff - 0.18).abs() < 1e-4);
+        assert!((opt_restored.environment.fog_anisotropy - 0.66).abs() < 1e-4);
+        assert!((opt_restored.environment.bloom_intensity - 0.24).abs() < 1e-4);
+        assert!((opt_restored.environment.bloom_threshold - 1.25).abs() < 1e-4);
+        assert!((opt_restored.environment.vignette - 0.16).abs() < 1e-4);
+        let bad_vig = opt_json.replace("0.16", "1.8");
+        assert!(import_bary_ir_json(&bad_vig).is_err());
     }
 }

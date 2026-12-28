@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.50] - 2026-12-28
+
+### Added — Official 50th-Patch Release: `BarySceneIR v1` Post-Process Optics & Height-Fog Parity (`v2.5.46 → v2.5.50` Milestone)
+- **`BarySceneIR v1` Optics & Height-Fog Interop (`crates/bary-io/src/bary_ir.rs`, `full-io` gated — 0 B in `bary-lite`)**:
+  - Added validated optional `fogHeightFalloff`, `fogAnisotropy`, `bloomIntensity`, `bloomThreshold`, and `vignette` fields on `BaryEnvironment` with lossless bidirectional round-trip into `scene.environment` (1:1 cross-repo parity with `bary-web v2.4.50`, `64/64` `bary-io` tests).
+- **Cumulative `v2.5.46 → v2.5.50` Official 50th-Patch Release Highlights**:
+  - **Real-Time Viewport 12-Mode Procedural Micro-Surfaces & Glass Height Fog (`v2.5.46`)**: Single-source-of-truth `procedural_common.wgsl` shared across `pbr.wgsl` and `pathtrace.wgsl` (`0 B` binary growth!) bringing live veined marble, travertine, Geneva stripes, brushed titanium, oak wood, carbon fiber, wet asphalt, and procedural bump normals into 60+ FPS real-time previews, plus height-fog fix for transmissive glass.
+  - **Focus-Aware Closest SpotLight Shadow Selection & Seamless Sky Horizon Height Fog (`v2.5.47`)**: Dynamic spotlight shadow targeting by `camera.target` proximity + closed-form infinite-horizon exponential height fog & Henyey-Greenstein sun aureole in `sky.wgsl`.
+  - **Pixar OpenUSD `UsdUVTexture` 2D PBR Texture Round-Trip (`v2.5.48`)**: Full `UsdPrimvarReader_float2` + `UsdUVTexture` export/import for albedo, normal, packed ORM metallic/roughness, and emissive maps with sidecar PNG persistence.
+  - **Khronos glTF 2.0 `occlusionTexture` Packed-ORM & Real-Time Viewport Ambient Occlusion (`v2.5.49`)**: Lossless packed-ORM & separate strength-weighted occlusion import/export + zero-binding `mr.r` ambient occlusion in `pbr.wgsl`.
+  - **End-to-End `BarySceneIR v1` Optics & Height-Fog Parity (`v2.5.50`)**: Verified across all 3 binaries (`bary-lite <= 850 KiB`, `bary <= 3.80 MiB`, `bary-pro` with OIDN 2.5.1), `killer_demo_30s` (`< 40 KB` HTML), `47/47` live Metal GPU tests, and live Metal visual inspection.
+
 ## [2.5.49] - 2026-12-28
 
 ### Added — Khronos glTF 2.0 `occlusionTexture` Packed-ORM Round-Trip & Real-Time Viewport Ambient Occlusion (`full-io` / `gpu` gated — 0 B in `bary-lite`)
