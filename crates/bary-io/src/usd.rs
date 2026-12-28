@@ -8,7 +8,7 @@ use crate::triangulate::triangulate_polygon_ear_clip;
 use bary_geo::{TriMesh, Vertex};
 use bary_math::{Mat3, Quat, Transform, Vec2, Vec3};
 use bary_scene::{
-    AlphaMode, Entity, EntityId, InterpolationMode, Keyframe, Light, LightKind, MaterialId,
+    AlphaMode, Entity, EntityId, InterpolationMode, Keyframe, Light, LightKind, MaterialId, MeshId,
     PbrMaterial, Scene, TextureData, TextureId, TrackTarget,
 };
 use std::fmt::Write as _;
@@ -90,6 +90,110 @@ fn look_dir_quat(dir: Vec3, up_hint: Vec3) -> Quat {
     let right = fwd.cross(up).normalize_or(Vec3::X);
     let true_up = right.cross(fwd).normalize_or(Vec3::Y);
     Quat::from_mat3(&Mat3::from_cols(right, true_up, -fwd)).normalize()
+}
+
+fn push_mat_binding(
+    out: &mut String,
+    indent: &str,
+    mat_id: Option<MaterialId>,
+    mat_paths: &[(MaterialId, String)],
+    scene: &Scene,
+) {
+    if let Some(mid) = mat_id
+        && let Ok(idx) = mat_paths.binary_search_by_key(&mid, |&(k, _)| k)
+    {
+        let mpath = &mat_paths[idx].1;
+        let _ = writeln!(out, "{indent}rel material:binding = <{mpath}>");
+        if scene.materials.get(&mid).is_some_and(|m| m.double_sided) {
+            let _ = writeln!(out, "{indent}uniform bool doubleSided = 1");
+        }
+    }
+}
+
+fn parse_xform_op(block: &str, default_t: [f32; 3]) -> Transform {
+    let t = parse_tuple3(block, "xformOp:translate").unwrap_or(default_t);
+    let r = parse_tuple3(block, "xformOp:rotateXYZ").unwrap_or([0.0, 0.0, 0.0]);
+    let s = parse_tuple3(block, "xformOp:scale").unwrap_or([1.0, 1.0, 1.0]);
+    Transform::from_euler_deg(Vec3::from_array(t), Vec3::from_array(r), Vec3::from_array(s))
+        .sanitized()
+}
+
+fn push_tuple_f32(out: &mut String, first: bool, vals: &[f32]) {
+    if !first {
+        out.push_str(", ");
+    }
+    out.push('(');
+    for (j, &c) in vals.iter().enumerate() {
+        if j > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{:.5}", finite_or(c, 0.0));
+    }
+    out.push(')');
+}
+
+fn write_usd_mesh_geom(out: &mut String, indent: &str, mesh: &TriMesh) {
+    let tri_count = mesh.triangle_count();
+    let _ = write!(out, "{indent}int[] faceVertexCounts = [");
+    for i in 0..tri_count {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('3');
+    }
+    let _ = write!(out, "]\n{indent}int[] faceVertexIndices = [");
+    for (i, &idx) in mesh.indices.iter().take(tri_count * 3).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{idx}");
+    }
+    let _ = write!(out, "]\n{indent}point3f[] points = [");
+    for (i, v) in mesh.vertices.iter().enumerate() {
+        push_tuple_f32(out, i == 0, &v.position);
+    }
+    let _ = write!(out, "]\n{indent}normal3f[] normals = [");
+    for (i, v) in mesh.vertices.iter().enumerate() {
+        let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y).to_array();
+        push_tuple_f32(out, i == 0, &n);
+    }
+    let _ = write!(
+        out,
+        "] (interpolation = \"vertex\")\n{indent}texCoord2f[] primvars:st = ["
+    );
+    for (i, v) in mesh.vertices.iter().enumerate() {
+        push_tuple_f32(out, i == 0, &v.uv);
+    }
+    out.push_str("] (interpolation = \"vertex\")\n");
+
+    let has_rgb = mesh.vertices.iter().any(|v| {
+        (v.color[0] - 1.0).abs() > 1e-4
+            || (v.color[1] - 1.0).abs() > 1e-4
+            || (v.color[2] - 1.0).abs() > 1e-4
+    });
+    let has_alpha = mesh.vertices.iter().any(|v| (v.color[3] - 1.0).abs() > 1e-4);
+    if has_rgb {
+        let _ = write!(out, "{indent}color3f[] primvars:displayColor = [");
+        for (i, v) in mesh.vertices.iter().enumerate() {
+            let c = [
+                finite_or(v.color[0], 1.0).clamp(0.0, 1.0),
+                finite_or(v.color[1], 1.0).clamp(0.0, 1.0),
+                finite_or(v.color[2], 1.0).clamp(0.0, 1.0),
+            ];
+            push_tuple_f32(out, i == 0, &c);
+        }
+        out.push_str("] (interpolation = \"vertex\")\n");
+    }
+    if has_alpha {
+        let _ = write!(out, "{indent}float[] primvars:displayOpacity = [");
+        for (i, v) in mesh.vertices.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{:.5}", finite_or(v.color[3], 1.0).clamp(0.0, 1.0));
+        }
+        out.push_str("] (interpolation = \"vertex\")\n");
+    }
 }
 
 /// Export the visible `Scene` into Pixar OpenUSD ASCII (`.usda`) text,
@@ -226,12 +330,131 @@ pub fn export_usda_string(scene: &Scene) -> String {
     }
     let _ = writeln!(out, "    }}\n");
 
-    // 2. Meshes
+    // 2. Meshes & UsdGeomPointInstancer deduplication for shared static `(mesh_id, material_id)` groups
+    let is_entity_animated = |eid: EntityId| -> bool {
+        scene.animation.tracks.iter().any(|t| {
+            !t.keyframes.is_empty()
+                && matches!(
+                    t.target,
+                    TrackTarget::EntityTranslation { entity_id }
+                        | TrackTarget::EntityRotationEuler { entity_id }
+                        | TrackTarget::EntityScale { entity_id }
+                        if entity_id == eid
+                )
+        })
+    };
+
+    type InstGroup = ((MeshId, Option<MaterialId>), Vec<EntityId>);
+    let mut inst_groups: Vec<InstGroup> = Vec::new();
+    for (&eid, ent) in &scene.entities {
+        if !scene.is_effectively_visible(eid) || is_entity_animated(eid) {
+            continue;
+        }
+        let Some(mesh_id) = ent.mesh_id else { continue };
+        if !scene.meshes.contains_key(&mesh_id) {
+            continue;
+        }
+        let key = (mesh_id, ent.material_id);
+        if let Some((_, list)) = inst_groups.iter_mut().find(|(k, _)| *k == key) {
+            list.push(eid);
+        } else {
+            inst_groups.push((key, vec![eid]));
+        }
+    }
+    let instanced_groups: Vec<InstGroup> = inst_groups
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 2)
+        .collect();
+
+    if !instanced_groups.is_empty() {
+        out.push_str("    def Scope \"Prototypes\"\n    {\n");
+        for &((mesh_id, mat_id), _) in &instanced_groups {
+            let Some(asset) = scene.meshes.get(&mesh_id) else {
+                continue;
+            };
+            let mat_tag = mat_id.map(|m| m.0).unwrap_or(0);
+            let pname = format!("Proto_{}_{}_m{}", sanitize_usd_ident(&asset.name), mesh_id.0, mat_tag);
+            let _ = writeln!(out, "        def Mesh \"{pname}\" (");
+            if let Some(mid) = mat_id
+                && mat_paths.binary_search_by_key(&mid, |&(k, _)| k).is_ok()
+            {
+                out.push_str("            prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
+            }
+            out.push_str("        )\n        {\n");
+            push_mat_binding(&mut out, "            ", mat_id, &mat_paths, scene);
+            write_usd_mesh_geom(&mut out, "            ", &asset.mesh);
+            out.push_str("        }\n");
+        }
+        out.push_str("    }\n\n");
+
+        for ((mesh_id, mat_id), eids) in &instanced_groups {
+            let Some(asset) = scene.meshes.get(mesh_id) else {
+                continue;
+            };
+            let mat_tag = mat_id.map(|m| m.0).unwrap_or(0);
+            let base_id = sanitize_usd_ident(&asset.name);
+            let pname = format!("Proto_{base_id}_{}_m{mat_tag}", mesh_id.0);
+            let iname = format!("Instancer_{base_id}_{}_m{mat_tag}", mesh_id.0);
+            let _ = writeln!(out, "    def PointInstancer \"{iname}\"");
+            let _ = writeln!(out, "    {{");
+            let _ = writeln!(out, "        rel prototypes = [</World/Prototypes/{pname}>]");
+            out.push_str("        int[] protoIndices = [");
+            for i in 0..eids.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('0');
+            }
+            out.push_str("]\n        point3f[] positions = [");
+            let tfs: Vec<Transform> = eids
+                .iter()
+                .map(|&eid| Transform::from_mat4(scene.world_matrix(eid)).sanitized())
+                .collect();
+            for (i, tf) in tfs.iter().enumerate() {
+                push_tuple_f32(&mut out, i == 0, &tf.translation.to_array());
+            }
+            out.push_str("]\n        quath[] orientations = [");
+            for (i, tf) in tfs.iter().enumerate() {
+                let q = tf.rotation.normalize();
+                push_tuple_f32(
+                    &mut out,
+                    i == 0,
+                    &[
+                        finite_or(q.w, 1.0),
+                        finite_or(q.x, 0.0),
+                        finite_or(q.y, 0.0),
+                        finite_or(q.z, 0.0),
+                    ],
+                );
+            }
+            out.push_str("]\n        float3[] scales = [");
+            for (i, tf) in tfs.iter().enumerate() {
+                push_tuple_f32(
+                    &mut out,
+                    i == 0,
+                    &[
+                        finite_or(tf.scale.x, 1.0),
+                        finite_or(tf.scale.y, 1.0),
+                        finite_or(tf.scale.z, 1.0),
+                    ],
+                );
+            }
+            out.push_str("]\n    }\n\n");
+        }
+    }
+
     for (&eid, ent) in &scene.entities {
         if !scene.is_effectively_visible(eid) {
             continue;
         }
         let Some(mesh_id) = ent.mesh_id else { continue };
+        if !is_entity_animated(eid)
+            && instanced_groups
+                .iter()
+                .any(|&(k, _)| k == (mesh_id, ent.material_id))
+        {
+            continue;
+        }
         let Some(asset) = scene.meshes.get(&mesh_id) else {
             continue;
         };
@@ -289,97 +512,9 @@ pub fn export_usda_string(scene: &Scene) -> String {
         out.push_str(
             "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\", \"xformOp:scale\"]\n",
         );
-        if let Some(mid) = ent.material_id
-            && let Ok(idx) = mat_paths.binary_search_by_key(&mid, |&(k, _)| k)
-        {
-            let mpath = &mat_paths[idx].1;
-            let _ = writeln!(out, "        rel material:binding = <{mpath}>");
-            if scene.materials.get(&mid).is_some_and(|m| m.double_sided) {
-                out.push_str("        uniform bool doubleSided = 1\n");
-            }
-        }
+        push_mat_binding(&mut out, "        ", ent.material_id, &mat_paths, scene);
 
-        // faceVertexCounts
-        let tri_count = mesh.triangle_count();
-        out.push_str("        int[] faceVertexCounts = [");
-        for i in 0..tri_count {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push('3');
-        }
-        out.push_str("]\n        int[] faceVertexIndices = [");
-        for (i, &idx) in mesh.indices.iter().take(tri_count * 3).enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "{idx}");
-        }
-        out.push_str("]\n        point3f[] points = [");
-        let push_v3 = |dst: &mut String, i: usize, x: f32, y: f32, z: f32| {
-            if i > 0 {
-                dst.push_str(", ");
-            }
-            let _ = write!(dst, "({x:.5}, {y:.5}, {z:.5})");
-        };
-        for (i, v) in mesh.vertices.iter().enumerate() {
-            push_v3(
-                &mut out,
-                i,
-                finite_or(v.position[0], 0.0),
-                finite_or(v.position[1], 0.0),
-                finite_or(v.position[2], 0.0),
-            );
-        }
-        out.push_str("]\n        normal3f[] normals = [");
-        for (i, v) in mesh.vertices.iter().enumerate() {
-            let n = Vec3::from_array(v.normal).normalize_or(Vec3::Y);
-            push_v3(&mut out, i, n.x, n.y, n.z);
-        }
-        out.push_str("] (interpolation = \"vertex\")\n        texCoord2f[] primvars:st = [");
-        for (i, v) in mesh.vertices.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(
-                out,
-                "({:.5}, {:.5})",
-                finite_or(v.uv[0], 0.0),
-                finite_or(v.uv[1], 0.0)
-            );
-        }
-        out.push_str("] (interpolation = \"vertex\")\n");
-
-        // Per-vertex COLOR_0 (`primvars:displayColor` & optional `primvars:displayOpacity`)
-        let has_rgb = mesh.vertices.iter().any(|v| {
-            (v.color[0] - 1.0).abs() > 1e-4
-                || (v.color[1] - 1.0).abs() > 1e-4
-                || (v.color[2] - 1.0).abs() > 1e-4
-        });
-        let has_alpha = mesh.vertices.iter().any(|v| (v.color[3] - 1.0).abs() > 1e-4);
-        if has_rgb {
-            out.push_str("        color3f[] primvars:displayColor = [");
-            for (i, v) in mesh.vertices.iter().enumerate() {
-                push_v3(
-                    &mut out,
-                    i,
-                    finite_or(v.color[0], 1.0).clamp(0.0, 1.0),
-                    finite_or(v.color[1], 1.0).clamp(0.0, 1.0),
-                    finite_or(v.color[2], 1.0).clamp(0.0, 1.0),
-                );
-            }
-            out.push_str("] (interpolation = \"vertex\")\n");
-        }
-        if has_alpha {
-            out.push_str("        float[] primvars:displayOpacity = [");
-            for (i, v) in mesh.vertices.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let _ = write!(out, "{:.5}", finite_or(v.color[3], 1.0).clamp(0.0, 1.0));
-            }
-            out.push_str("] (interpolation = \"vertex\")\n");
-        }
+        write_usd_mesh_geom(&mut out, "        ", mesh);
         out.push_str("    }\n\n");
     }
 
@@ -771,13 +906,33 @@ fn import_usda_inner(
         }
     }
 
-    // Pass 2: Parse `def Mesh "<name>"` blocks
+    // Record byte ranges of prototype containers (`def Scope "Prototypes"`, `def PointInstancer`)
+    // so meshes defined inside them act as shared instancer prototypes rather than standalone entities.
+    let mut proto_ranges: Vec<(usize, usize)> = Vec::new();
+    for marker in ["def Scope \"Prototypes\"", "def PointInstancer \""] {
+        let mut sc = 0usize;
+        while sc < text.len()
+            && let Some(pos) = text[sc..].find(marker)
+        {
+            let start = sc + pos;
+            if let Some((_, end_idx)) = extract_brace_block(text, start + marker.len()) {
+                proto_ranges.push((start, end_idx));
+                sc = end_idx;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Pass 2: Parse `def Mesh "<name>"` blocks (standalone entities + shared prototypes)
     cursor = 0;
     let default_mat = scene.materials.keys().next().copied();
+    let mut proto_meshes: Vec<(String, MeshId, Option<MaterialId>)> = Vec::new();
     while cursor < text.len()
         && let Some(pos) = text[cursor..].find("def Mesh \"")
     {
         let start = cursor + pos;
+        let is_prototype = proto_ranges.iter().any(|&(a, b)| start > a && start < b);
         let name_start = start + "def Mesh \"".len();
         let Some(name_end_rel) = text[name_start..].find('"') else {
             break;
@@ -853,15 +1008,7 @@ fn import_usda_inner(
                         mesh.recompute_normals();
                     }
 
-                    let t = parse_tuple3(block, "xformOp:translate").unwrap_or([0.0, 0.0, 0.0]);
-                    let r = parse_tuple3(block, "xformOp:rotateXYZ").unwrap_or([0.0, 0.0, 0.0]);
-                    let s = parse_tuple3(block, "xformOp:scale").unwrap_or([1.0, 1.0, 1.0]);
-                    let tf = Transform::from_euler_deg(
-                        Vec3::from_array(t),
-                        Vec3::from_array(r),
-                        Vec3::from_array(s),
-                    )
-                    .sanitized();
+                    let tf = parse_xform_op(block, [0.0, 0.0, 0.0]);
 
                     let bound_mat = parse_rel_path(block, "material:binding")
                         .and_then(|p| mat_by_path.iter().rev().find(|(k, _)| k == &p).map(|&(_, v)| v))
@@ -874,14 +1021,120 @@ fn import_usda_inner(
                     }
 
                     let mesh_id = scene.add_mesh(format!("{ename}_Mesh"), mesh);
+                    proto_meshes.push((ename.clone(), mesh_id, bound_mat));
+                    if !is_prototype {
+                        let eid = scene.alloc_entity_id();
+                        scene.entities.insert(
+                            eid,
+                            Entity {
+                                id: eid,
+                                name: ename,
+                                parent: None,
+                                transform: tf,
+                                mesh_id: Some(mesh_id),
+                                material_id: bound_mat,
+                                primitive: None,
+                                geo_node_graph: None,
+                                rig: None,
+                                rigid_body: None,
+                                cloth: None,
+                                visible: true,
+                                locked: false,
+                                tags: vec!["imported".into(), "usd".into()],
+                                metadata: serde_json::Value::Null,
+                            },
+                        );
+                        created.push(eid);
+                        // Import optional `timeSamples` keyframe animation tracks
+                        for (attr_key, target) in [
+                            ("xformOp:translate.timeSamples", TrackTarget::EntityTranslation { entity_id: eid }),
+                            ("xformOp:rotateXYZ.timeSamples", TrackTarget::EntityRotationEuler { entity_id: eid }),
+                            ("xformOp:scale.timeSamples", TrackTarget::EntityScale { entity_id: eid }),
+                        ] {
+                            let samples = parse_vec3_time_samples(block, attr_key);
+                            for (tc, vals) in samples {
+                                let sec = (tc / usd_fps).max(0.0);
+                                scene.animation.add_keyframe(
+                                    target.clone(),
+                                    Keyframe {
+                                        time: sec,
+                                        value: [vals[0], vals[1], vals[2], 0.0],
+                                        interpolation: InterpolationMode::Linear,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            cursor = end_idx;
+        } else {
+            break;
+        }
+    }
+
+    // Pass 2b: Parse `def PointInstancer "<name>"` blocks into shared-`MeshId` entities
+    cursor = 0;
+    while cursor < text.len()
+        && let Some(pos) = text[cursor..].find("def PointInstancer \"")
+    {
+        let name_start = cursor + pos + "def PointInstancer \"".len();
+        let Some(name_end_rel) = text[name_start..].find('"') else {
+            break;
+        };
+        let iname = text[name_start..name_start + name_end_rel].to_string();
+        if let Some((block, end_idx)) = extract_brace_block(text, name_start + name_end_rel) {
+            let rels = parse_rel_paths(block, "prototypes");
+            let resolved: Vec<(MeshId, Option<MaterialId>)> = rels
+                .iter()
+                .filter_map(|p| {
+                    let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
+                    proto_meshes
+                        .iter()
+                        .rev()
+                        .find(|(n, _, _)| n == leaf || n == p)
+                        .map(|&(_, mid, mat)| (mid, mat))
+                })
+                .collect();
+            if !resolved.is_empty() {
+                let parent_mat = parse_xform_op(block, [0.0, 0.0, 0.0]).to_mat4();
+
+                let positions = parse_vec3_array(block, "positions");
+                let proto_indices = parse_int_array(block, "protoIndices");
+                let orientations = parse_quat_array(block, "orientations");
+                let scales = parse_vec3_array(block, "scales");
+
+                for (i, &pos) in positions.iter().enumerate() {
+                    let p_idx = if proto_indices.is_empty() {
+                        0usize
+                    } else if let Some(&raw) = proto_indices.get(i) {
+                        if raw < 0 {
+                            continue;
+                        }
+                        raw as usize
+                    } else {
+                        continue;
+                    };
+                    let Some(&(mesh_id, bound_mat)) = resolved.get(p_idx) else {
+                        continue;
+                    };
+                    let rot = orientations.get(i).copied().unwrap_or(Quat::IDENTITY);
+                    let scl = scales.get(i).copied().unwrap_or(Vec3::ONE);
+                    let local = Transform {
+                        translation: pos,
+                        rotation: rot,
+                        scale: scl,
+                    }
+                    .sanitized();
+                    let world = Transform::from_mat4(parent_mat * local.to_mat4()).sanitized();
                     let eid = scene.alloc_entity_id();
                     scene.entities.insert(
                         eid,
                         Entity {
                             id: eid,
-                            name: ename,
+                            name: format!("{iname}_{i}"),
                             parent: None,
-                            transform: tf,
+                            transform: world,
                             mesh_id: Some(mesh_id),
                             material_id: bound_mat,
                             primitive: None,
@@ -891,30 +1144,11 @@ fn import_usda_inner(
                             cloth: None,
                             visible: true,
                             locked: false,
-                            tags: vec!["imported".into(), "usd".into()],
+                            tags: vec!["imported".into(), "usd".into(), "instanced".into()],
                             metadata: serde_json::Value::Null,
                         },
                     );
                     created.push(eid);
-                    // Import optional `timeSamples` keyframe animation tracks
-                    for (attr_key, target) in [
-                        ("xformOp:translate.timeSamples", TrackTarget::EntityTranslation { entity_id: eid }),
-                        ("xformOp:rotateXYZ.timeSamples", TrackTarget::EntityRotationEuler { entity_id: eid }),
-                        ("xformOp:scale.timeSamples", TrackTarget::EntityScale { entity_id: eid }),
-                    ] {
-                        let samples = parse_vec3_time_samples(block, attr_key);
-                        for (tc, vals) in samples {
-                            let sec = (tc / usd_fps).max(0.0);
-                            scene.animation.add_keyframe(
-                                target.clone(),
-                                Keyframe {
-                                    time: sec,
-                                    value: [vals[0], vals[1], vals[2], 0.0],
-                                    interpolation: InterpolationMode::Linear,
-                                },
-                            );
-                        }
-                    }
                 }
             }
             cursor = end_idx;
@@ -940,10 +1174,8 @@ fn import_usda_inner(
             };
             let lname = text[name_start..name_start + name_end_rel].to_string();
             if let Some((block, end_idx)) = extract_brace_block(text, name_start + name_end_rel) {
-                let t = parse_tuple3(block, "xformOp:translate").unwrap_or([0.0, 0.0, 0.0]);
-                let r = parse_tuple3(block, "xformOp:rotateXYZ").unwrap_or([0.0, 0.0, 0.0]);
-                let tf = Transform::from_euler_deg(Vec3::from_array(t), Vec3::from_array(r), Vec3::ONE)
-                    .sanitized();
+                let tf = parse_xform_op(block, [0.0, 0.0, 0.0]);
+                let t = tf.translation.to_array();
                 let dir = (tf.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y);
                 let up = (tf.rotation * Vec3::Y).normalize_or(Vec3::Y);
                 let color = parse_tuple3(block, "inputs:color")
@@ -1048,10 +1280,8 @@ fn import_usda_inner(
         if let Some(name_end_rel) = text[name_start..].find('"') {
             let cname = text[name_start..name_start + name_end_rel].to_string();
             if let Some((block, _)) = extract_brace_block(text, name_start + name_end_rel) {
-                let t = parse_tuple3(block, "xformOp:translate").unwrap_or([6.0, 4.5, 7.5]);
-                let r = parse_tuple3(block, "xformOp:rotateXYZ").unwrap_or([0.0, 0.0, 0.0]);
-                let tf = Transform::from_euler_deg(Vec3::from_array(t), Vec3::from_array(r), Vec3::ONE)
-                    .sanitized();
+                let tf = parse_xform_op(block, [6.0, 4.5, 7.5]);
+                let t = tf.translation.to_array();
                 let fwd = (tf.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
                 let up = (tf.rotation * Vec3::Y).normalize_or(Vec3::Y);
                 let focal = parse_scalar(block, "focalLength").unwrap_or(28.97).max(1.0);
@@ -1236,6 +1466,67 @@ fn parse_rel_path(block: &str, key: &str) -> Option<String> {
     None
 }
 
+fn parse_rel_paths(block: &str, key: &str) -> Vec<String> {
+    if let Some(inner) = parse_bracket_slice(block, key) {
+        let mut out = Vec::new();
+        let mut cur = inner;
+        while let Some(a) = cur.find('<') {
+            let Some(tail) = cur.get(a + 1..) else { break };
+            let Some(b) = tail.find('>') else { break };
+            if let Some(p) = tail.get(..b) {
+                out.push(p.trim().to_string());
+            }
+            cur = tail.get(b + 1..).unwrap_or("");
+        }
+        return out;
+    }
+    parse_rel_path(block, key).into_iter().collect()
+}
+
+fn parse_tuple_arr(block: &str, key: &str, arity: usize) -> Vec<[f32; 4]> {
+    let Some(inner) = parse_bracket_slice(block, key) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur = inner;
+    while let Some(a) = cur.find('(') {
+        let Some(tail) = cur.get(a + 1..) else { break };
+        let Some(b) = tail.find(')') else { break };
+        let Some(seg) = tail.get(..b) else { break };
+        let mut buf = [0.0f32; 4];
+        let mut n = 0usize;
+        for tok in seg.split(',') {
+            if n < arity
+                && let Ok(v) = tok.trim().parse::<f32>()
+            {
+                buf[n] = v;
+                n += 1;
+            }
+        }
+        if n == arity {
+            out.push(buf);
+        }
+        cur = tail.get(b + 1..).unwrap_or("");
+    }
+    out
+}
+
+/// Parse Pixar OpenUSD scalar-first `quath[]`/`quatf[]`/`quatd[]` orientation arrays `(w, x, y, z)`.
+fn parse_quat_array(block: &str, key: &str) -> Vec<Quat> {
+    parse_tuple_arr(block, key, 4)
+        .into_iter()
+        .map(|[w, x, y, z]| {
+            if w.is_finite() && x.is_finite() && y.is_finite() && z.is_finite() {
+                let raw = Quat::from_xyzw(x, y, z, w);
+                if raw.length_squared() > 1e-12 {
+                    return raw.normalize();
+                }
+            }
+            Quat::IDENTITY
+        })
+        .collect()
+}
+
 fn parse_bracket_slice<'a>(block: &'a str, key: &str) -> Option<&'a str> {
     let idx = block.find(key)?;
     let after = block.get(idx + key.len()..)?;
@@ -1258,48 +1549,29 @@ fn parse_int_array(block: &str, key: &str) -> Vec<i32> {
 }
 
 fn parse_vec3_array(block: &str, key: &str) -> Vec<Vec3> {
-    let Some(inner) = parse_bracket_slice(block, key) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut cur = inner;
-    while let Some(a) = cur.find('(') {
-        let Some(tail) = cur.get(a + 1..) else { break };
-        let Some(b) = tail.find(')') else { break };
-        let Some(seg) = tail.get(..b) else { break };
-        let mut it = seg.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
-        if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
-            out.push(if x.is_finite() && y.is_finite() && z.is_finite() {
+    parse_tuple_arr(block, key, 3)
+        .into_iter()
+        .map(|[x, y, z, _]| {
+            if x.is_finite() && y.is_finite() && z.is_finite() {
                 Vec3::new(x, y, z)
             } else {
                 Vec3::ZERO
-            });
-        }
-        cur = tail.get(b + 1..).unwrap_or("");
-    }
-    out
+            }
+        })
+        .collect()
 }
 
 fn parse_vec2_array(block: &str, key: &str) -> Vec<Vec2> {
-    let Some(inner) = parse_bracket_slice(block, key) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut cur = inner;
-    while let Some(a) = cur.find('(') {
-        let Some(b) = cur[a..].find(')') else { break };
-        let parts: Vec<f32> = cur[a + 1..a + b]
-            .split(',')
-            .filter_map(|s| s.trim().parse::<f32>().ok())
-            .collect();
-        if parts.len() >= 2 && parts[0].is_finite() && parts[1].is_finite() {
-            out.push(Vec2::new(parts[0], parts[1]));
-        } else if parts.len() >= 2 {
-            out.push(Vec2::ZERO);
-        }
-        cur = &cur[a + b + 1..];
-    }
-    out
+    parse_tuple_arr(block, key, 2)
+        .into_iter()
+        .map(|[x, y, _, _]| {
+            if x.is_finite() && y.is_finite() {
+                Vec2::new(x, y)
+            } else {
+                Vec2::ZERO
+            }
+        })
+        .collect()
 }
 
 fn parse_vec3_time_samples(block: &str, key: &str) -> Vec<(f32, [f32; 3])> {
@@ -1600,5 +1872,100 @@ def Xform "World" {
         assert_eq!((r_mr.pixels[1], r_mr.pixels[2], r_mr.srgb), (90, 210, false));
         let r_em = &restored.textures[&rmat.emissive_texture.expect("emissive texture restored")];
         assert_eq!((r_em.pixels[2], r_em.srgb), (255, true));
+    }
+
+    #[test]
+    fn usda_point_instancer_bidirectional_roundtrip_and_multi_proto_import() {
+        let mut scene = Scene::new_empty("UsdInstancedBolts");
+        let bolt_mesh_id = scene.add_mesh(
+            "HexBolt",
+            PrimitiveSpec::Cube { size: [0.2, 0.5, 0.2] }.build(),
+        );
+        let mat_id = scene.materials.keys().next().copied();
+
+        // Spawn 6 static entities sharing ONE MeshId + MaterialId
+        for i in 0..6usize {
+            let eid = scene.alloc_entity_id();
+            let tf = Transform::from_euler_deg(
+                Vec3::new(i as f32 * 1.5, 0.25, -2.0),
+                Vec3::new(0.0, i as f32 * 30.0, 0.0),
+                Vec3::new(1.0, 1.0 + i as f32 * 0.1, 1.0),
+            );
+            scene.entities.insert(
+                eid,
+                Entity {
+                    id: eid,
+                    name: format!("Bolt_{i}"),
+                    parent: None,
+                    transform: tf,
+                    mesh_id: Some(bolt_mesh_id),
+                    material_id: mat_id,
+                    primitive: None,
+                    geo_node_graph: None,
+                    rig: None,
+                    rigid_body: None,
+                    cloth: None,
+                    visible: true,
+                    locked: false,
+                    tags: vec![],
+                    metadata: serde_json::Value::Null,
+                },
+            );
+        }
+
+        let usda = export_usda_string(&scene);
+        assert!(usda.contains("def Scope \"Prototypes\""));
+        assert!(usda.contains("def PointInstancer \"Instancer_HexBolt_"));
+        assert_eq!(usda.matches("def Mesh \"").count(), 1, "mesh geometry must be emitted ONCE");
+
+        let mut restored = Scene::new_empty("UsdInstancedRestored");
+        let ids = import_usda_str(&mut restored, &usda).expect("import PointInstancer usda");
+        assert_eq!(ids.len(), 6, "prototype mesh must NOT spawn an extra standalone entity");
+        assert_eq!(restored.meshes.len(), 1, "all 6 instances must share ONE MeshId");
+        let shared_mid = restored.entities[&ids[0]].mesh_id.unwrap();
+        for (i, &eid) in ids.iter().enumerate() {
+            let ent = &restored.entities[&eid];
+            assert_eq!(ent.mesh_id, Some(shared_mid));
+            assert!((ent.transform.translation.x - i as f32 * 1.5).abs() < 1e-3);
+            assert!((ent.transform.translation.z - (-2.0)).abs() < 1e-3);
+            assert!((ent.transform.scale.y - (1.0 + i as f32 * 0.1)).abs() < 1e-3);
+            let expected_q = Quat::from_rotation_y((i as f32 * 30.0).to_radians());
+            let q_dot = ent.transform.rotation.dot(expected_q).abs();
+            assert!(q_dot > 0.9999, "expected rotation {} deg, dot={q_dot}", i * 30);
+        }
+
+        // External Pixar/Houdini multi-prototype PointInstancer with parent transform & out-of-bounds index guard
+        let multi_usda = r#"#usda 1.0
+def Xform "World" {
+    def Scope "Prototypes" {
+        def Mesh "ProtoA" {
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        }
+        def Mesh "ProtoB" {
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (0, 0, 2), (0, 2, 0)]
+        }
+    }
+    def PointInstancer "CityScatter" {
+        double3 xformOp:translate = (10, 0, -5)
+        rel prototypes = [</World/Prototypes/ProtoA>, </World/Prototypes/ProtoB>]
+        int[] protoIndices = [0, 1, 0, 99]
+        point3f[] positions = [(1, 2, 3), (4, 0, 5), (-2, 1, 0), (0, 0, 0)]
+        quatf[] orientations = [(1, 0, 0, 0), (0.707107, 0, 0.707107, 0), (1, 0, 0, 0), (1, 0, 0, 0)]
+    }
+}
+"#;
+        let mut ext = Scene::new_empty("UsdMultiProto");
+        let ext_ids = import_usda_str(&mut ext, multi_usda).expect("import multi-proto PointInstancer");
+        assert_eq!(ext_ids.len(), 3, "out-of-bounds protoIndex 99 must be skipped safely");
+        assert_eq!(ext.meshes.len(), 2);
+        assert_eq!(ext.entities[&ext_ids[0]].mesh_id, ext.entities[&ext_ids[2]].mesh_id);
+        assert_ne!(ext.entities[&ext_ids[0]].mesh_id, ext.entities[&ext_ids[1]].mesh_id);
+        assert!((ext.entities[&ext_ids[0]].transform.translation.x - 11.0).abs() < 1e-3);
+        assert!((ext.entities[&ext_ids[1]].transform.translation.z - 0.0).abs() < 1e-3);
+        assert!((ext.entities[&ext_ids[1]].transform.euler_deg().y - 90.0).abs() < 0.25);
     }
 }

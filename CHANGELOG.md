@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.51] - 2026-12-28
+
+### Added — Pixar OpenUSD `UsdGeomPointInstancer` Round-Trip & macOS CI Runner Upgrade (`full-io` gated — 0 B in `bary-lite`)
+- **OpenUSD `UsdGeomPointInstancer` Deduplicated Export & Multi-Prototype Import (`crates/bary-io/src/usd.rs`)**:
+  - Automatically groups static visible entities sharing `(mesh_id, material_id)` (count `>= 2`) into a single prototype under `def Scope "Prototypes"` and emits a standard Pixar `def PointInstancer` (`rel prototypes`, `int[] protoIndices`, `point3f[] positions`, scalar-first `quath[] orientations`, `float3[] scales`), cutting `.usda` file size proportionally for instanced assemblies while keeping singletons and animated meshes as direct `def Mesh` prims.
+  - Added full `def PointInstancer` import supporting single/multi-prototype `rel prototypes`, parent `xformOp` transform composition, `quath[]`/`quatf[]`/`quatd[]` scalar-first quaternion orientations, optional `scales`, and shared-`MeshId` deduplication in `Scene.meshes` without spawning prototype meshes as visible entities (`65/65` `bary-io` tests, **0 B in `bary-lite`**).
+- **GitHub Actions macOS Runner Migration (`.github/workflows/{ci,release}.yml`)**:
+  - Migrated retired `macos-14` runner labels to `macos-latest` across CI and release workflows so native Apple Silicon CI and prebuilt binary pipelines stay green.
+
 ## [2.5.50] - 2026-12-28
 
 ### Added — Official 50th-Patch Release: `BarySceneIR v1` Post-Process Optics & Height-Fog Parity (`v2.5.46 → v2.5.50` Milestone)
