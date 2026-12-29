@@ -301,6 +301,11 @@ pub fn export_usda_string(scene: &Scene) -> String {
         if mat.unlit {
             out.push_str("                custom float bary:unlit = 1.0000\n");
         }
+        if mat.subsurface > 1e-4 {
+            usd_f(&mut out, "                custom float bary:subsurface = ", finite_or(mat.subsurface, 0.0).clamp(0.0, 1.0));
+            usd_v3(&mut out, "                custom color3f bary:subsurfaceColor = ", mat.subsurface_color);
+            usd_v3(&mut out, "                custom float3 bary:subsurfaceRadius = ", mat.subsurface_radius);
+        }
         if mat.clearcoat > 1e-4 {
             usd_f(&mut out, "                float inputs:clearcoat = ", finite_or(mat.clearcoat, 0.0).clamp(0.0, 1.0));
             usd_f(&mut out, "                float inputs:clearcoatRoughness = ", finite_or(mat.clearcoat_roughness, 0.1).clamp(0.01, 1.0));
@@ -832,6 +837,15 @@ fn import_usda_inner(
                 && u > 0.5
             {
                 mat.unlit = true;
+            }
+            if let Some(s) = parse_scalar(block, "bary:subsurface") {
+                mat.subsurface = finite_or(s, 0.0).clamp(0.0, 1.0);
+            }
+            if let Some(sc) = parse_tuple3(block, "bary:subsurfaceColor") {
+                mat.subsurface_color = [sc[0].clamp(0.0, 1.0), sc[1].clamp(0.0, 1.0), sc[2].clamp(0.0, 1.0)];
+            }
+            if let Some(sr) = parse_tuple3(block, "bary:subsurfaceRadius") {
+                mat.subsurface_radius = [sr[0].max(0.0), sr[1].max(0.0), sr[2].max(0.0)];
             }
             if let Some(cc) = parse_scalar(block, "inputs:clearcoat") {
                 mat.clearcoat = finite_or(cc, 0.0).clamp(0.0, 1.0);
@@ -2100,6 +2114,12 @@ def Xform "World" {
         glass.roughness = 0.03;
         scene.add_material(glass);
 
+        let mut jade = PbrMaterial::default_clay(MaterialId(0), "ImperialJade");
+        jade.subsurface = 0.8;
+        jade.subsurface_color = [0.25, 0.85, 0.45];
+        jade.subsurface_radius = [0.35, 1.0, 0.4];
+        scene.add_material(jade);
+
         let usda = export_usda_string(&scene);
         // Textured Mask wires DiffuseTex.outputs:a -> inputs:opacity.connect
         assert!(usda.contains("float inputs:opacity.connect = </World/Materials/LeafMask_"));
@@ -2131,5 +2151,10 @@ def Xform "World" {
         let r_glass = restored.materials.values().find(|m| m.name.starts_with("CrystalGlass")).unwrap();
         assert_eq!(r_glass.alpha_mode, AlphaMode::Opaque);
         assert!((r_glass.transmission - 0.92).abs() < 1e-3);
+
+        let r_jade = restored.materials.values().find(|m| m.name.starts_with("ImperialJade")).unwrap();
+        assert!((r_jade.subsurface - 0.8).abs() < 1e-3);
+        assert!((r_jade.subsurface_color[1] - 0.85).abs() < 1e-3);
+        assert!((r_jade.subsurface_radius[0] - 0.35).abs() < 1e-3);
     }
 }

@@ -8,7 +8,7 @@ use crate::state::{CpuViewportBackend, SharedEngine, ViewportBackend};
 #[cfg(feature = "gpu")]
 use crate::state::LazyGpuViewportBackend;
 use bary_command::CommandEngine;
-use serde_json::json;
+use serde_json::Value;
 use std::io::{IsTerminal, Read};
 use std::sync::{Arc, Mutex};
 
@@ -380,19 +380,15 @@ pub fn run_cli(brand: CliBrand) -> ! {
                 } else {
                     "pathtrace"
                 };
-                let out = crate::tools::call_tool(
-                    &shared,
-                    "bary_render",
-                    json!({
-                        "mode": mode,
-                        "width": w,
-                        "height": h,
-                        "samples": spp,
-                        "bounces": bounces,
-                        "save_path": out_path,
-                        "include_image": false
-                    }),
-                );
+                let mut m = serde_json::Map::with_capacity(7);
+                m.insert("mode".into(), Value::from(mode));
+                m.insert("width".into(), Value::from(w));
+                m.insert("height".into(), Value::from(h));
+                m.insert("samples".into(), Value::from(spp));
+                m.insert("bounces".into(), Value::from(bounces));
+                m.insert("save_path".into(), Value::from(out_path));
+                m.insert("include_image".into(), Value::from(false));
+                let out = crate::tools::call_tool(&shared, "bary_render", Value::Object(m));
                 finish_tool_output(out, "render");
             }
             "export" => {
@@ -423,11 +419,10 @@ pub fn run_cli(brand: CliBrand) -> ! {
                     die_fmt(2, format_args!("error: export requires -o <output.stl|.3mf|.step|.svg|.glb|.obj|.usda|.html|.bary.json>"));
                 };
                 let shared = init_with_optional_script(&rest, project.as_deref(), true, false, false);
-                let out = crate::tools::call_tool(
-                    &shared,
-                    "bary_scene",
-                    json!({ "action": "export", "path": out_path }),
-                );
+                let mut m = serde_json::Map::with_capacity(2);
+                m.insert("action".into(), Value::from("export"));
+                m.insert("path".into(), Value::from(out_path));
+                let out = crate::tools::call_tool(&shared, "bary_scene", Value::Object(m));
                 finish_tool_output(out, "export");
             }
             other => {

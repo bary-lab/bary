@@ -12,7 +12,7 @@ use bary_math::{Aabb, Mat4, Vec3, Vec4};
 use crate::render_types::{OffscreenRenderRequest, ShadingMode};
 use bary_scene::{EntityId, Light, MeshId, Scene};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditIssue {
@@ -68,46 +68,15 @@ pub struct AutofixAction {
     pub description: String,
 }
 
-const ASM_TAGS: &[&str] = &[
-    "assembly",
-    "mechanical",
-    "horology",
-    "architecture",
-    "structure",
-    "column",
-    "dome",
-    "gear",
-    "ring",
-    "orbit",
-    "planet",
-    "celestial",
-    "orrery",
-    "glass",
-    "liquid",
-    "nested",
-    "trim",
-    "window",
-    "blind",
-    "lamp",
-];
+const ASM_TAGS: &str = "assembly|mechanical|horology|architecture|structure|column|dome|gear|ring|orbit|planet|celestial|orrery|glass|liquid|nested|trim|window|blind|lamp";
 
-const GROUND_ONLY_EXEMPT_TAGS: &[&str] = &[
-    "environment",
-    "floor",
-    "floating",
-    "light",
-    "ceiling",
-    "hanging",
-    "curtain",
-];
+const GROUND_ONLY_EXEMPT_TAGS: &str = "environment|floor|floating|light|ceiling|hanging|curtain";
 
 #[inline(never)]
-fn has_any_tag(tags: &[String], set: &[&str]) -> bool {
+fn has_any_tag(tags: &[String], set: &str) -> bool {
     for t in tags {
-        for &s in set {
-            if t == s {
-                return true;
-            }
+        if set.split('|').any(|s| t == s) {
+            return true;
         }
     }
     false
@@ -156,37 +125,12 @@ fn is_ancestor(scene: &Scene, ancestor: EntityId, mut node: EntityId) -> bool {
 }
 
 #[inline(never)]
-fn contains_any_keyword(haystack: &str, keywords: &[&str]) -> bool {
-    for &kw in keywords {
-        if haystack.contains(kw) {
-            return true;
-        }
-    }
-    false
+fn contains_any_keyword(haystack: &str, keywords: &str) -> bool {
+    keywords.split('|').any(|kw| haystack.contains(kw))
 }
 
 fn is_ceiling_or_pendant_name(name: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "pendant",
-        "chandelier",
-        "ceiling",
-        "hanging",
-        "sconce",
-        "canopy",
-        "cord",
-        "cable",
-        "lamp",
-        "shade",
-        "bulb",
-        "fixture",
-        "wall_mount",
-        "wallmount",
-        "neon",
-        "lightbar",
-        "beam",
-        "rafter",
-        "roof",
-    ];
+    const KEYWORDS: &str = "pendant|chandelier|ceiling|hanging|sconce|canopy|cord|cable|lamp|shade|bulb|fixture|wall_mount|wallmount|neon|lightbar|beam|rafter|roof";
     let lower = name.to_ascii_lowercase();
     contains_any_keyword(&lower, KEYWORDS)
 }
@@ -937,7 +881,7 @@ pub fn audit_scene_snapshot(scene: &Scene, exposure_lum: Option<f32>) -> Value {
     }
 
     let clamped = score.clamp(0, 100);
-    let issues_val = serde_json::to_value(&issues).unwrap_or(Value::Array(Vec::new()));
+    let issues_val = crate::tools::to_json_arr(&issues);
     j_obj(&[
         ("quality_score", Value::from(clamped)),
         ("passed", Value::Bool(clamped >= 80 && !has_error)),
@@ -1331,15 +1275,15 @@ pub fn run_scene_autofix(shared: &SharedEngine, opts: AutofixOptions) -> Result<
     let audit_after = run_scene_audit(shared, opts.check_render_exposure)?;
     let score_after = audit_after["quality_score"].as_i64().unwrap_or(0);
 
-    Ok(json!({
-        "fix_count": actions.len(),
-        "fixes_applied": actions,
-        "score_before": score_before,
-        "score_after": score_after,
-        "score_delta": score_after - score_before,
-        "audit_before": audit_before,
-        "audit_after": audit_after,
-    }))
+    Ok(j_obj(&[
+        ("fix_count", Value::from(actions.len())),
+        ("fixes_applied", crate::tools::to_json_arr(&actions)),
+        ("score_before", Value::from(score_before)),
+        ("score_after", Value::from(score_after)),
+        ("score_delta", Value::from(score_after - score_before)),
+        ("audit_before", audit_before),
+        ("audit_after", audit_after),
+    ]))
 }
 
 /// Deterministic Design-for-Manufacturing (DFM / 3D-Printing) critique:

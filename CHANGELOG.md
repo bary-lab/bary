@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.72] - 2026-12-29
+
+### Added & Optimized — `BarySceneIR v1` & OpenUSD Subsurface Scattering Parity + `serde_json::value::Serializer` Elimination (`bary` `-16.8 KiB` -> `3.77 MiB`)
+- **Cross-Repo & OpenUSD Subsurface Round-Trip (`crates/bary-io/src/{bary_ir.rs,usd.rs}`)**:
+  - Added `subsurface` (`[0, 1]`), `subsurfaceColor`, and `subsurfaceRadius` (`>= 0`) with strict validation to `BaryMaterial` in `BarySceneIR v1`, achieving 1:1 wire parity with `bary-web v2.4.72`.
+  - Added lossless `bary:subsurface` / `bary:subsurfaceColor` / `bary:subsurfaceRadius` round-trip in OpenUSD `.usda` export & import (`78/78` `bary-io` tests, `0 B` in `bary-lite`).
+- **Architectural Binary-Size Optimization (`crates/bary-mcp/src/{tools.rs,audit.rs,server.rs,cli.rs,dsl.rs}`)**:
+  - Replaced all 18 production `serde_json::to_value()` & remaining `json!()` calls with a single shared `to_vec -> from_slice::<Value>` bridge (`to_json_val`), dead-code-eliminating `serde_json::value::Serializer` monomorphizations across `BarySceneIR`, `Entity`, `PbrMaterial`, `GeoNodeGraph`, and MCP structs — shaving **-26 KiB** of `__TEXT` code (reclaiming 2 full 16 KiB Mach-O pages: `bary` `3.79 MiB -> 3.77 MiB`, `bary-lite` `848.89 KiB`).
+
 ## [2.5.71] - 2026-12-29
 
 ### Added — Real-Time PBR Viewport Subsurface Scattering (Wrap-Diffuse, View-Dependent Backlit Translucency & Back-Hemisphere IBL) (`gpu` only — `0 B` in `bary-lite`)

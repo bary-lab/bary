@@ -284,6 +284,12 @@ pub struct BaryMaterial {
     pub attenuation_color: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispersion: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub subsurface: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsurface_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsurface_radius: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_scale: Option<f32>,
     pub alpha_mode: BaryAlphaMode,
@@ -924,6 +930,17 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 dispersion: if m.dispersion > 1e-5 {
                     let khr_disp = (40.0 * m.dispersion / (m.ior - 1.0).max(0.05)).clamp(0.0, 20.0);
                     Some(clean_f32(khr_disp))
+                } else {
+                    None
+                },
+                subsurface: clean_f32(m.subsurface.clamp(0.0, 1.0)),
+                subsurface_color: if m.subsurface > 1e-4 {
+                    Some(clean_arr3(m.subsurface_color))
+                } else {
+                    None
+                },
+                subsurface_radius: if m.subsurface > 1e-4 {
+                    Some(clean_arr3(m.subsurface_radius))
                 } else {
                     None
                 },
@@ -1784,6 +1801,18 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         if let Some(ns) = check_env_range(m.normal_scale, 0.0, 10.0, "normalScale")? {
             pbr.normal_scale = ns;
         }
+        if m.subsurface > 1e-4 || m.subsurface < 0.0 || !m.subsurface.is_finite() {
+            pbr.subsurface = check_env_range(Some(m.subsurface), 0.0, 1.0, "subsurface")?.unwrap_or(0.0);
+        }
+        if let Some(sc) = m.subsurface_color {
+            pbr.subsurface_color = [sc[0].clamp(0.0, 1.0), sc[1].clamp(0.0, 1.0), sc[2].clamp(0.0, 1.0)];
+        }
+        if let Some(sr) = m.subsurface_radius {
+            if !Vec3::from_array(sr).is_finite() || sr[0] < 0.0 || sr[1] < 0.0 || sr[2] < 0.0 {
+                return Err(IoError::InvalidSceneIr("material subsurfaceRadius invalid".into()));
+            }
+            pbr.subsurface_radius = sr;
+        }
         if let Some(ccr) = m.clearcoat_roughness {
             pbr.clearcoat_roughness = ccr.clamp(0.0, 1.0);
         }
@@ -2614,5 +2643,34 @@ mod tests {
         let mut dangling = export_scene_to_bary_ir(&scene);
         dangling.materials.last_mut().unwrap().anisotropy_texture_id = Some("tex_missing".into());
         assert!(import_bary_ir_to_scene(&dangling).is_err());
+    }
+
+    #[test]
+    fn bary_ir_v1_roundtrips_subsurface_scattering_and_validates() {
+        let mut scene = Scene::new_empty("SubsurfaceIR");
+        let mut wax = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "JadeWax");
+        wax.subsurface = 0.85;
+        wax.subsurface_color = [0.22, 0.88, 0.45];
+        wax.subsurface_radius = [0.4, 1.0, 0.35];
+        scene.add_material(wax);
+
+        let json = export_bary_ir_json(&scene).expect("export SSS IR");
+        assert!(json.contains("\"subsurface\""));
+        assert!(json.contains("\"subsurfaceColor\""));
+        assert!(json.contains("\"subsurfaceRadius\""));
+
+        let restored = import_bary_ir_json(&json).expect("import SSS IR");
+        let rm = restored.materials.values().find(|m| m.name == "JadeWax").unwrap();
+        assert!((rm.subsurface - 0.85).abs() < 1e-4);
+        assert!((rm.subsurface_color[1] - 0.88).abs() < 1e-4);
+        assert!((rm.subsurface_radius[0] - 0.4).abs() < 1e-4);
+
+        let mut bad = export_scene_to_bary_ir(&scene);
+        bad.materials.last_mut().unwrap().subsurface = 1.5;
+        assert!(import_bary_ir_to_scene(&bad).is_err());
+
+        let mut bad_r = export_scene_to_bary_ir(&scene);
+        bad_r.materials.last_mut().unwrap().subsurface_radius = Some([-0.1, 1.0, 1.0]);
+        assert!(import_bary_ir_to_scene(&bad_r).is_err());
     }
 }

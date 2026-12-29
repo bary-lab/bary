@@ -153,7 +153,7 @@ impl McpDispatcher {
                     McpToolProfile::Full => tools::list_tools(),
                 };
                 let mut m = Map::with_capacity(1);
-                m.insert("tools".into(), serde_json::to_value(list).unwrap_or(Value::Null));
+                m.insert("tools".into(), tools::to_json_val(&list));
                 Some(JsonRpcResponse::ok(id, Value::Object(m)))
             }
             "tools/call" => {
@@ -183,19 +183,13 @@ impl McpDispatcher {
                     }
                 };
                 match tools::call_tool_checked(&shared, tool_name, args) {
-                    Ok(output) => Some(JsonRpcResponse::ok(
-                        id,
-                        serde_json::to_value(output).unwrap_or(Value::Null),
-                    )),
+                    Ok(output) => Some(JsonRpcResponse::ok(id, tools::to_json_val(&output))),
                     Err(tools::ToolDispatchError::UnknownTool(unknown)) => Some(
                         JsonRpcResponse::err(id, -32602, format!("unknown tool '{unknown}'")),
                     ),
                     Err(tools::ToolDispatchError::Execution(msg)) => {
                         let output = crate::protocol::ToolCallOutput::error(msg);
-                        Some(JsonRpcResponse::ok(
-                            id,
-                            serde_json::to_value(output).unwrap_or(Value::Null),
-                        ))
+                        Some(JsonRpcResponse::ok(id, tools::to_json_val(&output)))
                     }
                 }
             }
@@ -245,7 +239,7 @@ impl McpDispatcher {
                                 m.insert("redo_depth".into(), Value::from(eng.redo_depth()));
                                 m.insert(
                                     "recent_log".into(),
-                                    serde_json::to_value(eng.recent_log()).unwrap_or(Value::Null),
+                                    tools::to_json_val(eng.recent_log()),
                                 );
                                 serde_json::to_string_pretty(&Value::Object(m))
                                     .unwrap_or_else(|_| "{}".into())

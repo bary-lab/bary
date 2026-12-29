@@ -1679,11 +1679,9 @@ fn run_creator(
         "audit" => {
             let autofix = stage.bool_arg(state, 0, "autofix|fix", true);
             let res = if autofix {
-                let rep = run_scene_autofix(shared, AutofixOptions::default())?;
-                serde_json::to_value(rep).map_err(|e| e.to_string())?
+                run_scene_autofix(shared, AutofixOptions::default())?
             } else {
-                let rep = run_scene_audit(shared, false)?;
-                serde_json::to_value(rep).map_err(|e| e.to_string())?
+                run_scene_audit(shared, false)?
             };
             state.audit_report = Some(res);
             Ok(None)
