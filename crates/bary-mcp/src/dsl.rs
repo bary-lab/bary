@@ -1991,6 +1991,68 @@ fn apply_shell_op(
     )
 }
 
+#[inline(never)]
+fn parse_axis_arg(
+    state: &ExecState,
+    stage: &CallExpr,
+    idx: usize,
+    default_axis: u8,
+) -> Result<u8, String> {
+    if let Some(s) = stage.str_arg(state, idx, "axis") {
+        match s.to_ascii_lowercase().as_str() {
+            "x" => Ok(0),
+            "y" => Ok(1),
+            "z" => Ok(2),
+            other => Err(format!(
+                "{}() axis must be 'x', 'y', 'z' (or 0/1/2), got '{other}'",
+                stage.name
+            )),
+        }
+    } else {
+        Ok(stage.u32_arg(state, idx, "axis", default_axis as u32).min(2) as u8)
+    }
+}
+
+#[inline(never)]
+fn mutate_mesh_cow(
+    shared: &SharedEngine,
+    current: EntityId,
+    label: &str,
+    suffix: &str,
+    f: &mut dyn FnMut(&mut bary_geo::TriMesh),
+) -> Result<(), String> {
+    commit_dsl_mut(shared, label.to_string(), CommandSource::Script, &mut |scene| {
+        let old_mid = scene
+            .entities
+            .get(&current)
+            .and_then(|e| e.mesh_id)
+            .ok_or(not_found_err(current))?;
+        let shared_mesh = scene
+            .entities
+            .values()
+            .filter(|e| e.mesh_id == Some(old_mid))
+            .count()
+            > 1;
+        let target_mid = if shared_mesh {
+            let (name, cloned) = {
+                let a = scene.meshes.get(&old_mid).ok_or(not_found_err(current))?;
+                (format!("{}_{suffix}", a.name), a.mesh.clone())
+            };
+            let new_mid = scene.add_mesh(name, cloned);
+            if let Some(ent) = scene.entities.get_mut(&current) {
+                ent.mesh_id = Some(new_mid);
+            }
+            new_mid
+        } else {
+            old_mid
+        };
+        if let Some(asset) = scene.meshes.get_mut(&target_mid) {
+            f(&mut asset.mesh);
+        }
+        Ok(())
+    })
+}
+
 fn apply_pipe_modifier(
     shared: &SharedEngine,
     state: &mut ExecState,
@@ -2218,22 +2280,25 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "mirror" => {
-            let axis = if let Some(s) = stage.str_arg(state, 0, "axis") {
-                match s.to_ascii_lowercase().as_str() {
-                    "x" => 0u8,
-                    "y" => 1u8,
-                    "z" => 2u8,
-                    other => {
-                        return Err(format!(
-                            "mirror() axis must be 'x', 'y', 'z' (or 0/1/2), got '{other}'"
-                        ));
-                    }
-                }
-            } else {
-                stage.u32_arg(state, 0, "axis", 0).min(2) as u8
-            };
+            let axis = parse_axis_arg(state, stage, 0, 0)?;
             let keep_original = stage.bool_arg(state, 1, "keep|keep_original", true);
             exec_cmd(shared, Command::MeshMirror { entity_id: current, axis, keep_original })?;
+            Ok(current)
+        }
+        "twist" => {
+            let angle_deg = stage.num(state, 0, "deg|angle|angle_deg", 90.0);
+            let axis = parse_axis_arg(state, stage, 1, 1)?;
+            mutate_mesh_cow(shared, current, "Twist Mesh", "TW", &mut |mesh| {
+                bary_geo::deform_twist_mesh(mesh, axis, angle_deg);
+            })?;
+            Ok(current)
+        }
+        "taper" => {
+            let factor = stage.num(state, 0, "factor|f|amount", -0.5);
+            let axis = parse_axis_arg(state, stage, 1, 1)?;
+            mutate_mesh_cow(shared, current, "Taper Mesh", "TP", &mut |mesh| {
+                bary_geo::deform_taper_mesh(mesh, axis, factor);
+            })?;
             Ok(current)
         }
         "weld" | "clean" => {
@@ -2366,67 +2431,23 @@ fn apply_pipe_modifier(
         }
         "color" | "vertex_color" => {
             let alpha = stage.kn(state, "alpha|a").unwrap_or(1.0).clamp(0.0, 1.0);
+            let axis = parse_axis_arg(state, stage, 99, 1)?;
             let bottom = stage.kv3(state, "bottom|from");
             let top = stage.kv3(state, "top|to");
-            let uniform = if bottom.is_some() && top.is_some() {
-                None
-            } else if let Some(s) = stage.str_arg(state, 0, "hex|color")
-                && let Some(rgb) = parse_hex_rgb(&s)
-            {
-                Some(rgb)
+            let (c0, c1) = if let (Some(b), Some(t)) = (bottom, top) {
+                ([b[0], b[1], b[2], alpha], Some([t[0], t[1], t[2], alpha]))
             } else {
-                Some(stage.vec3_arg(state, 0, "color|rgb", [1.0, 1.0, 1.0]))
-            };
-            commit_dsl_mut(shared, "Vertex Color".to_string(), CommandSource::Script, &mut |scene| {
-                let old_mid = scene.entities.get(&current).and_then(|e| e.mesh_id).ok_or(
-                    not_found_err(current),
-                )?;
-                let shared_mesh = scene
-                    .entities
-                    .values()
-                    .filter(|e| e.mesh_id == Some(old_mid))
-                    .count()
-                    > 1;
-                let target_mid = if shared_mesh {
-                    let (name, cloned) = {
-                        let a = scene.meshes.get(&old_mid).ok_or(
-                            not_found_err(current),
-                        )?;
-                        (format!("{}_VC", a.name), a.mesh.clone())
-                    };
-                    let new_mid = scene.add_mesh(name, cloned);
-                    if let Some(ent) = scene.entities.get_mut(&current) {
-                        ent.mesh_id = Some(new_mid);
-                    }
-                    new_mid
+                let rgb = if let Some(s) = stage.str_arg(state, 0, "hex|color")
+                    && let Some(rgb) = parse_hex_rgb(&s)
+                {
+                    rgb
                 } else {
-                    old_mid
+                    stage.vec3_arg(state, 0, "color|rgb", [1.0, 1.0, 1.0])
                 };
-                if let Some(asset) = scene.meshes.get_mut(&target_mid) {
-                    if let (Some(c0), Some(c1)) = (bottom, top) {
-                        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-                        for v in &asset.mesh.vertices {
-                            min_y = min_y.min(v.position[1]);
-                            max_y = max_y.max(v.position[1]);
-                        }
-                        let span = (max_y - min_y).max(1e-6);
-                        for v in &mut asset.mesh.vertices {
-                            let t = ((v.position[1] - min_y) / span).clamp(0.0, 1.0);
-                            v.color = [
-                                c0[0] + (c1[0] - c0[0]) * t,
-                                c0[1] + (c1[1] - c0[1]) * t,
-                                c0[2] + (c1[2] - c0[2]) * t,
-                                alpha,
-                            ];
-                        }
-                    } else if let Some(rgb) = uniform {
-                        for v in &mut asset.mesh.vertices {
-                            v.color = [rgb[0], rgb[1], rgb[2], alpha];
-                        }
-                    }
-                    asset.mesh.bump_generation();
-                }
-                Ok(())
+                ([rgb[0], rgb[1], rgb[2], alpha], None)
+            };
+            mutate_mesh_cow(shared, current, "Vertex Color", "VC", &mut |mesh| {
+                bary_geo::set_mesh_vertex_color(mesh, c0, c1, axis);
             })?;
             Ok(current)
         }

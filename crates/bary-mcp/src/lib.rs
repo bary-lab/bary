@@ -1444,4 +1444,42 @@ cam("auto", ortho=2.5, focus=4.2, fstop=2.8)
         let mesh1 = &eng.scene().meshes[&ents[1].mesh_id.unwrap()].mesh;
         assert!(mesh1.vertices.iter().all(|v| v.color[1] > 0.99 && (v.color[3] - 0.8).abs() < 1e-4));
     }
+
+    #[test]
+    fn dsl_twist_taper_and_color_axis_preserve_shared_mesh_cow() {
+        let d = test_dispatcher();
+        let script = r#"
+clear()
+$row = box(1, 2, 1) | array(2, [3, 0, 0])
+$twisted = box(1, 2, 1) | twist(90, axis="y") | taper(-0.5, axis="y") | color(bottom=[1, 0, 0], top=[0, 0, 1], axis="x")
+"#;
+        dsl::execute_bary_pipe(d.shared(), script).expect("twist + taper + x-gradient script");
+        let eng = d.shared().engine.lock().unwrap();
+        let twisted_ent = eng
+            .scene()
+            .entities
+            .values()
+            .find(|e| e.name.contains("twisted"))
+            .expect("twisted entity");
+        let m = &eng.scene().meshes[&twisted_ent.mesh_id.unwrap()].mesh;
+        let top_r = m
+            .vertices
+            .iter()
+            .filter(|v| v.position[1] > 0.5)
+            .map(|v| (v.position[0].powi(2) + v.position[2].powi(2)).sqrt())
+            .fold(0.0f32, f32::max);
+        let bot_r = m
+            .vertices
+            .iter()
+            .filter(|v| v.position[1] < -0.5)
+            .map(|v| (v.position[0].powi(2) + v.position[2].powi(2)).sqrt())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (top_r / bot_r - 0.5).abs() < 0.05,
+            "taper(-0.5) should halve top radius vs bottom ({top_r} vs {bot_r})"
+        );
+        // X-axis gradient sets red on -X and blue on +X
+        assert!(m.vertices.iter().any(|v| v.position[0] < 0.0 && v.color[0] > 0.9));
+        assert!(m.vertices.iter().any(|v| v.position[0] > 0.0 && v.color[2] > 0.9));
+    }
 }

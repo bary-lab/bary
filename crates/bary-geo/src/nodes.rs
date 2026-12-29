@@ -238,6 +238,91 @@ enum GeoValue {
     Points(Vec<ScatterPoint>),
 }
 
+fn axis_span(mesh: &TriMesh, ax: usize) -> (f32, f32) {
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for v in &mesh.vertices {
+        let c = v.position[ax];
+        if c.is_finite() {
+            lo = lo.min(c);
+            hi = hi.max(c);
+        }
+    }
+    (lo, (hi - lo).max(1e-6))
+}
+
+/// Apply helical twist deformation around `axis` (`0=X, 1=Y, 2=Z`) by `angle_deg` across the mesh span.
+pub fn deform_twist_mesh(mesh: &mut TriMesh, axis: u8, angle_deg: f32) {
+    let ax = axis.min(2) as usize;
+    let (lo, span) = axis_span(mesh, ax);
+    let total_rad = if angle_deg.is_finite() { angle_deg.to_radians() } else { 0.0 };
+    let (u_ax, v_ax) = match ax {
+        0 => (1usize, 2usize),
+        2 => (0usize, 1usize),
+        _ => (0usize, 2usize),
+    };
+    for v in &mut mesh.vertices {
+        let t = ((v.position[ax] - lo) / span - 0.5).clamp(-0.5, 0.5);
+        let (s, c) = (t * total_rad).sin_cos();
+        let (pu, pv) = (v.position[u_ax], v.position[v_ax]);
+        v.position[u_ax] = pu * c - pv * s;
+        v.position[v_ax] = pu * s + pv * c;
+    }
+    mesh.recompute_normals();
+}
+
+/// Apply linear cross-section taper/flare along `axis` (`0=X, 1=Y, 2=Z`; `factor = -0.5` halves top width).
+pub fn deform_taper_mesh(mesh: &mut TriMesh, axis: u8, factor: f32) {
+    let ax = axis.min(2) as usize;
+    let (lo, span) = axis_span(mesh, ax);
+    let fac = if factor.is_finite() { factor.clamp(-0.99, 10.0) } else { 0.0 };
+    let (u_ax, v_ax) = match ax {
+        0 => (1usize, 2usize),
+        2 => (0usize, 1usize),
+        _ => (0usize, 2usize),
+    };
+    for v in &mut mesh.vertices {
+        let t = ((v.position[ax] - lo) / span).clamp(0.0, 1.0);
+        let sc = (1.0 + fac * t).max(0.01);
+        v.position[u_ax] *= sc;
+        v.position[v_ax] *= sc;
+    }
+    mesh.recompute_normals();
+}
+
+/// Assign uniform or linear axis-gradient `COLOR_0` RGBA vertex colors along `axis` (`0=X, 1=Y, 2=Z`).
+pub fn set_mesh_vertex_color(mesh: &mut TriMesh, color: [f32; 4], top_color: Option<[f32; 4]>, axis: u8) {
+    let c0 = [
+        color[0].clamp(0.0, 1.0),
+        color[1].clamp(0.0, 1.0),
+        color[2].clamp(0.0, 1.0),
+        color[3].clamp(0.0, 1.0),
+    ];
+    if let Some(tc) = top_color {
+        let ax = axis.min(2) as usize;
+        let (lo, span) = axis_span(mesh, ax);
+        let c1 = [
+            tc[0].clamp(0.0, 1.0),
+            tc[1].clamp(0.0, 1.0),
+            tc[2].clamp(0.0, 1.0),
+            tc[3].clamp(0.0, 1.0),
+        ];
+        for v in &mut mesh.vertices {
+            let t = ((v.position[ax] - lo) / span).clamp(0.0, 1.0);
+            v.color = [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+                c0[3] + (c1[3] - c0[3]) * t,
+            ];
+        }
+    } else {
+        for v in &mut mesh.vertices {
+            v.color = c0;
+        }
+    }
+    mesh.bump_generation();
+}
+
 impl GeoNodeGraph {
     /// Create a new empty procedural geometry DAG.
     pub fn new(name: impl Into<String>) -> Self {
@@ -823,32 +908,7 @@ impl GeoNodeGraph {
                         port: "geometry",
                     })?;
                 let mut m = expect_mesh(self.eval_node(src, cache, visiting)?)?;
-                let ax = (*axis).min(2) as usize;
-                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                for v in &m.vertices {
-                    let c = v.position[ax];
-                    if c.is_finite() {
-                        lo = lo.min(c);
-                        hi = hi.max(c);
-                    }
-                }
-                let span = (hi - lo).max(1e-6);
-                let total_rad = if angle_deg.is_finite() { angle_deg.to_radians() } else { 0.0 };
-                let (u_ax, v_ax) = match ax {
-                    0 => (1usize, 2usize),
-                    2 => (0usize, 1usize),
-                    _ => (0usize, 2usize),
-                };
-                for v in &mut m.vertices {
-                    let t = ((v.position[ax] - lo) / span - 0.5).clamp(-0.5, 0.5);
-                    let ang = t * total_rad;
-                    let (s, c) = ang.sin_cos();
-                    let pu = v.position[u_ax];
-                    let pv = v.position[v_ax];
-                    v.position[u_ax] = pu * c - pv * s;
-                    v.position[v_ax] = pu * s + pv * c;
-                }
-                m.recompute_normals();
+                deform_twist_mesh(&mut m, *axis, *angle_deg);
                 GeoValue::Mesh(m)
             }
             GeoNodeKind::Taper { axis, factor } => {
@@ -860,29 +920,7 @@ impl GeoNodeGraph {
                         port: "geometry",
                     })?;
                 let mut m = expect_mesh(self.eval_node(src, cache, visiting)?)?;
-                let ax = (*axis).min(2) as usize;
-                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                for v in &m.vertices {
-                    let c = v.position[ax];
-                    if c.is_finite() {
-                        lo = lo.min(c);
-                        hi = hi.max(c);
-                    }
-                }
-                let span = (hi - lo).max(1e-6);
-                let fac = if factor.is_finite() { factor.clamp(-0.99, 10.0) } else { 0.0 };
-                let (u_ax, v_ax) = match ax {
-                    0 => (1usize, 2usize),
-                    2 => (0usize, 1usize),
-                    _ => (0usize, 2usize),
-                };
-                for v in &mut m.vertices {
-                    let t = ((v.position[ax] - lo) / span).clamp(0.0, 1.0);
-                    let sc = (1.0 + fac * t).max(0.01);
-                    v.position[u_ax] *= sc;
-                    v.position[v_ax] *= sc;
-                }
-                m.recompute_normals();
+                deform_taper_mesh(&mut m, *axis, *factor);
                 GeoValue::Mesh(m)
             }
             GeoNodeKind::SetVertexColor { color, top_color, axis } => {
@@ -894,44 +932,7 @@ impl GeoNodeGraph {
                         port: "geometry",
                     })?;
                 let mut m = expect_mesh(self.eval_node(src, cache, visiting)?)?;
-                let c0 = [
-                    color[0].clamp(0.0, 1.0),
-                    color[1].clamp(0.0, 1.0),
-                    color[2].clamp(0.0, 1.0),
-                    color[3].clamp(0.0, 1.0),
-                ];
-                if let Some(tc) = top_color {
-                    let ax = (*axis).min(2) as usize;
-                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                    for v in &m.vertices {
-                        let c = v.position[ax];
-                        if c.is_finite() {
-                            lo = lo.min(c);
-                            hi = hi.max(c);
-                        }
-                    }
-                    let span = (hi - lo).max(1e-6);
-                    let c1 = [
-                        tc[0].clamp(0.0, 1.0),
-                        tc[1].clamp(0.0, 1.0),
-                        tc[2].clamp(0.0, 1.0),
-                        tc[3].clamp(0.0, 1.0),
-                    ];
-                    for v in &mut m.vertices {
-                        let t = ((v.position[ax] - lo) / span).clamp(0.0, 1.0);
-                        v.color = [
-                            c0[0] + (c1[0] - c0[0]) * t,
-                            c0[1] + (c1[1] - c0[1]) * t,
-                            c0[2] + (c1[2] - c0[2]) * t,
-                            c0[3] + (c1[3] - c0[3]) * t,
-                        ];
-                    }
-                } else {
-                    for v in &mut m.vertices {
-                        v.color = c0;
-                    }
-                }
-                m.bump_generation();
+                set_mesh_vertex_color(&mut m, *color, *top_color, *axis);
                 GeoValue::Mesh(m)
             }
             GeoNodeKind::Merge => {

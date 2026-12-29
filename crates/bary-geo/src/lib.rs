@@ -29,7 +29,10 @@ pub use half_edge::{
     HalfEdgeBuildDiagnostics, HalfEdgeBuildError, HalfEdgeMesh, HalfEdgeTopologySummary,
 };
 pub use mesh::{MeshCleanReport, MeshTopologyStats, SpatialGridIndex, TopologyReport, TriMesh, Vertex};
-pub use nodes::{GeoLink, GeoNode, GeoNodeError, GeoNodeGraph, GeoNodeKind};
+pub use nodes::{
+    GeoLink, GeoNode, GeoNodeError, GeoNodeGraph, GeoNodeKind, deform_taper_mesh,
+    deform_twist_mesh, set_mesh_vertex_color,
+};
 pub use physics::{
     BodyMotion, ClothConstraint, ClothState, ColliderShape, RigidBodyState, SolverBody,
     step_rigid_bodies,

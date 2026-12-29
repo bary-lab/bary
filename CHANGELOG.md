@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.84] - 2026-12-29
+
+### Added — Bary-Pipe DSL `| twist()` & `| taper()` Deformers + Axis-Selectable `| color(..., axis="x"|"y"|"z")`
+- **Shared Mesh Deformer & Vertex-Color Kernels (`crates/bary-geo/src/{nodes.rs,lib.rs}`)**:
+  - Extracted zero-duplication `deform_twist_mesh()`, `deform_taper_mesh()`, and `set_mesh_vertex_color()` kernels shared between `GeoNodeGraph` and `Bary-Pipe` DSL.
+- **Declarative Pipe Deformers (`crates/bary-mcp/src/{dsl.rs,lib.rs}`)**:
+  - Wired copy-on-write `| twist(deg, axis="y")` and `| taper(factor, axis="y")` modifiers plus `axis="x"|"y"|"z"` gradient support on `| color()` via shared `mutate_mesh_cow()` and `parse_axis_arg()` (`dsl_twist_taper_and_color_axis_preserve_shared_mesh_cow`), keeping `bary-lite <= 850.00 KiB` & `bary <= 3.80 MiB`.
+
 ## [2.5.83] - 2026-12-29
 
 ### Added & Fixed — `GeoNodeGraph` `Twist`, `Taper` & `SetVertexColor` Procedural Nodes + `scatter_on_mesh` Safety Guard
