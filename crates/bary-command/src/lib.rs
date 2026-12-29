@@ -3625,6 +3625,7 @@ mod tests {
                         symmetry_x: false,
                         symmetry_y: false,
                         symmetry_z: false,
+                        color: None,
                     },
                 },
                 CommandSource::Mcp,

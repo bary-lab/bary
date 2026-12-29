@@ -168,6 +168,7 @@ mod tests {
             symmetry_x: true,
             symmetry_y: false,
             symmetry_z: false,
+            color: None,
         };
         let res = apply_sculpt_stroke(&mut mesh, &stroke);
         assert!(res.affected_vertices > 200);
@@ -601,6 +602,7 @@ mod tests {
             symmetry_x: false,
             symmetry_y: false,
             symmetry_z: false,
+            color: None,
         };
         assert_eq!(apply_sculpt_stroke(&mut empty, &stroke_ok).affected_vertices, 0);
 
@@ -791,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn sculpt_all_seven_brushes_produce_finite_geometry() {
+    fn sculpt_all_ten_brushes_and_flatten_scrape_paint_behavior() {
         let brushes = [
             SculptBrushKind::Draw,
             SculptBrushKind::Clay,
@@ -800,6 +802,9 @@ mod tests {
             SculptBrushKind::Inflate,
             SculptBrushKind::Pinch,
             SculptBrushKind::Crease,
+            SculptBrushKind::Flatten,
+            SculptBrushKind::Scrape,
+            SculptBrushKind::Paint,
         ];
         for brush in brushes {
             let mut sphere = PrimitiveSpec::IcoSphere { radius: 1.0, subdivisions: 3 }.build();
@@ -812,14 +817,57 @@ mod tests {
                 symmetry_x: true,
                 symmetry_y: true,
                 symmetry_z: false,
+                color: Some([0.9, 0.1, 0.2, 1.0]),
             };
             let res = apply_sculpt_stroke(&mut sphere, &stroke);
-            assert!(res.affected_vertices > 0, "brush {brush:?} must displace vertices");
+            assert!(res.affected_vertices > 0, "brush {brush:?} must affect vertices");
             for v in &sphere.vertices {
                 assert!(v.pos().is_finite(), "brush {brush:?} produced NaN pos");
                 assert!(v.norm().is_finite(), "brush {brush:?} produced NaN normal");
             }
         }
+
+        // Flatten pulls a spherical cap inward toward its local tangent plane
+        let mut flat_sphere = PrimitiveSpec::IcoSphere { radius: 1.0, subdivisions: 4 }.build();
+        let max_x_before = flat_sphere.vertices.iter().map(|v| v.position[0]).fold(0.0f32, f32::max);
+        apply_sculpt_stroke(
+            &mut flat_sphere,
+            &SculptStroke {
+                brush: SculptBrushKind::Flatten,
+                points: vec![[1.0, 0.0, 0.0]],
+                radius: 0.5,
+                strength: 0.85,
+                falloff: BrushFalloff::Smooth,
+                symmetry_x: false,
+                symmetry_y: false,
+                symmetry_z: false,
+                color: None,
+            },
+        );
+        let max_x_after = flat_sphere.vertices.iter().map(|v| v.position[0]).fold(0.0f32, f32::max);
+        assert!(max_x_after < max_x_before - 0.02, "Flatten must level peak toward local plane");
+
+        // Paint symmetrically colors +X and -X poles without moving a single vertex position
+        let mut paint_sphere = PrimitiveSpec::IcoSphere { radius: 1.0, subdivisions: 3 }.build();
+        let pos_before: Vec<[f32; 3]> = paint_sphere.vertices.iter().map(|v| v.position).collect();
+        apply_sculpt_stroke(
+            &mut paint_sphere,
+            &SculptStroke {
+                brush: SculptBrushKind::Paint,
+                points: vec![[1.0, 0.0, 0.0]],
+                radius: 0.4,
+                strength: 1.0,
+                falloff: BrushFalloff::Smooth,
+                symmetry_x: true,
+                symmetry_y: false,
+                symmetry_z: false,
+                color: Some([0.1, 0.8, 0.2, 1.0]),
+            },
+        );
+        let pos_after: Vec<[f32; 3]> = paint_sphere.vertices.iter().map(|v| v.position).collect();
+        assert_eq!(pos_before, pos_after, "Paint brush must never displace vertex geometry");
+        assert!(paint_sphere.vertices.iter().any(|v| v.position[0] > 0.9 && v.color[1] > 0.7 && v.color[0] < 0.3));
+        assert!(paint_sphere.vertices.iter().any(|v| v.position[0] < -0.9 && v.color[1] > 0.7 && v.color[0] < 0.3));
     }
 
     #[test]

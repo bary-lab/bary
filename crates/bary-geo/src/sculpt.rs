@@ -22,6 +22,9 @@ pub enum SculptBrushKind {
     Inflate,
     Pinch,
     Crease,
+    Flatten,
+    Scrape,
+    Paint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,9 @@ pub struct SculptStroke {
     pub symmetry_y: bool,
     #[serde(default)]
     pub symmetry_z: bool,
+    /// Optional RGBA target color `[r, g, b, a]` for `SculptBrushKind::Paint` vertex-color painting.
+    #[serde(default)]
+    pub color: Option<[f32; 4]>,
 }
 
 fn default_falloff() -> BrushFalloff {
@@ -155,9 +161,9 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
             let center = center_raw * sign;
             let grab_delta = grab_delta_raw * sign;
 
-            // Compute average normal inside brush sphere (parallel when `full` feature is enabled)
+            // Compute average position & normal inside brush sphere (parallel when `full` feature is enabled)
             #[cfg(feature = "full")]
-            let (norm_sum, count): (Vec3, usize) = mesh
+            let (pos_sum, norm_sum, count): (Vec3, Vec3, usize) = mesh
                 .vertices
                 .par_iter()
                 .filter_map(|v| {
@@ -168,14 +174,17 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                     let d2 = p.distance_squared(center);
                     if d2 <= r2 {
                         let vn = v.norm();
-                        Some((if vn.is_finite() { vn } else { Vec3::Y }, 1usize))
+                        Some((p, if vn.is_finite() { vn } else { Vec3::Y }, 1usize))
                     } else {
                         None
                     }
                 })
-                .reduce(|| (Vec3::ZERO, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                .reduce(
+                    || (Vec3::ZERO, Vec3::ZERO, 0),
+                    |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                );
             #[cfg(not(feature = "full"))]
-            let (norm_sum, count): (Vec3, usize) = mesh
+            let (pos_sum, norm_sum, count): (Vec3, Vec3, usize) = mesh
                 .vertices
                 .iter()
                 .filter_map(|v| {
@@ -186,16 +195,20 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                     let d2 = p.distance_squared(center);
                     if d2 <= r2 {
                         let vn = v.norm();
-                        Some((if vn.is_finite() { vn } else { Vec3::Y }, 1usize))
+                        Some((p, if vn.is_finite() { vn } else { Vec3::Y }, 1usize))
                     } else {
                         None
                     }
                 })
-                .fold((Vec3::ZERO, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                .fold(
+                    (Vec3::ZERO, Vec3::ZERO, 0),
+                    |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                );
 
             if count == 0 {
                 continue;
             }
+            let avg_pos = pos_sum / count as f32;
             let avg_normal = norm_sum.normalize_or(Vec3::Y);
 
             if stroke.brush == SculptBrushKind::Smooth {
@@ -270,10 +283,11 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                 continue;
             }
 
-            // Parallel per-vertex brush displacement
+            // Parallel per-vertex brush displacement or vertex-color painting
             let strength = stroke.strength;
             let falloff = stroke.falloff;
             let brush = stroke.brush;
+            let paint_rgba = stroke.color.unwrap_or([1.0, 0.25, 0.15, 1.0]);
 
             let apply_vertex = |(v, dirty): (&mut crate::mesh::Vertex, &mut bool)| {
                 let p = v.pos();
@@ -287,6 +301,19 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                 let dist = d2.sqrt();
                 let w = falloff.eval(dist / radius);
                 if w <= 1e-5 {
+                    return;
+                }
+                if brush == SculptBrushKind::Paint {
+                    let blend = (w * strength.abs()).clamp(0.0, 1.0);
+                    for c in 0..4 {
+                        let target = if paint_rgba[c].is_finite() {
+                            paint_rgba[c].clamp(0.0, 1.0)
+                        } else {
+                            v.color[c]
+                        };
+                        v.color[c] = (v.color[c] + (target - v.color[c]) * blend).clamp(0.0, 1.0);
+                    }
+                    *dirty = true;
                     return;
                 }
                 let vnorm = v.norm();
@@ -308,7 +335,19 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
                         let carve = -avg_normal * (strength * w);
                         pinch + carve
                     }
-                    SculptBrushKind::Smooth => Vec3::ZERO,
+                    SculptBrushKind::Flatten => {
+                        let signed_d = (p - avg_pos).dot(avg_normal);
+                        -avg_normal * (signed_d * w * strength.abs().clamp(0.0, 1.0))
+                    }
+                    SculptBrushKind::Scrape => {
+                        let signed_d = (p - avg_pos).dot(avg_normal);
+                        if (strength > 0.0 && signed_d > 0.0) || (strength < 0.0 && signed_d < 0.0) {
+                            -avg_normal * (signed_d * w * strength.abs().clamp(0.0, 1.0))
+                        } else {
+                            Vec3::ZERO
+                        }
+                    }
+                    SculptBrushKind::Smooth | SculptBrushKind::Paint => Vec3::ZERO,
                 };
                 let next = p + delta;
                 if next.is_finite() {
@@ -332,7 +371,9 @@ pub fn apply_sculpt_stroke(mesh: &mut TriMesh, stroke: &SculptStroke) -> SculptR
 
     let affected_vertices = dirty_flags.iter().filter(|&&d| d).count();
     if affected_vertices > 0 {
-        recompute_dirty_normals(mesh, &dirty_flags);
+        if stroke.brush != SculptBrushKind::Paint {
+            recompute_dirty_normals(mesh, &dirty_flags);
+        }
         mesh.bump_generation();
     }
 

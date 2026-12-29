@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.82] - 2026-12-29
+
+### Added — High-Poly Parallel Sculpt Engine `Flatten`, `Scrape` & Symmetrical `Paint` (`COLOR_0`) Brushes
+- **Expanded Sculpt Brush Suite (`crates/bary-geo/src/{sculpt.rs,lib.rs}`)**:
+  - Added `SculptBrushKind::Flatten` (projects vertices smoothly onto the local average tangent plane `(avg_pos, avg_normal)`), `SculptBrushKind::Scrape` (shaves raised peaks above the local plane for positive strength or fills valleys below for negative strength), and `SculptBrushKind::Paint` (symmetrical XYZ vertex-color `COLOR_0` painting via `SculptStroke.color: Option<[f32; 4]>` with smooth falloff and zero geometry distortion).
+  - Updated `sculpt_all_ten_brushes_and_flatten_scrape_paint_behavior` covering all 10 parallel brushes across `bary-geo`, `bary-command`, and MCP `sculpt_stroke`.
+
 ## [2.5.81] - 2026-12-29
 
 ### Fixed & Optimized — Zero-GPU CPU Preview `COLOR_0`/Perspective-Correct/Ortho/Mask Parity & `driftsort` Elimination

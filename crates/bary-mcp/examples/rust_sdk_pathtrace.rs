@@ -95,6 +95,7 @@ fn main() -> anyhow::Result<()> {
             symmetry_x: true,
             symmetry_y: false,
             symmetry_z: false,
+            color: None,
         },
     );
     println!(
