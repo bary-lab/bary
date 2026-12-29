@@ -1,4 +1,4 @@
-# Bary `v2.5.80`
+# Bary `v2.5.85`
 
 [![CI](https://github.com/bary-lab/bary/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/bary/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bary-lab/bary)](https://github.com/bary-lab/bary/releases/latest)

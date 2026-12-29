@@ -123,6 +123,10 @@ mod tests {
         assert!(html.contains("\"subsurface\":0.85"));
         assert!(html.contains("cm.tgt[1]+=dy*cp*sc"));
         assert!(html.contains("k==='0'"));
+        assert!(html.contains("pts.size===2"));
+        assert!(html.contains("id=\"bS\""));
+        assert!(html.contains("toDataURL('image/png')"));
+        assert!(html.contains("k==='s'"));
         assert!(html.len() < 40_000, "standalone HTML grew past 40 KB: {} B", html.len());
     }
 }

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.85] - 2026-12-29
+
+### Added — Official 85th-Patch Release: Standalone HTML 2-Finger Touch Pinch/Pan & Synchronous PNG Snapshot (`v2.5.81 → v2.5.85` Milestone)
+- **Mobile Multi-Touch & Instant PNG Capture (`crates/bary-io/src/{web_viewer.html,web_export.rs}`)**:
+  - Upgraded the zero-CDN `<40 KB` interactive HTML viewer from single-pointer drag to full multi-pointer tracking (`Map`), enabling smooth 2-finger pinch-zoom (perspective & orthographic) and 2-finger camera-basis pan on touch devices plus clean `pointercancel` handling.
+  - Added synchronous post-render PNG snapshot capture (`PNG` toolbar button & hotkey `S`) triggered immediately after `dev.queue.submit()` (WebGPU) and `ctx.fill()` (Canvas3D fallback) for crisp 1-click screenshots, achieving 1:1 parity with `bary-web v2.4.85` while keeping `killer_demo_30s` HTML `< 40 KB` (`0` CDN).
+- **Cumulative `v2.5.81 → v2.5.85` Official 85th-Patch Release Highlights**:
+  - **CPU Preview `COLOR_0`/Perspective-Correct/Ortho/Mask Parity & `driftsort` Elimination (`v2.5.81`)**: Perspective-correct barycentric interpolation, `COLOR_0` vertex colors, `AlphaMode::Mask` cutout discard, unlit emissive, true orthographic `--quad` views, and elimination of 6 `driftsort` calls in `bary-io`.
+  - **10-Brush High-Poly Parallel Sculpt Engine (`v2.5.82`)**: Added `Flatten`, `Scrape`, and symmetrical `Paint` (`COLOR_0`) parallel sculpt brushes.
+  - **Procedural `GeoNodeGraph` Deformers & Color Nodes (`v2.5.83`)**: Added `GeoNodeKind::Twist`, `Taper`, `SetVertexColor` plus `scatter_on_mesh()` OOB/NaN safety guard.
+  - **Bary-Pipe DSL `| twist()` / `| taper()` & Axis-Selectable `| color()` (`v2.5.84`)**: Copy-on-write `| twist(deg, axis=...)` & `| taper(factor, axis=...)` modifiers plus X/Y/Z gradient axes on `| color()`, sharing zero-duplication kernels with `bary-geo`.
+
 ## [2.5.84] - 2026-12-29
 
 ### Added — Bary-Pipe DSL `| twist()` & `| taper()` Deformers + Axis-Selectable `| color(..., axis="x"|"y"|"z")`
