@@ -1389,6 +1389,7 @@ fn extract_brace_block(s: &str, from: usize) -> Option<(&str, usize)> {
     None
 }
 
+#[inline(never)]
 fn parse_scalar(block: &str, key: &str) -> Option<f32> {
     let mut search = block;
     while let Some(idx) = search.find(key) {
@@ -1404,6 +1405,7 @@ fn parse_scalar(block: &str, key: &str) -> Option<f32> {
     None
 }
 
+#[inline(never)]
 fn parse_delimited_token<'a>(block: &'a str, key: &str, delim: char) -> Option<&'a str> {
     let mut search = block;
     while let Some(idx) = search.find(key) {
@@ -1431,6 +1433,7 @@ fn parse_asset_path<'a>(block: &'a str, key: &str) -> Option<&'a str> {
     parse_delimited_token(block, key, '@')
 }
 
+#[inline(never)]
 fn parse_float_array(block: &str, key: &str) -> Vec<f32> {
     let Some(inner) = parse_bracket_slice(block, key) else {
         return Vec::new();
@@ -1441,6 +1444,7 @@ fn parse_float_array(block: &str, key: &str) -> Vec<f32> {
         .collect()
 }
 
+#[inline(never)]
 fn parse_bool(block: &str, key: &str) -> Option<bool> {
     let idx = block.find(key)?;
     let after = &block[idx + key.len()..];
@@ -1453,6 +1457,7 @@ fn parse_bool(block: &str, key: &str) -> Option<bool> {
     }
 }
 
+#[inline(never)]
 fn parse_paren_nums(block: &str, key: &str) -> Option<Vec<f32>> {
     let mut search = block;
     while let Some(idx) = search.find(key) {
@@ -1480,11 +1485,13 @@ fn parse_tuple2(block: &str, key: &str) -> Option<(f32, f32)> {
     Some((*nums.first()?, *nums.get(1)?))
 }
 
+#[inline(never)]
 fn parse_tuple3(block: &str, key: &str) -> Option<[f32; 3]> {
     let nums = parse_paren_nums(block, key)?;
     Some([*nums.first()?, *nums.get(1)?, *nums.get(2)?])
 }
 
+#[inline(never)]
 fn parse_rel_path(block: &str, key: &str) -> Option<String> {
     let mut search = block;
     while let Some(idx) = search.find(key) {

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.70] - 2026-12-29
+
+### Added — Official 70th-Patch Release: `BarySceneIR v1` `normalScale` & `anisotropyTextureId` Wire Parity (`v2.5.66 → v2.5.70` Milestone, `0 B` in `bary-lite` & `bary`)
+- **`BarySceneIR v1` Material Map & Normal Strength Parity (`crates/bary-io/src/bary_ir.rs`)**:
+  - Added `normalScale` (with strict `[0.0, 10.0]` validation) and `anisotropyTextureId` (with dangling texture ID rejection) on `BaryMaterial`, matching `bary-web v2.4.70` 1:1 on the wire (`77/77` `bary-io` tests, `0 B` in `bary-lite` & `bary`).
+- **Cumulative `v2.5.66 → v2.5.70` Official 70th-Patch Release Highlights**:
+  - **Pixel-Accurate `AlphaMode::Mask` Cutout Shadows & Clear Glass Shadow Transmittance in Real-Time PBR Viewport (`v2.5.66`)**: Two-tier `shadow_mask_pipeline` for `AlphaMode::Mask` cutouts across CSM & spot shadows while keeping opaque meshes on early-Z depth paths (`52/52` live Metal GPU tests).
+  - **Pure-CPU Path Tracer `AlphaMode::Mask` Cutout, `AlphaMode::Blend` Stochastic Transparency & Shadow Ray Alpha Transmittance (`v2.5.67`)**: Full RGBA texture + vertex `COLOR_0` alpha evaluation in zero-GPU `bary-lite` & `bary`.
+  - **Full Bary-Pipe `env(...)` Cinema Optics & `mat(...)` Principled BSDF v2 Parity + Zero-Slice `CallExpr` Optimization (`v2.5.68`)**: Wired 26 missing optics/fog/PBR/alpha/iridescence kwargs into Bary-Pipe while eliminating 188 static `&[&str]` slice tables to reclaim a full 16 KiB Mach-O `__DATA_CONST` page (`0 B` net growth on `bary-lite`).
+  - **OpenUSD `UsdLux` Physical Radiometric Export, `DiffuseTex.outputs:a` Alpha Wiring & `AlphaMode::Blend` vs Glass Disambiguation (`v2.5.69`)**: Exported `light.effective_radiometric_intensity()` for Watts/Candela/Lux `UsdLux` lights, wired `DiffuseTex.outputs:a -> inputs:opacity.connect` for textured cutouts/blends, and preserved `AlphaMode::Blend` + `unlit` round-trips cleanly.
+
 ## [2.5.69] - 2026-12-29
 
 ### Fixed — OpenUSD `UsdLux` Physical Radiometric Export, `DiffuseTex.outputs:a` Alpha Wiring & `AlphaMode::Blend` vs Glass Disambiguation (`full-io` — `0 B` in `bary-lite` & `bary`)

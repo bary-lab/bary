@@ -284,6 +284,8 @@ pub struct BaryMaterial {
     pub attenuation_color: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispersion: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_scale: Option<f32>,
     pub alpha_mode: BaryAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -295,6 +297,8 @@ pub struct BaryMaterial {
     pub metallic_roughness_texture_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emissive_texture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropy_texture_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,6 +927,11 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 } else {
                     None
                 },
+                normal_scale: if (m.normal_scale - 1.0).abs() > 1e-4 {
+                    Some(clean_f32(m.normal_scale.clamp(0.0, 10.0)))
+                } else {
+                    None
+                },
                 alpha_mode: m.alpha_mode.into(),
                 alpha_cutoff: clean_f32(m.alpha_cutoff),
                 double_sided: m.double_sided,
@@ -930,6 +939,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
                 normal_texture_id: m.normal_texture.map(fmt_texture_id),
                 metallic_roughness_texture_id: m.metallic_roughness_texture.map(fmt_texture_id),
                 emissive_texture_id: m.emissive_texture.map(fmt_texture_id),
+                anisotropy_texture_id: m.anisotropy_texture.map(fmt_texture_id),
             }
         })
         .collect();
@@ -1402,6 +1412,26 @@ fn check_env_range(
     }
 }
 
+#[inline(never)]
+fn resolve_opt_tex(
+    tex_map: &[(&str, TextureId)],
+    mat_id: &str,
+    slot: &Option<String>,
+    field: &str,
+) -> Result<Option<TextureId>, IoError> {
+    match slot {
+        Some(s) => tex_map
+            .binary_search_by_key(&s.as_str(), |&(k, _)| k)
+            .map(|idx| Some(tex_map[idx].1))
+            .map_err(|_| {
+                IoError::InvalidSceneIr(format!(
+                    "material '{mat_id}' references unknown {field} '{s}'"
+                ))
+            }),
+        None => Ok(None),
+    }
+}
+
 /// Import a `BarySceneIR v1` structure into a full native `Scene`, validating schema,
 /// finite transforms, and acyclic parent hierarchy.
 pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
@@ -1645,30 +1675,26 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             }
             _ => scene.alloc_texture_id(),
         };
+        #[inline(never)]
+        fn ir_tex_err(id: &str, msg: &str) -> IoError {
+            IoError::InvalidSceneIr(format!("texture '{id}' {msg}"))
+        }
         let b64 = t
             .data_uri
             .split_once(',')
             .map(|(_, payload)| payload)
-            .ok_or_else(|| {
-                IoError::InvalidSceneIr(format!("texture '{}' has invalid dataUri", t.id))
-            })?;
+            .ok_or_else(|| ir_tex_err(&t.id, "has invalid dataUri"))?;
         #[cfg(feature = "full-io")]
         {
             let raw_bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .map_err(|e| {
-                    IoError::InvalidSceneIr(format!("texture '{}' base64 decode failed: {e}", t.id))
-                })?;
-            let dyn_img = image::load_from_memory(&raw_bytes).map_err(|e| {
-                IoError::InvalidSceneIr(format!("texture '{}' image decode failed: {e}", t.id))
-            })?;
+                .map_err(|_| ir_tex_err(&t.id, "base64 decode failed"))?;
+            let dyn_img = image::load_from_memory(&raw_bytes)
+                .map_err(|_| ir_tex_err(&t.id, "image decode failed"))?;
             let rgba = dyn_img.to_rgba8();
             let (w, h) = rgba.dimensions();
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
-                return Err(IoError::InvalidSceneIr(format!(
-                    "texture '{}' has invalid dimensions {w}x{h}",
-                    t.id
-                )));
+                return Err(ir_tex_err(&t.id, "has invalid dimensions"));
             }
             scene.textures.insert(
                 tid,
@@ -1704,20 +1730,6 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
                 MaterialId(n)
             }
             _ => scene.alloc_material_id(),
-        };
-        let resolve_opt_tex = |slot: &Option<String>, field: &str| -> Result<Option<TextureId>, IoError> {
-            match slot {
-                Some(s) => tex_map
-                    .binary_search_by_key(&s.as_str(), |&(k, _)| k)
-                    .map(|idx| Some(tex_map[idx].1))
-                    .map_err(|_| {
-                        IoError::InvalidSceneIr(format!(
-                            "material '{}' references unknown {} '{}'",
-                            m.id, field, s
-                        ))
-                    }),
-                None => Ok(None),
-            }
         };
         let (sheen, sheen_tint) = if let Some(sc) = m.sheen_color {
             let peak = sc[0].max(sc[1]).max(sc[2]).clamp(0.0, 1.0);
@@ -1757,15 +1769,21 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             alpha_mode: m.alpha_mode.into(),
             alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
             double_sided: m.double_sided,
-            albedo_texture: resolve_opt_tex(&m.albedo_texture_id, "albedoTextureId")?,
-            normal_texture: resolve_opt_tex(&m.normal_texture_id, "normalTextureId")?,
+            albedo_texture: resolve_opt_tex(&tex_map, &m.id, &m.albedo_texture_id, "albedoTextureId")?,
+            normal_texture: resolve_opt_tex(&tex_map, &m.id, &m.normal_texture_id, "normalTextureId")?,
             metallic_roughness_texture: resolve_opt_tex(
+                &tex_map,
+                &m.id,
                 &m.metallic_roughness_texture_id,
                 "metallicRoughnessTextureId",
             )?,
-            emissive_texture: resolve_opt_tex(&m.emissive_texture_id, "emissiveTextureId")?,
+            emissive_texture: resolve_opt_tex(&tex_map, &m.id, &m.emissive_texture_id, "emissiveTextureId")?,
+            anisotropy_texture: resolve_opt_tex(&tex_map, &m.id, &m.anisotropy_texture_id, "anisotropyTextureId")?,
             ..PbrMaterial::default_clay(mid, &m.name)
         };
+        if let Some(ns) = check_env_range(m.normal_scale, 0.0, 10.0, "normalScale")? {
+            pbr.normal_scale = ns;
+        }
         if let Some(ccr) = m.clearcoat_roughness {
             pbr.clearcoat_roughness = ccr.clamp(0.0, 1.0);
         }
@@ -1942,13 +1960,15 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             .map_err(|e| IoError::InvalidSceneIr(e.to_string()))?;
     }
 
+    #[inline(never)]
+    fn ir_clip_err(clip_id: &str, detail: &str) -> IoError {
+        IoError::InvalidSceneIr(format!("animation clip '{clip_id}' {detail}"))
+    }
+
     // 6. Optional Keyframe Animation Clips (validate all clips; load primary clip into `scene.animation`)
     for (clip_idx, clip) in ir.animations.iter().enumerate() {
         if !clip.duration.is_finite() || clip.duration < 0.0 {
-            return Err(IoError::InvalidSceneIr(format!(
-                "animation clip '{}' has invalid duration {}",
-                clip.id, clip.duration
-            )));
+            return Err(ir_clip_err(&clip.id, "has invalid duration"));
         }
         if clip_idx == 0 {
             scene.animation.duration = clip.duration;
@@ -1958,36 +1978,19 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         for ch in &clip.channels {
             let n_idx = node_map
                 .binary_search_by_key(&ch.node_id.as_str(), |&(k, _)| k)
-                .map_err(|_| {
-                    IoError::InvalidSceneIr(format!(
-                        "animation clip '{}' channel references unknown nodeId '{}'",
-                        clip.id, ch.node_id
-                    ))
-                })?;
+                .map_err(|_| ir_clip_err(&clip.id, "references unknown nodeId"))?;
             let entity_id = node_map[n_idx].1;
             let stride = if ch.path == BaryAnimationPath::Rotation { 4 } else { 3 };
             if ch.times.is_empty() || ch.times.iter().any(|t| !t.is_finite()) {
-                return Err(IoError::InvalidSceneIr(format!(
-                    "animation clip '{}' channel '{}' has empty or non-finite times",
-                    clip.id, ch.node_id
-                )));
+                return Err(ir_clip_err(&clip.id, "has empty or non-finite times"));
             }
             for w in ch.times.windows(2) {
                 if w[1] < w[0] {
-                    return Err(IoError::InvalidSceneIr(format!(
-                        "animation clip '{}' channel '{}' times must be monotonically non-decreasing",
-                        clip.id, ch.node_id
-                    )));
+                    return Err(ir_clip_err(&clip.id, "times must be monotonically non-decreasing"));
                 }
             }
             if ch.values.len() != ch.times.len() * stride || ch.values.iter().any(|v| !v.is_finite()) {
-                return Err(IoError::InvalidSceneIr(format!(
-                    "animation clip '{}' channel '{}' expected {} finite values, got {}",
-                    clip.id,
-                    ch.node_id,
-                    ch.times.len() * stride,
-                    ch.values.len()
-                )));
+                return Err(ir_clip_err(&clip.id, "has mismatched or non-finite values"));
             }
             if clip_idx == 0 {
                 let interp = match ch.interpolation.unwrap_or(BaryAnimationInterpolation::Linear) {
@@ -2563,5 +2566,53 @@ mod tests {
         let mut bad_ir = export_scene_to_bary_ir(&scene);
         bad_ir.lights[0].unit = Some("lumens".to_string());
         assert!(import_bary_ir_to_scene(&bad_ir).is_err());
+    }
+
+    #[test]
+    fn bary_ir_v1_roundtrips_normal_scale_and_anisotropy_texture_and_validates() {
+        let mut scene = Scene::new_empty("NormalScaleAndAnisoTexIR");
+        let nrm_id = scene.add_texture(bary_scene::TextureData::solid_color(
+            bary_scene::TextureId(0),
+            "NrmMap",
+            [128, 128, 255, 255],
+            false,
+        ));
+        let aniso_id = scene.add_texture(bary_scene::TextureData::solid_color(
+            bary_scene::TextureId(0),
+            "AnisoMap",
+            [255, 128, 200, 255],
+            false,
+        ));
+        let mut mat = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "BrushedPlate");
+        mat.metallic = 1.0;
+        mat.roughness = 0.22;
+        mat.anisotropy = 0.75;
+        mat.normal_scale = 1.65;
+        mat.normal_texture = Some(nrm_id);
+        mat.anisotropy_texture = Some(aniso_id);
+        scene.add_material(mat);
+
+        let json = export_bary_ir_json(&scene).expect("export normalScale + anisotropyTextureId IR");
+        assert!(json.contains("\"normalScale\""));
+        assert!(json.contains("\"anisotropyTextureId\""));
+
+        let restored = import_bary_ir_json(&json).expect("import normalScale + anisotropyTextureId IR");
+        let rm = restored
+            .materials
+            .values()
+            .find(|m| m.name == "BrushedPlate")
+            .expect("BrushedPlate material");
+        assert!((rm.normal_scale - 1.65).abs() < 1e-4);
+        assert!(rm.normal_texture.is_some());
+        assert!(rm.anisotropy_texture.is_some());
+
+        // Reject out-of-range normalScale and dangling anisotropyTextureId
+        let mut bad = export_scene_to_bary_ir(&scene);
+        bad.materials.last_mut().unwrap().normal_scale = Some(25.0);
+        assert!(import_bary_ir_to_scene(&bad).is_err());
+
+        let mut dangling = export_scene_to_bary_ir(&scene);
+        dangling.materials.last_mut().unwrap().anisotropy_texture_id = Some("tex_missing".into());
+        assert!(import_bary_ir_to_scene(&dangling).is_err());
     }
 }

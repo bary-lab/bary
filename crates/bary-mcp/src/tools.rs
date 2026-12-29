@@ -16,8 +16,6 @@ use bary_scene::{
     ShaderNodeGraph, SkyModel, SpatialRelation, ToneMapper, TrackTarget,
 };
 use bary_scene::{Camera, EntityId};
-#[cfg(feature = "full-tools")]
-use serde_json::json;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -359,10 +357,10 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 .map_err(|e| e.to_string())?;
             }
             shared.notify_changed();
-            Ok(ToolCallOutput::text(json!({
-                "entity_id": eid,
-                "report": report,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("entity_id", Value::from(eid.0)),
+                ("report", serde_json::to_value(report).unwrap_or(Value::Null)),
+            ])))
         }
         "scene_summary" => {
             let tag_filter = args.get("tag_filter").and_then(|v| v.as_str());
@@ -1522,15 +1520,15 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 total_ms += frame.render_ms;
                 frame.save_png(out_dir.join(format!("frame_{f:04}.png")))?;
             }
-            Ok(ToolCallOutput::text(json!({
-                "output_dir": out_dir.display().to_string(),
-                "frames_rendered": frames,
-                "width": width,
-                "height": height,
-                "pathtrace": use_pt,
-                "total_ms": total_ms,
-                "avg_ms_per_frame": total_ms / frames as f64,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("output_dir", Value::from(out_dir.display().to_string())),
+                ("frames_rendered", Value::from(frames)),
+                ("width", Value::from(width)),
+                ("height", Value::from(height)),
+                ("pathtrace", Value::Bool(use_pt)),
+                ("total_ms", Value::from(total_ms)),
+                ("avg_ms_per_frame", Value::from(total_ms / frames as f64)),
+            ])))
         }
         #[cfg(feature = "full-tools")]
         "rig_attach_chain" => {
@@ -1845,15 +1843,15 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 total_ms += frame.render_ms;
                 frame.save_png(out_dir.join(format!("frame_{f:04}.png")))?;
             }
-            Ok(ToolCallOutput::text(json!({
-                "output_dir": out_dir.display().to_string(),
-                "frames_rendered": frames,
-                "width": width,
-                "height": height,
-                "pathtrace": use_pt,
-                "total_ms": total_ms,
-                "avg_ms_per_frame": total_ms / frames as f64,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("output_dir", Value::from(out_dir.display().to_string())),
+                ("frames_rendered", Value::from(frames)),
+                ("width", Value::from(width)),
+                ("height", Value::from(height)),
+                ("pathtrace", Value::Bool(use_pt)),
+                ("total_ms", Value::from(total_ms)),
+                ("avg_ms_per_frame", Value::from(total_ms / frames as f64)),
+            ])))
         }
         #[cfg(feature = "full-tools")]
         "cinema_create_asset" => {
@@ -2231,21 +2229,24 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 );
             }
 
-            let meta = json!({
-                "output_dir": out_dir.display().to_string(),
-                "width": aovs.beauty.width,
-                "height": aovs.beauty.height,
-                "samples": samples,
-                "format": format,
-                "render_ms": aovs.beauty.render_ms,
-                "triangles": aovs.beauty.triangles,
-                "aovs": written_files,
-                "diagnostics": {
-                    "mean_luminance": aovs.mean_luminance,
-                    "clipped_highlight_ratio": aovs.clipped_highlight_ratio,
-                    "crushed_shadow_ratio": aovs.crushed_shadow_ratio,
-                }
-            });
+            let meta = t_obj(&[
+                ("output_dir", Value::from(out_dir.display().to_string())),
+                ("width", Value::from(aovs.beauty.width)),
+                ("height", Value::from(aovs.beauty.height)),
+                ("samples", Value::from(samples)),
+                ("format", Value::from(format)),
+                ("render_ms", Value::from(aovs.beauty.render_ms)),
+                ("triangles", Value::from(aovs.beauty.triangles)),
+                ("aovs", Value::from(written_files)),
+                (
+                    "diagnostics",
+                    t_obj(&[
+                        ("mean_luminance", Value::from(aovs.mean_luminance)),
+                        ("clipped_highlight_ratio", Value::from(aovs.clipped_highlight_ratio)),
+                        ("crushed_shadow_ratio", Value::from(aovs.crushed_shadow_ratio)),
+                    ]),
+                ),
+            ]);
             if include_image && let Some(ref png) = beauty_png {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(png);
                 Ok(ToolCallOutput::text_and_image(meta, b64))
@@ -2294,16 +2295,16 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 total_ms += frame.render_ms;
                 frame.save_png(out_dir.join(format!("frame_{f:04}.png")))?;
             }
-            Ok(ToolCallOutput::text(json!({
-                "output_dir": out_dir.display().to_string(),
-                "frames_rendered": frames,
-                "width": width,
-                "height": height,
-                "samples": samples,
-                "temporal_reuse": temporal_reuse,
-                "total_ms": total_ms,
-                "avg_ms_per_frame": total_ms / frames as f64,
-            })))
+            Ok(ToolCallOutput::text(t_obj(&[
+                ("output_dir", Value::from(out_dir.display().to_string())),
+                ("frames_rendered", Value::from(frames)),
+                ("width", Value::from(width)),
+                ("height", Value::from(height)),
+                ("samples", Value::from(samples)),
+                ("temporal_reuse", Value::Bool(temporal_reuse)),
+                ("total_ms", Value::from(total_ms)),
+                ("avg_ms_per_frame", Value::from(total_ms / frames as f64)),
+            ])))
         }
         #[cfg(not(feature = "full-tools"))]
         "export_bary_ir" | "export_bary_web_html" => Err(
@@ -2314,6 +2315,7 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
     }
 }
 
+#[inline(never)]
 fn exec_one(shared: &SharedEngine, cmd: Command) -> Result<bary_command::CommandResult, String> {
     let res = {
         let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -2324,6 +2326,7 @@ fn exec_one(shared: &SharedEngine, cmd: Command) -> Result<bary_command::Command
     Ok(res)
 }
 
+#[inline(never)]
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(|v| v.as_str())
@@ -2331,16 +2334,19 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 #[cfg(feature = "full-tools")]
+#[inline(never)]
 fn req_u64(args: &Value, key: &str) -> Result<u64, String> {
     args.get(key)
         .and_then(|v| v.as_u64())
         .ok_or_else(|| format!("missing integer argument '{key}'"))
 }
 
+#[inline(never)]
 fn opt_f32(args: &Value, key: &str) -> Option<f32> {
     args.get(key).and_then(|v| v.as_f64()).map(|x| x as f32)
 }
 
+#[inline(never)]
 fn opt_vec3(args: &Value, key: &str) -> Option<[f32; 3]> {
     let arr = args.get(key)?.as_array()?;
     if arr.len() < 3 {
@@ -2354,6 +2360,7 @@ fn opt_vec3(args: &Value, key: &str) -> Option<[f32; 3]> {
 }
 
 #[cfg(feature = "full-tools")]
+#[inline(never)]
 fn opt_vec4(args: &Value, key: &str) -> Option<[f32; 4]> {
     let arr = args.get(key)?.as_array()?;
     if arr.len() == 3 {
@@ -2376,6 +2383,7 @@ fn opt_vec4(args: &Value, key: &str) -> Option<[f32; 4]> {
 }
 
 #[cfg(feature = "full-tools")]
+#[inline(never)]
 fn opt_string_vec(args: &Value, key: &str) -> Option<Vec<String>> {
     let arr = args.get(key)?.as_array()?;
     Some(
@@ -2386,6 +2394,7 @@ fn opt_string_vec(args: &Value, key: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(feature = "full-tools")]
+#[inline(never)]
 fn opt_usize_vec(args: &Value, key: &str) -> Option<Vec<usize>> {
     let arr = args.get(key)?.as_array()?;
     Some(
