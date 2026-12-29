@@ -377,6 +377,9 @@ pub fn import_gltf_bytes_at_time(
         let mut absorption_distance = 100.0f32;
         let mut dispersion = 0.0f32;
         let mut unlit = false;
+        let mut subsurface = 0.0f32;
+        let mut subsurface_color = [1.0f32, 0.88, 0.78];
+        let mut subsurface_radius = [1.0f32, 0.35, 0.18];
         let mut sg_override: Option<([f32; 4], f32, f32)> = None;
         let lin_to_srgb = |c: f32| -> f32 {
             let x = c.clamp(0.0, 1.0);
@@ -526,6 +529,37 @@ pub fn import_gltf_bytes_at_time(
                     }
                 }
             }
+            let sss_src = raw_mat
+                .get("extensions")
+                .and_then(|v| v.get("KHR_materials_subsurface"))
+                .and_then(|v| v.as_object())
+                .or_else(|| {
+                    raw_mat
+                        .get("extras")
+                        .and_then(|e| e.get("bary").or(Some(e)))
+                        .and_then(|v| v.as_object())
+                });
+            if let Some(so) = sss_src {
+                if let Some(s) = json_f32(so, "subsurface").or_else(|| json_f32(so, "subsurfaceFactor")) {
+                    subsurface = s.clamp(0.0, 1.0);
+                }
+                let mut sc = [0.0f32; 3];
+                if json_f32_arr(so, "subsurfaceColor", &mut sc)
+                    || json_f32_arr(so, "subsurface_color", &mut sc)
+                {
+                    subsurface_color = [
+                        lin_to_srgb(sc[0].clamp(0.0, 1.0)),
+                        lin_to_srgb(sc[1].clamp(0.0, 1.0)),
+                        lin_to_srgb(sc[2].clamp(0.0, 1.0)),
+                    ];
+                }
+                let mut sr = [0.0f32; 3];
+                if json_f32_arr(so, "subsurfaceRadius", &mut sr)
+                    || json_f32_arr(so, "subsurface_radius", &mut sr)
+                {
+                    subsurface_radius = [sr[0].max(0.0), sr[1].max(0.0), sr[2].max(0.0)];
+                }
+            }
         }
 
         let alpha_mode = match mat.alpha_mode() {
@@ -592,6 +626,9 @@ pub fn import_gltf_bytes_at_time(
             specular_color,
             dispersion,
             unlit,
+            subsurface,
+            subsurface_color,
+            subsurface_radius,
             ..PbrMaterial::default_clay(MaterialId(0), "")
         };
         let mid = scene.add_material(pbr_mat);
@@ -2945,6 +2982,26 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         if !ext_map.is_empty() {
             mat_obj["extensions"] = Value::Object(ext_map);
         }
+        if mat.subsurface > 1e-4 {
+            mat_obj["extras"] = json_kv(&[(
+                "bary",
+                json_kv(&[
+                    ("subsurface", Value::from(mat.subsurface.clamp(0.0, 1.0))),
+                    (
+                        "subsurfaceColor",
+                        json_f32s(&gltf_srgb3_to_lin(mat.subsurface_color, 1.0)),
+                    ),
+                    (
+                        "subsurfaceRadius",
+                        json_f32s(&[
+                            mat.subsurface_radius[0].max(0.0),
+                            mat.subsurface_radius[1].max(0.0),
+                            mat.subsurface_radius[2].max(0.0),
+                        ]),
+                    ),
+                ]),
+            )]);
+        }
 
         let idx = gltf_materials.len();
         gltf_materials.push(mat_obj);
@@ -4451,5 +4508,93 @@ mod anim_export_tests {
         let mr = &scene.textures[&tex_mat.metallic_roughness_texture.expect("synthesized MR")];
         assert!(mr.pixels[2] < 25 && mr.pixels[1] > 160 && alb.pixels[0] > 200 && alb.pixels[1] < 60);
         assert!(mr.pixels[6] > 235 && mr.pixels[5] < 35 && alb.pixels[4] > 220 && alb.pixels[6] > 220);
+    }
+
+    #[test]
+    fn glb_subsurface_scattering_roundtrips_extras_and_khr_extension() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::Transform;
+        use bary_scene::{MaterialId, PbrMaterial, Scene};
+
+        // 1. Export -> re-import lossless round-trip via `extras.bary` (linear RGB on wire)
+        let mut src = Scene::new_empty("GlbSssRoundtrip");
+        let mut jade = PbrMaterial::default_clay(MaterialId(0), "ImperialJade");
+        jade.base_color = [0.22, 0.72, 0.42, 1.0];
+        jade.roughness = 0.24;
+        jade.subsurface = 0.82;
+        jade.subsurface_color = [0.30, 0.90, 0.48];
+        jade.subsurface_radius = [0.35, 1.0, 0.42];
+        let jid = src.add_material(jade);
+        src.create_primitive_entity(
+            "JadeBlock",
+            PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] },
+            Transform::IDENTITY,
+            Some(jid),
+            vec![],
+        );
+
+        let glb = export_glb_bytes(&src).expect("export GLB with subsurface");
+        let mut dst = Scene::new_empty("GlbSssRestored");
+        let ids = import_gltf_bytes(&mut dst, &glb, None).expect("reimport GLB");
+        assert_eq!(ids.len(), 1);
+        let r_mat = &dst.materials[&dst.entities[&ids[0]].material_id.unwrap()];
+        assert!((r_mat.subsurface - 0.82).abs() < 1e-3);
+        assert!((r_mat.subsurface_color[0] - 0.30).abs() < 0.01);
+        assert!((r_mat.subsurface_color[1] - 0.90).abs() < 0.01);
+        assert!((r_mat.subsurface_color[2] - 0.48).abs() < 0.01);
+        assert!((r_mat.subsurface_radius[0] - 0.35).abs() < 1e-3);
+        assert!((r_mat.subsurface_radius[1] - 1.0).abs() < 1e-3);
+        assert!((r_mat.subsurface_radius[2] - 0.42).abs() < 1e-3);
+
+        // 2. External glTF carrying `KHR_materials_subsurface` extension imports cleanly too
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let gltf = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "WaxTri", "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }],
+            "materials": [{
+                "name": "KhrWax",
+                "extensions": {
+                    "KHR_materials_subsurface": {
+                        "subsurfaceFactor": 0.65,
+                        "subsurfaceColor": [0.81, 0.45, 0.18],
+                        "subsurfaceRadius": [1.1, 0.45, 0.2]
+                    }
+                }
+            }],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+            }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut jb = serde_json::to_vec(&gltf).unwrap();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut khr_glb = Vec::with_capacity(total);
+        khr_glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        khr_glb.extend_from_slice(&2u32.to_le_bytes());
+        khr_glb.extend_from_slice(&(total as u32).to_le_bytes());
+        khr_glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        khr_glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        khr_glb.extend_from_slice(&jb);
+        khr_glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        khr_glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        khr_glb.extend_from_slice(&bin);
+
+        let mut ext_scene = Scene::new_empty("KhrSssImport");
+        let ext_ids = import_gltf_bytes(&mut ext_scene, &khr_glb, None).expect("import KHR_materials_subsurface");
+        let wax = &ext_scene.materials[&ext_scene.entities[&ext_ids[0]].material_id.unwrap()];
+        assert!((wax.subsurface - 0.65).abs() < 1e-3);
+        assert!(wax.subsurface_color[0] > wax.subsurface_color[2]);
+        assert!((wax.subsurface_radius[0] - 1.1).abs() < 1e-3);
     }
 }

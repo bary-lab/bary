@@ -30,6 +30,8 @@ struct CpuMat {
     spec_factor: f32,
     sheen_col: Vec3,
     sheen_rough: f32,
+    subsurface: f32,
+    sss_tint: Vec3,
     emissive: Vec3,
     sigma_a: Vec3,
     proc_marble: bool,
@@ -322,7 +324,15 @@ fn ggx_multiscatter_comp(ndotv: f32, rough: f32, f0: Vec3) -> Vec3 {
 fn ggx_eval(m: &CpuMat, n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32, rough: f32) -> Vec3 {
     let ndotl = n.dot(wi);
     let ndotv = n.dot(wo).max(1e-4);
+    let sss_w = m.subsurface * (1.0 - metallic) * (1.0 - m.transmission);
     if ndotl <= 0.0 {
+        if sss_w > 0.01 {
+            let wrap = ((ndotl + 0.55) / 1.55).clamp(0.0, 1.0);
+            let back_dir = (-wi - n * 0.35).normalize_or(-wi);
+            let back = wo.dot(back_dir).max(0.0).powi(3);
+            let tint = albedo.lerp(m.sss_tint, 0.55);
+            return tint * (sss_w * INV_PI * (wrap * 0.48 + back * 0.52));
+        }
         return Vec3::ZERO;
     }
     let h = (wo + wi).normalize_or(n);
@@ -339,7 +349,13 @@ fn ggx_eval(m: &CpuMat, n: Vec3, wo: Vec3, wi: Vec3, albedo: Vec3, metallic: f32
     let f = fresnel_schlick_f90(vdoth, f0, f90);
     let ms = ggx_multiscatter_comp(ndotv, rough, f0);
     let spec = (f * ms * (d * g / (4.0 * ndotv * ndotl).max(1e-4))).min(Vec3::splat(30.0));
-    let diff = (Vec3::ONE - f) * (1.0 - metallic) * albedo * INV_PI;
+    let mut diff = (Vec3::ONE - f) * (1.0 - metallic) * albedo * INV_PI;
+    if sss_w > 0.01 {
+        let wrap = ((ndotl + 0.5) / 1.5).clamp(0.0, 1.0);
+        let tint = albedo.lerp(m.sss_tint, 0.55);
+        let sss_diff = (Vec3::ONE - f) * (1.0 - metallic) * tint * (wrap * INV_PI / ndotl.max(0.15));
+        diff = diff.lerp(sss_diff, sss_w);
+    }
     let mut out = diff + spec;
     let sh_max = m.sheen_col.max_element();
     if sh_max > 0.001 {
@@ -1052,6 +1068,16 @@ pub fn render_cpu_pathtrace(
             0.0
         };
         let dielectric_f0 = (srgb3(m.specular_color) * f0_ior).min(Vec3::ONE) * spec_factor;
+        let max_r = m.subsurface_radius[0]
+            .max(m.subsurface_radius[1])
+            .max(m.subsurface_radius[2])
+            .max(1e-4);
+        let sss_tint = srgb3(m.subsurface_color)
+            * Vec3::new(
+                m.subsurface_radius[0].max(0.0) / max_r,
+                m.subsurface_radius[1].max(0.0) / max_r,
+                m.subsurface_radius[2].max(0.0) / max_r,
+            );
         CpuMat {
             albedo,
             glass_tint: Vec3::new(albedo.x.max(0.02).sqrt(), albedo.y.max(0.02).sqrt(), albedo.z.max(0.02).sqrt()),
@@ -1065,6 +1091,8 @@ pub fn render_cpu_pathtrace(
             spec_factor,
             sheen_col: srgb3(m.sheen_tint) * m.sheen.clamp(0.0, 1.0),
             sheen_rough: m.sheen_roughness.clamp(0.07, 1.0),
+            subsurface: m.subsurface.clamp(0.0, 1.0),
+            sss_tint,
             emissive: srgb3(m.emissive) * m.emissive_strength,
             sigma_a,
             proc_marble,
@@ -1391,6 +1419,13 @@ pub fn render_cpu_pathtrace(
                                         let c = throughput * (1.0 - m.transmission) * f * l_contrib * (vis * ndotl * mis / p_pick);
                                         rad += if b == 0 { c.max(Vec3::ZERO) } else { soft_clamp_fireflies(c, 32.0) };
                                     }
+                                } else if m.subsurface > 0.01
+                                    && (1.0 - metallic) > 0.01
+                                    && luma(l_contrib) > 1e-6
+                                {
+                                    let f = ggx_eval(m, shade_n, wo, wi, albedo, metallic, roughness);
+                                    let c = throughput * (1.0 - m.transmission) * f * l_contrib * (1.0 / p_pick);
+                                    rad += if b == 0 { c.max(Vec3::ZERO) } else { soft_clamp_fireflies(c, 32.0) };
                                 }
                             }
 
@@ -1932,6 +1967,8 @@ mod tests {
                 spec_factor: spec_f,
                 sheen_col: sheen,
                 sheen_rough: sheen_r,
+                subsurface: 0.0,
+                sss_tint: Vec3::ONE,
                 emissive: Vec3::ZERO,
                 sigma_a: Vec3::ZERO,
                 proc_marble: false,
@@ -2346,6 +2383,62 @@ mod tests {
             sh_img[c] > 100,
             "CPU shadow ray must pass through AlphaMode::Mask cutout hole: floor_r={}",
             sh_img[c]
+        );
+    }
+
+    #[test]
+    fn cpu_pathtracer_subsurface_scattering_wrap_and_backlit_translucency() {
+        use bary_geo::PrimitiveSpec;
+        use bary_math::Transform;
+        use bary_scene::{Camera, Light, LightId, MaterialId, PbrMaterial, Scene, SkyModel};
+
+        let render_backlit = |subsurface: f32| -> (u8, u8, u8) {
+            let mut scene = Scene::new_empty("CpuSssBacklit");
+            scene.lights.clear();
+            scene.environment.sky_model = SkyModel::BlackStudio;
+            scene.environment.ambient_intensity = 0.0;
+            // Pure backlight pointing toward the camera (+Z), behind the cube!
+            let back = Light::directional(
+                LightId(1),
+                "BackSun",
+                Vec3::new(0.0, 0.0, 1.0),
+                [1.0, 1.0, 1.0],
+                8.0,
+            );
+            scene.lights.insert(back.id, back);
+
+            let mut mat = PbrMaterial::default_clay(MaterialId(0), "Jade");
+            mat.base_color = [0.22, 0.72, 0.40, 1.0];
+            mat.roughness = 0.25;
+            mat.subsurface = subsurface;
+            mat.subsurface_color = [0.25, 0.92, 0.45];
+            mat.subsurface_radius = [0.35, 1.0, 0.4];
+            let mid = scene.add_material(mat);
+            scene.create_primitive_entity(
+                "JadeBlock",
+                PrimitiveSpec::Cube { size: [1.6, 1.6, 0.6] },
+                Transform::IDENTITY,
+                Some(mid),
+                vec![],
+            );
+
+            let mut cam = Camera::default_perspective(bary_scene::CameraId(0));
+            cam.position = Vec3::new(0.0, 0.0, 3.2);
+            cam.target = Vec3::ZERO;
+            let img = render_cpu_pathtrace(&scene, &cam, 32, 32, 8, 2, false);
+            let c = (16 * 32 + 16) * 4;
+            (img[c], img[c + 1], img[c + 2])
+        };
+
+        let (or, og, ob) = render_backlit(0.0);
+        let (jr, jg, jb) = render_backlit(0.88);
+        assert!(
+            og < 15 && or < 15 && ob < 15,
+            "Opaque clay must stay dark on purely backlit face: rgb=({or},{og},{ob})"
+        );
+        assert!(
+            jg > 80 && jg > jr + 30 && jg > jb + 20,
+            "Backlit translucent jade must glow green via CPU SSS: rgb=({jr},{jg},{jb})"
         );
     }
 }

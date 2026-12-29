@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.73] - 2026-12-29
+
+### Added — glTF 2.0 `.glb` Subsurface Scattering Round-Trip & Pure-CPU Path Tracer Subsurface Wrap/Backlit Translucency (`0 B` in `bary-lite`)
+- **Lossless `.glb` Subsurface Scattering (`crates/bary-io/src/gltf_io.rs`)**:
+  - Exported `extras.bary` (`subsurface`, linear RGB `subsurfaceColor`, `subsurfaceRadius`) whenever `mat.subsurface > 1e-4`, matching `bary-web v2.4.73` `extractGlbMaterialExtras()` 1:1 on the wire.
+  - Imported both `KHR_materials_subsurface` (`subsurface`/`subsurfaceFactor`, `subsurfaceColor`, `subsurfaceRadius`) and `extras.bary` / `extras` with exact linear-to-sRGB conversion (`glb_subsurface_scattering_roundtrips_extras_and_khr_extension`).
+- **Pure-CPU Path Tracer Subsurface Scattering (`crates/bary-io/src/cpu_pathtrace.rs`)**:
+  - Added MFP-weighted wrap-diffuse and view-dependent backlit translucency to `ggx_eval()` and NEE direct-light sampling so `bary --cpu` and `bary-lite` match the Metal GPU path tracer, PBR viewport, and `bary-web` on translucent jade, wax, marble, and skin (`cpu_pathtracer_subsurface_scattering_wrap_and_backlit_translucency`, `80/80` `bary-io` tests, **0 B** Mach-O page growth in `bary-lite` & `bary`).
+
 ## [2.5.72] - 2026-12-29
 
 ### Added & Optimized — `BarySceneIR v1` & OpenUSD Subsurface Scattering Parity + `serde_json::value::Serializer` Elimination (`bary` `-16.8 KiB` -> `3.77 MiB`)
