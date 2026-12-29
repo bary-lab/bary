@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.80] - 2026-12-29
+
+### Fixed & Added — Official 80th-Patch Release: Standalone HTML Camera-Basis Top-Down Pan & CAD ViewCube Hotkeys (`v2.5.76 → v2.5.80` Milestone)
+- **Standalone `<40 KB` Interactive HTML Viewer Camera Ergonomics (`crates/bary-io/src/{web_viewer.html,web_export.rs}`)**:
+  - Fixed top-down pan bug in the offline single-file HTML viewer where vertical Shift/Right-drag pan moved world `+Y` instead of the camera's true screen-up axis (`[-sin(pt)*sin(yw), cos(pt), -sin(pt)*cos(yw)]`), enabling smooth XZ floor-plane panning from Top view.
+  - Added CAD ViewCube keyboard hotkeys (`1` Front, `2` Right, `3` Top, `0` Isometric, `P` Persp/Ortho, `T` Tone Mapper, `W` Wireframe, `G` Grid, `O` Auto-Orbit, `R` Reset, `Space` Play/Pause), matching `bary-web v2.4.80` 1:1 while keeping `killer_demo_30s` HTML `< 40 KB` (`0` CDN).
+- **Cumulative `v2.5.76 → v2.5.80` Official 80th-Patch Release Highlights**:
+  - **Wavefront `.obj`/`.mtl` Vertex Colors & Subsurface Round-Trip (`v2.5.76`)**: Blender/ZBrush/MeshLab `v x y z r g b [a]` per-vertex `COLOR_0` import/export plus `.mtl` `Psub`/`Psubc`/`Psubr` subsurface scattering round-trip.
+  - **Bidirectional 3MF 1.2.3 + Materials Extension `<m:colorgroup>` (`v2.5.77`)**: Conditional `<m:colorgroup>` per-vertex `COLOR_0` export across all tiers plus zero-dependency EOCD/Central-Directory `.3mf` importer (`full-io`, wired into `import_asset()`).
+  - **Bary-Pipe DSL Camera `ortho`/DoF, `sss_radius`/`normal_scale` & `| color()` Pipe (`v2.5.78`)**: Unified `ortho`/DoF options across `cam("auto")` and manual `cam(...)`, wired `subsurface_radius` & `normal_scale`, added copy-on-write `| color()` vertex-color pipe modifier, and deduplicated `commit_external_mutation` & lock/error shims.
+  - **STEP AP214 Transparency, SVG Blueprint `COLOR_0` Shading & `ipnsort`/`driftsort` Elimination (`v2.5.79`)**: ISO 10303-214 `SURFACE_STYLE_TRANSPARENT` for glass/translucent CAD solids, vertex-colored SVG isometric fills, and shared heapsort keeping `bary-lite = 848.95 KiB` & `bary = 3.79 MiB`.
+
 ## [2.5.79] - 2026-12-29
 
 ### Added — ISO 10303-214 STEP AP214 Glass/Alpha Transparency & SVG Technical Blueprint `COLOR_0` Shading

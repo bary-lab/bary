@@ -121,6 +121,8 @@ mod tests {
         assert!(html.contains("const lRad="));
         assert!(html.contains("fn evalSss("));
         assert!(html.contains("\"subsurface\":0.85"));
+        assert!(html.contains("cm.tgt[1]+=dy*cp*sc"));
+        assert!(html.contains("k==='0'"));
         assert!(html.len() < 40_000, "standalone HTML grew past 40 KB: {} B", html.len());
     }
 }
