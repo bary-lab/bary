@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.81] - 2026-12-29
+
+### Fixed & Optimized — Zero-GPU CPU Preview `COLOR_0`/Perspective-Correct/Ortho/Mask Parity & `driftsort` Elimination
+- **Pure-CPU Studio Preview Rasterizer (`crates/bary-io/src/cpu_preview.rs`)**:
+  - Added perspective-correct barycentric interpolation for world position, surface normals, and per-vertex `COLOR_0` RGBA colors (previously dropped in `bary-lite --preview`).
+  - Added `AlphaMode::Mask` (`alpha_cutoff`) fragment discard, preserved `emissive` on `unlit` materials, fixed orthographic camera parallel view direction, and upgraded 2×2 `--quad` Front/Right/Top engineering panels to true parallel orthographic projections (`cpu_preview_renders_vertex_colors_alpha_mask_and_ortho_quad`).
+- **Binary Footprint Optimization (`crates/bary-io/src/{bary_ir.rs,aov_io.rs}`)**:
+  - Replaced all 6 remaining `std::slice::sort_by*` (`driftsort`) calls in `bary_ir.rs` & `aov_io.rs` with shared `heapsort_by`, reclaiming Mach-O `__TEXT` headroom in `bary`.
+
 ## [2.5.80] - 2026-12-29
 
 ### Fixed & Added — Official 80th-Patch Release: Standalone HTML Camera-Basis Top-Down Pan & CAD ViewCube Hotkeys (`v2.5.76 → v2.5.80` Milestone)

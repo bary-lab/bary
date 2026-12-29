@@ -4,13 +4,14 @@
 
 use crate::cpu_pathtrace::{agx_punchy_tonemap, lin_to_srgb_u8};
 use bary_math::{Mat4, Vec3, Vec4};
-use bary_scene::{Camera, Scene};
+use bary_scene::{AlphaMode, Camera, Scene};
 
 #[derive(Clone, Copy)]
 struct RasterVert {
     clip: Vec4,
     world: Vec3,
     normal: Vec3,
+    color: [f32; 4],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -29,6 +30,8 @@ fn render_single_view(
     let aspect = w as f32 / h as f32;
     let vp = cam.view_proj(aspect);
     let cam_pos = cam.position;
+    let is_ortho = cam.is_orthographic();
+    let ortho_view = (cam.position - cam.target).normalize_or(Vec3::Z);
 
     // 1. Studio dark-slate vertical gradient background
     let mut zbuf = vec![f32::INFINITY; w * h];
@@ -69,6 +72,10 @@ fn render_single_view(
         let base_col = mat
             .map(|m| Vec3::new(m.base_color[0], m.base_color[1], m.base_color[2]))
             .unwrap_or(Vec3::splat(0.75));
+        let base_alpha = mat.map(|m| m.base_color[3].clamp(0.0, 1.0)).unwrap_or(1.0);
+        let alpha_cutoff = mat
+            .filter(|m| m.alpha_mode == AlphaMode::Mask)
+            .map(|m| m.alpha_cutoff);
         let metallic = mat.map(|m| m.metallic).unwrap_or(0.05);
         let roughness = mat.map(|m| m.roughness.clamp(0.05, 1.0)).unwrap_or(0.45);
         let emissive = mat
@@ -91,6 +98,7 @@ fn render_single_view(
                     clip,
                     world: wp,
                     normal: v.norm(),
+                    color: v.color,
                 }
             })
             .collect();
@@ -146,18 +154,45 @@ fn render_single_view(
                     if z < 0.0 || z > 1.0 || z >= zbuf[zi] {
                         continue;
                     }
+                    // Perspective-correct barycentric weights for normal, world position & COLOR_0
+                    let pw0 = w0 * inv_w0;
+                    let pw1 = w1 * inv_w1;
+                    let pw2 = w2 * inv_w2;
+                    let inv_pw = 1.0 / (pw0 + pw1 + pw2).max(1e-12);
+                    let bw0 = pw0 * inv_pw;
+                    let bw1 = pw1 * inv_pw;
+                    let bw2 = pw2 * inv_pw;
+
+                    let vc_a =
+                        v0.color[3] * bw0 + v1.color[3] * bw1 + v2.color[3] * bw2;
+                    if let Some(cut) = alpha_cutoff
+                        && base_alpha * vc_a < cut
+                    {
+                        continue;
+                    }
                     zbuf[zi] = z;
 
+                    let vc_rgb = Vec3::new(
+                        (v0.color[0] * bw0 + v1.color[0] * bw1 + v2.color[0] * bw2).clamp(0.0, 1.0),
+                        (v0.color[1] * bw0 + v1.color[1] * bw1 + v2.color[1] * bw2).clamp(0.0, 1.0),
+                        (v0.color[2] * bw0 + v1.color[2] * bw1 + v2.color[2] * bw2).clamp(0.0, 1.0),
+                    );
+                    let albedo = base_col * vc_rgb;
+
                     let lit = if unlit {
-                        base_col
+                        albedo + emissive
                     } else {
-                        let wp = v0.world * w0 + v1.world * w1 + v2.world * w2;
-                        let n = (v0.normal * w0 + v1.normal * w1 + v2.normal * w2).normalize_or(Vec3::Y);
-                        let view = (cam_pos - wp).normalize_or(Vec3::Z);
+                        let wp = v0.world * bw0 + v1.world * bw1 + v2.world * bw2;
+                        let n = (v0.normal * bw0 + v1.normal * bw1 + v2.normal * bw2).normalize_or(Vec3::Y);
+                        let view = if is_ortho {
+                            ortho_view
+                        } else {
+                            (cam_pos - wp).normalize_or(Vec3::Z)
+                        };
                         let n_face = if n.dot(view) < 0.0 { -n } else { n };
 
-                        let diff_col = base_col * (1.0 - metallic * 0.85);
-                        let spec_col = Vec3::splat(0.04).lerp(base_col, metallic);
+                        let diff_col = albedo * (1.0 - metallic * 0.85);
+                        let spec_col = Vec3::splat(0.04).lerp(albedo, metallic);
 
                         let ndl_k = n_face.dot(key_dir).max(0.0);
                         let ndl_f = n_face.dot(fill_dir).max(0.0);
@@ -212,6 +247,7 @@ pub fn render_cpu_studio_preview(
 
     let hw = w / 2;
     let hh = h / 2;
+    let ortho_hh = (bounds.size().length() * 0.52).max(0.5);
     let ortho_specs = [
         (hw as usize, 0usize, Vec3::new(0.0, 0.0, dist), Vec3::Y),
         (0usize, hh as usize, Vec3::new(dist, 0.0, 0.0), Vec3::Y),
@@ -223,10 +259,102 @@ pub fn render_cpu_studio_preview(
         cam.position = center + off;
         cam.target = center;
         cam.up = up;
-        cam.fov_y_deg = 36.0;
+        cam.ortho_half_height = ortho_hh;
         let vw = if ox == 0 { hw } else { w - hw };
         let vh = if oy == 0 { hh } else { h - hh };
         render_single_view(scene, &cam, vw, vh, &mut rgba, w as usize, ox, oy);
     }
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bary_geo::PrimitiveSpec;
+    use bary_math::Transform;
+    use bary_scene::{Entity, MaterialId, PbrMaterial};
+
+    #[test]
+    fn cpu_preview_renders_vertex_colors_alpha_mask_and_ortho_quad() {
+        let mut scene = Scene::new_empty("CpuPreviewParity");
+        let mut mat = PbrMaterial::default_clay(MaterialId(0), "WhiteMask");
+        mat.base_color = [1.0, 1.0, 1.0, 1.0];
+        mat.alpha_mode = AlphaMode::Mask;
+        mat.alpha_cutoff = 0.5;
+        mat.unlit = true;
+        let mid_mat = scene.add_material(mat);
+
+        // Centered red vertex-colored quad facing +Z
+        let mut cube = PrimitiveSpec::Cube { size: [1.6, 1.6, 1.6] }.build();
+        for v in &mut cube.vertices {
+            v.color = [1.0, 0.05, 0.05, 1.0];
+        }
+        let mesh_id = scene.add_mesh("RedCube", cube);
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            Entity {
+                id: eid,
+                name: "RedCube".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(mesh_id),
+                material_id: Some(mid_mat),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+        // Occluding plane in front with alpha=0.1 (< alpha_cutoff=0.5) must be discarded!
+        let mut mask_cut = PrimitiveSpec::Cube { size: [4.0, 4.0, 0.05] }.build();
+        for v in &mut mask_cut.vertices {
+            v.color = [0.0, 1.0, 0.0, 0.1];
+        }
+        let cut_mid = scene.add_mesh("Cutout", mask_cut);
+        let cut_eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            cut_eid,
+            Entity {
+                id: cut_eid,
+                name: "Cutout".into(),
+                parent: None,
+                transform: Transform::from_translation(Vec3::new(0.0, 0.0, 2.0)),
+                mesh_id: Some(cut_mid),
+                material_id: Some(mid_mat),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+
+        let cam = scene.active_camera_mut();
+        cam.position = Vec3::new(0.0, 0.0, 4.0);
+        cam.target = Vec3::ZERO;
+        cam.ortho_half_height = 1.5;
+
+        let img = render_cpu_studio_preview(&scene, 64, 64, false);
+        let cp = (32 * 64 + 32) * 4;
+        assert!(
+            img[cp] > 180 && img[cp + 1] < 90 && img[cp + 2] < 90,
+            "center pixel must show red vertex-colored cube through alpha-masked cutout, got ({}, {}, {})",
+            img[cp],
+            img[cp + 1],
+            img[cp + 2]
+        );
+
+        let quad = render_cpu_studio_preview(&scene, 64, 64, true);
+        assert_eq!(quad.len(), 64 * 64 * 4);
+    }
 }

@@ -405,13 +405,13 @@ impl BarySceneIR {
         sort_by_id(&mut self.nodes, |n| &n.id);
         sort_by_id(&mut self.animations, |a| &a.id);
         for clip in &mut self.animations {
-            clip.channels.sort_by(|a, b| {
+            crate::svg_blueprint::heapsort_by(&mut clip.channels, |a, b| {
                 let rank = |p: BaryAnimationPath| match p {
                     BaryAnimationPath::Translation => 0u8,
                     BaryAnimationPath::Rotation => 1u8,
                     BaryAnimationPath::Scale => 2u8,
                 };
-                a.node_id.cmp(&b.node_id).then_with(|| rank(a.path).cmp(&rank(b.path)))
+                a.node_id.cmp(&b.node_id).then_with(|| rank(a.path).cmp(&rank(b.path))).is_gt()
             });
         }
     }
@@ -1049,7 +1049,7 @@ pub fn export_scene_to_bary_ir(scene: &Scene) -> BarySceneIR {
         if sorted_kfs.is_empty() {
             continue;
         }
-        sorted_kfs.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::svg_blueprint::heapsort_by(&mut sorted_kfs, |a, b| a.time.total_cmp(&b.time).is_gt());
         let interp = match sorted_kfs[0].interpolation {
             InterpolationMode::Step => BaryAnimationInterpolation::Step,
             InterpolationMode::Linear => BaryAnimationInterpolation::Linear,
@@ -1736,7 +1736,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             ));
         }
     }
-    tex_map.sort_by_key(|&(k, _)| k);
+    crate::svg_blueprint::heapsort_by(&mut tex_map, |a, b| a.0 > b.0);
 
     // 4. Materials
     let mut mat_map: Vec<(&str, MaterialId)> = Vec::with_capacity(ir.materials.len());
@@ -1860,7 +1860,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
         scene.materials.insert(mid, pbr);
         mat_map.push((m.id.as_str(), mid));
     }
-    mat_map.sort_by_key(|&(k, _)| k);
+    crate::svg_blueprint::heapsort_by(&mut mat_map, |a, b| a.0 > b.0);
 
     // 5. Nodes (Pass 1: allocate entities & meshes)
     let mut node_map: Vec<(&str, EntityId)> = Vec::with_capacity(ir.nodes.len());
@@ -1972,7 +1972,7 @@ pub fn import_bary_ir_to_scene(ir: &BarySceneIR) -> Result<Scene, IoError> {
             pending_parents.push((eid, pid.as_str()));
         }
     }
-    node_map.sort_by_key(|&(k, _)| k);
+    crate::svg_blueprint::heapsort_by(&mut node_map, |a, b| a.0 > b.0);
 
     // Pass 2: wire parents through cycle-safe `Scene::set_parent`
     for (child_id, parent_str) in pending_parents {

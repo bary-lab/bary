@@ -143,7 +143,7 @@ pub fn encode_exr_f32(
         }
     }
     // OpenEXR spec mandates strict lexicographical ordering of channels in both header & scanline data
-    sorted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    crate::svg_blueprint::heapsort_by(&mut sorted, |a, b| a.name.as_bytes() > b.name.as_bytes());
     for pair in sorted.windows(2) {
         if pair[0].name == pair[1].name {
             return Err(format!("duplicate EXR channel name: '{}'", pair[0].name));
