@@ -43,6 +43,8 @@ pub use stl::{export_stl, export_stl_bytes, import_stl};
 pub use svg_blueprint::{export_svg_blueprint, export_svg_blueprint_string};
 pub use threemf::{export_3mf, export_3mf_bytes};
 #[cfg(feature = "full-io")]
+pub use threemf::{import_3mf, import_3mf_bytes};
+#[cfg(feature = "full-io")]
 pub use web_export::export_scene_to_bary_web_html;
 
 use bary_scene::{EntityId, Scene};
@@ -73,12 +75,12 @@ pub(crate) fn write_file_ensuring_parent(path: &Path, data: &[u8]) -> Result<(),
     Ok(())
 }
 
-/// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`).
+/// Auto-dispatch import based on file extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.usda`).
 pub fn import_asset(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<EntityId>, IoError> {
     import_asset_path(scene, path.as_ref(), None)
 }
 
-/// Import a 3D asset (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`), optionally evaluating glTF
+/// Import a 3D asset (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.usda`), optionally evaluating glTF
 /// skeletal/keyframe animation tracks at `anim_time` seconds (zero env-var mutation!).
 pub fn import_asset_at_time(
     scene: &mut Scene,
@@ -102,6 +104,8 @@ fn import_asset_path(
         "glb" | "gltf" => gltf_io::import_gltf_at_time(scene, path, anim_time),
         "obj" => obj::import_obj(scene, path),
         "stl" => stl::import_stl(scene, path),
+        #[cfg(feature = "full-io")]
+        "3mf" => threemf::import_3mf(scene, path),
         #[cfg(feature = "full-io")]
         "usda" | "usd" => usd::import_usda(scene, path),
         _ => Err(IoError::UnsupportedFormat(ext)),

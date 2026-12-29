@@ -1,9 +1,17 @@
-//! 3MF (3D Manufacturing Format, Core Spec 1.2.3) exporter with zero external ZIP dependencies.
-//! Produces compressed OPC/ZIP `.3mf` packages with per-entity meshes and sRGB base materials,
-//! directly readable by Bambu Studio, PrusaSlicer, OrcaSlicer, Cura, and Microsoft 3D Builder.
+//! 3MF (3D Manufacturing Format, Core Spec 1.2.3 + Materials Extension 1.2.1) importer & exporter
+//! with zero external ZIP/XML dependencies. Produces and reads compressed OPC/ZIP `.3mf` packages
+//! with instanced meshes, sRGB base materials, and `<m:colorgroup>` per-vertex `COLOR_0` colors,
+//! directly compatible with Bambu Studio, PrusaSlicer, OrcaSlicer, Cura, and Microsoft 3D Builder.
 
 use crate::IoError;
+use bary_geo::Vertex;
+#[cfg(feature = "full-io")]
+use bary_geo::TriMesh;
+#[cfg(feature = "full-io")]
+use bary_math::{Mat4, Transform, Vec2, Vec3};
 use bary_scene::Scene;
+#[cfg(feature = "full-io")]
+use bary_scene::{Entity, EntityId, MaterialId, PbrMaterial};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -35,13 +43,59 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+/// Pack Bary linear RGBA color as 3MF Core Spec §5.1.1 sRGB `0xRRGGBBAA`.
+fn pack_srgb_rgba(c: [f32; 4]) -> u32 {
+    let r = crate::cpu_pathtrace::lin_to_srgb_u8(if c[0].is_finite() { c[0] } else { 0.0 }) as u32;
+    let g = crate::cpu_pathtrace::lin_to_srgb_u8(if c[1].is_finite() { c[1] } else { 0.0 }) as u32;
+    let b = crate::cpu_pathtrace::lin_to_srgb_u8(if c[2].is_finite() { c[2] } else { 0.0 }) as u32;
+    let a =
+        (if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 } * 255.0).round() as u8 as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+#[cfg(feature = "full-io")]
+fn srgb_u8_to_lin(u: u8) -> f32 {
+    let x = f32::from(u) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Parse 3MF `#RRGGBB` or `#RRGGBBAA` sRGB hex color into Bary linear RGBA.
+#[cfg(feature = "full-io")]
+fn parse_hex_rgba(s: &str) -> [f32; 4] {
+    let h = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    let byte = |i: usize| -> u8 {
+        h.get(i..i + 2)
+            .and_then(|p| u8::from_str_radix(p, 16).ok())
+            .unwrap_or(0xFF)
+    };
+    if h.len() >= 6 {
+        let r = srgb_u8_to_lin(byte(0));
+        let g = srgb_u8_to_lin(byte(2));
+        let b = srgb_u8_to_lin(byte(4));
+        let a = if h.len() >= 8 { f32::from(byte(6)) / 255.0 } else { 1.0 };
+        [r, g, b, a]
+    } else {
+        [0.8, 0.8, 0.8, 1.0]
+    }
+}
+
+fn has_vertex_colors(verts: &[Vertex]) -> bool {
+    verts.iter().any(|v| {
+        v.color.iter().all(|c| c.is_finite())
+            && ((v.color[0] - 1.0).abs() > 1e-4
+                || (v.color[1] - 1.0).abs() > 1e-4
+                || (v.color[2] - 1.0).abs() > 1e-4
+                || (v.color[3] - 1.0).abs() > 1e-4)
+    })
+}
+
 /// Write Bary linear RGBA color as 3MF Core Spec §5.1.1 sRGB `#RRGGBBAA` directly into `out`.
 fn write_hex_rgba(out: &mut String, c: [f32; 4]) {
-    let r = crate::cpu_pathtrace::lin_to_srgb_u8(if c[0].is_finite() { c[0] } else { 0.0 });
-    let g = crate::cpu_pathtrace::lin_to_srgb_u8(if c[1].is_finite() { c[1] } else { 0.0 });
-    let b = crate::cpu_pathtrace::lin_to_srgb_u8(if c[2].is_finite() { c[2] } else { 0.0 });
-    let a = (if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 } * 255.0).round() as u8;
-    let _ = write!(out, "#{r:02X}{g:02X}{b:02X}{a:02X}");
+    let _ = write!(out, "#{:08X}", pack_srgb_rgba(c));
 }
 
 /// Convert a Bary world matrix (Y-up meters, column-major) into a 3MF Core Spec §4.1.2
@@ -78,14 +132,35 @@ fn is_identity_3mf(t: &[f32; 12]) -> bool {
 
 /// Build the compressed `.3mf` OPC ZIP archive in memory.
 /// Deduplicates shared `(MeshId, MaterialId, mirrored)` geometry into shared `<object>` resources
-/// referenced via 3MF Core Spec `<item objectid="..." transform="..."/>` instances.
+/// referenced via 3MF Core Spec `<item objectid="..." transform="..."/>` instances, and emits
+/// 3MF Materials Extension `<m:colorgroup>` resources whenever meshes carry per-vertex `COLOR_0`.
 #[inline(never)]
 pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
+    let any_vc = scene.entities.keys().any(|&eid| {
+        scene.is_effectively_visible(eid)
+            && scene
+                .entities
+                .get(&eid)
+                .and_then(|e| e.mesh_id)
+                .and_then(|mid| scene.meshes.get(&mid))
+                .is_some_and(|a| {
+                    !a.mesh.vertices.is_empty()
+                        && a.mesh.indices.len() >= 3
+                        && has_vertex_colors(&a.mesh.vertices)
+                })
+    });
+
     let mut xml = String::with_capacity(32 * 1024);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str(
-        "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n",
-    );
+    if any_vc {
+        xml.push_str(
+            "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\">\n",
+        );
+    } else {
+        xml.push_str(
+            "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n",
+        );
+    }
     let _ = writeln!(
         xml,
         "  <metadata name=\"Title\">{}</metadata>",
@@ -141,6 +216,42 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             }
         }
         if obj_id == 0 {
+            let vc_active = has_vertex_colors(&asset.mesh.vertices);
+            let mut v_cidx: Vec<u32> = Vec::new();
+            let (obj_pid, obj_pindex) = if vc_active {
+                let mc = ent
+                    .material_id
+                    .and_then(|id| scene.materials.get(&id))
+                    .map_or([1.0, 1.0, 1.0, 1.0], |m| m.base_color);
+                let mut v_packed = Vec::with_capacity(asset.mesh.vertices.len());
+                for v in &asset.mesh.vertices {
+                    let eff = [
+                        v.color[0] * mc[0],
+                        v.color[1] * mc[1],
+                        v.color[2] * mc[2],
+                        v.color[3] * mc[3],
+                    ];
+                    v_packed.push(pack_srgb_rgba(eff));
+                }
+                let mut palette = v_packed.clone();
+                palette.sort_unstable();
+                palette.dedup();
+                let cg_id = next_obj_id;
+                next_obj_id += 1;
+                let _ = writeln!(xml, "    <m:colorgroup id=\"{cg_id}\">");
+                for &rgba in &palette {
+                    let _ = writeln!(xml, "      <m:color color=\"#{rgba:08X}\"/>");
+                }
+                xml.push_str("    </m:colorgroup>\n");
+                v_cidx.reserve(v_packed.len());
+                for rgba in v_packed {
+                    v_cidx.push(palette.binary_search(&rgba).unwrap_or(0) as u32);
+                }
+                (cg_id, 0u32)
+            } else {
+                (1u32, pindex)
+            };
+
             obj_id = next_obj_id;
             next_obj_id += 1;
             obj_cache.extend_from_slice(&[mid.0, tag, u64::from(obj_id)]);
@@ -148,7 +259,7 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             let obj_name = if asset.name.is_empty() { &ent.name } else { &asset.name };
             let _ = writeln!(
                 xml,
-                "    <object id=\"{obj_id}\" name=\"{}\" type=\"model\" pid=\"1\" pindex=\"{pindex}\">",
+                "    <object id=\"{obj_id}\" name=\"{}\" type=\"model\" pid=\"{obj_pid}\" pindex=\"{obj_pindex}\">",
                 xml_escape(obj_name)
             );
             xml.push_str("      <mesh>\n        <vertices>\n");
@@ -165,11 +276,30 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
             for tri in asset.mesh.indices.chunks_exact(3) {
                 if tri[0] < v_len && tri[1] < v_len && tri[2] < v_len {
                     let (v2, v3) = if mirrored { (tri[2], tri[1]) } else { (tri[1], tri[2]) };
-                    let _ = writeln!(
-                        xml,
-                        "          <triangle v1=\"{}\" v2=\"{v2}\" v3=\"{v3}\"/>",
-                        tri[0]
-                    );
+                    if vc_active {
+                        let c0 = v_cidx[tri[0] as usize];
+                        let c1 = v_cidx[v2 as usize];
+                        let c2 = v_cidx[v3 as usize];
+                        if c0 == c1 && c1 == c2 {
+                            let _ = writeln!(
+                                xml,
+                                "          <triangle v1=\"{}\" v2=\"{v2}\" v3=\"{v3}\" p1=\"{c0}\"/>",
+                                tri[0]
+                            );
+                        } else {
+                            let _ = writeln!(
+                                xml,
+                                "          <triangle v1=\"{}\" v2=\"{v2}\" v3=\"{v3}\" p1=\"{c0}\" p2=\"{c1}\" p3=\"{c2}\"/>",
+                                tri[0]
+                            );
+                        }
+                    } else {
+                        let _ = writeln!(
+                            xml,
+                            "          <triangle v1=\"{}\" v2=\"{v2}\" v3=\"{v3}\"/>",
+                            tri[0]
+                        );
+                    }
                 }
             }
             xml.push_str("        </triangles>\n      </mesh>\n    </object>\n");
@@ -206,6 +336,566 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
 pub fn export_3mf(scene: &Scene, path: impl AsRef<Path>) -> Result<(), IoError> {
     let bytes = export_3mf_bytes(scene)?;
     crate::write_file_ensuring_parent(path.as_ref(), &bytes)
+}
+
+// ============================================================================
+// Zero-Dependency 3MF Importer (OPC/ZIP Central Directory + XML + Colorgroup)
+// ============================================================================
+
+#[cfg(feature = "full-io")]
+const MAX_3MF_XML_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(feature = "full-io")]
+fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
+}
+
+#[cfg(feature = "full-io")]
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// Locate and decompress `3D/3dmodel.model` (or first `.model` part) from a 3MF ZIP archive.
+#[cfg(feature = "full-io")]
+fn extract_3mf_model_xml(zip: &[u8]) -> Result<String, IoError> {
+    let bad = |msg: &str| IoError::UnsupportedFormat(format!("3mf: {msg}"));
+    if zip.len() < 22 {
+        return Err(bad("archive too short"));
+    }
+    let min_eocd = zip.len().saturating_sub(65_557);
+    let mut eocd = None;
+    let mut pos = zip.len() - 22;
+    loop {
+        if &zip[pos..pos + 4] == b"PK\x05\x06" {
+            eocd = Some(pos);
+            break;
+        }
+        if pos == min_eocd {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd.ok_or_else(|| bad("missing ZIP EOCD"))?;
+    let cd_count = read_u16_le(zip, eocd + 10).ok_or_else(|| bad("bad EOCD"))? as usize;
+    let cd_offset = read_u32_le(zip, eocd + 16).ok_or_else(|| bad("bad EOCD"))? as usize;
+
+    let mut cur = cd_offset;
+    let mut best: Option<(u16, usize, usize, usize)> = None; // (method, comp_size, uncomp_size, local_off)
+    for _ in 0..cd_count {
+        if cur + 46 > zip.len() || &zip[cur..cur + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = read_u16_le(zip, cur + 10).unwrap_or(99);
+        let comp_size = read_u32_le(zip, cur + 20).unwrap_or(0) as usize;
+        let uncomp_size = read_u32_le(zip, cur + 24).unwrap_or(0) as usize;
+        let name_len = read_u16_le(zip, cur + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(zip, cur + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(zip, cur + 32).unwrap_or(0) as usize;
+        let local_off = read_u32_le(zip, cur + 42).unwrap_or(0) as usize;
+        let name_end = cur + 46 + name_len;
+        if name_end > zip.len() {
+            break;
+        }
+        if let Ok(name) = std::str::from_utf8(&zip[cur + 46..name_end]) {
+            let lower = name.trim_start_matches('/').to_ascii_lowercase();
+            if lower == "3d/3dmodel.model" {
+                best = Some((method, comp_size, uncomp_size, local_off));
+                break;
+            }
+            if best.is_none() && lower.ends_with(".model") {
+                best = Some((method, comp_size, uncomp_size, local_off));
+            }
+        }
+        cur = name_end + extra_len + comment_len;
+    }
+
+    let (method, comp_size, uncomp_size, local_off) =
+        best.ok_or_else(|| bad("missing 3D/3dmodel.model entry"))?;
+    if uncomp_size > MAX_3MF_XML_BYTES {
+        return Err(bad("model XML exceeds 64 MiB limit"));
+    }
+    if local_off + 30 > zip.len() || &zip[local_off..local_off + 4] != b"PK\x03\x04" {
+        return Err(bad("corrupt local ZIP header"));
+    }
+    let lname = read_u16_le(zip, local_off + 26).unwrap_or(0) as usize;
+    let lextra = read_u16_le(zip, local_off + 28).unwrap_or(0) as usize;
+    let start = local_off + 30 + lname + lextra;
+    let end = start.checked_add(comp_size).ok_or_else(|| bad("overflow"))?;
+    let payload = zip.get(start..end).ok_or_else(|| bad("truncated entry"))?;
+
+    let raw = match method {
+        0 => payload.to_vec(),
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(payload, MAX_3MF_XML_BYTES)
+            .map_err(|_| bad("deflate decompression failed"))?,
+        _ => return Err(bad("unsupported ZIP compression method")),
+    };
+    String::from_utf8(raw).map_err(|_| bad("3dmodel.model is not valid UTF-8"))
+}
+
+#[cfg(feature = "full-io")]
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Extract an attribute value by exact name (boundary-checked against preceding whitespace).
+#[cfg(feature = "full-io")]
+fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut i = 0usize;
+    while i + kbytes.len() + 2 < bytes.len() {
+        if bytes[i].is_ascii_whitespace()
+            && bytes[i + 1..].starts_with(kbytes)
+            && bytes.get(i + 1 + kbytes.len()) == Some(&b'=')
+        {
+            let qpos = i + 2 + kbytes.len();
+            let q = *bytes.get(qpos)?;
+            if q == b'"' || q == b'\'' {
+                let start = qpos + 1;
+                if let Some(rel) = tag[start..].find(q as char) {
+                    return Some(&tag[start..start + rel]);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(feature = "full-io")]
+fn parse_f32_attr(tag: &str, key: &str) -> Option<f32> {
+    xml_attr(tag, key)?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+#[cfg(feature = "full-io")]
+fn parse_u32_attr(tag: &str, key: &str) -> Option<u32> {
+    xml_attr(tag, key)?.trim().parse::<u32>().ok()
+}
+
+/// Convert a 3MF Core Spec §4.1.2 row-vector 4x3 affine transform (Z-up in `unit_scale` meters)
+/// back into a Bary world matrix (Y-up meters, column-major): `B = S^T M S`, `t_b = u * S^T t`.
+#[cfg(feature = "full-io")]
+fn threemf_transform_to_bary(t: &[f32; 12], unit_scale: f32) -> Mat4 {
+    Mat4::from_cols_array(&[
+        t[0], t[2], -t[1], 0.0,
+        t[6], t[8], -t[7], 0.0,
+        -t[3], -t[5], t[4], 0.0,
+        t[9] * unit_scale, t[11] * unit_scale, -t[10] * unit_scale, 1.0,
+    ])
+}
+
+#[cfg(feature = "full-io")]
+struct Parsed3mfTri {
+    v: [u32; 3],
+    pid: Option<u32>,
+    p: [Option<u32>; 3],
+}
+
+#[cfg(feature = "full-io")]
+struct Parsed3mfObj {
+    id: u32,
+    name: String,
+    pid: Option<u32>,
+    pindex: Option<u32>,
+    verts: Vec<[f32; 3]>,
+    tris: Vec<Parsed3mfTri>,
+}
+
+#[cfg(feature = "full-io")]
+type BaseMatGroup = (u32, Vec<(String, [f32; 4])>);
+#[cfg(feature = "full-io")]
+type Built3mfObj = (u32, String, bary_scene::MeshId, Option<MaterialId>, TriMesh);
+
+/// Import a `.3mf` archive from raw bytes into `scene`, restoring instanced meshes, transforms,
+/// `<basematerials>` sRGB colors, and `<m:colorgroup>` per-vertex `COLOR_0` attributes.
+#[cfg(feature = "full-io")]
+#[inline(never)]
+pub fn import_3mf_bytes(
+    scene: &mut Scene,
+    bytes: &[u8],
+    fallback_name: &str,
+) -> Result<Vec<EntityId>, IoError> {
+    let xml = extract_3mf_model_xml(bytes)?;
+    let mut unit_scale = 1e-3f32;
+    let mut base_groups: Vec<BaseMatGroup> = Vec::new();
+    let mut color_groups: Vec<(u32, Vec<[f32; 4]>)> = Vec::new();
+    let mut objects: Vec<Parsed3mfObj> = Vec::new();
+    let mut items: Vec<(u32, Option<[f32; 12]>)> = Vec::new();
+
+    let mut cur_base: Option<usize> = None;
+    let mut cur_cg: Option<usize> = None;
+    let mut cur_obj: Option<usize> = None;
+
+    let mut rest = xml.as_str();
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        let Some(gt) = rest.find('>') else { break };
+        let tag = rest[..gt].trim();
+        rest = &rest[gt + 1..];
+        if tag.is_empty() || tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+        let closing = tag.starts_with('/');
+        let name_slice = tag.trim_start_matches('/');
+        let raw_name = name_slice
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let local_name = raw_name.rsplit(':').next().unwrap_or(raw_name);
+        if closing {
+            match local_name {
+                "basematerials" => cur_base = None,
+                "colorgroup" => cur_cg = None,
+                "object" => cur_obj = None,
+                _ => {}
+            }
+            continue;
+        }
+
+        match local_name {
+            "model" => {
+                if let Some(u) = xml_attr(tag, "unit") {
+                    unit_scale = match u.trim().to_ascii_lowercase().as_str() {
+                        "micron" => 1e-6,
+                        "millimeter" => 1e-3,
+                        "centimeter" => 1e-2,
+                        "inch" => 0.0254,
+                        "foot" => 0.3048,
+                        "meter" => 1.0,
+                        _ => 1e-3,
+                    };
+                }
+            }
+            "basematerials" => {
+                if let Some(id) = parse_u32_attr(tag, "id") {
+                    base_groups.push((id, Vec::new()));
+                    cur_base = Some(base_groups.len() - 1);
+                }
+            }
+            "base" => {
+                if let Some(idx) = cur_base {
+                    let name = xml_attr(tag, "name")
+                        .map(xml_unescape)
+                        .unwrap_or_else(|| "Material".to_string());
+                    let color = xml_attr(tag, "displaycolor")
+                        .map(parse_hex_rgba)
+                        .unwrap_or([0.8, 0.8, 0.8, 1.0]);
+                    base_groups[idx].1.push((name, color));
+                }
+            }
+            "colorgroup" => {
+                if let Some(id) = parse_u32_attr(tag, "id") {
+                    color_groups.push((id, Vec::new()));
+                    cur_cg = Some(color_groups.len() - 1);
+                }
+            }
+            "color" => {
+                if let Some(idx) = cur_cg
+                    && let Some(c) = xml_attr(tag, "color")
+                {
+                    color_groups[idx].1.push(parse_hex_rgba(c));
+                }
+            }
+            "object" => {
+                if let Some(id) = parse_u32_attr(tag, "id") {
+                    let name = xml_attr(tag, "name")
+                        .map(xml_unescape)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{fallback_name}_{id}"));
+                    objects.push(Parsed3mfObj {
+                        id,
+                        name,
+                        pid: parse_u32_attr(tag, "pid"),
+                        pindex: parse_u32_attr(tag, "pindex"),
+                        verts: Vec::new(),
+                        tris: Vec::new(),
+                    });
+                    cur_obj = Some(objects.len() - 1);
+                }
+            }
+            "vertex" => {
+                if let Some(idx) = cur_obj
+                    && let (Some(x), Some(y), Some(z)) = (
+                        parse_f32_attr(tag, "x"),
+                        parse_f32_attr(tag, "y"),
+                        parse_f32_attr(tag, "z"),
+                    )
+                {
+                    // Inverse of (X, -Z, Y) * 1000: Bary Y-up meters = (x, z, -y) * unit_scale
+                    objects[idx]
+                        .verts
+                        .push([x * unit_scale, z * unit_scale, -y * unit_scale]);
+                }
+            }
+            "triangle" => {
+                if let Some(idx) = cur_obj
+                    && let (Some(v1), Some(v2), Some(v3)) = (
+                        parse_u32_attr(tag, "v1"),
+                        parse_u32_attr(tag, "v2"),
+                        parse_u32_attr(tag, "v3"),
+                    )
+                {
+                    objects[idx].tris.push(Parsed3mfTri {
+                        v: [v1, v2, v3],
+                        pid: parse_u32_attr(tag, "pid"),
+                        p: [
+                            parse_u32_attr(tag, "p1"),
+                            parse_u32_attr(tag, "p2"),
+                            parse_u32_attr(tag, "p3"),
+                        ],
+                    });
+                }
+            }
+            "item" => {
+                if let Some(oid) = parse_u32_attr(tag, "objectid") {
+                    let mat = xml_attr(tag, "transform").and_then(|s| {
+                        let mut vals = [0.0f32; 12];
+                        let mut n = 0usize;
+                        for tok in s.split_whitespace() {
+                            if n < 12 {
+                                let v = tok.parse::<f32>().ok()?;
+                                if !v.is_finite() {
+                                    return None;
+                                }
+                                vals[n] = v;
+                                n += 1;
+                            }
+                        }
+                        (n == 12).then_some(vals)
+                    });
+                    items.push((oid, mat));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Register base materials in Scene
+    let mut base_mat_ids: Vec<(u32, Vec<MaterialId>)> = Vec::with_capacity(base_groups.len());
+    for (gid, entries) in &base_groups {
+        let mut ids = Vec::with_capacity(entries.len());
+        for (name, color) in entries {
+            let mut mat = PbrMaterial::default_clay(MaterialId(0), name.clone());
+            mat.base_color = *color;
+            ids.push(scene.add_material(mat));
+        }
+        base_mat_ids.push((*gid, ids));
+    }
+
+    let lookup_cg = |pid: u32, idx: u32| -> Option<[f32; 4]> {
+        color_groups
+            .iter()
+            .find(|(id, _)| *id == pid)
+            .and_then(|(_, cols)| cols.get(idx as usize).copied())
+    };
+    let lookup_bm = |pid: u32, idx: u32| -> Option<MaterialId> {
+        base_mat_ids
+            .iter()
+            .find(|(id, _)| *id == pid)
+            .and_then(|(_, ids)| ids.get(idx as usize).copied())
+    };
+
+    if items.is_empty() {
+        for obj in &objects {
+            if !obj.tris.is_empty() {
+                items.push((obj.id, None));
+            }
+        }
+    }
+
+    // Build shared (MeshId, Option<MaterialId>, TriMesh) cache per object id
+    let mut built: Vec<Built3mfObj> = Vec::new();
+    let mut created = Vec::new();
+    let mut vc_white_mat: Option<MaterialId> = None;
+
+    for (item_idx, &(oid, raw_t)) in items.iter().enumerate() {
+        let pos_in_built = match built.iter().position(|e| e.0 == oid) {
+            Some(i) => i,
+            None => {
+                let Some(obj) = objects.iter().find(|o| o.id == oid) else {
+                    continue;
+                };
+                if obj.verts.is_empty() || obj.tris.is_empty() {
+                    continue;
+                }
+                let v_len = obj.verts.len();
+                let mut vertices: Vec<Vertex> = obj
+                    .verts
+                    .iter()
+                    .map(|&p| Vertex::new(Vec3::from_array(p), Vec3::Y, Vec2::ZERO))
+                    .collect();
+                let mut assigned_color: Vec<Option<u32>> = vec![None; v_len];
+                let mut indices = Vec::with_capacity(obj.tris.len() * 3);
+                let mut used_vc = false;
+                let mut mat_id = obj
+                    .pid
+                    .and_then(|pid| lookup_bm(pid, obj.pindex.unwrap_or(0)));
+
+                for tri in &obj.tris {
+                    if tri.v[0] as usize >= v_len
+                        || tri.v[1] as usize >= v_len
+                        || tri.v[2] as usize >= v_len
+                    {
+                        continue;
+                    }
+                    let eff_pid = tri.pid.or(obj.pid);
+                    let p0 = tri.p[0].or(obj.pindex);
+                    let p1 = tri.p[1].or(p0);
+                    let p2 = tri.p[2].or(p0);
+
+                    if mat_id.is_none()
+                        && let (Some(pid), Some(ci)) = (eff_pid, p0)
+                    {
+                        mat_id = lookup_bm(pid, ci);
+                    }
+
+                    let mut out_v = tri.v;
+                    if let Some(pid) = eff_pid
+                        && color_groups.iter().any(|(id, _)| *id == pid)
+                    {
+                        let pidxs = [p0, p1, p2];
+                        for corner in 0..3 {
+                            if let Some(ci) = pidxs[corner]
+                                && let Some(col) = lookup_cg(pid, ci)
+                            {
+                                used_vc = true;
+                                let vi = out_v[corner] as usize;
+                                let packed = pack_srgb_rgba(col);
+                                match assigned_color[vi] {
+                                    None => {
+                                        vertices[vi].color = col;
+                                        assigned_color[vi] = Some(packed);
+                                    }
+                                    Some(prev) if prev == packed => {}
+                                    Some(_) => {
+                                        // Preserve sharp per-face color seams by splitting vertex
+                                        let mut dup = vertices[vi];
+                                        dup.color = col;
+                                        let new_idx = vertices.len() as u32;
+                                        vertices.push(dup);
+                                        assigned_color.push(Some(packed));
+                                        out_v[corner] = new_idx;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    indices.extend_from_slice(&out_v);
+                }
+                if indices.is_empty() {
+                    continue;
+                }
+                let mut mesh = TriMesh::from_parts(vertices, indices);
+                bary_geo::compute_crease_normals(&mut mesh, 38.0);
+                if used_vc {
+                    let wm = *vc_white_mat.get_or_insert_with(|| {
+                        let mut m = PbrMaterial::default_clay(MaterialId(0), "VertexColor");
+                        m.base_color = [1.0, 1.0, 1.0, 1.0];
+                        scene.add_material(m)
+                    });
+                    mat_id = Some(wm);
+                } else if mat_id.is_none() {
+                    mat_id = Some(scene.add_material(PbrMaterial::default_clay(
+                        MaterialId(0),
+                        format!("{}_Mat", obj.name),
+                    )));
+                }
+                let mesh_id = scene.add_mesh(obj.name.clone(), mesh.clone());
+                built.push((oid, obj.name.clone(), mesh_id, mat_id, mesh));
+                built.len() - 1
+            }
+        };
+
+        let (_, ref base_name, shared_mid, mat_id, ref base_mesh) = built[pos_in_built];
+        let (mesh_id, transform) = if let Some(t) = raw_t {
+            let m = threemf_transform_to_bary(&t, unit_scale);
+            let det = m.determinant();
+            let decomposed = if det.is_finite() && det > 1e-10 {
+                let (s, r, tr) = m.to_scale_rotation_translation();
+                let recon = Mat4::from_scale_rotation_translation(s, r, tr);
+                let max_err = m
+                    .to_cols_array()
+                    .iter()
+                    .zip(recon.to_cols_array().iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                if max_err < 1e-3 && s.is_finite() && r.is_finite() && tr.is_finite() {
+                    Some(Transform {
+                        translation: tr,
+                        rotation: r,
+                        scale: s,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(tf) = decomposed {
+                (shared_mid, tf)
+            } else {
+                let baked = base_mesh.transformed(m);
+                let baked_id = scene.add_mesh(format!("{base_name}_{item_idx}"), baked);
+                (baked_id, Transform::IDENTITY)
+            }
+        } else {
+            (shared_mid, Transform::IDENTITY)
+        };
+
+        let eid = scene.alloc_entity_id();
+        let ent_name = if items.iter().filter(|(id, _)| *id == oid).count() > 1 {
+            format!("{base_name}_{item_idx}")
+        } else {
+            base_name.clone()
+        };
+        scene.entities.insert(
+            eid,
+            Entity {
+                id: eid,
+                name: ent_name,
+                parent: None,
+                transform,
+                mesh_id: Some(mesh_id),
+                material_id: mat_id,
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec!["imported_3mf".to_string()],
+                metadata: Default::default(),
+            },
+        );
+        created.push(eid);
+    }
+
+    if created.is_empty() {
+        return Err(IoError::UnsupportedFormat("3mf: no buildable meshes found".into()));
+    }
+    scene.bump_version();
+    Ok(created)
+}
+
+/// Import a `.3mf` file from disk into `scene`.
+#[cfg(feature = "full-io")]
+pub fn import_3mf(scene: &mut Scene, path: impl AsRef<Path>) -> Result<Vec<EntityId>, IoError> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path)?;
+    let fallback = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Model3MF");
+    import_3mf_bytes(scene, &bytes, fallback)
 }
 
 // ============================================================================
@@ -410,5 +1100,91 @@ mod tests {
         assert_eq!(xml.matches("<object ").count(), 2);
         assert_eq!(xml.matches("<item ").count(), 21);
         assert!(xml.contains("transform="), "non-identity instances must carry 3MF transform");
+    }
+
+    #[test]
+    fn threemf_vertex_color_colorgroup_and_full_import_roundtrip() {
+        let mut scene = Scene::new_empty("MultiColor3MF");
+        let mut white_mat = PbrMaterial::default_clay(MaterialId(0), "PureWhite");
+        white_mat.base_color = [1.0, 1.0, 1.0, 1.0];
+        let white_id = scene.add_material(white_mat);
+
+        // Build a 2-triangle quad with distinct per-vertex linear RGB colors (red, green, blue, yellow)
+        let mut v0 = Vertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO);
+        let mut v1 = Vertex::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO);
+        let mut v2 = Vertex::new(Vec3::new(1.0, 0.0, 1.0), Vec3::Y, Vec2::ZERO);
+        let mut v3 = Vertex::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Y, Vec2::ZERO);
+        v0.color = [1.0, 0.0, 0.0, 1.0];
+        v1.color = [0.0, 1.0, 0.0, 1.0];
+        v2.color = [0.0, 0.0, 1.0, 1.0];
+        v3.color = [1.0, 1.0, 0.0, 1.0];
+        let mesh = TriMesh::from_parts(vec![v0, v1, v2, v3], vec![0, 1, 2, 0, 2, 3]);
+        let mid = scene.add_mesh("ColorQuad", mesh);
+
+        let e1 = scene.alloc_entity_id();
+        scene.entities.insert(
+            e1,
+            Entity {
+                id: e1,
+                name: "ColorQuad_A".into(),
+                parent: None,
+                transform: Transform {
+                    translation: Vec3::new(2.0, 0.5, -1.0),
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    scale: Vec3::ONE,
+                },
+                mesh_id: Some(mid),
+                material_id: Some(white_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: Default::default(),
+            },
+        );
+        // Second instance sharing the exact same mesh at a translated location
+        let mut e2_ent = scene.entities[&e1].clone();
+        e2_ent.id = scene.alloc_entity_id();
+        e2_ent.name = "ColorQuad_B".into();
+        e2_ent.transform = Transform::from_translation(Vec3::new(-3.0, 1.0, 0.0));
+        scene.entities.insert(e2_ent.id, e2_ent);
+
+        let bytes = export_3mf_bytes(&scene).expect("export 3mf with colorgroup");
+        let xml = extract_zip_entry(&bytes, "3D/3dmodel.model");
+        assert!(
+            xml.contains(r#"xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02""#),
+            "vertex-colored 3MF must declare Materials Extension namespace"
+        );
+        assert!(xml.contains("<m:colorgroup "), "expected <m:colorgroup>");
+        assert!(xml.contains("<m:color color=\"#FF0000FF\"/>"), "expected red colorgroup entry");
+        assert!(xml.contains("p2="), "gradient triangle must emit p1/p2/p3 indices");
+
+        // Full round-trip back into a clean Scene!
+        let mut imported = Scene::new_empty("Imported");
+        let ids = import_3mf_bytes(&mut imported, &bytes, "Roundtrip").expect("import 3mf");
+        assert_eq!(ids.len(), 2, "expected 2 instanced entities back from 3MF");
+        // Both instances share the same MeshId because both transforms are clean rigid transforms
+        let m0 = imported.entities[&ids[0]].mesh_id.unwrap();
+        let m1 = imported.entities[&ids[1]].mesh_id.unwrap();
+        assert_eq!(m0, m1, "instanced 3MF items must share a single MeshId");
+
+        // Verify per-vertex COLOR_0 round-tripped cleanly
+        let verts = &imported.meshes[&m0].mesh.vertices;
+        assert!(verts.iter().any(|v| v.color[0] > 0.99 && v.color[1] < 0.01 && v.color[2] < 0.01));
+        assert!(verts.iter().any(|v| v.color[0] < 0.01 && v.color[1] > 0.99 && v.color[2] < 0.01));
+        assert!(verts.iter().any(|v| v.color[0] < 0.01 && v.color[1] < 0.01 && v.color[2] > 0.99));
+        assert!(verts.iter().any(|v| v.color[0] > 0.99 && v.color[1] > 0.99 && v.color[2] < 0.01));
+
+        // Verify world-space translation & rotation round-trip on instance 0
+        let wm0 = imported.world_matrix(ids[0]);
+        let p_origin = wm0.transform_point3(Vec3::ZERO);
+        assert!((p_origin - Vec3::new(2.0, 0.5, -1.0)).length() < 1e-3);
+        let p_x = wm0.transform_point3(Vec3::X);
+        // Rotated +90 deg around Y maps (1,0,0) -> (0,0,-1), plus (2, 0.5, -1) = (2, 0.5, -2)
+        assert!((p_x - Vec3::new(2.0, 0.5, -2.0)).length() < 1e-3);
     }
 }

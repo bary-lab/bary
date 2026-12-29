@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.77] - 2026-12-29
+
+### Added — Full Bidirectional 3MF 1.2.3 Import/Export & Materials Extension `<m:colorgroup>` Per-Vertex `COLOR_0` Support
+- **3MF Materials Extension Per-Vertex Color Export (`crates/bary-io/src/threemf.rs`)**:
+  - Added conditional 3MF Materials and Properties Extension 1.2.1 (`xmlns:m`, `<m:colorgroup>`, `<m:color>`) export whenever meshes carry non-white `Vertex.color` (`COLOR_0`), modulating by material `base_color`, deduplicating sRGB color palettes, emitting compact flat `p1` or gradient `p1`/`p2`/`p3` triangle indices (with mirrored winding swap), and keeping uncolored meshes pure Core Spec 1.2.3.
+- **Zero-Dependency `.3mf` Importer (`crates/bary-io/src/{threemf.rs,lib.rs}`)**:
+  - Added `import_3mf` / `import_3mf_bytes` (`full-io`, wired into `import_asset()` for `.3mf` in `bary` & `bary-pro` while keeping `bary-lite <= 850 KiB`) with EOCD/Central-Directory ZIP parsing (Stored & Deflate with 64 MiB decompression cap), all 3MF length units (`micron`..`meter`), `<basematerials>` + `<m:colorgroup>` per-vertex `COLOR_0` preservation (splitting vertices cleanly at sharp face-color seams), and `<build><item transform="..."/>` instancing (`threemf_vertex_color_colorgroup_and_full_import_roundtrip`).
+
 ## [2.5.76] - 2026-12-29
 
 ### Added — Wavefront `.obj` Per-Vertex Color (`v x y z r g b`) & `.mtl` Subsurface Scattering (`Psub`/`Psubc`/`Psubr`) Bidirectional Round-Trip
