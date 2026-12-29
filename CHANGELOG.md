@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.78] - 2026-12-29
+
+### Fixed & Added — Bary DSL Camera `ortho`/DoF Parity, `subsurface_radius`/`normal_scale` Wiring & `| color()` Vertex-Color Pipe Modifier
+- **DSL Camera Optics & Orthographic Parity (`crates/bary-mcp/src/dsl.rs`)**:
+  - Added `ortho` / `ortho_half_height` support to `cam(...)` / `camera(...)` and fixed `cam("auto", ...)` silently dropping `ortho`, `focus`/`focus_distance`, `aperture`/`dof`, and `fstop`/`f_stop` parameters.
+- **Material & Vertex Color Parity (`crates/bary-mcp/src/{dsl.rs,tools.rs,lib.rs}`)**:
+  - Fixed `| mat(...)` hardcoding `subsurface_radius: None` (now parses `sss_radius` / `subsurface_radius`) and wired `norm_scale` / `normal_scale` in both DSL `| mat(...)` and MCP `cinema_create_material`.
+  - Added `| color(...)` / `| vertex_color(...)` pipe modifier supporting uniform RGB/RGBA/hex colors and vertical `bottom`/`top` linear gradients with copy-on-write mesh isolation for direct `COLOR_0` export to `.glb`, `.obj`, `.3mf`, `.usda`, and HTML (`dsl_camera_ortho_material_sss_radius_and_vertex_color_pipe`).
+
 ## [2.5.77] - 2026-12-29
 
 ### Added — Full Bidirectional 3MF 1.2.3 Import/Export & Materials Extension `<m:colorgroup>` Per-Vertex `COLOR_0` Support

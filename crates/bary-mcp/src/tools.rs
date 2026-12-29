@@ -1891,7 +1891,8 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                 opt_json(&args, "procedural_surface", "procedural_surface")?;
             #[cfg(not(feature = "full-tools"))]
             let procedural_surface = None;
-            Ok(ToolCallOutput::text(exec_one(
+            let norm_scale = opt_f32(&args, "normal_scale");
+            let out_res = exec_one(
                 shared,
                 Command::CreateCinemaMaterial {
                     name: req_str(&args, "name")?.to_string(),
@@ -1916,7 +1917,16 @@ fn dispatch_tool(shared: &SharedEngine, name: &str, args: Value) -> Result<ToolC
                     dispersion: opt_f32(&args, "dispersion"),
                     procedural_surface,
                 },
-            )?))
+            )?;
+            if let Some(ns) = norm_scale
+                && let Some(mid) = out_res.material_id
+                && let Ok(mut eng) = shared.engine.lock()
+                && let Some(m) = eng.scene_mut().materials.get_mut(&mid)
+            {
+                m.normal_scale = ns.clamp(0.0, 10.0);
+                eng.scene_mut().bump_version();
+            }
+            Ok(ToolCallOutput::text(out_res))
         }
         #[cfg(feature = "full-tools")]
         "cinema_add_area_light" => {

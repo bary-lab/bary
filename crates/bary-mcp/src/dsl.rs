@@ -30,9 +30,19 @@ use std::path::Path;
 use std::time::Instant;
 
 #[inline(never)]
+fn lock_eng(shared: &SharedEngine) -> Result<std::sync::MutexGuard<'_, bary_command::CommandEngine>, String> {
+    shared.engine.lock().map_err(|_| "scene lock poisoned".to_string())
+}
+
+#[inline(never)]
+fn not_found_err(id: EntityId) -> bary_command::CommandError {
+    bary_command::CommandError::Scene(bary_scene::SceneError::EntityNotFound(id))
+}
+
+#[inline(never)]
 fn exec_cmd(shared: &SharedEngine, cmd: Command) -> Result<CommandResult, String> {
     let res = {
-        let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+        let mut eng = lock_eng(shared)?;
         eng.execute(cmd, CommandSource::Script)
             .map_err(|e| e.to_string())?
     };
@@ -966,7 +976,7 @@ impl ExecState {
         if let Some(&id) = self.vars.get(clean) {
             return Ok(id);
         }
-        let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+        let eng = lock_eng(shared)?;
         for (&id, ent) in &eng.scene().entities {
             if ent.name.eq_ignore_ascii_case(clean) {
                 return Ok(id);
@@ -1414,23 +1424,19 @@ fn run_creator(
                 .ok_or_else(|| "import() requires a file path".to_string())?;
             let anim_time = stage.kn(state, "time|anim_time");
             let mut imported = Vec::new();
-            {
-                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
-                eng.commit_external_mutation(
-                    format!("Import {path}"),
-                    CommandSource::Script,
-                    |scene| {
-                        imported = bary_io::import_asset_at_time(scene, Path::new(&path), anim_time).map_err(|e| {
-                            bary_command::CommandError::Scene(
-                                bary_scene::SceneError::InvalidArgument(e.to_string()),
-                            )
-                        })?;
-                        Ok(())
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            shared.notify_changed();
+            commit_dsl_mut(
+                shared,
+                format!("Import {path}"),
+                CommandSource::Script,
+                &mut |scene| {
+                    imported = bary_io::import_asset_at_time(scene, Path::new(&path), anim_time).map_err(|e| {
+                        bary_command::CommandError::Scene(
+                            bary_scene::SceneError::InvalidArgument(e.to_string()),
+                        )
+                    })?;
+                    Ok(())
+                },
+            )?;
             let first = imported.first().copied();
             state.created_group = imported;
             Ok(first)
@@ -1591,6 +1597,10 @@ fn run_creator(
             Ok(None)
         }
         "cam" | "camera" => {
+            let ortho_opt = stage.kn(state, "ortho|ortho_half_height");
+            let focus_opt = stage.kn(state, "focus|focus_distance");
+            let aperture_opt = stage.kn(state, "aperture|dof");
+            let fstop_opt = stage.kn(state, "fstop|f_stop");
             if let Some(mode) = stage.str_arg(state, 0, "mode")
                 && mode.eq_ignore_ascii_case("auto")
             {
@@ -1633,36 +1643,39 @@ fn run_creator(
                         },
                     )?;
                 }
-                return Ok(None);
+            } else {
+                let pos = stage.vec3_arg(state, 0, "pos|position", [-2.6, 2.0, 3.4]);
+                let target = stage.vec3_arg(state, 1, "target|at", [0.0, 0.5, 0.0]);
+                let fov = stage.num(state, 2, "fov|fov_y_deg", 38.0);
+                let near = stage.kn(state, "near|clip_start");
+                let far = stage.kn(state, "far|clip_end");
+                let shift_x = stage.kn(state, "shift_x");
+                let shift_y = stage.kn(state, "shift_y");
+                exec_cmd(
+                    shared,
+                    Command::UpdateCamera {
+                        camera_id: None,
+                        position: Some(pos),
+                        target: Some(target),
+                        fov_y_deg: Some(fov),
+                        near,
+                        far,
+                        shift_x,
+                        shift_y,
+                        set_active: false,
+                    },
+                )?;
             }
-            let pos = stage.vec3_arg(state, 0, "pos|position", [-2.6, 2.0, 3.4]);
-            let target = stage.vec3_arg(state, 1, "target|at", [0.0, 0.5, 0.0]);
-            let fov = stage.num(state, 2, "fov|fov_y_deg", 38.0);
-            let near = stage.kn(state, "near|clip_start");
-            let far = stage.kn(state, "far|clip_end");
-            let shift_x = stage.kn(state, "shift_x");
-            let shift_y = stage.kn(state, "shift_y");
-            let focus_opt = stage.kn(state, "focus|focus_distance");
-            let aperture_opt = stage.kn(state, "aperture|dof");
-            let fstop_opt = stage.kn(state, "fstop|f_stop");
-            exec_cmd(
-                shared,
-                Command::UpdateCamera {
-                    camera_id: None,
-                    position: Some(pos),
-                    target: Some(target),
-                    fov_y_deg: Some(fov),
-                    near,
-                    far,
-                    shift_x,
-                    shift_y,
-                    set_active: false,
-                },
-            )?;
-            if (focus_opt.is_some() || aperture_opt.is_some() || fstop_opt.is_some())
+            if (ortho_opt.is_some()
+                || focus_opt.is_some()
+                || aperture_opt.is_some()
+                || fstop_opt.is_some())
                 && let Ok(mut eng) = shared.engine.lock()
             {
                 let cam = eng.scene_mut().active_camera_mut();
+                if let Some(hh) = ortho_opt {
+                    cam.ortho_half_height = if hh.is_finite() && hh > 1e-4 { hh } else { 0.0 };
+                }
                 if let Some(fd) = focus_opt {
                     cam.dof_focus_distance = fd.max(0.0);
                 }
@@ -1706,7 +1719,7 @@ fn run_creator(
                 },
             )?;
             let (cam_id, start_pos, target) = {
-                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                let eng = lock_eng(shared)?;
                 let cam = eng.scene().active_camera();
                 (cam.id.0, cam.position, cam.target)
             };
@@ -1859,6 +1872,22 @@ fn run_creator(
     }
 }
 
+#[inline(never)]
+fn commit_dsl_mut(
+    shared: &SharedEngine,
+    label: String,
+    source: CommandSource,
+    f: &mut dyn FnMut(&mut bary_scene::Scene) -> Result<(), bary_command::CommandError>,
+) -> Result<(), String> {
+    {
+        let mut eng = lock_eng(shared)?;
+        eng.commit_external_mutation(label, source, |scene| f(scene))
+            .map_err(|e| e.to_string())?;
+    }
+    shared.notify_changed();
+    Ok(())
+}
+
 /// Hollow out a solid entity mesh by exact wall thickness `thickness`, optionally opening one face
 /// (`"top" | "bottom" | "front" | "back" | "left" | "right" | "none"`), via `f64` CSG difference.
 fn apply_shell_op(
@@ -1870,11 +1899,11 @@ fn apply_shell_op(
     if !thickness.is_finite() || thickness <= 0.0 {
         return Err("shell() requires thickness > 0".to_string());
     }
-    let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
-    eng.commit_external_mutation(
+    commit_dsl_mut(
+        shared,
         format!("Shell Entity #{current} (t={thickness})"),
         CommandSource::Mcp,
-        |scene| {
+        &mut |scene| {
             let world_mat = scene.world_matrix(current);
             let inv_world = world_mat.inverse();
             let mid = scene
@@ -1960,7 +1989,6 @@ fn apply_shell_op(
             Ok(())
         },
     )
-    .map_err(|e| e.to_string())
 }
 
 fn apply_pipe_modifier(
@@ -1974,7 +2002,7 @@ fn apply_pipe_modifier(
             let new_name = stage
                 .str_arg(state, 0, "name")
                 .ok_or_else(|| "name() requires a string".to_string())?;
-            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let mut eng = lock_eng(shared)?;
             if let Some(ent) = eng.scene_mut().entities.get_mut(&current) {
                 ent.name = new_name.clone();
                 eng.scene_mut().bump_version();
@@ -2024,7 +2052,7 @@ fn apply_pipe_modifier(
         }
         "ground" => {
             let (min_y, cur) = {
-                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                let eng = lock_eng(shared)?;
                 let my = eng.scene().world_aabb(current).map(|b| b.min.y).unwrap_or(0.0);
                 let c = eng.scene().entities.get(&current).map(|e| e.transform.translation.to_array()).unwrap_or([0.0; 3]);
                 (my, c)
@@ -2048,7 +2076,7 @@ fn apply_pipe_modifier(
             let dz = stage.num(state, 99, "dz", 0.0);
 
             let (tb, sb, cur_pos) = {
-                let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+                let eng = lock_eng(shared)?;
                 let sc = eng.scene();
                 let tb = sc
                     .world_aabb(target_id)
@@ -2210,20 +2238,15 @@ fn apply_pipe_modifier(
         }
         "weld" | "clean" => {
             let eps = stage.num(state, 0, "eps|tolerance", 1e-4);
-            {
-                let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
-                eng.commit_external_mutation("Clean Mesh", CommandSource::Script, |scene| {
-                    let mid = scene.entities.get(&current).and_then(|e| e.mesh_id).ok_or(
-                        bary_command::CommandError::Scene(bary_scene::SceneError::EntityNotFound(current)),
-                    )?;
-                    if let Some(asset) = scene.meshes.get_mut(&mid) {
-                        asset.mesh.clean_mesh(eps, 1e-10);
-                    }
-                    Ok(())
-                })
-                .map_err(|e| e.to_string())?;
-            }
-            shared.notify_changed();
+            commit_dsl_mut(shared, "Clean Mesh".to_string(), CommandSource::Script, &mut |scene| {
+                let mid = scene.entities.get(&current).and_then(|e| e.mesh_id).ok_or(
+                    not_found_err(current),
+                )?;
+                if let Some(asset) = scene.meshes.get_mut(&mid) {
+                    asset.mesh.clean_mesh(eps, 1e-10);
+                }
+                Ok(())
+            })?;
             Ok(current)
         }
         "mat" | "material" => {
@@ -2288,7 +2311,7 @@ fn apply_pipe_modifier(
                         clearcoat_roughness: stage.kn(state, "cc_rough|clearcoat_roughness"),
                         subsurface: stage.kn(state, "sss|subsurface"),
                         subsurface_color: stage.kv3(state, "sss_color|subsurface_color"),
-                        subsurface_radius: None,
+                        subsurface_radius: stage.kv3(state, "sss_radius|subsurface_radius"),
                         anisotropy: stage.kn(state, "aniso|anisotropy"),
                         sheen: stage.kn(state, "sheen"),
                         sheen_tint: stage.kv3(state, "sheen_color|sheen_tint"),
@@ -2324,6 +2347,7 @@ fn apply_pipe_modifier(
                         ("irid|iridescence", &mut m.iridescence, 0.0, 1.0),
                         ("irid_ior|iridescence_ior", &mut m.iridescence_ior, 1.0, 3.0),
                         ("irid_nm|iridescence_thickness_nm", &mut m.iridescence_thickness_nm, 0.0, 2000.0),
+                        ("norm_scale|normal_scale", &mut m.normal_scale, 0.0, 10.0),
                     ] {
                         if let Some(v) = stage.kn(state, keys) { *dst = v.clamp(lo, hi); }
                     }
@@ -2338,6 +2362,72 @@ fn apply_pipe_modifier(
             };
 
             exec_cmd(shared, Command::AssignMaterial { entity_id: current, material_id: MaterialId(mat_id) })?;
+            Ok(current)
+        }
+        "color" | "vertex_color" => {
+            let alpha = stage.kn(state, "alpha|a").unwrap_or(1.0).clamp(0.0, 1.0);
+            let bottom = stage.kv3(state, "bottom|from");
+            let top = stage.kv3(state, "top|to");
+            let uniform = if bottom.is_some() && top.is_some() {
+                None
+            } else if let Some(s) = stage.str_arg(state, 0, "hex|color")
+                && let Some(rgb) = parse_hex_rgb(&s)
+            {
+                Some(rgb)
+            } else {
+                Some(stage.vec3_arg(state, 0, "color|rgb", [1.0, 1.0, 1.0]))
+            };
+            commit_dsl_mut(shared, "Vertex Color".to_string(), CommandSource::Script, &mut |scene| {
+                let old_mid = scene.entities.get(&current).and_then(|e| e.mesh_id).ok_or(
+                    not_found_err(current),
+                )?;
+                let shared_mesh = scene
+                    .entities
+                    .values()
+                    .filter(|e| e.mesh_id == Some(old_mid))
+                    .count()
+                    > 1;
+                let target_mid = if shared_mesh {
+                    let (name, cloned) = {
+                        let a = scene.meshes.get(&old_mid).ok_or(
+                            not_found_err(current),
+                        )?;
+                        (format!("{}_VC", a.name), a.mesh.clone())
+                    };
+                    let new_mid = scene.add_mesh(name, cloned);
+                    if let Some(ent) = scene.entities.get_mut(&current) {
+                        ent.mesh_id = Some(new_mid);
+                    }
+                    new_mid
+                } else {
+                    old_mid
+                };
+                if let Some(asset) = scene.meshes.get_mut(&target_mid) {
+                    if let (Some(c0), Some(c1)) = (bottom, top) {
+                        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for v in &asset.mesh.vertices {
+                            min_y = min_y.min(v.position[1]);
+                            max_y = max_y.max(v.position[1]);
+                        }
+                        let span = (max_y - min_y).max(1e-6);
+                        for v in &mut asset.mesh.vertices {
+                            let t = ((v.position[1] - min_y) / span).clamp(0.0, 1.0);
+                            v.color = [
+                                c0[0] + (c1[0] - c0[0]) * t,
+                                c0[1] + (c1[1] - c0[1]) * t,
+                                c0[2] + (c1[2] - c0[2]) * t,
+                                alpha,
+                            ];
+                        }
+                    } else if let Some(rgb) = uniform {
+                        for v in &mut asset.mesh.vertices {
+                            v.color = [rgb[0], rgb[1], rgb[2], alpha];
+                        }
+                    }
+                    asset.mesh.bump_generation();
+                }
+                Ok(())
+            })?;
             Ok(current)
         }
         other => Err(format!("unknown pipe modifier '| {other}(...)'")),
@@ -2357,7 +2447,7 @@ fn apply_pipe_group(
             let count = stage.u32_arg(state, 0, "count|n", 4).clamp(1, 256);
             let step = stage.vec3_arg(state, 1, "step|delta", [1.0, 0.0, 0.0]);
             let mut out = group.clone();
-            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let mut eng = lock_eng(shared)?;
             for &eid in &group {
                 let Some(e) = eng.scene().entities.get(&eid) else {
                     continue;
@@ -2408,7 +2498,7 @@ fn apply_pipe_group(
             let radius = stage.num(state, 1, "r|radius", 1.0);
             let rot_align = stage.bool_arg(state, 2, "rotate|align", true);
             let mut out = group.clone();
-            let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
+            let mut eng = lock_eng(shared)?;
             for &eid in &group {
                 let Some(e) = eng.scene().entities.get(&eid) else {
                     continue;
@@ -2558,7 +2648,7 @@ pub fn execute_bary_pipe_with_options(
     }
 
     let (entities, vertices, triangles) = {
-        let eng = shared.engine.lock().map_err(|e| e.to_string())?;
+        let eng = lock_eng(shared)?;
         let sc = eng.scene();
         (sc.entities.len(), sc.total_vertices(), sc.total_triangles())
     };

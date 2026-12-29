@@ -1412,4 +1412,36 @@ $c = cylinder(0.3, 1.0) | mat(color=[0.2, 0.5, 0.9], alpha=0.5)
         assert!((m2.base_color[3] - 0.5).abs() < 1e-4);
         assert_eq!(m2.alpha_mode, bary_scene::AlphaMode::Blend);
     }
+
+    #[test]
+    fn dsl_camera_ortho_material_sss_radius_and_vertex_color_pipe() {
+        let d = test_dispatcher();
+        let script = r##"
+clear()
+$a = box(1, 2, 1) | color(bottom=[1, 0, 0], top=[0, 0, 1]) | mat(color=[1, 1, 1], sss=0.5, sss_color=[0.9, 0.5, 0.3], sss_radius=[1.0, 0.35, 0.15], normal_scale=1.75)
+$b = sphere(0.5) | move(2, 0, 0) | color("#00ff00", alpha=0.8)
+cam("auto", ortho=2.5, focus=4.2, fstop=2.8)
+"##;
+        dsl::execute_bary_pipe(d.shared(), script).expect("ortho + sss_radius + vertex color script");
+        let eng = d.shared().engine.lock().unwrap();
+        let cam = eng.scene().active_camera();
+        assert!((cam.ortho_half_height - 2.5).abs() < 1e-4);
+        assert!((cam.dof_focus_distance - 4.2).abs() < 1e-4);
+        assert!(cam.dof_aperture > 0.0);
+
+        let ents: Vec<_> = eng.scene().entities.values().collect();
+        assert_eq!(ents.len(), 2);
+        let m0 = &eng.scene().materials[&ents[0].material_id.unwrap()];
+        assert!((m0.subsurface_radius[0] - 1.0).abs() < 1e-4);
+        assert!((m0.subsurface_radius[1] - 0.35).abs() < 1e-4);
+        assert!((m0.subsurface_radius[2] - 0.15).abs() < 1e-4);
+        assert!((m0.normal_scale - 1.75).abs() < 1e-4);
+
+        let mesh0 = &eng.scene().meshes[&ents[0].mesh_id.unwrap()].mesh;
+        assert!(mesh0.vertices.iter().any(|v| v.color[0] > 0.99 && v.color[2] < 0.01));
+        assert!(mesh0.vertices.iter().any(|v| v.color[2] > 0.99 && v.color[0] < 0.01));
+
+        let mesh1 = &eng.scene().meshes[&ents[1].mesh_id.unwrap()].mesh;
+        assert!(mesh1.vertices.iter().all(|v| v.color[1] > 0.99 && (v.color[3] - 0.8).abs() < 1e-4));
+    }
 }
