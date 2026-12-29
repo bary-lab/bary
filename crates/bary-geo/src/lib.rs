@@ -871,6 +871,54 @@ mod tests {
     }
 
     #[test]
+    fn geo_nodes_twist_taper_vertex_color_and_scatter_safety() {
+        let mut g = GeoNodeGraph::new("TwistedTaperedTower");
+        let n_box = g.add_node(
+            "Tower",
+            GeoNodeKind::Primitive {
+                spec: PrimitiveSpec::Cube { size: [2.0, 6.0, 2.0] },
+            },
+        );
+        let n_sub = g.add_node("Sub", GeoNodeKind::Subdivide { iterations: 2 });
+        let n_taper = g.add_node("Taper", GeoNodeKind::Taper { axis: 1, factor: -0.5 });
+        let n_twist = g.add_node("Twist", GeoNodeKind::Twist { axis: 1, angle_deg: 90.0 });
+        let n_col = g.add_node(
+            "GradColor",
+            GeoNodeKind::SetVertexColor {
+                color: [1.0, 0.1, 0.1, 1.0],
+                top_color: Some([0.1, 0.2, 1.0, 1.0]),
+                axis: 1,
+            },
+        );
+        let n_out = g.add_node("Out", GeoNodeKind::Output);
+        g.connect(n_box, n_sub, "geometry");
+        g.connect(n_sub, n_taper, "geometry");
+        g.connect(n_taper, n_twist, "geometry");
+        g.connect(n_twist, n_col, "geometry");
+        g.connect(n_col, n_out, "geometry");
+
+        let mesh = g.evaluate().expect("evaluate twisted tapered tower");
+        assert!(mesh.triangle_count() > 64);
+        // Bottom cross-section stays wider than top cross-section after factor=-0.5 taper
+        let max_r_bot = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[1] < -1.5)
+            .map(|v| v.position[0].hypot(v.position[2]))
+            .fold(0.0f32, f32::max);
+        let max_r_top = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[1] > 1.5)
+            .map(|v| v.position[0].hypot(v.position[2]))
+            .fold(0.0f32, f32::max);
+        assert!(max_r_bot > max_r_top * 1.4, "taper must narrow top ({max_r_top}) vs bottom ({max_r_bot})");
+        // Gradient vertex color transitions from red bottom to blue top
+        assert!(mesh.vertices.iter().any(|v| v.position[1] < -1.5 && v.color[0] > 0.8 && v.color[2] < 0.3));
+        assert!(mesh.vertices.iter().any(|v| v.position[1] > 1.5 && v.color[2] > 0.8 && v.color[0] < 0.3));
+    }
+
+    #[test]
     fn high_poly_50k_uv_sphere_clean_diagnostics_bvh_and_1000_raycasts() {
         use std::time::Instant;
 

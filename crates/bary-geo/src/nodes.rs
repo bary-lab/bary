@@ -103,8 +103,44 @@ pub enum GeoNodeKind {
         #[serde(default = "default_04")]
         factor: f32,
     },
+    /// Helical twist deformation around axis (`0=X, 1=Y, 2=Z`) across the mesh's axis span.
+    Twist {
+        #[serde(default = "default_1_u8")]
+        axis: u8,
+        #[serde(default = "default_twist_deg")]
+        angle_deg: f32,
+    },
+    /// Linear cross-section taper/flare along axis (`0=X, 1=Y, 2=Z`; `factor = -0.5` halves top width).
+    Taper {
+        #[serde(default = "default_1_u8")]
+        axis: u8,
+        #[serde(default = "default_taper")]
+        factor: f32,
+    },
+    /// Procedural `COLOR_0` vertex coloring (uniform `color`, or linear gradient to `top_color` along `axis`).
+    SetVertexColor {
+        #[serde(default = "default_white4")]
+        color: [f32; 4],
+        #[serde(default)]
+        top_color: Option<[f32; 4]>,
+        #[serde(default = "default_1_u8")]
+        axis: u8,
+    },
     Merge,
     Output,
+}
+
+fn default_1_u8() -> u8 {
+    1
+}
+fn default_twist_deg() -> f32 {
+    90.0
+}
+fn default_taper() -> f32 {
+    -0.5
+}
+fn default_white4() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
 }
 
 fn default_one3() -> [f32; 3] {
@@ -203,6 +239,39 @@ enum GeoValue {
 }
 
 impl GeoNodeGraph {
+    /// Create a new empty procedural geometry DAG.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            nodes: BTreeMap::new(),
+            links: Vec::new(),
+        }
+    }
+
+    /// Append a node with an auto-assigned unique `u32` ID and return that ID.
+    pub fn add_node(&mut self, name: impl Into<String>, kind: GeoNodeKind) -> u32 {
+        let id = self.nodes.keys().next_back().map_or(1, |&k| k + 1);
+        self.nodes.insert(
+            id,
+            GeoNode {
+                id,
+                name: name.into(),
+                kind,
+                ui_pos: [(id as f32) * 180.0, 80.0],
+            },
+        );
+        id
+    }
+
+    /// Connect output of `from_node` to input `to_port` on `to_node`.
+    pub fn connect(&mut self, from_node: u32, to_node: u32, to_port: impl Into<String>) {
+        self.links.push(GeoLink {
+            from_node,
+            to_node,
+            to_port: to_port.into(),
+        });
+    }
+
     /// Preset 1: Procedural Multi-Octave Alpine Terrain (`Plane` -> `DisplaceNoise` -> `Output`).
     pub fn preset_procedural_terrain() -> Self {
         let mut nodes = BTreeMap::new();
@@ -745,6 +814,126 @@ impl GeoNodeGraph {
                 he.taubin_smooth(*iterations, *factor);
                 GeoValue::Mesh(he.to_trimesh(false))
             }
+            GeoNodeKind::Twist { axis, angle_deg } => {
+                let src = inputs_for("geometry")
+                    .into_iter()
+                    .next()
+                    .ok_or(GeoNodeError::MissingInput {
+                        node_id: id,
+                        port: "geometry",
+                    })?;
+                let mut m = expect_mesh(self.eval_node(src, cache, visiting)?)?;
+                let ax = (*axis).min(2) as usize;
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for v in &m.vertices {
+                    let c = v.position[ax];
+                    if c.is_finite() {
+                        lo = lo.min(c);
+                        hi = hi.max(c);
+                    }
+                }
+                let span = (hi - lo).max(1e-6);
+                let total_rad = if angle_deg.is_finite() { angle_deg.to_radians() } else { 0.0 };
+                let (u_ax, v_ax) = match ax {
+                    0 => (1usize, 2usize),
+                    2 => (0usize, 1usize),
+                    _ => (0usize, 2usize),
+                };
+                for v in &mut m.vertices {
+                    let t = ((v.position[ax] - lo) / span - 0.5).clamp(-0.5, 0.5);
+                    let ang = t * total_rad;
+                    let (s, c) = ang.sin_cos();
+                    let pu = v.position[u_ax];
+                    let pv = v.position[v_ax];
+                    v.position[u_ax] = pu * c - pv * s;
+                    v.position[v_ax] = pu * s + pv * c;
+                }
+                m.recompute_normals();
+                GeoValue::Mesh(m)
+            }
+            GeoNodeKind::Taper { axis, factor } => {
+                let src = inputs_for("geometry")
+                    .into_iter()
+                    .next()
+                    .ok_or(GeoNodeError::MissingInput {
+                        node_id: id,
+                        port: "geometry",
+                    })?;
+                let mut m = expect_mesh(self.eval_node(src, cache, visiting)?)?;
+                let ax = (*axis).min(2) as usize;
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for v in &m.vertices {
+                    let c = v.position[ax];
+                    if c.is_finite() {
+                        lo = lo.min(c);
+                        hi = hi.max(c);
+                    }
+                }
+                let span = (hi - lo).max(1e-6);
+                let fac = if factor.is_finite() { factor.clamp(-0.99, 10.0) } else { 0.0 };
+                let (u_ax, v_ax) = match ax {
+                    0 => (1usize, 2usize),
+                    2 => (0usize, 1usize),
+                    _ => (0usize, 2usize),
+                };
+                for v in &mut m.vertices {
+                    let t = ((v.position[ax] - lo) / span).clamp(0.0, 1.0);
+                    let sc = (1.0 + fac * t).max(0.01);
+                    v.position[u_ax] *= sc;
+                    v.position[v_ax] *= sc;
+                }
+                m.recompute_normals();
+                GeoValue::Mesh(m)
+            }
+            GeoNodeKind::SetVertexColor { color, top_color, axis } => {
+                let src = inputs_for("geometry")
+                    .into_iter()
+                    .next()
+                    .ok_or(GeoNodeError::MissingInput {
+                        node_id: id,
+                        port: "geometry",
+                    })?;
+                let mut m = expect_mesh(self.eval_node(src, cache, visiting)?)?;
+                let c0 = [
+                    color[0].clamp(0.0, 1.0),
+                    color[1].clamp(0.0, 1.0),
+                    color[2].clamp(0.0, 1.0),
+                    color[3].clamp(0.0, 1.0),
+                ];
+                if let Some(tc) = top_color {
+                    let ax = (*axis).min(2) as usize;
+                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for v in &m.vertices {
+                        let c = v.position[ax];
+                        if c.is_finite() {
+                            lo = lo.min(c);
+                            hi = hi.max(c);
+                        }
+                    }
+                    let span = (hi - lo).max(1e-6);
+                    let c1 = [
+                        tc[0].clamp(0.0, 1.0),
+                        tc[1].clamp(0.0, 1.0),
+                        tc[2].clamp(0.0, 1.0),
+                        tc[3].clamp(0.0, 1.0),
+                    ];
+                    for v in &mut m.vertices {
+                        let t = ((v.position[ax] - lo) / span).clamp(0.0, 1.0);
+                        v.color = [
+                            c0[0] + (c1[0] - c0[0]) * t,
+                            c0[1] + (c1[1] - c0[1]) * t,
+                            c0[2] + (c1[2] - c0[2]) * t,
+                            c0[3] + (c1[3] - c0[3]) * t,
+                        ];
+                    }
+                } else {
+                    for v in &mut m.vertices {
+                        v.color = c0;
+                    }
+                }
+                m.bump_generation();
+                GeoValue::Mesh(m)
+            }
             GeoNodeKind::Merge => {
                 let srcs: Vec<u32> = self
                     .links
@@ -794,22 +983,29 @@ impl SimpleRng {
 }
 
 fn scatter_on_mesh(mesh: &TriMesh, count: usize, seed: u32) -> Vec<ScatterPoint> {
-    let tri_count = mesh.triangle_count();
-    if tri_count == 0 {
-        return Vec::new();
-    }
-    // Build area CDF for exact uniform surface density
-    let mut cdf = Vec::with_capacity(tri_count);
+    let vlen = mesh.vertices.len();
+    let mut valid_tris: Vec<[usize; 3]> = Vec::new();
+    let mut cdf = Vec::new();
     let mut total_area = 0.0f32;
     for tri in mesh.indices.chunks_exact(3) {
-        let p0 = mesh.vertices[tri[0] as usize].pos();
-        let p1 = mesh.vertices[tri[1] as usize].pos();
-        let p2 = mesh.vertices[tri[2] as usize].pos();
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vlen || i1 >= vlen || i2 >= vlen {
+            continue;
+        }
+        let p0 = mesh.vertices[i0].pos();
+        let p1 = mesh.vertices[i1].pos();
+        let p2 = mesh.vertices[i2].pos();
+        if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+            continue;
+        }
         let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
-        total_area += area;
-        cdf.push(total_area);
+        if area.is_finite() && area > 1e-10 {
+            total_area += area;
+            cdf.push(total_area);
+            valid_tris.push([i0, i1, i2]);
+        }
     }
-    if total_area <= 1e-8 {
+    if valid_tris.is_empty() || total_area <= 1e-8 {
         return Vec::new();
     }
 
@@ -819,11 +1015,11 @@ fn scatter_on_mesh(mesh: &TriMesh, count: usize, seed: u32) -> Vec<ScatterPoint>
         let target = rng.next_f32() * total_area;
         let ti = cdf
             .binary_search_by(|a| a.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Less))
-            .unwrap_or_else(|i| i.min(tri_count - 1));
-        let base = ti * 3;
-        let v0 = &mesh.vertices[mesh.indices[base] as usize];
-        let v1 = &mesh.vertices[mesh.indices[base + 1] as usize];
-        let v2 = &mesh.vertices[mesh.indices[base + 2] as usize];
+            .unwrap_or_else(|i| i.min(valid_tris.len() - 1));
+        let [i0, i1, i2] = valid_tris[ti];
+        let v0 = &mesh.vertices[i0];
+        let v1 = &mesh.vertices[i1];
+        let v2 = &mesh.vertices[i2];
         let r1 = rng.next_f32().sqrt();
         let r2 = rng.next_f32();
         let a = 1.0 - r1;

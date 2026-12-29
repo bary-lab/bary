@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.83] - 2026-12-29
+
+### Added & Fixed — `GeoNodeGraph` `Twist`, `Taper` & `SetVertexColor` Procedural Nodes + `scatter_on_mesh` Safety Guard
+- **Procedural Deformer & Color Nodes (`crates/bary-geo/src/{nodes.rs,lib.rs}`)**:
+  - Added `GeoNodeKind::Twist` (helical twist along X/Y/Z axis span with normal/tangent recomputation), `GeoNodeKind::Taper` (linear cross-section taper/flare along X/Y/Z), and `GeoNodeKind::SetVertexColor` (uniform or axis-gradient `COLOR_0` vertex coloring directly inside procedural DAGs).
+  - Hardened `scatter_on_mesh()` against out-of-bounds triangle indices and non-finite vertex positions (`geo_nodes_twist_taper_vertex_color_and_scatter_safety`).
+
 ## [2.5.82] - 2026-12-29
 
 ### Added — High-Poly Parallel Sculpt Engine `Flatten`, `Scrape` & Symmetrical `Paint` (`COLOR_0`) Brushes
