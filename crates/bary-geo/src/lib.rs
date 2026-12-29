@@ -1220,4 +1220,65 @@ mod tests {
             "thin beveled glass pane must have zero normal pillowing across flat interior ({exact_planar}/{interior_front})"
         );
     }
+
+    #[test]
+    fn half_edge_and_csg_boolean_preserve_and_interpolate_vertex_colors() {
+        // 1. Gradient vertex-colored cube: Y <= 0 is red [1, 0.1, 0.1], Y > 0 is blue [0.1, 0.2, 1]
+        let mut cube = PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }.build();
+        for v in &mut cube.vertices {
+            v.color = if v.position[1] > 0.0 {
+                [0.1, 0.2, 1.0, 1.0]
+            } else {
+                [1.0, 0.1, 0.1, 1.0]
+            };
+        }
+
+        let he = HalfEdgeMesh::from_trimesh(&cube, true);
+        let top = he.select_faces_by_normal(bary_math::Vec3::Y, 0.9);
+        let extruded = he.extrude_faces(&top, 0.5, None);
+        let inset = extruded.inset_faces(&extruded.select_faces_by_normal(bary_math::Vec3::Y, 0.9), 0.25, 0.0);
+        let beveled = inset.bevel(0.15, 1);
+        let subdiv = beveled.catmull_clark_subdivide(1);
+        let mirrored = subdiv.mirror(0, true);
+        let out_mesh = mirrored.to_trimesh(false);
+
+        let top_v = out_mesh.vertices.iter().filter(|v| v.position[1] > 0.7).collect::<Vec<_>>();
+        let bot_v = out_mesh.vertices.iter().filter(|v| v.position[1] < -0.3).collect::<Vec<_>>();
+        assert!(!top_v.is_empty() && !bot_v.is_empty());
+        assert!(
+            top_v.iter().all(|v| v.color[2] > 0.7 && v.color[0] < 0.35),
+            "Top extruded/beveled/subdivided vertices must stay blue"
+        );
+        assert!(
+            bot_v.iter().all(|v| v.color[0] > 0.7 && v.color[2] < 0.35),
+            "Bottom vertices must stay red"
+        );
+        // Subdivided mid-height vertices must smoothly interpolate between red & blue (never wiped to white!)
+        let has_blended = out_mesh
+            .vertices
+            .iter()
+            .any(|v| v.color[0] > 0.35 && v.color[0] < 0.75 && v.color[2] > 0.35 && v.color[2] < 0.75);
+        assert!(has_blended, "Catmull-Clark/bevel midpoints must interpolate vertex colors");
+
+        // 2. CSG difference between crimson body and emerald cutter preserves both operand colors!
+        let mut body = PrimitiveSpec::Cube { size: [2.0, 2.0, 2.0] }.build();
+        for v in &mut body.vertices {
+            v.color = [0.95, 0.15, 0.10, 1.0];
+        }
+        let mut cutter = PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }
+            .build()
+            .transformed(bary_math::Mat4::from_translation(bary_math::Vec3::new(0.6, 0.6, 0.6)));
+        for v in &mut cutter.vertices {
+            v.color = [0.10, 0.90, 0.30, 1.0];
+        }
+        let csg = csg_boolean(&body, &cutter, BooleanOp::Difference);
+        assert!(
+            csg.vertices.iter().any(|v| v.color[0] > 0.85 && v.color[1] < 0.25),
+            "CSG exterior must preserve crimson operand vertex colors"
+        );
+        assert!(
+            csg.vertices.iter().any(|v| v.color[1] > 0.80 && v.color[0] < 0.25),
+            "CSG carved pocket must preserve emerald cutter vertex colors"
+        );
+    }
 }

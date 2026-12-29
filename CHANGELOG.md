@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.74] - 2026-12-29
+
+### Fixed — `bary-geo` `HalfEdgeMesh` & CSG Boolean `COLOR_0` Vertex Color Preservation and Smooth Interpolation
+- **Lossless Vertex Color Pipeline Across Modeling & Booleans (`crates/bary-geo/src/{half_edge.rs,boolean.rs,lib.rs}`)**:
+  - Fixed a real modeling data-loss bug where `HalfEdgeMesh` (`from_trimesh`, `extrude_faces`, `inset_faces`, `bevel`, `catmull_clark_subdivide`, `mirror`, `to_trimesh`) and BSP CSG booleans (`csg_boolean`) silently reset `Vertex.color` (`COLOR_0`) to opaque white.
+  - Added `HeVertex.color` (`[f32; 4]`) and `CsgVertex.color` with smooth bilinear/barycentric interpolation across Catmull-Clark face/edge points, bevel/inset chamfers, and BSP plane splits (`half_edge_and_csg_boolean_preserve_and_interpolate_vertex_colors`, `38/38` `bary-geo` tests).
+
 ## [2.5.73] - 2026-12-29
 
 ### Added — glTF 2.0 `.glb` Subsurface Scattering Round-Trip & Pure-CPU Path Tracer Subsurface Wrap/Backlit Translucency (`0 B` in `bary-lite`)

@@ -14,7 +14,43 @@ use thiserror::Error;
 pub struct HeVertex {
     pub pos: Vec3,
     pub uv: Vec2,
+    pub color: [f32; 4],
     pub outgoing: Option<usize>,
+}
+
+#[inline]
+fn sanitize_c4(c: [f32; 4]) -> [f32; 4] {
+    [
+        if c[0].is_finite() { c[0].clamp(0.0, 1.0) } else { 1.0 },
+        if c[1].is_finite() { c[1].clamp(0.0, 1.0) } else { 1.0 },
+        if c[2].is_finite() { c[2].clamp(0.0, 1.0) } else { 1.0 },
+        if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 },
+    ]
+}
+
+#[inline]
+fn lerp_c4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+fn avg_face_color(vertices: &[HeVertex], fv: &[usize]) -> [f32; 4] {
+    if fv.is_empty() {
+        return [1.0; 4];
+    }
+    let mut s = [0.0f32; 4];
+    for &vi in fv {
+        let c = vertices[vi].color;
+        for k in 0..4 {
+            s[k] += c[k];
+        }
+    }
+    let inv = 1.0 / fv.len() as f32;
+    [s[0] * inv, s[1] * inv, s[2] * inv, s[3] * inv]
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +141,16 @@ impl HalfEdgeMesh {
         uvs: Vec<Vec2>,
         polygons: &[Vec<usize>],
     ) -> (Self, HalfEdgeBuildDiagnostics) {
+        Self::from_polygons_with_colors_checked(positions, uvs, &[], polygons)
+    }
+
+    /// Construct from polygon face vertex-index lists while preserving optional per-vertex RGBA `COLOR_0`.
+    pub fn from_polygons_with_colors_checked(
+        positions: Vec<Vec3>,
+        uvs: Vec<Vec2>,
+        colors: &[[f32; 4]],
+        polygons: &[Vec<usize>],
+    ) -> (Self, HalfEdgeBuildDiagnostics) {
         let mut diag = HalfEdgeBuildDiagnostics::default();
         let mut finite_mask = Vec::with_capacity(positions.len());
         let mut vertices: Vec<HeVertex> = positions
@@ -121,9 +167,11 @@ impl HalfEdgeMesh {
                     .copied()
                     .filter(|u| u.is_finite())
                     .unwrap_or(Vec2::ZERO);
+                let color = colors.get(i).copied().map(sanitize_c4).unwrap_or([1.0; 4]);
                 HeVertex {
                     pos: if is_fin { pos } else { Vec3::ZERO },
                     uv,
+                    color,
                     outgoing: None,
                 }
             })
@@ -272,6 +320,16 @@ impl HalfEdgeMesh {
         Self::from_polygons_checked(positions, uvs, polygons).0
     }
 
+    /// Construct from polygon face lists with per-vertex RGBA `COLOR_0` (infallible, manifold-safe).
+    pub fn from_polygons_with_colors(
+        positions: Vec<Vec3>,
+        uvs: Vec<Vec2>,
+        colors: &[[f32; 4]],
+        polygons: &[Vec<usize>],
+    ) -> Self {
+        Self::from_polygons_with_colors_checked(positions, uvs, colors, polygons).0
+    }
+
     /// Hardened construction from a `TriMesh`, returning both the guaranteed-valid `HalfEdgeMesh`
     /// and complete build diagnostics (skipped degenerate/OOB/non-manifold faces & edge counts).
     pub fn from_trimesh_checked(
@@ -282,6 +340,7 @@ impl HalfEdgeMesh {
         let mut pos_map = crate::mesh::SpatialGridIndex::new();
         let mut positions = Vec::new();
         let mut uvs = Vec::new();
+        let mut colors = Vec::new();
         let mut remap = vec![usize::MAX; mesh.vertices.len()];
 
         for (i, v) in mesh.vertices.iter().enumerate() {
@@ -300,6 +359,7 @@ impl HalfEdgeMesh {
                 positions.push(p);
                 let uv = Vec2::from_array(v.uv);
                 uvs.push(if uv.is_finite() { uv } else { Vec2::ZERO });
+                colors.push(sanitize_c4(v.color));
             }
             remap[i] = idx;
         }
@@ -402,7 +462,7 @@ impl HalfEdgeMesh {
             out_polys
         };
 
-        let (he, poly_diag) = Self::from_polygons_checked(positions, uvs, &polys);
+        let (he, poly_diag) = Self::from_polygons_with_colors_checked(positions, uvs, &colors, &polys);
         diag.skipped_degenerate_faces += poly_diag.skipped_degenerate_faces;
         diag.skipped_non_manifold_faces += poly_diag.skipped_non_manifold_faces;
         diag.skipped_out_of_bounds_faces += poly_diag.skipped_out_of_bounds_faces;
@@ -560,7 +620,9 @@ impl HalfEdgeMesh {
                 let base = vertices.len() as u32;
                 for &vi in &fv {
                     let v = &self.vertices[vi];
-                    vertices.push(Vertex::new(v.pos, n, v.uv));
+                    let mut vert = Vertex::new(v.pos, n, v.uv);
+                    vert.color = v.color;
+                    vertices.push(vert);
                 }
                 for k in 1..(fv.len() - 1) {
                     indices.extend_from_slice(&[base, base + k as u32, base + k as u32 + 1]);
@@ -571,7 +633,11 @@ impl HalfEdgeMesh {
             let vertices: Vec<Vertex> = self
                 .vertices
                 .iter()
-                .map(|v| Vertex::new(v.pos, Vec3::Y, v.uv))
+                .map(|v| {
+                    let mut vert = Vertex::new(v.pos, Vec3::Y, v.uv);
+                    vert.color = v.color;
+                    vert
+                })
                 .collect();
             let mut indices = Vec::new();
             for fi in 0..self.faces.len() {
@@ -646,6 +712,7 @@ impl HalfEdgeMesh {
 
         let mut positions: Vec<Vec3> = self.vertices.iter().map(|v| v.pos).collect();
         let mut uvs: Vec<Vec2> = self.vertices.iter().map(|v| v.uv).collect();
+        let mut colors: Vec<[f32; 4]> = self.vertices.iter().map(|v| v.color).collect();
 
         // Duplicate vertices touched by selected faces
         let mut dup_map: HashMap<usize, usize> = HashMap::new();
@@ -655,6 +722,7 @@ impl HalfEdgeMesh {
                     let nid = positions.len();
                     positions.push(self.vertices[vi].pos + offset);
                     uvs.push(self.vertices[vi].uv);
+                    colors.push(self.vertices[vi].color);
                     nid
                 });
             }
@@ -700,7 +768,7 @@ impl HalfEdgeMesh {
             }
         }
 
-        Self::from_polygons(positions, uvs, &new_polys)
+        Self::from_polygons_with_colors(positions, uvs, &colors, &new_polys)
     }
 
     /// Inset selected faces inward by `thickness` (0..0.95) and optional `depth` offset along normal.
@@ -717,6 +785,7 @@ impl HalfEdgeMesh {
 
         let mut positions: Vec<Vec3> = self.vertices.iter().map(|v| v.pos).collect();
         let mut uvs: Vec<Vec2> = self.vertices.iter().map(|v| v.uv).collect();
+        let mut colors: Vec<[f32; 4]> = self.vertices.iter().map(|v| v.color).collect();
         let mut new_polys = Vec::new();
 
         for fi in 0..self.faces.len() {
@@ -726,6 +795,7 @@ impl HalfEdgeMesh {
                 continue;
             }
             let center = self.face_centroid(fi);
+            let face_col = avg_face_color(&self.vertices, &fv);
             let normal = self.face_normal(fi);
             let mut inner = Vec::with_capacity(fv.len());
             for &vi in &fv {
@@ -734,6 +804,7 @@ impl HalfEdgeMesh {
                 let nid = positions.len();
                 positions.push(inset_p);
                 uvs.push(self.vertices[vi].uv);
+                colors.push(lerp_c4(self.vertices[vi].color, face_col, t));
                 inner.push(nid);
             }
             // Inner face
@@ -746,7 +817,7 @@ impl HalfEdgeMesh {
             }
         }
 
-        Self::from_polygons(positions, uvs, &new_polys)
+        Self::from_polygons_with_colors(positions, uvs, &colors, &new_polys)
     }
 
     /// Chamfer / Bevel all sharp edges (or all edges) by `width` (fraction `0.02..0.45` toward face centers)
@@ -758,6 +829,7 @@ impl HalfEdgeMesh {
         let w = width.clamp(0.02, 0.45);
         let mut positions = Vec::new();
         let mut uvs = Vec::new();
+        let mut colors = Vec::new();
         let mut new_polys = Vec::new();
 
         // For each face-corner (face_idx, corner_pos_in_face), create a shrunk corner vertex
@@ -765,12 +837,14 @@ impl HalfEdgeMesh {
         for fi in 0..self.faces.len() {
             let fv = self.face_vertices(fi);
             let center = self.face_centroid(fi);
+            let face_col = avg_face_color(&self.vertices, &fv);
             let mut shrunk_face = Vec::with_capacity(fv.len());
             for &vi in &fv {
                 let p = self.vertices[vi].pos.lerp(center, w);
                 let nid = positions.len();
                 positions.push(p);
                 uvs.push(self.vertices[vi].uv);
+                colors.push(lerp_c4(self.vertices[vi].color, face_col, w));
                 corner_map.insert((fi, vi), nid);
                 shrunk_face.push(nid);
             }
@@ -835,7 +909,7 @@ impl HalfEdgeMesh {
             }
         }
 
-        let mut result = Self::from_polygons(positions, uvs, &new_polys);
+        let mut result = Self::from_polygons_with_colors(positions, uvs, &colors, &new_polys);
         if segments > 1 {
             result = result.catmull_clark_subdivide((segments - 1).min(3));
         }
@@ -863,6 +937,9 @@ impl HalfEdgeMesh {
                 s / fv.len().max(1) as f32
             })
             .collect();
+        let face_colors: Vec<[f32; 4]> = (0..n_faces)
+            .map(|fi| avg_face_color(&self.vertices, &self.face_vertices(fi)))
+            .collect();
 
         let mut edge_faces: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
         for he in &self.half_edges {
@@ -874,6 +951,7 @@ impl HalfEdgeMesh {
 
         let mut new_positions: Vec<Vec3> = Vec::new();
         let mut new_uvs: Vec<Vec2> = Vec::new();
+        let mut new_colors: Vec<[f32; 4]> = Vec::new();
 
         let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
         for fi in 0..n_faces {
@@ -919,12 +997,14 @@ impl HalfEdgeMesh {
             };
             new_positions.push(updated);
             new_uvs.push(self.vertices[vi].uv);
+            new_colors.push(self.vertices[vi].color);
         }
 
         let face_pt_base = new_positions.len();
         for fi in 0..n_faces {
             new_positions.push(face_points[fi]);
             new_uvs.push(face_uvs[fi]);
+            new_colors.push(face_colors[fi]);
         }
 
         let mut edge_pt_index: HashMap<(usize, usize), usize> = HashMap::new();
@@ -937,9 +1017,11 @@ impl HalfEdgeMesh {
                 (pa + pb) * 0.5
             };
             let euv = (self.vertices[a].uv + self.vertices[b].uv) * 0.5;
+            let ecol = lerp_c4(self.vertices[a].color, self.vertices[b].color, 0.5);
             let idx = new_positions.len();
             new_positions.push(ep);
             new_uvs.push(euv);
+            new_colors.push(ecol);
             edge_pt_index.insert((a, b), idx);
         }
 
@@ -966,7 +1048,7 @@ impl HalfEdgeMesh {
             }
         }
 
-        Self::from_polygons(new_positions, new_uvs, &new_polys)
+        Self::from_polygons_with_colors(new_positions, new_uvs, &new_colors, &new_polys)
     }
 
     /// Volume-preserving Taubin (λ/μ) smoothing.
@@ -1017,12 +1099,14 @@ impl HalfEdgeMesh {
         };
         let mut positions = Vec::new();
         let mut uvs = Vec::new();
+        let mut colors = Vec::new();
         let mut polys = Vec::new();
 
         if keep_original {
             for v in &self.vertices {
                 positions.push(v.pos);
                 uvs.push(v.uv);
+                colors.push(v.color);
             }
             for fi in 0..self.faces.len() {
                 polys.push(self.face_vertices(fi));
@@ -1033,6 +1117,7 @@ impl HalfEdgeMesh {
         for v in &self.vertices {
             positions.push(reflect(v.pos));
             uvs.push(v.uv);
+            colors.push(v.color);
         }
         for fi in 0..self.faces.len() {
             let mut fv: Vec<usize> = self
@@ -1044,6 +1129,6 @@ impl HalfEdgeMesh {
             polys.push(fv);
         }
 
-        Self::from_polygons(positions, uvs, &polys)
+        Self::from_polygons_with_colors(positions, uvs, &colors, &polys)
     }
 }

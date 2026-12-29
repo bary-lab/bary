@@ -128,16 +128,24 @@ struct CsgVertex {
     pos: DVec3,
     normal: DVec3,
     uv: [f64; 2],
+    color: [f32; 4],
 }
 
 impl CsgVertex {
     fn lerp(&self, other: &Self, t: f64) -> Self {
+        let tf = t as f32;
         Self {
             pos: self.pos.lerp(other.pos, t),
             normal: self.normal.lerp(other.normal, t).normalize_or(self.normal),
             uv: [
                 self.uv[0] + (other.uv[0] - self.uv[0]) * t,
                 self.uv[1] + (other.uv[1] - self.uv[1]) * t,
+            ],
+            color: [
+                self.color[0] + (other.color[0] - self.color[0]) * tf,
+                self.color[1] + (other.color[1] - self.color[1]) * tf,
+                self.color[2] + (other.color[2] - self.color[2]) * tf,
+                self.color[3] + (other.color[3] - self.color[3]) * tf,
             ],
         }
     }
@@ -600,16 +608,19 @@ fn trimesh_to_csg(mesh: &TriMesh) -> Vec<CsgPolygon> {
                     pos: p0,
                     normal: DVec3::from_vec3(v0.norm()).normalize_or(plane.normal),
                     uv: safe_uv(v0.uv),
+                    color: v0.color,
                 },
                 CsgVertex {
                     pos: p1,
                     normal: DVec3::from_vec3(v1.norm()).normalize_or(plane.normal),
                     uv: safe_uv(v1.uv),
+                    color: v1.color,
                 },
                 CsgVertex {
                     pos: p2,
                     normal: DVec3::from_vec3(v2.norm()).normalize_or(plane.normal),
                     uv: safe_uv(v2.uv),
+                    color: v2.color,
                 },
             ],
             plane,
@@ -636,39 +647,24 @@ fn csg_to_trimesh(polys: Vec<CsgPolygon>) -> TriMesh {
                 continue;
             }
             let base = vertices.len() as u32;
+            let emit = |cv: CsgVertex| {
+                let mut v = Vertex::new(
+                    cv.pos.to_vec3(),
+                    face_n,
+                    Vec2::new(cv.uv[0] as f32, cv.uv[1] as f32),
+                );
+                v.color = cv.color;
+                v
+            };
             // Ensure emitted triangle winding matches its polygon plane normal
             if cross.dot(poly.plane.normal) >= 0.0 {
-                vertices.push(Vertex::new(
-                    p0.pos.to_vec3(),
-                    face_n,
-                    Vec2::new(p0.uv[0] as f32, p0.uv[1] as f32),
-                ));
-                vertices.push(Vertex::new(
-                    p1.pos.to_vec3(),
-                    face_n,
-                    Vec2::new(p1.uv[0] as f32, p1.uv[1] as f32),
-                ));
-                vertices.push(Vertex::new(
-                    p2.pos.to_vec3(),
-                    face_n,
-                    Vec2::new(p2.uv[0] as f32, p2.uv[1] as f32),
-                ));
+                vertices.push(emit(p0));
+                vertices.push(emit(p1));
+                vertices.push(emit(p2));
             } else {
-                vertices.push(Vertex::new(
-                    p0.pos.to_vec3(),
-                    face_n,
-                    Vec2::new(p0.uv[0] as f32, p0.uv[1] as f32),
-                ));
-                vertices.push(Vertex::new(
-                    p2.pos.to_vec3(),
-                    face_n,
-                    Vec2::new(p2.uv[0] as f32, p2.uv[1] as f32),
-                ));
-                vertices.push(Vertex::new(
-                    p1.pos.to_vec3(),
-                    face_n,
-                    Vec2::new(p1.uv[0] as f32, p1.uv[1] as f32),
-                ));
+                vertices.push(emit(p0));
+                vertices.push(emit(p2));
+                vertices.push(emit(p1));
             }
             indices.extend_from_slice(&[base, base + 1, base + 2]);
         }
