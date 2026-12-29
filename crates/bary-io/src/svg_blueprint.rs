@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 /// Compact O(N log N) in-place heapsort (avoids multi-KiB `driftsort`/`hashbrown` bloat in `bary-lite`).
-fn heapsort_by<T, F: Fn(&T, &T) -> bool>(arr: &mut [T], is_gt: F) {
+pub(crate) fn heapsort_by<T, F: Fn(&T, &T) -> bool>(arr: &mut [T], is_gt: F) {
     let n = arr.len();
     if n < 2 {
         return;
@@ -124,12 +124,20 @@ fn collect_world_scene(scene: &Scene) -> (Vec<WorldTri>, Aabb, SceneMetrics) {
             if len2 < 1e-14 {
                 continue;
             }
+            let c0 = wm.vertices[i0].color;
+            let c1 = wm.vertices[i1].color;
+            let c2 = wm.vertices[i2].color;
+            let tri_col = [
+                (col[0] * (c0[0] + c1[0] + c2[0]) / 3.0).clamp(0.0, 1.0),
+                (col[1] * (c0[1] + c1[1] + c2[1]) / 3.0).clamp(0.0, 1.0),
+                (col[2] * (c0[2] + c1[2] + c2[2]) / 3.0).clamp(0.0, 1.0),
+            ];
             tris.push(WorldTri {
                 p0,
                 p1,
                 p2,
                 normal: raw / len2.sqrt(),
-                color: col,
+                color: tri_col,
             });
         }
     }
@@ -645,5 +653,46 @@ mod tests {
         assert!(svg.contains("WATERTIGHT (NM=0)"), "missing watertight badge!");
         assert!(svg.contains("GENUS: 6"), "missing genus 6!");
         assert!(svg.contains("stroke-dasharray=\"6 3\""), "missing dashed PCD ring!");
+    }
+
+    #[test]
+    fn svg_blueprint_shades_isometric_view_with_vertex_colors() {
+        let mut scene = Scene::new_empty("VertexColorBlueprint");
+        let mut white = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "White");
+        white.base_color = [1.0, 1.0, 1.0, 1.0];
+        let mat_id = scene.add_material(white);
+
+        let mut cube = PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }.build();
+        for v in &mut cube.vertices {
+            v.color = [1.0, 0.0, 0.0, 1.0];
+        }
+        let mid = scene.add_mesh("RedCube", cube);
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            bary_scene::Entity {
+                id: eid,
+                name: "RedCube".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(mid),
+                material_id: Some(mat_id),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: serde_json::Value::Null,
+            },
+        );
+        let svg = export_svg_blueprint_string(&scene);
+        // Pure red vertex color on white material -> isometric polygon fills have G=00, B=00 (#RR0000)!
+        assert!(
+            svg.contains("0000\"/>"),
+            "isometric SVG shading must modulate by per-vertex COLOR_0 (expected red hex fill #RR0000)"
+        );
     }
 }

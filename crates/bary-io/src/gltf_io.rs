@@ -3253,7 +3253,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
         )]);
     }
     if !extensions_used.is_empty() {
-        extensions_used.sort_unstable();
+        crate::svg_blueprint::heapsort_by(&mut extensions_used, |a, b| a > b);
         gltf_doc["extensionsUsed"] = Value::Array(extensions_used.into_iter().map(Value::from).collect());
     }
 
@@ -3818,7 +3818,7 @@ impl GlbExportContext<'_> {
             if kfs.is_empty() {
                 continue;
             }
-            kfs.sort_by(|a, b| a.time.total_cmp(&b.time));
+            crate::svg_blueprint::heapsort_by(&mut kfs, |a, b| a.time.total_cmp(&b.time).is_gt());
 
             let interp = kfs[0].interpolation;
             let interp_str = match interp {

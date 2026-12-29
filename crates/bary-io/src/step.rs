@@ -57,8 +57,9 @@ impl StepBuilder {
         idx as u32
     }
 
-    /// Emit an ISO 10303-214 `PRESENTATION_STYLE_ASSIGNMENT` for a PBR RGB color (`0..=1`).
-    fn emit_color_style(&mut self, name: &str, rgb: [f32; 3]) -> usize {
+    /// Emit an ISO 10303-214 `PRESENTATION_STYLE_ASSIGNMENT` for a PBR RGB color (`0..=1`)
+    /// and optional transparency (`0..=0.98`) via `SURFACE_STYLE_TRANSPARENT`.
+    fn emit_color_style(&mut self, name: &str, rgb: [f32; 3], transparency: f32) -> usize {
         let r = rgb[0].clamp(0.0, 1.0);
         let g = rgb[1].clamp(0.0, 1.0);
         let b = rgb[2].clamp(0.0, 1.0);
@@ -66,7 +67,16 @@ impl StepBuilder {
         let fasc = self.emit_fmt(format_args!("FILL_AREA_STYLE_COLOUR('',#{col})"));
         let fas = self.emit_fmt(format_args!("FILL_AREA_STYLE('',(#{fasc}))"));
         let ssfa = self.emit_fmt(format_args!("SURFACE_STYLE_FILL_AREA(#{fas})"));
-        let sss = self.emit_fmt(format_args!("SURFACE_SIDE_STYLE('',(#{ssfa}))"));
+        let sss = if transparency.is_finite() && transparency > 0.02 {
+            let t = transparency.clamp(0.0, 0.98);
+            let sst = self.emit_fmt(format_args!("SURFACE_STYLE_TRANSPARENT({t:.4})"));
+            let ssrp = self.emit_fmt(format_args!(
+                "SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.CONSTANT_SHADING.,#{col},(#{sst}))"
+            ));
+            self.emit_fmt(format_args!("SURFACE_SIDE_STYLE('',(#{ssfa},#{ssrp}))"))
+        } else {
+            self.emit_fmt(format_args!("SURFACE_SIDE_STYLE('',(#{ssfa}))"))
+        };
         let ssu = self.emit_fmt(format_args!("SURFACE_STYLE_USAGE(.BOTH.,#{sss})"));
         self.emit_fmt(format_args!("PRESENTATION_STYLE_ASSIGNMENT((#{ssu}))"))
     }
@@ -360,11 +370,27 @@ pub fn export_step_string(scene: &Scene) -> String {
                 return pair[1] as usize;
             }
         }
-        let (mname, rgb) = mat_id
+        let (mname, rgb, trans) = mat_id
             .and_then(|id| scene.materials.get(&id))
-            .map(|m| (sanitize_step_str(&m.name), [m.base_color[0], m.base_color[1], m.base_color[2]]))
-            .unwrap_or_else(|| ("DefaultClay".to_string(), [0.72, 0.75, 0.80]));
-        let psa = sb.emit_color_style(&mname, rgb);
+            .map(|m| {
+                let alpha_tr = if m.base_color[3].is_finite() {
+                    1.0 - m.base_color[3].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let tr = if m.transmission.is_finite() {
+                    m.transmission.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (
+                    sanitize_step_str(&m.name),
+                    [m.base_color[0], m.base_color[1], m.base_color[2]],
+                    alpha_tr.max(tr),
+                )
+            })
+            .unwrap_or_else(|| ("DefaultClay".to_string(), [0.72, 0.75, 0.80], 0.0));
+        let psa = sb.emit_color_style(&mname, rgb, trans);
         style_cache.push(mk);
         style_cache.push(psa as u64);
         psa
@@ -610,5 +636,48 @@ mod tests {
         assert_eq!(step.matches("=NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 9);
         assert_eq!(step.matches("=ITEM_DEFINED_TRANSFORMATION(").count(), 9);
         assert_eq!(step.matches("=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(").count(), 9);
+    }
+
+    #[test]
+    fn step_ap214_exports_surface_style_transparent_for_glass_and_alpha_materials() {
+        let mut scene = Scene::new_empty("OpticalLensAssembly");
+        let mut crystal = PbrMaterial::default_clay(MaterialId(0), "SapphireCrystal");
+        crystal.base_color = [0.95, 0.98, 1.0, 1.0];
+        crystal.transmission = 0.92;
+        let crystal_id = scene.add_material(crystal);
+
+        let mut opaque = PbrMaterial::default_clay(MaterialId(0), "TitaniumBezel");
+        opaque.base_color = [0.55, 0.56, 0.58, 1.0];
+        let opaque_id = scene.add_material(opaque);
+
+        scene.create_primitive_entity(
+            "crystal",
+            PrimitiveSpec::Cylinder { radius: 0.02, height: 0.003, segments: 16 },
+            Transform::IDENTITY,
+            Some(crystal_id),
+            vec![],
+        );
+        scene.create_primitive_entity(
+            "bezel",
+            PrimitiveSpec::Cube { size: [0.05, 0.01, 0.05] },
+            Transform::from_translation(Vec3::new(0.0, -0.01, 0.0)),
+            Some(opaque_id),
+            vec![],
+        );
+
+        let step = export_step_string(&scene);
+        assert!(
+            step.contains("SURFACE_STYLE_TRANSPARENT(0.9200)"),
+            "transmissive crystal must emit ISO 10303-214 SURFACE_STYLE_TRANSPARENT"
+        );
+        assert!(
+            step.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.CONSTANT_SHADING.,"),
+            "transparent style must attach SURFACE_STYLE_RENDERING_WITH_PROPERTIES"
+        );
+        assert_eq!(
+            step.matches("SURFACE_STYLE_TRANSPARENT(").count(),
+            1,
+            "opaque titanium bezel must NOT emit transparency style"
+        );
     }
 }

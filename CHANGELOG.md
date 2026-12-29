@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.79] - 2026-12-29
+
+### Added — ISO 10303-214 STEP AP214 Glass/Alpha Transparency & SVG Technical Blueprint `COLOR_0` Shading
+- **STEP AP214 Material Transparency (`crates/bary-io/src/step.rs`)**:
+  - Added ISO 10303-214 `SURFACE_STYLE_TRANSPARENT` + `SURFACE_STYLE_RENDERING_WITH_PROPERTIES` emission for transmissive (`transmission > 0.02`) and translucent (`base_color[3] < 0.98`) materials so glass canopies, sapphire watch crystals, and transparent housings render authentically in FreeCAD, SolidWorks, Fusion 360, Rhino, and OpenCASCADE (`step_ap214_exports_surface_style_transparent_for_glass_and_alpha_materials`).
+- **4-View SVG Technical Blueprint Per-Vertex Color Shading (`crates/bary-io/src/svg_blueprint.rs`)**:
+  - Modulated isometric shaded triangle fills by average per-vertex `COLOR_0` RGB so vertex-colored CAD parts and thermal/height gradients display accurately in 4-view technical drawings (`svg_blueprint_shades_isometric_view_with_vertex_colors`).
+
 ## [2.5.78] - 2026-12-29
 
 ### Fixed & Added — Bary DSL Camera `ortho`/DoF Parity, `subsurface_radius`/`normal_scale` Wiring & `| color()` Vertex-Color Pipe Modifier

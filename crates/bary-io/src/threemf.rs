@@ -234,7 +234,7 @@ pub fn export_3mf_bytes(scene: &Scene) -> Result<Vec<u8>, IoError> {
                     v_packed.push(pack_srgb_rgba(eff));
                 }
                 let mut palette = v_packed.clone();
-                palette.sort_unstable();
+                crate::svg_blueprint::heapsort_by(&mut palette, |a, b| a > b);
                 palette.dedup();
                 let cg_id = next_obj_id;
                 next_obj_id += 1;
