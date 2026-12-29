@@ -12,7 +12,10 @@ use crate::tools;
 use bary_command::{Command, CommandResult, CommandSource};
 use bary_geo::{BooleanOp, CinemaAssetSpec, PrimitiveSpec};
 use bary_math::Vec3;
-use bary_scene::{CameraId, EntityId, InterpolationMode, MaterialId, SkyModel, ToneMapper, TrackTarget};
+use bary_scene::{
+    AlphaMode, CameraId, EntityId, InterpolationMode, MaterialId, SkyModel, ToneMapper,
+    TrackTarget,
+};
 use serde_json::{Map, Value};
 
 #[inline(never)]
@@ -665,8 +668,12 @@ fn eval_scalar(state: &ExecState, expr: &ExprVal) -> Result<Option<ScalarVal>, S
 }
 
 impl CallExpr {
-    fn kw_val(&self, keys: &[&str]) -> Option<&ExprVal> {
-        for k in keys {
+    #[inline(never)]
+    fn kw_val(&self, keys: &str) -> Option<&ExprVal> {
+        if keys.is_empty() {
+            return None;
+        }
+        for k in keys.split('|') {
             if let Some((_, v)) = self.kw.iter().find(|(n, _)| n == k) {
                 return Some(v);
             }
@@ -675,7 +682,17 @@ impl CallExpr {
     }
 
     #[inline(never)]
-    fn opt_num(&self, state: &ExecState, idx: usize, keys: &[&str]) -> Option<f32> {
+    fn kn(&self, state: &ExecState, keys: &str) -> Option<f32> {
+        self.opt_num(state, usize::MAX, keys)
+    }
+
+    #[inline(never)]
+    fn kv3(&self, state: &ExecState, keys: &str) -> Option<[f32; 3]> {
+        self.kw_val(keys).and_then(|e| expr_to_vec3(state, e))
+    }
+
+    #[inline(never)]
+    fn opt_num(&self, state: &ExecState, idx: usize, keys: &str) -> Option<f32> {
         let expr = self.kw_val(keys).or_else(|| self.pos.get(idx))?;
         eval_scalar(state, expr)
             .ok()
@@ -685,17 +702,17 @@ impl CallExpr {
     }
 
     #[inline(never)]
-    fn num(&self, state: &ExecState, idx: usize, keys: &[&str], default: f32) -> f32 {
+    fn num(&self, state: &ExecState, idx: usize, keys: &str, default: f32) -> f32 {
         self.opt_num(state, idx, keys).unwrap_or(default)
     }
 
     #[inline(never)]
-    fn u32_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: u32) -> u32 {
+    fn u32_arg(&self, state: &ExecState, idx: usize, keys: &str, default: u32) -> u32 {
         self.num(state, idx, keys, default as f32).max(0.0).round() as u32
     }
 
     #[inline(never)]
-    fn bool_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: bool) -> bool {
+    fn bool_arg(&self, state: &ExecState, idx: usize, keys: &str, default: bool) -> bool {
         let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx)) else {
             return default;
         };
@@ -706,7 +723,7 @@ impl CallExpr {
     }
 
     #[inline(never)]
-    fn str_arg(&self, state: &ExecState, idx: usize, keys: &[&str]) -> Option<String> {
+    fn str_arg(&self, state: &ExecState, idx: usize, keys: &str) -> Option<String> {
         let expr = self.kw_val(keys).or_else(|| self.pos.get(idx))?;
         match expr {
             ExprVal::Str(s) => Some(s.clone()),
@@ -725,7 +742,7 @@ impl CallExpr {
     }
 
     #[inline(never)]
-    fn vec3_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: [f32; 3]) -> [f32; 3] {
+    fn vec3_arg(&self, state: &ExecState, idx: usize, keys: &str, default: [f32; 3]) -> [f32; 3] {
         if let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx))
             && let Some(arr) = expr_to_vec3(state, expr)
         {
@@ -733,9 +750,9 @@ impl CallExpr {
         }
         if self.pos.len() >= idx + 3
             && let (Some(x), Some(y), Some(z)) = (
-                self.opt_num(state, idx, &[]),
-                self.opt_num(state, idx + 1, &[]),
-                self.opt_num(state, idx + 2, &[]),
+                self.opt_num(state, idx, ""),
+                self.opt_num(state, idx + 1, ""),
+                self.opt_num(state, idx + 2, ""),
             )
         {
             return [x, y, z];
@@ -744,7 +761,7 @@ impl CallExpr {
     }
 
     #[inline(never)]
-    fn vec2_arg(&self, state: &ExecState, idx: usize, keys: &[&str], default: [f32; 2]) -> [f32; 2] {
+    fn vec2_arg(&self, state: &ExecState, idx: usize, keys: &str, default: [f32; 2]) -> [f32; 2] {
         if let Some(expr) = self.kw_val(keys).or_else(|| self.pos.get(idx))
             && let Some(ScalarVal::List(items)) = eval_scalar(state, expr).ok().flatten()
             && items.len() >= 2
@@ -848,7 +865,7 @@ fn expr_to_path3(state: &ExecState, expr: &ExprVal) -> Option<Vec<[f32; 3]>> {
 
 fn face_selector_to_normal(state: &ExecState, stage: &CallExpr, idx: usize) -> Option<[f32; 3]> {
     if let Some(expr) = stage
-        .kw_val(&["face", "dir", "normal", "side"])
+        .kw_val("face|dir|normal|side")
         .or_else(|| stage.pos.get(idx))
     {
         if let Some(v) = expr_to_vec3(state, expr) {
@@ -1036,7 +1053,7 @@ fn run_creator(
     preferred_name: Option<&str>,
 ) -> Result<Option<EntityId>, String> {
     let name_opt = stage
-        .str_arg(state, 99, &["name"])
+        .str_arg(state, 99, "name")
         .or_else(|| preferred_name.map(String::from));
     let make_name = |st: &mut ExecState, pfx: &str| resolve_creator_name(&name_opt, st, pfx);
 
@@ -1048,7 +1065,7 @@ fn run_creator(
             Err("invalid variable reference".to_string())
         }
         "clear" | "reset" => {
-            let reset_studio = stage.bool_arg(state, 0, &["studio", "reset_studio"], false);
+            let reset_studio = stage.bool_arg(state, 0, "studio|reset_studio", false);
             exec_cmd(shared, Command::ClearScene { reset_studio })?;
             state.vars.clear();
             state.groups.clear();
@@ -1057,23 +1074,23 @@ fn run_creator(
         }
         "box" | "cube" => {
             let (w, h, d) = if stage.name == "cube" && stage.pos.len() == 1 {
-                let s = stage.num(state, 0, &["size", "s"], 1.0);
+                let s = stage.num(state, 0, "size|s", 1.0);
                 (s, s, s)
             } else {
                 (
-                    stage.num(state, 0, &["w", "width"], 1.0),
-                    stage.num(state, 1, &["h", "height"], 1.0),
-                    stage.num(state, 2, &["d", "depth"], 1.0),
+                    stage.num(state, 0, "w|width", 1.0),
+                    stage.num(state, 1, "h|height", 1.0),
+                    stage.num(state, 2, "d|depth", 1.0),
                 )
             };
             create_prim(shared, make_name(state, "Box"), PrimitiveSpec::Cube { size: [w, h, d] })
         }
         "bevel_box" | "rbox" => {
-            let w = stage.num(state, 0, &["w", "width"], 1.0);
-            let h = stage.num(state, 1, &["h", "height"], 1.0);
-            let d = stage.num(state, 2, &["d", "depth"], 1.0);
-            let r = stage.num(state, 3, &["r", "bevel", "radius"], 0.03);
-            let segs = stage.u32_arg(state, 4, &["segs", "segments"], 3);
+            let w = stage.num(state, 0, "w|width", 1.0);
+            let h = stage.num(state, 1, "h|height", 1.0);
+            let d = stage.num(state, 2, "d|depth", 1.0);
+            let r = stage.num(state, 3, "r|bevel|radius", 0.03);
+            let segs = stage.u32_arg(state, 4, "segs|segments", 3);
             create_asset(
                 shared,
                 make_name(state, "BevelBox"),
@@ -1085,9 +1102,9 @@ fn run_creator(
             )
         }
         "sphere" => {
-            let r = stage.num(state, 0, &["r", "radius"], 0.5);
-            let segs = stage.u32_arg(state, 1, &["segs", "segments"], 32);
-            let rings = stage.u32_arg(state, 2, &["rings"], 16);
+            let r = stage.num(state, 0, "r|radius", 0.5);
+            let segs = stage.u32_arg(state, 1, "segs|segments", 32);
+            let rings = stage.u32_arg(state, 2, "rings", 16);
             create_prim(
                 shared,
                 make_name(state, "Sphere"),
@@ -1099,8 +1116,8 @@ fn run_creator(
             )
         }
         "icosphere" | "ico" => {
-            let r = stage.num(state, 0, &["r", "radius"], 0.5);
-            let subdiv = stage.u32_arg(state, 1, &["subdiv", "subdivisions"], 2);
+            let r = stage.num(state, 0, "r|radius", 0.5);
+            let subdiv = stage.u32_arg(state, 1, "subdiv|subdivisions", 2);
             create_prim(
                 shared,
                 make_name(state, "IcoSphere"),
@@ -1111,10 +1128,10 @@ fn run_creator(
             )
         }
         "capsule" => {
-            let r = stage.num(state, 0, &["r", "radius"], 0.35);
-            let h = stage.num(state, 1, &["h", "height"], 1.2);
-            let segs = stage.u32_arg(state, 2, &["segs", "segments"], 28);
-            let rings = stage.u32_arg(state, 3, &["rings"], 8);
+            let r = stage.num(state, 0, "r|radius", 0.35);
+            let h = stage.num(state, 1, "h|height", 1.2);
+            let segs = stage.u32_arg(state, 2, "segs|segments", 28);
+            let rings = stage.u32_arg(state, 3, "rings", 8);
             create_prim(
                 shared,
                 make_name(state, "Capsule"),
@@ -1127,9 +1144,9 @@ fn run_creator(
             )
         }
         "cylinder" | "cyl" => {
-            let r = stage.num(state, 0, &["r", "radius"], 0.5);
-            let h = stage.num(state, 1, &["h", "height"], 1.0);
-            let segs = stage.u32_arg(state, 2, &["segs", "segments"], 36);
+            let r = stage.num(state, 0, "r|radius", 0.5);
+            let h = stage.num(state, 1, "h|height", 1.0);
+            let segs = stage.u32_arg(state, 2, "segs|segments", 36);
             create_prim(
                 shared,
                 make_name(state, "Cylinder"),
@@ -1141,9 +1158,9 @@ fn run_creator(
             )
         }
         "cone" => {
-            let r = stage.num(state, 0, &["r", "radius"], 0.5);
-            let h = stage.num(state, 1, &["h", "height"], 1.0);
-            let segs = stage.u32_arg(state, 2, &["segs", "segments"], 36);
+            let r = stage.num(state, 0, "r|radius", 0.5);
+            let h = stage.num(state, 1, "h|height", 1.0);
+            let segs = stage.u32_arg(state, 2, "segs|segments", 36);
             create_prim(
                 shared,
                 make_name(state, "Cone"),
@@ -1155,8 +1172,8 @@ fn run_creator(
             )
         }
         "torus" => {
-            let major = stage.num(state, 0, &["R", "major", "major_radius"], 0.6);
-            let minor = stage.num(state, 1, &["r", "minor", "minor_radius"], 0.18);
+            let major = stage.num(state, 0, "R|major|major_radius", 0.6);
+            let minor = stage.num(state, 1, "r|minor|minor_radius", 0.18);
             create_prim(
                 shared,
                 make_name(state, "Torus"),
@@ -1169,8 +1186,8 @@ fn run_creator(
             )
         }
         "plane" => {
-            let w = stage.num(state, 0, &["w", "width"], 8.0);
-            let d = stage.num(state, 1, &["d", "depth"], 8.0);
+            let w = stage.num(state, 0, "w|width", 8.0);
+            let d = stage.num(state, 1, "d|depth", 8.0);
             create_prim(
                 shared,
                 make_name(state, "Plane"),
@@ -1184,16 +1201,16 @@ fn run_creator(
         }
         "lathe" | "revolve" => {
             let profile = stage
-                .kw_val(&["profile", "pts"])
+                .kw_val("profile|pts")
                 .or_else(|| stage.pos.first())
                 .and_then(|v| expr_to_profile2(state, v))
                 .ok_or_else(|| "lathe() requires profile=[[r0,y0],[r1,y1],...]".to_string())?;
-            let segs = stage.u32_arg(state, 1, &["segs", "segments"], 64);
-            let flutes = stage.u32_arg(state, 2, &["flutes", "flute_count"], 0);
-            let amp = stage.num(state, 3, &["amp", "flute_amp"], 0.0);
-            let y_min = stage.num(state, 4, &["y_min", "flute_y_min"], -1e6);
-            let y_max = stage.num(state, 5, &["y_max", "flute_y_max"], 1e6);
-            let cap = stage.bool_arg(state, 6, &["cap", "cap_ends"], true);
+            let segs = stage.u32_arg(state, 1, "segs|segments", 64);
+            let flutes = stage.u32_arg(state, 2, "flutes|flute_count", 0);
+            let amp = stage.num(state, 3, "amp|flute_amp", 0.0);
+            let y_min = stage.num(state, 4, "y_min|flute_y_min", -1e6);
+            let y_max = stage.num(state, 5, "y_max|flute_y_max", 1e6);
+            let cap = stage.bool_arg(state, 6, "cap|cap_ends", true);
             create_asset(
                 shared,
                 make_name(state, "Lathe"),
@@ -1210,14 +1227,14 @@ fn run_creator(
         }
         "loft" => {
             let stations = stage
-                .kw_val(&["stations", "sections"])
+                .kw_val("stations|sections")
                 .or_else(|| stage.pos.first())
                 .and_then(|v| expr_to_stations3(state, v))
                 .ok_or_else(|| "loft() requires stations=[[[x,y,z],...], ...]".to_string())?;
-            let subdiv_u = stage.u32_arg(state, 1, &["subdiv_u", "su"], 2);
-            let subdiv_v = stage.u32_arg(state, 2, &["subdiv_v", "sv"], 2);
-            let closed = stage.bool_arg(state, 3, &["closed", "closed_loop"], true);
-            let cap = stage.bool_arg(state, 4, &["cap", "cap_ends"], true);
+            let subdiv_u = stage.u32_arg(state, 1, "subdiv_u|su", 2);
+            let subdiv_v = stage.u32_arg(state, 2, "subdiv_v|sv", 2);
+            let closed = stage.bool_arg(state, 3, "closed|closed_loop", true);
+            let cap = stage.bool_arg(state, 4, "cap|cap_ends", true);
             create_asset(
                 shared,
                 make_name(state, "Loft"),
@@ -1232,16 +1249,16 @@ fn run_creator(
         }
         "tube" | "pipe" => {
             let path = stage
-                .kw_val(&["path", "pts", "points"])
+                .kw_val("path|pts|points")
                 .or_else(|| stage.pos.first())
                 .and_then(|v| expr_to_path3(state, v))
                 .ok_or_else(|| "tube() requires path=[[x,y,z],...]".to_string())?;
-            let r = stage.num(state, 1, &["r", "radius", "r0"], 0.04);
-            let r1 = stage.opt_num(state, 2, &["r1", "radius_end", "end_r"]);
-            let segs = stage.u32_arg(state, 3, &["segs", "segments"], 24);
-            let subdiv = stage.u32_arg(state, 4, &["subdiv", "smooth"], 4);
-            let closed = stage.bool_arg(state, 99, &["closed"], false);
-            let cap = stage.bool_arg(state, 99, &["cap", "cap_ends"], true);
+            let r = stage.num(state, 1, "r|radius|r0", 0.04);
+            let r1 = stage.opt_num(state, 2, "r1|radius_end|end_r");
+            let segs = stage.u32_arg(state, 3, "segs|segments", 24);
+            let subdiv = stage.u32_arg(state, 4, "subdiv|smooth", 4);
+            let closed = stage.bool_arg(state, 99, "closed", false);
+            let cap = stage.bool_arg(state, 99, "cap|cap_ends", true);
             create_asset(
                 shared,
                 make_name(state, "Tube"),
@@ -1258,12 +1275,12 @@ fn run_creator(
         }
         "extrude2d" | "prism" => {
             let points = stage
-                .kw_val(&["points", "pts", "poly", "profile"])
+                .kw_val("points|pts|poly|profile")
                 .or_else(|| stage.pos.first())
                 .and_then(|v| expr_to_profile2(state, v))
                 .ok_or_else(|| "extrude2d() requires points=[[x,z],...]".to_string())?;
-            let h = stage.num(state, 1, &["h", "height", "depth"], 0.2);
-            let bevel = stage.num(state, 2, &["bevel", "chamfer", "r"], 0.0);
+            let h = stage.num(state, 1, "h|height|depth", 0.2);
+            let bevel = stage.num(state, 2, "bevel|chamfer|r", 0.0);
             create_asset(
                 shared,
                 make_name(state, "Extrude2D"),
@@ -1275,12 +1292,12 @@ fn run_creator(
             )
         }
         "gear" => {
-            let teeth = stage.u32_arg(state, 0, &["teeth", "t"], 32);
-            let r = stage.num(state, 1, &["r", "pitch_radius", "radius"], 0.5);
-            let thick = stage.num(state, 2, &["thick", "thickness", "h"], 0.08);
-            let spokes = stage.u32_arg(state, 3, &["spokes", "s"], 5);
-            let bore = stage.num(state, 4, &["bore", "bore_radius"], r * 0.16);
-            let bevel = stage.num(state, 5, &["bevel"], 0.008);
+            let teeth = stage.u32_arg(state, 0, "teeth|t", 32);
+            let r = stage.num(state, 1, "r|pitch_radius|radius", 0.5);
+            let thick = stage.num(state, 2, "thick|thickness|h", 0.08);
+            let spokes = stage.u32_arg(state, 3, "spokes|s", 5);
+            let bore = stage.num(state, 4, "bore|bore_radius", r * 0.16);
+            let bevel = stage.num(state, 5, "bevel", 0.008);
             create_asset(
                 shared,
                 make_name(state, "Gear"),
@@ -1297,11 +1314,11 @@ fn run_creator(
             )
         }
         "spring" => {
-            let turns = stage.num(state, 0, &["turns"], 4.5);
-            let r0 = stage.num(state, 1, &["r0", "inner", "inner_radius"], 0.10);
-            let r1 = stage.num(state, 2, &["r1", "outer", "outer_radius"], 0.42);
-            let h = stage.num(state, 3, &["h", "height"], 0.0);
-            let wire = stage.num(state, 4, &["wire", "wire_radius"], 0.012);
+            let turns = stage.num(state, 0, "turns", 4.5);
+            let r0 = stage.num(state, 1, "r0|inner|inner_radius", 0.10);
+            let r1 = stage.num(state, 2, "r1|outer|outer_radius", 0.42);
+            let h = stage.num(state, 3, "h|height", 0.0);
+            let wire = stage.num(state, 4, "wire|wire_radius", 0.012);
             create_asset(
                 shared,
                 make_name(state, "Spring"),
@@ -1317,11 +1334,11 @@ fn run_creator(
             )
         }
         "blade" | "hand" => {
-            let len = stage.num(state, 0, &["len", "length"], 0.65);
-            let tail = stage.num(state, 1, &["tail", "tail_length"], len * 0.22);
-            let bw = stage.num(state, 2, &["bw", "base_width", "w"], 0.07);
-            let tw = stage.num(state, 3, &["tw", "tip_width"], 0.006);
-            let ridge = stage.num(state, 4, &["ridge", "ridge_height"], 0.02);
+            let len = stage.num(state, 0, "len|length", 0.65);
+            let tail = stage.num(state, 1, "tail|tail_length", len * 0.22);
+            let bw = stage.num(state, 2, "bw|base_width|w", 0.07);
+            let tw = stage.num(state, 3, "tw|tip_width", 0.006);
+            let ridge = stage.num(state, 4, "ridge|ridge_height", 0.02);
             create_asset(
                 shared,
                 make_name(state, "Blade"),
@@ -1335,10 +1352,10 @@ fn run_creator(
             )
         }
         "fluted_wall" | "backdrop" => {
-            let w = stage.num(state, 0, &["w", "width"], 4.8);
-            let h = stage.num(state, 1, &["h", "height"], 3.2);
-            let d = stage.num(state, 2, &["d", "depth"], 0.24);
-            let flutes = stage.u32_arg(state, 3, &["flutes"], 24);
+            let w = stage.num(state, 0, "w|width", 4.8);
+            let h = stage.num(state, 1, "h|height", 3.2);
+            let d = stage.num(state, 2, "d|depth", 0.24);
+            let flutes = stage.u32_arg(state, 3, "flutes", 24);
             create_asset(
                 shared,
                 make_name(state, "FlutedWall"),
@@ -1351,8 +1368,8 @@ fn run_creator(
             )
         }
         "vase" => {
-            let h = stage.num(state, 0, &["h", "height"], 0.72);
-            let r = stage.num(state, 1, &["r", "radius"], 0.22);
+            let h = stage.num(state, 0, "h|height", 0.72);
+            let r = stage.num(state, 1, "r|radius", 0.22);
             create_asset(
                 shared,
                 make_name(state, "Vase"),
@@ -1364,8 +1381,8 @@ fn run_creator(
             )
         }
         "bowl" => {
-            let r = stage.num(state, 0, &["r", "radius"], 0.34);
-            let h = stage.num(state, 1, &["h", "height"], 0.16);
+            let r = stage.num(state, 0, "r|radius", 0.34);
+            let h = stage.num(state, 1, "h|height", 0.16);
             create_asset(
                 shared,
                 make_name(state, "Bowl"),
@@ -1377,9 +1394,9 @@ fn run_creator(
             )
         }
         "cyclorama" => {
-            let w = stage.num(state, 0, &["w", "width"], 14.0);
-            let d = stage.num(state, 1, &["d", "depth"], 10.0);
-            let h = stage.num(state, 2, &["h", "height"], 7.0);
+            let w = stage.num(state, 0, "w|width", 14.0);
+            let d = stage.num(state, 1, "d|depth", 10.0);
+            let h = stage.num(state, 2, "h|height", 7.0);
             create_asset(
                 shared,
                 make_name(state, "Cyclorama"),
@@ -1393,9 +1410,9 @@ fn run_creator(
         }
         "import" => {
             let path = stage
-                .str_arg(state, 0, &["path", "file"])
+                .str_arg(state, 0, "path|file")
                 .ok_or_else(|| "import() requires a file path".to_string())?;
-            let anim_time = stage.opt_num(state, 99, &["time", "anim_time"]);
+            let anim_time = stage.kn(state, "time|anim_time");
             let mut imported = Vec::new();
             {
                 let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -1420,9 +1437,9 @@ fn run_creator(
         }
         "env" | "sky" | "studio" => {
             let preset = stage
-                .str_arg(state, 0, &["preset", "sky", "sky_model"])
+                .str_arg(state, 0, "preset|sky|sky_model")
                 .unwrap_or_else(|| "luxury_studio".to_string());
-            let (sky_model, mut sun_elevation_deg, mut sun_azimuth_deg, mut ambient_intensity, mut fog_density, tone_mapper) =
+            let (sky_model, mut sun_elevation_deg, mut sun_azimuth_deg, mut ambient_intensity, mut fog_density, mut tone_mapper) =
                 match preset.as_str() {
                     "luxury_studio" | "studio_softbox_dome" => (Some(SkyModel::StudioSoftboxDome), None, None, Some(0.35), None, Some(ToneMapper::AgxPunchy)),
                     "golden_hour" | "sunset" => (Some(SkyModel::NishitaPhysical), Some(14.0), Some(140.0), Some(0.90), Some(0.003), Some(ToneMapper::AgxPunchy)),
@@ -1432,16 +1449,24 @@ fn run_creator(
                     "studio_gradient" => (Some(SkyModel::StudioGradient), None, None, None, None, Some(ToneMapper::AgxPunchy)),
                     _ => (Some(SkyModel::StudioSoftboxDome), None, None, None, None, Some(ToneMapper::AgxPunchy)),
                 };
-            if let Some(v) = stage.opt_num(state, 99, &["elev", "elevation", "sun_elevation_deg"]) {
+            if let Some(tm) = stage.str_arg(state, 99, "tm|tonemap|tone_mapper") {
+                tone_mapper = Some(match tm.as_str() {
+                    "agx" | "agx_base" => ToneMapper::AgxBase,
+                    "aces" | "aces_filmic" => ToneMapper::AcesFilmic,
+                    "neutral" => ToneMapper::Neutral,
+                    _ => ToneMapper::AgxPunchy,
+                });
+            }
+            if let Some(v) = stage.kn(state, "elev|elevation|sun_elevation_deg") {
                 sun_elevation_deg = Some(v);
             }
-            if let Some(v) = stage.opt_num(state, 99, &["azim", "azimuth", "sun_azimuth_deg"]) {
+            if let Some(v) = stage.kn(state, "azim|azimuth|sun_azimuth_deg") {
                 sun_azimuth_deg = Some(v);
             }
-            if let Some(v) = stage.opt_num(state, 99, &["fog", "fog_density"]) {
+            if let Some(v) = stage.kn(state, "fog|fog_density") {
                 fog_density = Some(v);
             }
-            if let Some(v) = stage.opt_num(state, 99, &["ambient", "ambient_intensity"]) {
+            if let Some(v) = stage.kn(state, "ambient|ambient_intensity") {
                 ambient_intensity = Some(v);
             }
             exec_cmd(
@@ -1450,30 +1475,32 @@ fn run_creator(
                     sky_model,
                     sun_elevation_deg,
                     sun_azimuth_deg,
-                    turbidity: None,
-                    ozone: None,
-                    hdri_path: stage.str_arg(state, 99, &["hdri", "hdri_path"]),
+                    turbidity: stage.kn(state, "turbidity"),
+                    ozone: stage.kn(state, "ozone"),
+                    hdri_path: stage.str_arg(state, 99, "hdri|hdri_path"),
                     fog_density,
-                    fog_height_falloff: None,
-                    fog_anisotropy: None,
-                    fog_albedo: None,
+                    fog_height_falloff: stage.kn(state, "fog_falloff|fog_height_falloff"),
+                    fog_anisotropy: stage.kn(state, "fog_g|fog_anisotropy"),
+                    fog_albedo: stage.kv3(state, "fog_color|fog_albedo"),
                     tone_mapper,
-                    exposure: stage.opt_num(state, 99, &["exp", "exposure"]),
+                    exposure: stage.kn(state, "exp|exposure"),
                     ambient_intensity,
-                    bloom_intensity: stage.opt_num(state, 99, &["bloom", "bloom_intensity"]),
-                    bloom_threshold: None,
-                    vignette: stage.opt_num(state, 99, &["vignette"]),
-                    chromatic_aberration: None,
-                    film_grain: None,
-                    bokeh_blades: None,
-                    shutter_angle: None,
+                    bloom_intensity: stage.kn(state, "bloom|bloom_intensity"),
+                    bloom_threshold: stage.kn(state, "bloom_thresh|bloom_threshold"),
+                    vignette: stage.kn(state, "vignette"),
+                    chromatic_aberration: stage.kn(state, "ca|chromatic_aberration"),
+                    film_grain: stage.kn(state, "grain|film_grain"),
+                    bokeh_blades: stage
+                        .kn(state, "bokeh|bokeh_blades")
+                        .map(|v| v.round().clamp(0.0, 12.0) as u32),
+                    shutter_angle: stage.kn(state, "shutter|shutter_angle"),
                 },
             )?;
             let bg_rot = stage
-                .opt_num(state, 99, &["hdri_rot", "bg_rot", "env_rot", "background_rotation"])
+                .opt_num(state, 99, "hdri_rot|bg_rot|env_rot|background_rotation")
                 .or_else(|| {
                     stage
-                        .opt_num(state, 99, &["hdri_rot_deg", "bg_rot_deg"])
+                        .opt_num(state, 99, "hdri_rot_deg|bg_rot_deg")
                         .map(f32::to_radians)
                 });
             if let Some(rot) = bg_rot
@@ -1486,17 +1513,17 @@ fn run_creator(
             Ok(None)
         }
         "light" | "softbox" => {
-            let name = stage.str_arg(state, 0, &["name"]).unwrap_or_else(|| state.auto_name("Light"));
-            let pos = stage.vec3_arg(state, 1, &["pos", "position"], [-2.5, 3.2, 2.5]);
-            let target = stage.vec3_arg(state, 2, &["target", "at"], [0.0, 0.5, 0.0]);
-            let size = stage.vec2_arg(state, 3, &["size"], [2.4, 2.0]);
-            let color = stage.vec3_arg(state, 99, &["color", "col"], [1.0, 0.98, 0.95]);
+            let name = stage.str_arg(state, 0, "name").unwrap_or_else(|| state.auto_name("Light"));
+            let pos = stage.vec3_arg(state, 1, "pos|position", [-2.5, 3.2, 2.5]);
+            let target = stage.vec3_arg(state, 2, "target|at", [0.0, 0.5, 0.0]);
+            let size = stage.vec2_arg(state, 3, "size", [2.4, 2.0]);
+            let color = stage.vec3_arg(state, 99, "color|col", [1.0, 0.98, 0.95]);
             let (mut intensity, mut unit) = (
-                stage.num(state, 99, &["intensity", "power", "i"], 12.0),
-                stage.str_arg(state, 99, &["unit"]).as_deref().and_then(bary_scene::LightUnit::from_str_opt).unwrap_or(bary_scene::LightUnit::Legacy),
+                stage.num(state, 99, "intensity|power|i", 12.0),
+                stage.str_arg(state, 99, "unit").as_deref().and_then(bary_scene::LightUnit::from_str_opt).unwrap_or(bary_scene::LightUnit::Legacy),
             );
             for (k, u) in [("watts", bary_scene::LightUnit::Watts), ("candela", bary_scene::LightUnit::Candela), ("lux", bary_scene::LightUnit::Lux)] {
-                if let Some(v) = stage.opt_num(state, 99, &[k]) {
+                if let Some(v) = stage.kn(state, k) {
                     intensity = v;
                     unit = u;
                     break;
@@ -1506,20 +1533,20 @@ fn run_creator(
                 shared,
                 Command::CreateAreaLight {
                     name,
-                    is_disk: stage.bool_arg(state, 99, &["disk", "is_disk"], false),
+                    is_disk: stage.bool_arg(state, 99, "disk|is_disk", false),
                     position: pos,
                     target,
                     size,
                     color,
                     intensity,
-                    spread_deg: stage.num(state, 99, &["spread", "spread_deg"], 120.0),
-                    visible_to_camera: stage.bool_arg(state, 99, &["visible", "visible_to_camera"], false),
+                    spread_deg: stage.num(state, 99, "spread|spread_deg", 120.0),
+                    visible_to_camera: stage.bool_arg(state, 99, "visible|visible_to_camera", false),
                 },
             )?;
-            let kind_str = stage.str_arg(state, 99, &["kind"]);
-            let cone_outer = stage.opt_num(state, 99, &["cone", "outer_cone"]);
-            let cone_inner = stage.opt_num(state, 99, &["inner_cone"]);
-            let dir_opt = stage.kw_val(&["dir"]).map(|_| stage.vec3_arg(state, 99, &["dir"], [0.0, -1.0, 0.0]));
+            let kind_str = stage.str_arg(state, 99, "kind");
+            let cone_outer = stage.kn(state, "cone|outer_cone");
+            let cone_inner = stage.kn(state, "inner_cone");
+            let dir_opt = stage.kw_val("dir").map(|_| stage.vec3_arg(state, 99, "dir", [0.0, -1.0, 0.0]));
             if let Some(lid) = res.light_id
                 && (unit != bary_scene::LightUnit::Legacy || kind_str.is_some() || cone_outer.is_some() || dir_opt.is_some())
                 && let Ok(mut eng) = shared.engine.lock()
@@ -1548,9 +1575,9 @@ fn run_creator(
             Ok(None)
         }
         "frame" => {
-            let padding = stage.num(state, 0, &["padding", "pad"], 1.35);
-            let view_direction = stage.kw_val(&["dir", "view_direction"]).map(|_| {
-                stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85])
+            let padding = stage.num(state, 0, "padding|pad", 1.35);
+            let view_direction = stage.kw_val("dir|view_direction").map(|_| {
+                stage.vec3_arg(state, 99, "dir|view_direction", [-0.7, 0.55, 0.85])
             });
             exec_cmd(
                 shared,
@@ -1564,12 +1591,12 @@ fn run_creator(
             Ok(None)
         }
         "cam" | "camera" => {
-            if let Some(mode) = stage.str_arg(state, 0, &["mode"])
+            if let Some(mode) = stage.str_arg(state, 0, "mode")
                 && mode.eq_ignore_ascii_case("auto")
             {
-                let padding = stage.num(state, 1, &["padding", "pad"], 1.35);
-                let view_direction = stage.kw_val(&["dir", "view_direction"]).map(|_| {
-                    stage.vec3_arg(state, 99, &["dir", "view_direction"], [-0.7, 0.55, 0.85])
+                let padding = stage.num(state, 1, "padding|pad", 1.35);
+                let view_direction = stage.kw_val("dir|view_direction").map(|_| {
+                    stage.vec3_arg(state, 99, "dir|view_direction", [-0.7, 0.55, 0.85])
                 });
                 exec_cmd(
                     shared,
@@ -1580,11 +1607,11 @@ fn run_creator(
                         padding,
                     },
                 )?;
-                let fov_opt = stage.opt_num(state, 99, &["fov", "fov_y_deg"]);
-                let near_opt = stage.opt_num(state, 99, &["near", "clip_start"]);
-                let far_opt = stage.opt_num(state, 99, &["far", "clip_end"]);
-                let sx_opt = stage.opt_num(state, 99, &["shift_x"]);
-                let sy_opt = stage.opt_num(state, 99, &["shift_y"]);
+                let fov_opt = stage.kn(state, "fov|fov_y_deg");
+                let near_opt = stage.kn(state, "near|clip_start");
+                let far_opt = stage.kn(state, "far|clip_end");
+                let sx_opt = stage.kn(state, "shift_x");
+                let sy_opt = stage.kn(state, "shift_y");
                 if fov_opt.is_some()
                     || near_opt.is_some()
                     || far_opt.is_some()
@@ -1608,16 +1635,16 @@ fn run_creator(
                 }
                 return Ok(None);
             }
-            let pos = stage.vec3_arg(state, 0, &["pos", "position"], [-2.6, 2.0, 3.4]);
-            let target = stage.vec3_arg(state, 1, &["target", "at"], [0.0, 0.5, 0.0]);
-            let fov = stage.num(state, 2, &["fov", "fov_y_deg"], 38.0);
-            let near = stage.opt_num(state, 99, &["near", "clip_start"]);
-            let far = stage.opt_num(state, 99, &["far", "clip_end"]);
-            let shift_x = stage.opt_num(state, 99, &["shift_x"]);
-            let shift_y = stage.opt_num(state, 99, &["shift_y"]);
-            let focus_opt = stage.opt_num(state, 99, &["focus", "focus_distance"]);
-            let aperture_opt = stage.opt_num(state, 99, &["aperture", "dof"]);
-            let fstop_opt = stage.opt_num(state, 99, &["fstop", "f_stop"]);
+            let pos = stage.vec3_arg(state, 0, "pos|position", [-2.6, 2.0, 3.4]);
+            let target = stage.vec3_arg(state, 1, "target|at", [0.0, 0.5, 0.0]);
+            let fov = stage.num(state, 2, "fov|fov_y_deg", 38.0);
+            let near = stage.kn(state, "near|clip_start");
+            let far = stage.kn(state, "far|clip_end");
+            let shift_x = stage.kn(state, "shift_x");
+            let shift_y = stage.kn(state, "shift_y");
+            let focus_opt = stage.kn(state, "focus|focus_distance");
+            let aperture_opt = stage.kn(state, "aperture|dof");
+            let fstop_opt = stage.kn(state, "fstop|f_stop");
             exec_cmd(
                 shared,
                 Command::UpdateCamera {
@@ -1650,7 +1677,7 @@ fn run_creator(
             Ok(None)
         }
         "audit" => {
-            let autofix = stage.bool_arg(state, 0, &["autofix", "fix"], true);
+            let autofix = stage.bool_arg(state, 0, "autofix|fix", true);
             let res = if autofix {
                 let rep = run_scene_autofix(shared, AutofixOptions::default())?;
                 serde_json::to_value(rep).map_err(|e| e.to_string())?
@@ -1662,15 +1689,15 @@ fn run_creator(
             Ok(None)
         }
         "eval" => {
-            let autofix = stage.bool_arg(state, 0, &["autofix", "fix"], false);
+            let autofix = stage.bool_arg(state, 0, "autofix|fix", false);
             let res = crate::eval::eval_scene_json(shared, autofix)?;
             state.eval_report = Some(res);
             Ok(None)
         }
         "orbit" => {
-            let frames = stage.u32_arg(state, 0, &["frames", "n"], 60).max(2);
-            let fps = stage.num(state, 1, &["fps"], 30.0).max(1.0);
-            let angle_deg = stage.num(state, 2, &["angle", "deg"], 90.0);
+            let frames = stage.u32_arg(state, 0, "frames|n", 60).max(2);
+            let fps = stage.num(state, 1, "fps", 30.0).max(1.0);
+            let angle_deg = stage.num(state, 2, "angle|deg", 90.0);
             let dur = (frames - 1) as f32 / fps;
             exec_cmd(
                 shared,
@@ -1717,7 +1744,7 @@ fn run_creator(
                 return Ok(None);
             }
             let path = stage
-                .str_arg(state, 0, &["path", "file", "out"])
+                .str_arg(state, 0, "path|file|out")
                 .ok_or_else(|| "export() requires output file path".to_string())?;
             let lower = path.to_ascii_lowercase();
             let res = if lower.ends_with(".barys") {
@@ -1746,17 +1773,17 @@ fn run_creator(
                 return Ok(None);
             }
             let path = stage
-                .str_arg(state, 0, &["path", "file", "out"])
+                .str_arg(state, 0, "path|file|out")
                 .ok_or_else(|| "render() requires output PNG path".to_string())?;
-            let w = stage.u32_arg(state, 1, &["w", "width"], 1280);
-            let h = stage.u32_arg(state, 2, &["h", "height"], 720);
-            let spp = stage.u32_arg(state, 3, &["spp", "samples"], 64);
-            let bounces = stage.u32_arg(state, 4, &["bounces", "max_bounces"], 8);
-            let denoise = stage.bool_arg(state, 99, &["denoise"], true);
-            let aperture = stage.num(state, 99, &["aperture", "dof"], 0.0);
-            let focus = stage.num(state, 99, &["focus", "focus_distance"], 4.0);
+            let w = stage.u32_arg(state, 1, "w|width", 1280);
+            let h = stage.u32_arg(state, 2, "h|height", 720);
+            let spp = stage.u32_arg(state, 3, "spp|samples", 64);
+            let bounces = stage.u32_arg(state, 4, "bounces|max_bounces", 8);
+            let denoise = stage.bool_arg(state, 99, "denoise", true);
+            let aperture = stage.num(state, 99, "aperture|dof", 0.0);
+            let focus = stage.num(state, 99, "focus|focus_distance", 4.0);
             let mode = stage
-                .str_arg(state, 99, &["mode"])
+                .str_arg(state, 99, "mode")
                 .unwrap_or_else(|| "pathtrace".to_string());
             let res = if mode == "pbr" || mode == "quad" || mode == "cpu" {
                 call_json(
@@ -1801,13 +1828,13 @@ fn run_creator(
                 return Ok(None);
             }
             let dir = stage
-                .str_arg(state, 0, &["dir", "output_dir", "out"])
+                .str_arg(state, 0, "dir|output_dir|out")
                 .ok_or_else(|| "render_video() requires output directory".to_string())?;
-            let frames = stage.u32_arg(state, 1, &["frames", "n"], 60);
-            let w = stage.u32_arg(state, 2, &["w", "width"], 1280);
-            let h = stage.u32_arg(state, 3, &["h", "height"], 720);
-            let spp = stage.u32_arg(state, 4, &["spp", "samples"], 24);
-            let bounces = stage.u32_arg(state, 5, &["bounces", "max_bounces"], 6);
+            let frames = stage.u32_arg(state, 1, "frames|n", 60);
+            let w = stage.u32_arg(state, 2, "w|width", 1280);
+            let h = stage.u32_arg(state, 3, "h|height", 720);
+            let spp = stage.u32_arg(state, 4, "spp|samples", 24);
+            let bounces = stage.u32_arg(state, 5, "bounces|max_bounces", 6);
             let res = call_json(
                 shared,
                 "cinema_render_sequence",
@@ -1947,7 +1974,7 @@ fn apply_pipe_modifier(
     match stage.name.as_str() {
         "name" => {
             let new_name = stage
-                .str_arg(state, 0, &["name"])
+                .str_arg(state, 0, "name")
                 .ok_or_else(|| "name() requires a string".to_string())?;
             let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
             if let Some(ent) = eng.scene_mut().entities.get_mut(&current) {
@@ -1959,7 +1986,7 @@ fn apply_pipe_modifier(
         }
         "parent" => {
             let key = stage
-                .str_arg(state, 0, &["parent", "to"])
+                .str_arg(state, 0, "parent|to")
                 .ok_or_else(|| "parent() requires an entity/variable".to_string())?;
             let pid = state.resolve_entity(shared, &key)?;
             exec_cmd(shared, Command::SetParent { entity_id: current, parent: Some(pid) })?;
@@ -1976,24 +2003,24 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "pos" | "at" => {
-            let p = stage.vec3_arg(state, 0, &["pos", "p"], [0.0, 0.0, 0.0]);
+            let p = stage.vec3_arg(state, 0, "pos|p", [0.0, 0.0, 0.0]);
             xform_entity(shared, current, Some(p), None, None, false)
         }
         "move" | "translate" => {
-            let d = stage.vec3_arg(state, 0, &["delta", "d"], [0.0, 0.0, 0.0]);
+            let d = stage.vec3_arg(state, 0, "delta|d", [0.0, 0.0, 0.0]);
             xform_entity(shared, current, Some(d), None, None, true)
         }
         "rot" | "rotate" => {
-            let r = stage.vec3_arg(state, 0, &["deg", "rot"], [0.0, 0.0, 0.0]);
+            let r = stage.vec3_arg(state, 0, "deg|rot", [0.0, 0.0, 0.0]);
             xform_entity(shared, current, None, Some(r), None, false)
         }
         "scale" => {
             let s = if stage.pos.len() == 1
-                && let Some(u) = stage.opt_num(state, 0, &[])
+                && let Some(u) = stage.opt_num(state, 0, "")
             {
                 [u; 3]
             } else {
-                stage.vec3_arg(state, 0, &["s", "scale"], [1.0, 1.0, 1.0])
+                stage.vec3_arg(state, 0, "s|scale", [1.0, 1.0, 1.0])
             };
             xform_entity(shared, current, None, None, Some(s), false)
         }
@@ -2004,11 +2031,11 @@ fn apply_pipe_modifier(
                 let c = eng.scene().entities.get(&current).map(|e| e.transform.translation.to_array()).unwrap_or([0.0; 3]);
                 (my, c)
             };
-            let gap = stage.num(state, 0, &["gap", "y"], 0.0);
+            let gap = stage.num(state, 0, "gap|y", 0.0);
             xform_entity(shared, current, Some([cur[0], cur[1] - min_y + gap, cur[2]]), None, None, false)
         }
         "place" => {
-            let spec = stage.str_arg(state, 0, &["on", "target", "at"]).ok_or_else(|| {
+            let spec = stage.str_arg(state, 0, "on|target|at").ok_or_else(|| {
                 "place() requires on=\"$target.top\" (or .bottom/.center/.front/.back/.left/.right)"
                     .to_string()
             })?;
@@ -2017,10 +2044,10 @@ fn apply_pipe_modifier(
                 None => (spec.as_str(), "top".to_string()),
             };
             let target_id = state.resolve_entity(shared, target_key)?;
-            let gap = stage.num(state, 99, &["gap", "offset"], 0.0);
-            let dx = stage.num(state, 99, &["dx"], 0.0);
-            let dy = stage.num(state, 99, &["dy"], 0.0);
-            let dz = stage.num(state, 99, &["dz"], 0.0);
+            let gap = stage.num(state, 99, "gap|offset", 0.0);
+            let dx = stage.num(state, 99, "dx", 0.0);
+            let dy = stage.num(state, 99, "dy", 0.0);
+            let dz = stage.num(state, 99, "dz", 0.0);
 
             let (tb, sb, cur_pos) = {
                 let eng = shared.engine.lock().map_err(|e| e.to_string())?;
@@ -2064,11 +2091,11 @@ fn apply_pipe_modifier(
                 "union" | "add" => BooleanOp::Union,
                 _ => BooleanOp::Intersection,
             };
-            let keep = stage.bool_arg(state, 1, &["keep"], false);
+            let keep = stage.bool_arg(state, 1, "keep", false);
             let operand_expr = stage
                 .pos
                 .first()
-                .or_else(|| stage.kw_val(&["cutter", "with", "target"]))
+                .or_else(|| stage.kw_val("cutter|with|target"))
                 .cloned();
             let (cutter_ids, delete_cutter) = if let Some(ExprVal::Chain(inline_chain)) = operand_expr
             {
@@ -2076,7 +2103,7 @@ fn apply_pipe_modifier(
                 (cids, true)
             } else {
                 let key = stage
-                    .str_arg(state, 0, &["cutter", "with", "target"])
+                    .str_arg(state, 0, "cutter|with|target")
                     .ok_or_else(|| {
                         format!(
                             "{}() requires an entity/variable or inline primitive/pipe",
@@ -2099,18 +2126,18 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "bevel" | "chamfer" => {
-            let width = stage.num(state, 0, &["r", "w", "width", "radius"], 0.08);
-            let segments = stage.u32_arg(state, 1, &["segs", "segments"], 1);
+            let width = stage.num(state, 0, "r|w|width|radius", 0.08);
+            let segments = stage.u32_arg(state, 1, "segs|segments", 1);
             exec_cmd(shared, Command::MeshBevel { entity_id: current, width, segments })?;
             Ok(current)
         }
         "extrude" => {
             let normal = face_selector_to_normal(state, stage, 0).unwrap_or([0.0, 1.0, 0.0]);
             let distance = stage
-                .opt_num(state, 1, &["dist", "distance", "d", "h"])
-                .or_else(|| stage.opt_num(state, 0, &[]))
+                .opt_num(state, 1, "dist|distance|d|h")
+                .or_else(|| stage.opt_num(state, 0, ""))
                 .unwrap_or(0.4);
-            let min_dot = stage.num(state, 99, &["min_dot"], 0.85);
+            let min_dot = stage.num(state, 99, "min_dot", 0.85);
             exec_cmd(
                 shared,
                 Command::MeshExtrude {
@@ -2127,11 +2154,11 @@ fn apply_pipe_modifier(
         "inset" => {
             let normal = face_selector_to_normal(state, stage, 0).unwrap_or([0.0, 1.0, 0.0]);
             let thickness = stage
-                .opt_num(state, 1, &["t", "thickness", "amount"])
-                .or_else(|| stage.opt_num(state, 0, &[]))
+                .opt_num(state, 1, "t|thickness|amount")
+                .or_else(|| stage.opt_num(state, 0, ""))
                 .unwrap_or(0.15);
-            let depth = stage.num(state, 2, &["depth", "d"], 0.0);
-            let min_dot = stage.num(state, 99, &["min_dot"], 0.85);
+            let depth = stage.num(state, 2, "depth|d", 0.0);
+            let min_dot = stage.num(state, 99, "min_dot", 0.85);
             exec_cmd(
                 shared,
                 Command::MeshInset {
@@ -2146,26 +2173,26 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "shell" => {
-            let thickness = stage.num(state, 0, &["t", "thickness", "wall"], 0.08);
+            let thickness = stage.num(state, 0, "t|thickness|wall", 0.08);
             let open = stage
-                .str_arg(state, 1, &["open", "face"])
+                .str_arg(state, 1, "open|face")
                 .unwrap_or_else(|| "top".to_string());
             apply_shell_op(shared, current, thickness, &open)?;
             Ok(current)
         }
         "subdiv" | "smooth_subdiv" => {
-            let iterations = stage.u32_arg(state, 0, &["iterations", "levels", "n"], 1);
+            let iterations = stage.u32_arg(state, 0, "iterations|levels|n", 1);
             exec_cmd(shared, Command::MeshSubdivide { entity_id: current, iterations })?;
             Ok(current)
         }
         "smooth" => {
-            let iterations = stage.u32_arg(state, 0, &["iterations", "n"], 3);
-            let factor = stage.num(state, 1, &["factor", "f"], 0.4);
+            let iterations = stage.u32_arg(state, 0, "iterations|n", 3);
+            let factor = stage.num(state, 1, "factor|f", 0.4);
             exec_cmd(shared, Command::MeshSmooth { entity_id: current, iterations, factor })?;
             Ok(current)
         }
         "mirror" => {
-            let axis = if let Some(s) = stage.str_arg(state, 0, &["axis"]) {
+            let axis = if let Some(s) = stage.str_arg(state, 0, "axis") {
                 match s.to_ascii_lowercase().as_str() {
                     "x" => 0u8,
                     "y" => 1u8,
@@ -2177,14 +2204,14 @@ fn apply_pipe_modifier(
                     }
                 }
             } else {
-                stage.u32_arg(state, 0, &["axis"], 0).min(2) as u8
+                stage.u32_arg(state, 0, "axis", 0).min(2) as u8
             };
-            let keep_original = stage.bool_arg(state, 1, &["keep", "keep_original"], true);
+            let keep_original = stage.bool_arg(state, 1, "keep|keep_original", true);
             exec_cmd(shared, Command::MeshMirror { entity_id: current, axis, keep_original })?;
             Ok(current)
         }
         "weld" | "clean" => {
-            let eps = stage.num(state, 0, &["eps", "tolerance"], 1e-4);
+            let eps = stage.num(state, 0, "eps|tolerance", 1e-4);
             {
                 let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
                 eng.commit_external_mutation("Clean Mesh", CommandSource::Script, |scene| {
@@ -2202,32 +2229,9 @@ fn apply_pipe_modifier(
             Ok(current)
         }
         "mat" | "material" => {
-            let preset = stage.str_arg(state, 0, &["preset", "name"]);
-            let color = stage
-                .kw_val(&["color", "col"])
-                .and_then(|e| expr_to_vec3(state, e));
-            let rough = stage.opt_num(state, 99, &["rough", "roughness"]);
-            let metal = stage.opt_num(state, 99, &["metal", "metallic"]);
-            let ior = stage.opt_num(state, 99, &["ior"]);
-            let trans = stage.opt_num(state, 99, &["trans", "transmission"]);
-            let disp = stage.opt_num(state, 99, &["disp", "dispersion"]);
-            let clearcoat = stage.opt_num(state, 99, &["clearcoat", "cc"]);
-            let emit_col = stage
-                .kw_val(&["emit", "emissive"])
-                .and_then(|e| expr_to_vec3(state, e));
-            let emit_str = stage.opt_num(state, 99, &["emit_strength", "emissive_strength"]);
-            let unlit = stage.bool_arg(state, 99, &["unlit"], false);
-
-            let has_overrides = color.is_some()
-                || rough.is_some()
-                || metal.is_some()
-                || ior.is_some()
-                || trans.is_some()
-                || disp.is_some()
-                || clearcoat.is_some()
-                || emit_col.is_some()
-                || emit_str.is_some()
-                || unlit;
+            let preset = stage.str_arg(state, 0, "preset|name");
+            let has_overrides = !stage.kw.is_empty()
+                && !(stage.kw.len() == 1 && stage.kw_val("preset|name").is_some());
 
             let mat_id = if !has_overrides
                 && let Some(ref p) = preset
@@ -2256,13 +2260,15 @@ fn apply_pipe_modifier(
                         }
                     }
                 }
-                if let Some(c) = color { bc = Some([c[0], c[1], c[2], 1.0]); }
-                if rough.is_some() { rgh = rough; }
-                if metal.is_some() { met = metal; }
-                if ior.is_some() { m_ior = ior; }
-                if trans.is_some() { m_tr = trans; }
-                if disp.is_some() { m_disp = disp; }
-                if clearcoat.is_some() { m_cc = clearcoat; }
+                if let Some(c) = stage.kv3(state, "color|col") { bc = Some([c[0], c[1], c[2], 1.0]); }
+                rgh = stage.kn(state, "rough|roughness").or(rgh);
+                met = stage.kn(state, "metal|metallic").or(met);
+                m_ior = stage.kn(state, "ior").or(m_ior);
+                m_tr = stage.kn(state, "trans|transmission").or(m_tr);
+                m_disp = stage.kn(state, "disp|dispersion").or(m_disp);
+                m_cc = stage.kn(state, "clearcoat|cc").or(m_cc);
+                let emit_col = stage.kv3(state, "emit|emissive");
+                let emit_str = stage.kn(state, "emit_strength|emissive_strength");
                 let (emissive, emissive_strength) = if emit_col.is_some() || emit_str.is_some() {
                     (Some(emit_col.unwrap_or([1.0, 0.85, 0.6])), Some(emit_str.unwrap_or(6.0)))
                 } else {
@@ -2281,25 +2287,48 @@ fn apply_pipe_modifier(
                         ior: m_ior,
                         transmission: m_tr,
                         clearcoat: m_cc,
-                        clearcoat_roughness: None,
-                        subsurface: None,
-                        subsurface_color: None,
+                        clearcoat_roughness: stage.kn(state, "cc_rough|clearcoat_roughness"),
+                        subsurface: stage.kn(state, "sss|subsurface"),
+                        subsurface_color: stage.kv3(state, "sss_color|subsurface_color"),
                         subsurface_radius: None,
-                        anisotropy: None,
-                        sheen: None,
-                        sheen_tint: None,
-                        absorption_color: None,
-                        absorption_distance: None,
+                        anisotropy: stage.kn(state, "aniso|anisotropy"),
+                        sheen: stage.kn(state, "sheen"),
+                        sheen_tint: stage.kv3(state, "sheen_color|sheen_tint"),
+                        absorption_color: stage.kv3(state, "abs_color|absorption_color"),
+                        absorption_distance: stage.kn(state, "abs_dist|absorption_distance"),
                         dispersion: m_disp,
                         procedural_surface: None,
                     },
                 )?;
                 let mid = res.material_id.ok_or_else(|| "failed to create material".to_string())?.0;
-                if unlit
+                if has_overrides
                     && let Ok(mut eng) = shared.engine.lock()
-                    && let Some(m) = eng.scene_mut().materials.get_mut(&bary_scene::MaterialId(mid))
+                    && let Some(m) = eng.scene_mut().materials.get_mut(&MaterialId(mid))
                 {
-                    m.unlit = true;
+                    if stage.bool_arg(state, 99, "unlit", false) { m.unlit = true; }
+                    let am = stage.str_arg(state, 99, "alpha_mode").map(|s| match s.as_str() {
+                        "mask" => AlphaMode::Mask,
+                        "blend" => AlphaMode::Blend,
+                        _ => AlphaMode::Opaque,
+                    });
+                    if let Some(a) = stage.kn(state, "alpha|opacity") {
+                        m.base_color[3] = a.clamp(0.0, 1.0);
+                        if am.is_none() && a < 0.999 { m.alpha_mode = AlphaMode::Blend; }
+                    }
+                    if let Some(mode) = am { m.alpha_mode = mode; }
+                    if stage.kw_val("double_sided").is_some() {
+                        m.double_sided = stage.bool_arg(state, 99, "double_sided", true);
+                    }
+                    for (keys, dst, lo, hi) in [
+                        ("alpha_cutoff|cutoff", &mut m.alpha_cutoff, 0.0, 1.0),
+                        ("aniso_rot|anisotropy_rotation", &mut m.anisotropy_rotation, -6.3, 6.3),
+                        ("sheen_rough|sheen_roughness", &mut m.sheen_roughness, 0.0, 1.0),
+                        ("irid|iridescence", &mut m.iridescence, 0.0, 1.0),
+                        ("irid_ior|iridescence_ior", &mut m.iridescence_ior, 1.0, 3.0),
+                        ("irid_nm|iridescence_thickness_nm", &mut m.iridescence_thickness_nm, 0.0, 2000.0),
+                    ] {
+                        if let Some(v) = stage.kn(state, keys) { *dst = v.clamp(lo, hi); }
+                    }
                     eng.scene_mut().bump_version();
                 }
                 if !has_overrides
@@ -2327,8 +2356,8 @@ fn apply_pipe_group(
 ) -> Result<Vec<EntityId>, String> {
     match stage.name.as_str() {
         "array" => {
-            let count = stage.u32_arg(state, 0, &["count", "n"], 4).clamp(1, 256);
-            let step = stage.vec3_arg(state, 1, &["step", "delta"], [1.0, 0.0, 0.0]);
+            let count = stage.u32_arg(state, 0, "count|n", 4).clamp(1, 256);
+            let step = stage.vec3_arg(state, 1, "step|delta", [1.0, 0.0, 0.0]);
             let mut out = group.clone();
             let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
             for &eid in &group {
@@ -2377,9 +2406,9 @@ fn apply_pipe_group(
             Ok(out)
         }
         "radial" => {
-            let count = stage.u32_arg(state, 0, &["count", "n"], 12).clamp(1, 256);
-            let radius = stage.num(state, 1, &["r", "radius"], 1.0);
-            let rot_align = stage.bool_arg(state, 2, &["rotate", "align"], true);
+            let count = stage.u32_arg(state, 0, "count|n", 12).clamp(1, 256);
+            let radius = stage.num(state, 1, "r|radius", 1.0);
+            let rot_align = stage.bool_arg(state, 2, "rotate|align", true);
             let mut out = group.clone();
             let mut eng = shared.engine.lock().map_err(|e| e.to_string())?;
             for &eid in &group {

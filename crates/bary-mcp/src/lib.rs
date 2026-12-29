@@ -1358,4 +1358,58 @@ f 4 5 6
         }
         let _ = std::fs::remove_file(&obj_path);
     }
+
+    #[test]
+    fn bary_pipe_env_and_mat_full_optics_and_pbr_parity() {
+        let d = test_dispatcher();
+        let script = r#"
+clear()
+env("daylight", tm="aces", turbidity=3.8, ozone=1.4, fog=0.02, fog_falloff=0.35, fog_g=0.72, fog_color=[0.7, 0.8, 0.9], bloom=0.14, bloom_thresh=1.1, ca=0.002, grain=0.03, bokeh=8, shutter=180)
+$a = cube(1, 1, 1) | mat("chrome", cc_rough=0.15, aniso=0.85, aniso_rot=0.5, irid=0.6, irid_ior=1.45, irid_nm=520, double_sided=true)
+$b = sphere(0.5) | mat("velvet", sheen=0.9, sheen_color=[0.9, 0.7, 0.6], sheen_rough=0.35, sss=0.4, sss_color=[1.0, 0.4, 0.3], abs_color=[0.2, 0.8, 0.5], abs_dist=0.25, alpha=0.65, alpha_mode="mask", alpha_cutoff=0.42)
+$c = cylinder(0.3, 1.0) | mat(color=[0.2, 0.5, 0.9], alpha=0.5)
+"#;
+        dsl::execute_bary_pipe(d.shared(), script).expect("full env + mat parity script");
+        let eng = d.shared().engine.lock().unwrap();
+        let env = &eng.scene().environment;
+        assert_eq!(env.tone_mapper, bary_scene::ToneMapper::AcesFilmic);
+        assert!((env.turbidity - 3.8).abs() < 1e-4);
+        assert!((env.ozone - 1.4).abs() < 1e-4);
+        assert!((env.fog_density - 0.02).abs() < 1e-5);
+        assert!((env.fog_height_falloff - 0.35).abs() < 1e-4);
+        assert!((env.fog_anisotropy - 0.72).abs() < 1e-4);
+        assert!((env.fog_albedo[2] - 0.9).abs() < 1e-4);
+        assert!((env.bloom_threshold - 1.1).abs() < 1e-4);
+        assert!((env.chromatic_aberration - 0.002).abs() < 1e-5);
+        assert!((env.film_grain - 0.03).abs() < 1e-4);
+        assert_eq!(env.bokeh_blades, 8);
+        assert!((env.shutter_angle - 0.5).abs() < 1e-4); // 180 deg cinema shutter -> 0.5 fraction
+
+        let ents: Vec<_> = eng.scene().entities.values().collect();
+        assert_eq!(ents.len(), 3);
+        let m0 = &eng.scene().materials[&ents[0].material_id.unwrap()];
+        assert!((m0.clearcoat_roughness - 0.15).abs() < 1e-4);
+        assert!((m0.anisotropy - 0.85).abs() < 1e-4);
+        assert!((m0.anisotropy_rotation - 0.5).abs() < 1e-4);
+        assert!((m0.iridescence - 0.6).abs() < 1e-4);
+        assert!((m0.iridescence_ior - 1.45).abs() < 1e-4);
+        assert!((m0.iridescence_thickness_nm - 520.0).abs() < 1e-3);
+        assert!(m0.double_sided);
+
+        let m1 = &eng.scene().materials[&ents[1].material_id.unwrap()];
+        assert!((m1.sheen - 0.9).abs() < 1e-4);
+        assert!((m1.sheen_tint[0] - 0.9).abs() < 1e-4);
+        assert!((m1.sheen_roughness - 0.35).abs() < 1e-4);
+        assert!((m1.subsurface - 0.4).abs() < 1e-4);
+        assert!((m1.subsurface_color[1] - 0.4).abs() < 1e-4);
+        assert!((m1.absorption_color[1] - 0.8).abs() < 1e-4);
+        assert!((m1.absorption_distance - 0.25).abs() < 1e-4);
+        assert!((m1.base_color[3] - 0.65).abs() < 1e-4);
+        assert_eq!(m1.alpha_mode, bary_scene::AlphaMode::Mask);
+        assert!((m1.alpha_cutoff - 0.42).abs() < 1e-4);
+
+        let m2 = &eng.scene().materials[&ents[2].material_id.unwrap()];
+        assert!((m2.base_color[3] - 0.5).abs() < 1e-4);
+        assert_eq!(m2.alpha_mode, bary_scene::AlphaMode::Blend);
+    }
 }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.68] - 2026-12-29
+
+### Added — Full Bary-Pipe `env(...)` Cinema Optics & `mat(...)` Principled BSDF v2 Parameter Parity (`bary-lite` & `bary`)
+- **Complete `env(...)` Atmosphere & Camera Optics Wiring (`crates/bary-mcp/src/dsl.rs`)**:
+  - Wired all previously unexposed `SetCinemaEnvironment` fields directly into Bary-Pipe: `tm`/`tonemap`/`tone_mapper` (`agx_punchy`, `agx`/`agx_base`, `aces`/`aces_filmic`, `neutral`), `turbidity`, `ozone`, `fog_falloff`/`fog_height_falloff`, `fog_g`/`fog_anisotropy`, `fog_color`/`fog_albedo`, `bloom_thresh`/`bloom_threshold`, `ca`/`chromatic_aberration`, `grain`/`film_grain`, `bokeh`/`bokeh_blades`, and `shutter`/`shutter_angle`.
+- **Complete `mat(...)` Principled BSDF v2 & glTF 2.0 Alpha/Iridescence Wiring (`crates/bary-mcp/src/dsl.rs`)**:
+  - Wired `cc_rough`/`clearcoat_roughness`, `sss`/`subsurface`, `sss_color`/`subsurface_color`, `aniso`/`anisotropy`, `aniso_rot`/`anisotropy_rotation`, `sheen`, `sheen_color`/`sheen_tint`, `sheen_rough`/`sheen_roughness`, `abs_color`/`absorption_color`, `abs_dist`/`absorption_distance`, `alpha`/`opacity` (auto-promoting to `AlphaMode::Blend` when `< 1.0` unless overridden), `alpha_mode` (`opaque`/`mask`/`blend`), `alpha_cutoff`/`cutoff`, `double_sided`, `irid`/`iridescence`, `irid_ior`/`iridescence_ior`, and `irid_nm`/`iridescence_thickness_nm` (with full preset-cache invalidation on any override and unit-test verification across `25/25` `bary-mcp` tests).
+
 ## [2.5.67] - 2026-12-28
 
 ### Added — Pure-CPU Path Tracer `AlphaMode::Mask` Cutout, `AlphaMode::Blend` Stochastic Transparency & Shadow Ray Alpha Transmittance (`bary-lite` & `bary`)
