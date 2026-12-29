@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.76] - 2026-12-29
+
+### Added — Wavefront `.obj` Per-Vertex Color (`v x y z r g b`) & `.mtl` Subsurface Scattering (`Psub`/`Psubc`/`Psubr`) Bidirectional Round-Trip
+- **Wavefront OBJ/MTL Color & Subsurface Parity (`crates/bary-io/src/obj.rs`)**:
+  - Added import & export of the Blender/ZBrush/MeshLab Wavefront `.obj` per-vertex color extension (`v x y z r g b [a]`), preserving `Vertex.color` (`COLOR_0`) across `.obj` round-trips while keeping uncolored meshes compact (`v x y z`).
+  - Added lossless `.mtl` subsurface scattering round-trip (`Psub`, `Psubc`, `Psubr`) (`obj_mtl_vertex_colors_and_subsurface_roundtrip`, `81/81` `bary-io` tests).
+
 ## [2.5.75] - 2026-12-29
 
 ### Added — Official 75th-Patch Release: Zero-Stride Subsurface Scattering in `<40 KB` Standalone HTML Viewer (`v2.5.71 → v2.5.75` Milestone)

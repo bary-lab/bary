@@ -41,6 +41,7 @@ pub fn import_obj_with_base_dir(
     base_dir: Option<&Path>,
 ) -> Result<Vec<EntityId>, IoError> {
     let mut positions: Vec<Vec3> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     let mut uvs: Vec<Vec2> = Vec::new();
     let mut mtl_map: Vec<(String, MaterialId)> = Vec::new();
@@ -148,11 +149,29 @@ pub fn import_obj_with_base_dir(
             "v" => {
                 let Some(x) = next_finite_opt(&mut parts) else {
                     positions.push(Vec3::ZERO);
+                    colors.push([1.0; 4]);
                     continue;
                 };
                 let y = next_finite_opt(&mut parts).unwrap_or(0.0);
                 let z = next_finite_opt(&mut parts).unwrap_or(0.0);
                 positions.push(Vec3::new(x, y, z));
+                // Standard Blender/ZBrush/MeshLab Wavefront OBJ vertex color extension (`v x y z r g b [a]`)
+                let col = if let (Some(r), Some(g), Some(b)) = (
+                    next_finite_opt(&mut parts),
+                    next_finite_opt(&mut parts),
+                    next_finite_opt(&mut parts),
+                ) {
+                    let a = next_finite_opt(&mut parts).unwrap_or(1.0);
+                    [
+                        r.clamp(0.0, 1.0),
+                        g.clamp(0.0, 1.0),
+                        b.clamp(0.0, 1.0),
+                        a.clamp(0.0, 1.0),
+                    ]
+                } else {
+                    [1.0; 4]
+                };
+                colors.push(col);
             }
             "vn" => {
                 let x = next_finite_opt(&mut parts).unwrap_or(0.0);
@@ -184,7 +203,9 @@ pub fn import_obj_with_base_dir(
                             }
                         };
                         let idx = cur_verts.len() as u32;
-                        cur_verts.push(Vertex::new(p, n, uv));
+                        let mut vert = Vertex::new(p, n, uv);
+                        vert.color = colors[p_idx];
+                        cur_verts.push(vert);
                         face_verts.push(idx);
                         face_positions.push(p);
                     }
@@ -410,6 +431,21 @@ pub fn parse_mtl_str(
             "anisor" => {
                 if let Some(v) = next_finite_opt(&mut parts) {
                     mat.anisotropy_rotation = v;
+                }
+            }
+            "Psub" => {
+                if let Some(v) = next_finite_opt(&mut parts) {
+                    mat.subsurface = v.clamp(0.0, 1.0);
+                }
+            }
+            "Psubc" => {
+                if let Some([r, g, b]) = next_rgb_opt(&mut parts) {
+                    mat.subsurface_color = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                }
+            }
+            "Psubr" => {
+                if let Some([r, g, b]) = next_rgb_opt(&mut parts) {
+                    mat.subsurface_radius = [r.max(0.0), g.max(0.0), b.max(0.0)];
                 }
             }
             "Ni" => {
@@ -787,6 +823,23 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
                     push_mtl_f1(&mut mtl, "anisor", m.anisotropy_rotation);
                 }
             }
+            if m.subsurface > 1e-4 {
+                push_mtl_f1(&mut mtl, "Psub", m.subsurface.clamp(0.0, 1.0));
+                push_mtl_f3(
+                    &mut mtl,
+                    "Psubc",
+                    m.subsurface_color[0].clamp(0.0, 1.0),
+                    m.subsurface_color[1].clamp(0.0, 1.0),
+                    m.subsurface_color[2].clamp(0.0, 1.0),
+                );
+                push_mtl_f3(
+                    &mut mtl,
+                    "Psubr",
+                    m.subsurface_radius[0].max(0.0),
+                    m.subsurface_radius[1].max(0.0),
+                    m.subsurface_radius[2].max(0.0),
+                );
+            }
             if er > 1e-5 || eg > 1e-5 || eb > 1e-5 {
                 push_mtl_f3(&mut mtl, "Ke", er, eg, eb);
             }
@@ -822,11 +875,23 @@ pub fn export_obj(scene: &Scene, path: &Path) -> Result<(), IoError> {
         {
             let _ = writeln!(out, "usemtl {mtl_name}");
         }
+        let has_vcolors = world_mesh.vertices.iter().any(|v| {
+            (v.color[0] - 1.0).abs() > 1e-4
+                || (v.color[1] - 1.0).abs() > 1e-4
+                || (v.color[2] - 1.0).abs() > 1e-4
+        });
         for v in &world_mesh.vertices {
             let px = if v.position[0].is_finite() { v.position[0] } else { 0.0 };
             let py = if v.position[1].is_finite() { v.position[1] } else { 0.0 };
             let pz = if v.position[2].is_finite() { v.position[2] } else { 0.0 };
-            push_mtl_f3(&mut out, "v", px, py, pz);
+            if has_vcolors {
+                let cr = if v.color[0].is_finite() { v.color[0].clamp(0.0, 1.0) } else { 1.0 };
+                let cg = if v.color[1].is_finite() { v.color[1].clamp(0.0, 1.0) } else { 1.0 };
+                let cb = if v.color[2].is_finite() { v.color[2].clamp(0.0, 1.0) } else { 1.0 };
+                let _ = writeln!(out, "v {px:.6} {py:.6} {pz:.6} {cr:.6} {cg:.6} {cb:.6}");
+            } else {
+                push_mtl_f3(&mut out, "v", px, py, pz);
+            }
         }
         for v in &world_mesh.vertices {
             let u = if v.uv[0].is_finite() { v.uv[0] } else { 0.0 };
@@ -1035,5 +1100,70 @@ mod tests {
         assert_eq!((r_mr.pixels[1], r_mr.pixels[2], r_mr.srgb), (64, 210, false));
         let r_em = &restored.textures[&rmat.emissive_texture.expect("emissive restored")];
         assert_eq!(r_em.pixels[2], 250);
+    }
+
+    #[test]
+    fn obj_mtl_vertex_colors_and_subsurface_roundtrip() {
+        let mut scene = Scene::new_empty("ObjVColorSss");
+        let mut jade = PbrMaterial::default_clay(MaterialId(0), "ImperialJade");
+        jade.subsurface = 0.84;
+        jade.subsurface_color = [0.24, 0.88, 0.44];
+        jade.subsurface_radius = [0.35, 1.0, 0.42];
+        let mid = scene.add_material(jade);
+
+        let mut cube = PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0] }.build();
+        for v in &mut cube.vertices {
+            v.color = if v.position[1] > 0.0 {
+                [0.15, 0.90, 0.45, 1.0]
+            } else {
+                [0.92, 0.22, 0.12, 1.0]
+            };
+        }
+        let mesh_id = scene.add_mesh("ColoredJadeCube", cube);
+        let eid = scene.alloc_entity_id();
+        scene.entities.insert(
+            eid,
+            Entity {
+                id: eid,
+                name: "JadeSculpt".into(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                mesh_id: Some(mesh_id),
+                material_id: Some(mid),
+                primitive: None,
+                geo_node_graph: None,
+                rig: None,
+                rigid_body: None,
+                cloth: None,
+                visible: true,
+                locked: false,
+                tags: vec![],
+                metadata: serde_json::Value::Null,
+            },
+        );
+
+        let dir = std::env::temp_dir().join("bary_v2576_obj_vcolor_sss");
+        let _ = std::fs::remove_dir_all(&dir);
+        let obj_path = dir.join("jade.obj");
+        export_obj(&scene, &obj_path).expect("export colored obj+mtl");
+
+        let obj_txt = std::fs::read_to_string(&obj_path).unwrap();
+        assert!(obj_txt.contains("0.150000 0.900000 0.450000"));
+        let mtl_txt = std::fs::read_to_string(obj_path.with_extension("mtl")).unwrap();
+        assert!(mtl_txt.contains("Psub 0.840000"));
+
+        let mut restored = Scene::new_empty("ObjVColorRestored");
+        let ids = import_obj(&mut restored, &obj_path).expect("reimport colored obj+mtl");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(ids.len(), 1);
+        let ent = &restored.entities[&ids[0]];
+        let rmesh = &restored.meshes[&ent.mesh_id.unwrap()].mesh;
+        assert!(rmesh.vertices.iter().any(|v| v.position[1] > 0.0 && v.color[1] > 0.85 && v.color[0] < 0.2));
+        assert!(rmesh.vertices.iter().any(|v| v.position[1] < 0.0 && v.color[0] > 0.88 && v.color[1] < 0.28));
+        let rmat = &restored.materials[&ent.material_id.unwrap()];
+        assert!((rmat.subsurface - 0.84).abs() < 1e-3);
+        assert!((rmat.subsurface_color[1] - 0.88).abs() < 1e-3);
+        assert!((rmat.subsurface_radius[0] - 0.35).abs() < 1e-3);
     }
 }
