@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.75] - 2026-12-29
+
+### Added — Official 75th-Patch Release: Zero-Stride Subsurface Scattering in `<40 KB` Standalone HTML Viewer (`v2.5.71 → v2.5.75` Milestone)
+- **Standalone Interactive HTML Viewer Subsurface Scattering (`crates/bary-io/src/{web_viewer.html,web_export.rs}`)**:
+  - Packed MFP-weighted Principled Subsurface Scattering (`subsurface`, `subsurfaceColor`, `subsurfaceRadius`) into the unused negative-`w` half of `@location(7) vol` with **0 extra vertex bytes** (preserving the 120 B vertex stride and `< 40 KB` zero-CDN single-file HTML budget) and added `evalSss()` wrap-diffuse, view-dependent backlit translucency, and back-hemisphere IBL scatter in the WebGPU shader, matching `bary-web v2.4.75` 1:1.
+- **Cumulative `v2.5.71 → v2.5.75` Official 75th-Patch Release Highlights**:
+  - **Real-Time PBR Viewport Subsurface Scattering (`v2.5.71`)**: Added MFP-weighted wrap-diffuse, view-dependent backlit translucency, and back-hemisphere IBL scatter in `pbr.wgsl` (`MaterialUniform = 224 B`, `53/53` live Apple M5 Metal GPU tests).
+  - **`BarySceneIR v1` & OpenUSD Subsurface Parity + `serde_json::value::Serializer` Elimination (`v2.5.72`)**: Full wire round-trip across `.bary.json` & `.usda`, plus dead-code elimination of `serde_json::value::Serializer` shaving **-26 KiB** of `__TEXT` (`bary` `3.79 MiB -> 3.77 MiB`).
+  - **glTF 2.0 `.glb` Subsurface Round-Trip & Pure-CPU Path Tracer Subsurface Translucency (`v2.5.73`)**: Lossless `extras.bary` & `KHR_materials_subsurface` `.glb` round-trip plus wrap-diffuse & backlit translucency in `bary --cpu` / `bary-lite` (**0 B** Mach-O growth in `bary-lite`).
+  - **`bary-geo` `HalfEdgeMesh` & CSG Boolean `COLOR_0` Vertex Color Preservation (`v2.5.74`)**: Preserves & smoothly interpolates per-vertex RGBA colors across `extrude`, `inset`, `bevel`, `catmull_clark_subdivide`, `mirror`, and BSP `csg_boolean` (`38/38` `bary-geo` tests).
+
 ## [2.5.74] - 2026-12-29
 
 ### Fixed — `bary-geo` `HalfEdgeMesh` & CSG Boolean `COLOR_0` Vertex Color Preservation and Smooth Interpolation

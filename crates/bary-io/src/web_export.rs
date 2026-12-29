@@ -83,6 +83,11 @@ mod tests {
         diamond.transmission = 0.98;
         diamond.dispersion = 0.055;
         let mid = scene.add_material(diamond);
+        let mut jade = PbrMaterial::default_clay(MaterialId(0), "ImperialJade");
+        jade.subsurface = 0.85;
+        jade.subsurface_color = [0.25, 0.92, 0.48];
+        jade.subsurface_radius = [0.35, 1.0, 0.4];
+        let _jid = scene.add_material(jade);
         let eid = scene.create_primitive_entity(
             "DiamondGem",
             PrimitiveSpec::IcoSphere { radius: 0.6, subdivisions: 2 },
@@ -114,6 +119,8 @@ mod tests {
         assert!(html.contains("fog:vec4f"));
         assert!(html.contains("nishSun"));
         assert!(html.contains("const lRad="));
+        assert!(html.contains("fn evalSss("));
+        assert!(html.contains("\"subsurface\":0.85"));
         assert!(html.len() < 40_000, "standalone HTML grew past 40 KB: {} B", html.len());
     }
 }
