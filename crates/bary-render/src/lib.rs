@@ -3090,7 +3090,7 @@ mod tests {
             return;
         };
         let mut renderer = BaryRenderer::new(ctx);
-        assert_eq!(std::mem::size_of::<crate::types::MaterialUniform>(), 208);
+        assert_eq!(std::mem::size_of::<crate::types::MaterialUniform>(), 224);
 
         let mut scene = bary_scene::Scene::new_empty("ViewportVolumeIridAniso");
         scene.environment.ambient_intensity = 1.0;
@@ -4947,6 +4947,99 @@ mod tests {
         assert!(
             under_glass > 0.45 && (under_glass - center_lit).abs() < 0.2,
             "clear transmissive glass must NOT cast solid black opaque shadow in PBR viewport: under_glass={under_glass:.3}, center={center_lit:.3}"
+        );
+    }
+
+    #[test]
+    fn headless_metal_viewport_subsurface_scattering_wrap_and_backlit_translucency() {
+        let ctx = GpuContext::new_headless().expect("Metal/wgpu GPU context");
+        let mut vp = BaryRenderer::new(ctx);
+
+        let mut scene = Scene::new_empty("ViewportSssTest");
+        scene.lights.clear();
+        scene.environment.sky_model = bary_scene::SkyModel::BlackStudio;
+        scene.environment.ambient_intensity = 0.0;
+        scene.environment.exposure = 1.25;
+        scene.environment.vignette = 0.0;
+        scene.environment.film_grain = 0.0;
+
+        // Pure backlight shining from -Z toward +Z (directly behind both spheres toward the camera!)
+        let back_id = scene.alloc_light_id();
+        let mut back = bary_scene::Light::directional(
+            back_id,
+            "BackLight",
+            bary_math::Vec3::new(0.0, -0.05, 1.0).normalize(),
+            [1.0, 0.98, 0.95],
+            5.0,
+        );
+        back.cast_shadows = false;
+        scene.lights.insert(back_id, back);
+
+        // Left sphere: opaque clay (subsurface = 0)
+        let mut clay = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "OpaqueClay");
+        clay.base_color = [0.75, 0.72, 0.68, 1.0];
+        clay.roughness = 0.65;
+        let clay_mid = scene.add_material(clay);
+        scene.create_primitive_entity(
+            "clay_sphere",
+            bary_geo::PrimitiveSpec::UvSphere { radius: 0.9, segments: 32, rings: 16 },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(-1.3, 0.0, 0.0)),
+            Some(clay_mid),
+            vec![],
+        );
+
+        // Right sphere: translucent warm wax/ruby SSS (subsurface = 0.9)
+        let mut wax = bary_scene::PbrMaterial::default_clay(bary_scene::MaterialId(0), "WarmWaxSss");
+        wax.base_color = [0.85, 0.78, 0.72, 1.0];
+        wax.roughness = 0.35;
+        wax.subsurface = 0.9;
+        wax.subsurface_color = [1.0, 0.32, 0.14];
+        wax.subsurface_radius = [1.0, 0.35, 0.15];
+        let wax_mid = scene.add_material(wax);
+        scene.create_primitive_entity(
+            "sss_sphere",
+            bary_geo::PrimitiveSpec::UvSphere { radius: 0.9, segments: 32, rings: 16 },
+            bary_math::Transform::from_translation(bary_math::Vec3::new(1.3, 0.0, 0.0)),
+            Some(wax_mid),
+            vec![],
+        );
+
+        let cam = scene.active_camera_mut();
+        cam.position = bary_math::Vec3::new(0.0, 0.0, 4.8);
+        cam.target = bary_math::Vec3::new(0.0, 0.0, 0.0);
+        cam.fov_y_deg = 45.0;
+
+        let frame = vp
+            .render_offscreen(
+                &scene,
+                &OffscreenRenderRequest {
+                    width: 128,
+                    height: 64,
+                    shading: ShadingMode::Pbr,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .expect("viewport SSS render");
+
+        let rgb_at = |x: usize, y: usize| -> [f32; 3] {
+            let i = (y * frame.width as usize + x) * 4;
+            [
+                frame.rgba[i] as f32 / 255.0,
+                frame.rgba[i + 1] as f32 / 255.0,
+                frame.rgba[i + 2] as f32 / 255.0,
+            ]
+        };
+
+        let clay_px = rgb_at(38, 32);
+        let sss_px = rgb_at(90, 32);
+        assert!(
+            clay_px[0] < 0.05 && clay_px[1] < 0.05 && clay_px[2] < 0.05,
+            "purely backlit opaque clay sphere should stay dark, got {clay_px:?}"
+        );
+        assert!(
+            sss_px[0] > clay_px[0] + 0.18 && sss_px[0] > sss_px[2] * 1.35,
+            "backlit warm SSS sphere must exhibit warm red-shifted translucent glow: sss={sss_px:?}, clay={clay_px:?}"
         );
     }
 }

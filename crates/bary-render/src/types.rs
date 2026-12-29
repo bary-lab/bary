@@ -224,6 +224,7 @@ pub struct MaterialUniform {
     pub proc_meta: [f32; 4],
     pub proc_extra: [f32; 4],
     pub proc_extra2: [f32; 4],
+    pub sss_params: [f32; 4],
 }
 
 /// Shared procedural micro-surface packer (single source of truth for both Real-Time PBR & GPU Path Tracer).
@@ -475,6 +476,23 @@ impl MaterialUniform {
             proc_extra2: {
                 let (_, _, _, _, _, _, ex2) = pack_procedural_surface(mat);
                 [ex2, 0.0, 0.0, 0.0]
+            },
+            sss_params: {
+                let sss = if mat.subsurface.is_finite() {
+                    mat.subsurface.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let r0 = mat.subsurface_radius[0].max(0.0);
+                let r1 = mat.subsurface_radius[1].max(0.0);
+                let r2 = mat.subsurface_radius[2].max(0.0);
+                let max_r = r0.max(r1).max(r2).max(1e-4);
+                [
+                    srgb_lin(mat.subsurface_color[0]) * (r0 / max_r),
+                    srgb_lin(mat.subsurface_color[1]) * (r1 / max_r),
+                    srgb_lin(mat.subsurface_color[2]) * (r2 / max_r),
+                    sss,
+                ]
             },
         }
     }

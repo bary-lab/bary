@@ -22,6 +22,7 @@ struct MaterialUniform {
     proc_meta: vec4<f32>,
     proc_extra: vec4<f32>,
     proc_extra2: vec4<f32>,
+    sss_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> shadow: ShadowUniform;

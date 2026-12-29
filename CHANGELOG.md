@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.71] - 2026-12-29
+
+### Added — Real-Time PBR Viewport Subsurface Scattering (Wrap-Diffuse, View-Dependent Backlit Translucency & Back-Hemisphere IBL) (`gpu` only — `0 B` in `bary-lite`)
+- **Principled Subsurface Scattering Parity in `--preview` Viewport (`crates/bary-render/src/{types.rs,shaders/pbr.wgsl,shaders/shadow.wgsl,lib.rs}`)**:
+  - Added `sss_params` (`linear subsurface_color * normalized subsurface_radius` + `subsurface` weight) to `MaterialUniform`, matching the GPU path tracer's mean-free-path color shift.
+  - Added energy-conserving wrap-diffuse terminator softening, view-dependent backlit translucency lobe (`dot(V, -(L + N*0.45))^3`) across all direct lights even when purely backlit, and soft back-hemisphere IBL scatter for wax, jade, marble, foliage, skin, and ruby jewels (`53/53` live Metal GPU tests, `0 B` in `bary-lite`).
+
 ## [2.5.70] - 2026-12-29
 
 ### Added — Official 70th-Patch Release: `BarySceneIR v1` `normalScale` & `anisotropyTextureId` Wire Parity (`v2.5.66 → v2.5.70` Milestone, `0 B` in `bary-lite` & `bary`)

@@ -45,6 +45,7 @@ struct MaterialUniform {
     proc_meta: vec4<f32>,     // x = proc_kind (0..12), y = scale, z = detail_or_stretch, w = bump_strength
     proc_extra: vec4<f32>,    // rgb = linear secondary_color, w = roughness_variation / puddle_threshold
     proc_extra2: vec4<f32>,   // x = direction_angle / puddle_roughness, yzw = pad
+    sss_params: vec4<f32>,    // rgb = linear subsurface_color * normalized_mfp, w = subsurface weight
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -692,6 +693,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 
     let light_count = u32(cam.sky_zenith.w + 0.5);
     let transmission = clamp(sanitize_f32(mat.emissive.w, 0.0), 0.0, 1.0) * (1.0 - metallic);
+    let sss_w = clamp(sanitize_f32(mat.sss_params.w, 0.0), 0.0, 1.0) * (1.0 - metallic) * (1.0 - transmission);
+    let sss_tint = mix(albedo, max(mat.sss_params.rgb, vec3<f32>(0.0)), 0.55);
     var lo_diff = vec3<f32>(0.0);
     var lo_spec = vec3<f32>(0.0);
 
@@ -817,9 +820,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             }
         }
 
-        let ndotl = max(dot(n, l_dir), 0.0);
+        let raw_ndotl = dot(n, l_dir);
+        let ndotl = max(raw_ndotl, 0.0);
         let ndotl_s = max(dot(n, l_spec), 0.0);
-        if (ndotl <= 0.0 && ndotl_s <= 0.0) {
+        if (ndotl <= 0.0 && ndotl_s <= 0.0 && sss_w <= 0.001) {
             continue;
         }
 
@@ -845,9 +849,18 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         }
         let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic) * (1.0 - transmission);
         let sheen_l = eval_charlie_sheen(n, v, l_dir, sheen_col, sheen_rough);
-        let diff_term = (kd * albedo / PI * sheen_scale + sheen_l) * ndotl;
+        let diff_term = (kd * albedo / PI * sheen_scale * (1.0 - sss_w * 0.45) + sheen_l) * ndotl;
         let spec_term = (spec * sheen_scale) * ndotl_s;
         var spec_contrib = spec_term * coat_atten * radiance * vis;
+        var sss_contrib = vec3<f32>(0.0);
+        if (sss_w > 0.001) {
+            let wrap = sss_w * 0.65;
+            let wrap_ndotl = clamp((raw_ndotl + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0, 1.0);
+            let h_back = safe_normalize(l_dir + n * 0.45, -v);
+            let back_lobe = pow(clamp(dot(v, -h_back), 0.0, 1.0), 3.0) * (1.0 - ndotl * 0.5);
+            let sss_vis = mix(0.35, 1.0, vis);
+            sss_contrib = sss_tint * (wrap_ndotl * 0.55 + back_lobe * 0.85) * (sss_w / PI) * coat_atten * radiance * sss_vis;
+        }
 
         // Clearcoat specular layer (attenuated base above)
         if (clearcoat > 0.01 && ndotl_s > 0.0) {
@@ -858,21 +871,22 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             spec_contrib += cc_spec * spec_norm * clearcoat * radiance * ndotl_s * vis;
         }
 
-        lo_diff += sanitize_radiance(diff_term * coat_atten * radiance * vis);
+        lo_diff += sanitize_radiance(diff_term * coat_atten * radiance * vis + sss_contrib);
         lo_spec += sanitize_radiance(spec_contrib);
     }
     let lo = lo_diff + lo_spec;
 
-    // Procedural Studio / Sky IBL (Multi-Scatter GGX + Iridescence + Anisotropy + Sheen + Clearcoat)
+    // Procedural Studio / Sky IBL (Multi-Scatter GGX + Iridescence + Anisotropy + Sheen + Clearcoat + SSS)
     let f_ibl = fresnel_schlick_f90(ndotv, eff_f0, f90 * vec3<f32>(1.0 - roughness * 0.5));
     let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
     let irradiance = sample_sky_ibl(n, 0.95);
     let prefiltered = sample_sky_ibl(r_vec, roughness);
-    let env_diffuse = kd_ibl * albedo * irradiance;
+    let env_diffuse = kd_ibl * albedo * irradiance * (1.0 - sss_w * 0.25);
+    let env_sss = select(vec3<f32>(0.0), sss_tint * sample_sky_ibl(-n, 0.95) * (sss_w * 0.35), sss_w > 0.001);
     let env_spec = prefiltered * f_ibl * ms_comp * (1.0 - roughness * 0.45);
     let env_sheen = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, sheen_rough) * sheen_col * sheen_albedo_v, max_sheen > 0.001);
     let env_cc = select(vec3<f32>(0.0), sample_sky_ibl(r_iso, cc_rough) * (clearcoat * fresnel_schlick(ndotv, vec3<f32>(0.04)).x), clearcoat > 0.01);
-    var ambient = sanitize_radiance((((env_diffuse + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y * ao);
+    var ambient = sanitize_radiance((((env_diffuse + env_sss + env_spec) * sheen_scale + env_sheen) * coat_atten + env_cc) * cam.params.y * ao);
 
     // Glass / transmission refraction with screen-space opaque backdrop, front/back eta switching,
     // TIR, 3-channel RGB chromatic dispersion, roughness blur & Beer-Lambert volume absorption
