@@ -292,6 +292,14 @@ pub fn export_usda_string(scene: &Scene) -> String {
         usd_f(&mut out, "                float inputs:opacity = ", opacity);
         if mat.alpha_mode == AlphaMode::Mask {
             usd_f(&mut out, "                float inputs:opacityThreshold = ", finite_or(mat.alpha_cutoff, 0.5).clamp(0.001, 1.0));
+        } else if mat.alpha_mode == AlphaMode::Blend && mat.transmission <= 1e-4 {
+            out.push_str("                custom token bary:alphaMode = \"blend\"\n");
+        }
+        if mat.transmission > 1e-4 {
+            usd_f(&mut out, "                custom float bary:transmission = ", finite_or(mat.transmission, 0.0).clamp(0.0, 1.0));
+        }
+        if mat.unlit {
+            out.push_str("                custom float bary:unlit = 1.0000\n");
         }
         if mat.clearcoat > 1e-4 {
             usd_f(&mut out, "                float inputs:clearcoat = ", finite_or(mat.clearcoat, 0.0).clamp(0.0, 1.0));
@@ -310,8 +318,10 @@ pub fn export_usda_string(scene: &Scene) -> String {
         let nrm_tex = mat.normal_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
         let mr_tex = mat.metallic_roughness_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
         let em_tex = mat.emissive_texture.and_then(|id| scene.textures.get(&id).map(|t| (id, t)));
+        let wire_alpha_tex = alb_tex.is_some() && mat.alpha_mode != AlphaMode::Opaque;
         for (present, decl, dst) in [
             (alb_tex.is_some(), "color3f inputs:diffuseColor", "DiffuseTex.outputs:rgb"),
+            (wire_alpha_tex, "float inputs:opacity", "DiffuseTex.outputs:a"),
             (nrm_tex.is_some(), "normal3f inputs:normal", "NormalTex.outputs:rgb"),
             (mr_tex.is_some(), "float inputs:roughness", "MetalRoughTex.outputs:g"),
             (mr_tex.is_some(), "float inputs:metallic", "MetalRoughTex.outputs:b"),
@@ -324,11 +334,11 @@ pub fn export_usda_string(scene: &Scene) -> String {
         out.push_str("                token outputs:surface\n            }\n");
         if alb_tex.is_some() || nrm_tex.is_some() || mr_tex.is_some() || em_tex.is_some() {
             out.push_str("            def Shader \"PrimvarSt\"\n            {\n                uniform token info:id = \"UsdPrimvarReader_float2\"\n                string inputs:varname = \"st\"\n                float2 outputs:result\n            }\n");
-            for (sname, slot, cs, is_nrm, is_mr) in [
-                ("DiffuseTex", alb_tex, "sRGB", false, false),
-                ("NormalTex", nrm_tex, "raw", true, false),
-                ("MetalRoughTex", mr_tex, "raw", false, true),
-                ("EmissiveTex", em_tex, "sRGB", false, false),
+            for (sname, slot, cs, is_nrm, is_mr, emit_alpha) in [
+                ("DiffuseTex", alb_tex, "sRGB", false, false, wire_alpha_tex),
+                ("NormalTex", nrm_tex, "raw", true, false, false),
+                ("MetalRoughTex", mr_tex, "raw", false, true, false),
+                ("EmissiveTex", em_tex, "sRGB", false, false, false),
             ] {
                 if let Some((tid, tex)) = slot {
                     let rel = usd_tex_rel_path(tid, tex);
@@ -339,11 +349,13 @@ pub fn export_usda_string(scene: &Scene) -> String {
                     if is_nrm {
                         out.push_str("                float4 inputs:scale = (2, 2, 2, 1)\n                float4 inputs:bias = (-1, -1, -1, 0)\n");
                     }
-                    out.push_str(if is_mr {
-                        "                float outputs:g\n                float outputs:b\n            }\n"
+                    if is_mr {
+                        out.push_str("                float outputs:g\n                float outputs:b\n            }\n");
+                    } else if emit_alpha {
+                        out.push_str("                float3 outputs:rgb\n                float outputs:a\n            }\n");
                     } else {
-                        "                float3 outputs:rgb\n            }\n"
-                    });
+                        out.push_str("                float3 outputs:rgb\n            }\n");
+                    }
                 }
             }
         }
@@ -561,7 +573,11 @@ pub fn export_usda_string(scene: &Scene) -> String {
                 finite_or(light.color[2], 1.0),
             ],
         );
-        usd_f(&mut out, "        float inputs:intensity = ", finite_or(light.intensity, 1.0).max(0.0));
+        usd_f(
+            &mut out,
+            "        float inputs:intensity = ",
+            finite_or(light.effective_radiometric_intensity(), 1.0).max(0.0),
+        );
         match light.kind {
             LightKind::RectArea => {
                 usd_f(&mut out, "        float inputs:width = ", finite_or(light.size[0], 1.0).max(0.01));
@@ -796,15 +812,26 @@ fn import_usda_inner(
                     mat.alpha_cutoff = ot;
                 }
             }
+            let explicit_blend = parse_quoted_token(block, "bary:alphaMode") == Some("blend");
+            let has_opacity_tex = parse_rel_path(block, "inputs:opacity.connect").is_some();
+            if (explicit_blend || has_opacity_tex) && mat.alpha_mode == AlphaMode::Opaque {
+                mat.alpha_mode = AlphaMode::Blend;
+            }
             if let Some(op) = parse_scalar(block, "inputs:opacity") {
                 let op = finite_or(op, 1.0).clamp(0.0, 1.0);
-                if op < 0.999 {
-                    if mat.alpha_mode == AlphaMode::Mask {
-                        mat.base_color[3] = op;
-                    } else {
-                        mat.transmission = ((1.0 - op) / 0.85).clamp(0.0, 1.0);
-                    }
+                if mat.alpha_mode == AlphaMode::Mask || mat.alpha_mode == AlphaMode::Blend {
+                    mat.base_color[3] = op;
+                } else if op < 0.999 {
+                    mat.transmission = ((1.0 - op) / 0.85).clamp(0.0, 1.0);
                 }
+            }
+            if let Some(tr) = parse_scalar(block, "bary:transmission") {
+                mat.transmission = finite_or(tr, 0.0).clamp(0.0, 1.0);
+            }
+            if let Some(u) = parse_scalar(block, "bary:unlit")
+                && u > 0.5
+            {
+                mat.unlit = true;
             }
             if let Some(cc) = parse_scalar(block, "inputs:clearcoat") {
                 mat.clearcoat = finite_or(cc, 0.0).clamp(0.0, 1.0);
@@ -1999,5 +2026,103 @@ def Xform "World" {
         let rcam = restored.active_camera();
         assert!((rcam.dof_focus_distance - 4.25).abs() < 1e-3);
         assert!((rcam.dof_aperture - scene.active_camera().dof_aperture).abs() < 1e-4);
+    }
+
+    #[test]
+    fn usda_physical_light_units_and_alpha_blend_texture_vs_glass_roundtrip() {
+        let mut scene = Scene::new_empty("UsdRadiometryAndAlpha");
+        scene.lights.clear();
+
+        // 1. Physical lights: 1000 W 2x2m RectArea (~79.58 W/(sr·m²)), 6830 cd Point (= 10 W/sr), 6830 lx Sun (= 10 W/m²)
+        let mut rect = Light::rect_area(
+            bary_scene::LightId(1),
+            "KeyWatts",
+            Vec3::new(0.0, 4.0, 2.0),
+            Vec3::ZERO,
+            [2.0, 2.0],
+            [1.0, 1.0, 1.0],
+            1000.0,
+            false,
+        );
+        rect.unit = bary_scene::LightUnit::Watts;
+        scene.lights.insert(rect.id, rect);
+
+        let mut pt = Light::point(
+            bary_scene::LightId(2),
+            "FillCandela",
+            Vec3::new(2.0, 2.0, 2.0),
+            [1.0, 0.9, 0.8],
+            6830.0,
+            20.0,
+        );
+        pt.unit = bary_scene::LightUnit::Candela;
+        scene.lights.insert(pt.id, pt);
+
+        let mut sun = Light::directional(
+            bary_scene::LightId(3),
+            "SunLux",
+            Vec3::new(-0.4, -0.8, -0.4),
+            [1.0, 0.98, 0.92],
+            6830.0,
+        );
+        sun.unit = bary_scene::LightUnit::Lux;
+        scene.lights.insert(sun.id, sun);
+
+        // 2. Materials: textured AlphaMode::Mask foliage, AlphaMode::Blend translucent decal (unlit), and clear dielectric glass
+        let tex_id = scene.add_texture(TextureData::solid_color(
+            TextureId(0),
+            "LeafCutout",
+            [60, 180, 70, 200],
+            true,
+        ));
+        let mut leaf = PbrMaterial::default_clay(MaterialId(0), "LeafMask");
+        leaf.alpha_mode = AlphaMode::Mask;
+        leaf.alpha_cutoff = 0.45;
+        leaf.albedo_texture = Some(tex_id);
+        scene.add_material(leaf);
+
+        let mut decal = PbrMaterial::default_clay(MaterialId(0), "StickerBlend");
+        decal.base_color = [0.9, 0.2, 0.2, 0.35];
+        decal.alpha_mode = AlphaMode::Blend;
+        decal.unlit = true;
+        scene.add_material(decal);
+
+        let mut glass = PbrMaterial::default_clay(MaterialId(0), "CrystalGlass");
+        glass.transmission = 0.92;
+        glass.ior = 1.52;
+        glass.roughness = 0.03;
+        scene.add_material(glass);
+
+        let usda = export_usda_string(&scene);
+        // Textured Mask wires DiffuseTex.outputs:a -> inputs:opacity.connect
+        assert!(usda.contains("float inputs:opacity.connect = </World/Materials/LeafMask_"));
+        assert!(usda.contains("DiffuseTex.outputs:a>"));
+        assert!(usda.contains("float outputs:a"));
+
+        let mut restored = Scene::new_empty("UsdRadiometryRestored");
+        restored.lights.clear();
+        import_usda_str(&mut restored, &usda).expect("import radiometry + alpha usda");
+
+        let r_rect = restored.lights.values().find(|l| l.kind == LightKind::RectArea).unwrap();
+        let expected_rect = 1000.0 / (std::f32::consts::PI * 4.0);
+        assert!(
+            (r_rect.intensity - expected_rect).abs() < 0.05,
+            "expected radiometric ~{expected_rect:.2}, got {}",
+            r_rect.intensity
+        );
+        let r_pt = restored.lights.values().find(|l| l.kind == LightKind::Point).unwrap();
+        assert!((r_pt.intensity - 10.0).abs() < 0.05, "6830 cd -> 10 W/sr, got {}", r_pt.intensity);
+        let r_sun = restored.lights.values().find(|l| l.kind == LightKind::Directional).unwrap();
+        assert!((r_sun.intensity - 10.0).abs() < 0.05, "6830 lx -> 10 W/m², got {}", r_sun.intensity);
+
+        let r_decal = restored.materials.values().find(|m| m.name.starts_with("StickerBlend")).unwrap();
+        assert_eq!(r_decal.alpha_mode, AlphaMode::Blend);
+        assert!((r_decal.base_color[3] - 0.35).abs() < 1e-3);
+        assert!(r_decal.transmission < 1e-4, "AlphaMode::Blend must not be corrupted into glass");
+        assert!(r_decal.unlit);
+
+        let r_glass = restored.materials.values().find(|m| m.name.starts_with("CrystalGlass")).unwrap();
+        assert_eq!(r_glass.alpha_mode, AlphaMode::Opaque);
+        assert!((r_glass.transmission - 0.92).abs() < 1e-3);
     }
 }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.69] - 2026-12-29
+
+### Fixed — OpenUSD `UsdLux` Physical Radiometric Export, `DiffuseTex.outputs:a` Alpha Wiring & `AlphaMode::Blend` vs Glass Disambiguation (`full-io` — `0 B` in `bary-lite` & `bary`)
+- **OpenUSD Physical Radiometry & Cutout/Blend Material Fidelity (`crates/bary-io/src/usd.rs`)**:
+  - Exported `light.effective_radiometric_intensity()` for `UsdLux` lights so Blender `Watts` area/point lights and glTF `KHR_lights_punctual` `Candela`/`Lux` lights convert cleanly into Pixar OpenUSD radiometric `inputs:intensity` instead of 683× overexposed raw photometric values.
+  - Wired `float inputs:opacity.connect = </World/Materials/.../DiffuseTex.outputs:a>` and `float outputs:a` on `UsdUVTexture` for textured `AlphaMode::Mask` and `AlphaMode::Blend` materials (native Quick Look / RealityKit / Blender USD cutout support).
+  - Disambiguated `AlphaMode::Blend` translucent decals from dielectric refractive glass (`transmission`) and preserved `unlit` flags across `.usda` export/import round-trips while remaining 100% backward-compatible with third-party USD glass files (`76/76` `bary-io` tests, `0 B` in `bary-lite` & `bary`).
+
 ## [2.5.68] - 2026-12-29
 
 ### Added — Full Bary-Pipe `env(...)` Cinema Optics & `mat(...)` Principled BSDF v2 Parameter Parity (`bary-lite` & `bary`)
